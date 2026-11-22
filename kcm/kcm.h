@@ -33,7 +33,7 @@ public:
     Q_INVOKABLE void refreshStatus();
     Q_INVOKABLE void scanWifi();
     Q_INVOKABLE void connectWifi(const QString &ssid, const QString &password);
-    Q_INVOKABLE void disconnectWifi();
+    Q_INVOKABLE void disconnectWifi(const QString &iface = QString());
     Q_INVOKABLE void executeLinkAction(const QString &action, const QString &linkName);
     Q_INVOKABLE void flushDns();
 

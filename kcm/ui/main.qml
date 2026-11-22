@@ -40,6 +40,7 @@ Kirigami.Page {
     function updateConnectionsModel() {
         const search = searchField.text.toLowerCase().trim();
         const targetList = [];
+        const connectedSsids = {};
 
         // 1. Connected Networks
         for (let i = 0; i < root.links.length; i++) {
@@ -47,8 +48,34 @@ Kirigami.Page {
             if (l.type === "bridge" || l.name === "lo") continue;
             const isConn = (l.state === "routable" || l.state === "connected") && l.ipv4 && l.ipv4.length > 0;
             if (isConn) {
-                const title = (l.type === "ether" ? i18n("Wired connection") : l.name);
-                if (search && !title.toLowerCase().includes(search)) continue;
+                let wifiSsid = "";
+                let wifiSignal = 100;
+                if (l.type === "wlan") {
+                    const connWifi = root.wifi && root.wifi.connected;
+                    const matchesGlobalWifi = connWifi && (!connWifi.interface || connWifi.interface === l.name);
+                    wifiSsid = l.ssid || (matchesGlobalWifi && connWifi.ssid) || "";
+                    if (wifiSsid) {
+                        connectedSsids[wifiSsid] = true;
+                    }
+                    if (l.signal && l.signal > 0) {
+                        wifiSignal = l.signal;
+                    } else if (matchesGlobalWifi && connWifi.signal && connWifi.signal > 0) {
+                        wifiSignal = connWifi.signal;
+                    }
+                }
+
+                const title = (l.type === "ether" ? i18n("Wired connection") : (l.type === "wlan" ? (wifiSsid || l.name) : l.name));
+                if (search && !title.toLowerCase().includes(search) && !l.name.toLowerCase().includes(search)) continue;
+
+                let connIcon = "network-wired-activated";
+                if (l.type === "wlan") {
+                    if (wifiSignal >= 80) connIcon = "network-wireless-connected-100";
+                    else if (wifiSignal >= 60) connIcon = "network-wireless-connected-75";
+                    else if (wifiSignal >= 40) connIcon = "network-wireless-connected-50";
+                    else connIcon = "network-wireless-connected-25";
+                } else if (l.type === "wireguard" || l.type === "vpn") {
+                    connIcon = "network-vpn";
+                }
 
                 const rx = l.rx_speed || 0;
                 const tx = l.tx_speed || 0;
@@ -63,7 +90,7 @@ Kirigami.Page {
                     name: l.name,
                     title: title,
                     subtitle: (l.ipv4 && l.ipv4[0] ? l.ipv4[0] + " • " : "") + speedStr,
-                    icon: l.type === "wlan" ? "network-wireless-connected-100" : "network-wired-activated",
+                    icon: connIcon,
                     isConnected: true,
                     ip: (l.ipv4 && l.ipv4[0]) || "",
                     ipv4_all: (l.ipv4 && l.ipv4.join(", ")) || "",
@@ -74,8 +101,8 @@ Kirigami.Page {
                     rx_speed: rx,
                     tx_speed: tx,
                     speed_text: speedStr,
-                    security: "",
-                    signal: 100,
+                    security: l.security || "",
+                    signal: wifiSignal,
                     statusText: l.state || i18n("Connected")
                 });
             }
@@ -84,7 +111,7 @@ Kirigami.Page {
         // 2. Available Wi-Fi Networks
         for (let j = 0; j < root.wifiNets.length; j++) {
             const w = root.wifiNets[j];
-            if (w.connected) continue;
+            if (w.connected || connectedSsids[w.ssid]) continue;
             const ssid = w.ssid || i18n("Hidden Network");
             if (search && !ssid.toLowerCase().includes(search)) continue;
 
@@ -427,7 +454,7 @@ Kirigami.Page {
                                     onClicked: {
                                         if (!rightPanel.selectedItem || typeof kcm === "undefined") return;
                                         if (rightPanel.selectedItem.isConnected) {
-                                            if (rightPanel.selectedItem.type === "wifi") kcm.disconnectWifi();
+                                            if (rightPanel.selectedItem.type === "wifi") kcm.disconnectWifi(rightPanel.selectedItem.name);
                                             else kcm.executeLinkAction("disconnect", rightPanel.selectedItem.name);
                                         } else {
                                             if (rightPanel.selectedItem.type === "wifi") {
@@ -627,7 +654,7 @@ Kirigami.Page {
                         QQC2.Label {
                             Kirigami.FormData.label: i18n("Security:")
                             text: (rightPanel.selectedItem && rightPanel.selectedItem.security) ? rightPanel.selectedItem.security.toUpperCase() : i18n("Open")
-                            visible: rightPanel.selectedItem && rightPanel.selectedItem.type === "wifi"
+                            visible: rightPanel.selectedItem && rightPanel.selectedItem.type === "wifi" && (!rightPanel.selectedItem.isConnected || Boolean(rightPanel.selectedItem.security))
                         }
                     }
 

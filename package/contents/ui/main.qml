@@ -4,6 +4,7 @@ import org.kde.kirigami as Kirigami
 import org.kde.plasma.core as PlasmaCore
 import org.kde.plasma.plasmoid
 import org.kde.plasma.plasma5support as Plasma5Support
+import org.kde.kcmutils as KCMUtils
 
 PlasmoidItem {
     id: root
@@ -28,26 +29,44 @@ PlasmoidItem {
     })
     property var trafficStats: ({})
 
+    readonly property var activeLinkObj: {
+        const links = backendData.links || [];
+        for (let i = 0; i < links.length; i++) {
+            if (links[i].name === backendData.active_link) {
+                return links[i];
+            }
+        }
+        return null;
+    }
+
+    readonly property string activeDisplayName: {
+        if (activeLinkObj) {
+            if (activeLinkObj.type === "wlan") {
+                if (activeLinkObj.ssid) return activeLinkObj.ssid;
+                const connWifi = backendData.wifi && backendData.wifi.connected;
+                if (connWifi && connWifi.ssid && (!connWifi.interface || connWifi.interface === activeLinkObj.name)) {
+                    return connWifi.ssid;
+                }
+            }
+            return activeLinkObj.name;
+        }
+        return backendData.active_link || i18n("Network");
+    }
+
     readonly property string calculatedIcon: {
         if (!backendData.online) {
             return "network-offline";
         }
-        let activeObj = null;
-        const links = backendData.links || [];
-        for (let i = 0; i < links.length; i++) {
-            if (links[i].name === backendData.active_link) {
-                activeObj = links[i];
-                break;
-            }
-        }
-        if (activeObj && activeObj.type === "wlan") {
+        if (activeLinkObj && activeLinkObj.type === "wlan") {
             const wifi = backendData.wifi;
-            const sig = (wifi && wifi.connected) ? wifi.connected.signal : 60;
+            const sig = (activeLinkObj.signal && activeLinkObj.signal > 0)
+                ? activeLinkObj.signal
+                : ((wifi && wifi.connected && wifi.connected.signal > 0) ? wifi.connected.signal : 60);
             if (sig >= 80) return "network-wireless-connected-100";
             if (sig >= 60) return "network-wireless-connected-75";
             if (sig >= 40) return "network-wireless-connected-50";
             return "network-wireless-connected-25";
-        } else if (activeObj && (activeObj.type === "wireguard" || activeObj.type === "vpn")) {
+        } else if (activeLinkObj && (activeLinkObj.type === "wireguard" || activeLinkObj.type === "vpn")) {
             return "network-vpn";
         } else {
             return "network-wired-activated";
@@ -56,7 +75,7 @@ PlasmoidItem {
 
     Plasmoid.icon: calculatedIcon
 
-    toolTipMainText: backendData.online ? i18n("%1 Connected", (backendData.active_link || i18n("Network"))) : i18n("No network connection")
+    toolTipMainText: backendData.online ? i18n("%1 Connected", activeDisplayName) : i18n("No network connection")
     toolTipSubText: {
         if (!backendData.online) return i18n("systemd-networkd is running, but there is no internet access.");
         let txt = "";
@@ -234,9 +253,14 @@ PlasmoidItem {
         runBackendCmd("wifi_connect " + ssidEscaped + " " + passEscaped);
     }
 
-    function disconnectWifi() {
+    function disconnectWifi(iface) {
         showBanner(i18n("Disconnecting Wi-Fi…"), false);
-        runBackendCmd("wifi_disconnect");
+        if (iface) {
+            const ifaceEscaped = "'" + iface.replace(/'/g, "'\\''") + "'";
+            runBackendCmd("wifi_disconnect " + ifaceEscaped);
+        } else {
+            runBackendCmd("wifi_disconnect");
+        }
     }
 
     function executeLinkAction(action, linkName) {
@@ -255,7 +279,8 @@ PlasmoidItem {
     }
 
     function openSettings() {
-        runBackendCmd("open_settings");
+        KCMUtils.KCMLauncher.openSystemSettings("kcm_networkmanagement");
+        root.expanded = false;
     }
 
     Component.onCompleted: {

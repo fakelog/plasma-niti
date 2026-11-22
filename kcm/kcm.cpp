@@ -154,9 +154,13 @@ void KCMNetworkmanagement::connectWifi(const QString &ssid, const QString &passw
     });
 }
 
-void KCMNetworkmanagement::disconnectWifi()
+void KCMNetworkmanagement::disconnectWifi(const QString &iface)
 {
-    runBackendAsync({QStringLiteral("wifi_disconnect")}, [this](const QByteArray &, int) {
+    QStringList args{QStringLiteral("wifi_disconnect")};
+    if (!iface.isEmpty()) {
+        args << iface;
+    }
+    runBackendAsync(args, [this](const QByteArray &, int) {
         refreshStatus();
     });
 }

@@ -28,7 +28,9 @@ Item {
         }
         if (activeLinkObj && activeLinkObj.type === "wlan") {
             const wifi = backendData.wifi;
-            const sig = (wifi && wifi.connected) ? wifi.connected.signal : 60;
+            const sig = (activeLinkObj.signal && activeLinkObj.signal > 0)
+                ? activeLinkObj.signal
+                : ((wifi && wifi.connected && wifi.connected.signal > 0) ? wifi.connected.signal : 60);
             if (sig >= 80) return "network-wireless-connected-100";
             if (sig >= 60) return "network-wireless-connected-75";
             if (sig >= 40) return "network-wireless-connected-50";

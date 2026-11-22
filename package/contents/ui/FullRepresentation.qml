@@ -45,6 +45,7 @@ Item {
         const links = root.backendData.links || [];
         const wifiNets = (root.plasmoidItem && root.plasmoidItem.wifiNetworks) ? root.plasmoidItem.wifiNetworks : [];
         const targetList = [];
+        const connectedSsids = {};
 
         // 1. Connected Networks (Wired or Wireless)
         for (let i = 0; i < links.length; i++) {
@@ -53,8 +54,34 @@ Item {
 
             const isConn = (l.state === "routable" || l.state === "connected") && l.ipv4 && l.ipv4.length > 0;
             if (isConn) {
-                const title = (l.type === "ether" ? i18n("Wired connection") : l.name);
-                if (search && !title.toLowerCase().includes(search)) continue;
+                let wifiSsid = "";
+                let wifiSignal = 100;
+                if (l.type === "wlan") {
+                    const connWifi = root.wifi && root.wifi.connected;
+                    const matchesGlobalWifi = connWifi && (!connWifi.interface || connWifi.interface === l.name);
+                    wifiSsid = l.ssid || (matchesGlobalWifi && connWifi.ssid) || "";
+                    if (wifiSsid) {
+                        connectedSsids[wifiSsid] = true;
+                    }
+                    if (l.signal && l.signal > 0) {
+                        wifiSignal = l.signal;
+                    } else if (matchesGlobalWifi && connWifi.signal && connWifi.signal > 0) {
+                        wifiSignal = connWifi.signal;
+                    }
+                }
+
+                const title = (l.type === "ether" ? i18n("Wired connection") : (l.type === "wlan" ? (wifiSsid || l.name) : l.name));
+                if (search && !title.toLowerCase().includes(search) && !l.name.toLowerCase().includes(search)) continue;
+
+                let connIcon = "network-wired-activated";
+                if (l.type === "wlan") {
+                    if (wifiSignal >= 80) connIcon = "network-wireless-connected-100";
+                    else if (wifiSignal >= 60) connIcon = "network-wireless-connected-75";
+                    else if (wifiSignal >= 40) connIcon = "network-wireless-connected-50";
+                    else connIcon = "network-wireless-connected-25";
+                } else if (l.type === "wireguard" || l.type === "vpn") {
+                    connIcon = "network-vpn";
+                }
 
                 targetList.push({
                     key: "conn_" + l.name,
@@ -62,7 +89,7 @@ Item {
                     type: l.type === "wlan" ? "wifi" : "ethernet",
                     name: l.name,
                     title: title,
-                    icon: l.type === "wlan" ? "network-wireless-connected-100" : "network-wired-activated",
+                    icon: connIcon,
                     isConnected: true,
                     ip: l.ipv4[0] || "",
                     gateway: l.gateway || "",
@@ -71,8 +98,8 @@ Item {
                     mtu: l.mtu || 1500,
                     rx_speed: l.rx_speed || 0,
                     tx_speed: l.tx_speed || 0,
-                    security: "",
-                    signal: 100,
+                    security: l.security || "",
+                    signal: wifiSignal,
                     statusText: ""
                 });
             }
@@ -81,7 +108,7 @@ Item {
         // 2. Available Wi-Fi Networks
         for (let j = 0; j < wifiNets.length; j++) {
             const w = wifiNets[j];
-            if (w.connected) continue;
+            if (w.connected || connectedSsids[w.ssid]) continue;
 
             const ssid = w.ssid || i18n("Hidden Network");
             if (search && !ssid.toLowerCase().includes(search)) continue;
@@ -313,7 +340,7 @@ Item {
                     onDisconnectRequested: (type, name) => {
                         if (root.plasmoidItem) {
                             if (type === "wifi") {
-                                root.plasmoidItem.disconnectWifi();
+                                root.plasmoidItem.disconnectWifi(name);
                             } else {
                                 root.plasmoidItem.executeLinkAction("disconnect", name);
                             }
