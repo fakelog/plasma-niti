@@ -14,7 +14,7 @@
         "License": "GPL-3.0+",
         "Name": "Networks",
         "Name[tr]": "Ağlar",
-        "Version": "6.8.2",
+        "Version": "6.8.3",
         "Website": "https://github.com/lumexren/plasma-nm-networkd"
     },
     "X-Plasma-API-Minimum-Version": "6.0",
