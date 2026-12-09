@@ -1,12 +1,18 @@
-# Авторизация: per-operation Polkit, идентичность вызывающего, least privilege
+# Авторизация: polkit по группам argv1, идентичность вызывающего, least privilege
 
 Нормативный документ правил авторизации Niti. Источник истины для
 **действующего** поведения — код и действующие файлы политик
 (`polkit/org.kde.niti.helper.policy`, `10-plasma-niti.rules`,
-`helper/src/main.rs`, `package/contents/scripts/backend.py`). Таблица прав в
-`helper/PROTOCOL.md` **устарела** и не является источником: Lead правит её
-отдельно; этот документ описывает то, что реально действует, и целевые
-требования отдельно.
+`helper/src/main.rs`, `package/contents/scripts/backend.py`). Действующая
+политика — **шесть polkit-действий, ключ которых — группа argv1**, а не
+отдельная операция: один `org.kde.niti.vpn` покрывает `save`/`delete`/`connect`/
+`disconnect`/`diagnostics` (решение о действии принимает Rust-диспетчер
+`main.rs`, не polkit). Разделение «чтение vs запись» проходит по шести
+действиям/группам (`vpn-read` vs `vpn` и т.д.). Таблица прав в
+`helper/PROTOCOL.md` приведена к действующему состоянию (шесть групп argv1,
+`allow_active` по группе); этот документ не дублирует её, а описывает
+гранулярность и границы. Per-operation polkit (действие = операция D-Bus) —
+**целевое** требование (ADR 0002), не текущее.
 
 Статусы — как в [docs/README.md](../README.md): **Текущее** (проверено),
 **Переходное** (временное, с условием вывода), **Целевое** (требование,
@@ -29,33 +35,47 @@ graph TD
   H -->|stdout JSON, без секретов| BE
 ```
 
-### 1.2 Действующая polkit-политика (проверено по файлу)
+### 1.2 Действующая polkit-политика (проверено по файлу): шесть действий, ключ — группа argv1
 
-| Действие | `allow_any` | `allow_inactive` | `allow_active` | argv1 | Вид операции |
+Действующая политика — **шесть polkit-действий, ключ которых — группа argv1**,
+а не отдельная операция. Один `org.kde.niti.vpn` покрывает `save`/`delete`/
+`connect`/`disconnect`/`diagnostics`; решение, какое действие внутри группы
+выполнить, принимает Rust-диспетчер `main.rs` (по `action` поля JSON), не
+polkit. То же для `cert` (`import`/`delete`) и `trust` (`add`/`remove`).
+Разделение «чтение vs запись» проходит по шести действиям/группам
+(`vpn-read` vs `vpn` и т.д.). Таблица прав в `helper/PROTOCOL.md` приведена к
+этому же состоянию — в этом документе она не дублируется, а описывается
+гранулярность. Per-operation polkit (действие = операция D-Bus) — **целевое**
+требование (ADR 0002), не текущее.
+
+| Действие | `allow_any` | `allow_inactive` | `allow_active` | argv1 (группа) | Действия внутри группы (Rust-диспетчер) |
 |:--|:--|:--|:--|:--|:--|
-| `org.kde.niti.vpn` | no | no | `auth_admin_keep` | `vpn` | запись: save/delete/connect/disconnect |
-| `org.kde.niti.vpn.read` | no | no | `yes` | `vpn-read` | чтение: list/status |
-| `org.kde.niti.cert` | no | no | `auth_admin_keep` | `cert` | запись: import/delete |
-| `org.kde.niti.cert.read` | no | no | `yes` | `cert-read` | чтение: list |
-| `org.kde.niti.trust` | no | no | `auth_admin_keep` | `trust` | запись: add/remove |
-| `org.kde.niti.trust.read` | no | no | `yes` | `trust-read` | чтение: list |
+| `org.kde.niti.vpn` | no | no | `auth_admin_keep` | `vpn` | `save`, `delete`, `connect`, `disconnect`, `diagnostics` (и `list`/`status` — см. ниже) |
+| `org.kde.niti.vpn.read` | no | no | `yes` | `vpn-read` | `list`, `status` |
+| `org.kde.niti.cert` | no | no | `auth_admin_keep` | `cert` | `import`, `delete` (и `list`) |
+| `org.kde.niti.cert.read` | no | no | `yes` | `cert-read` | `list` |
+| `org.kde.niti.trust` | no | no | `auth_admin_keep` | `trust` | `add`, `remove` (и `list`) |
+| `org.kde.niti.trust.read` | no | no | `yes` | `trust-read` | `list` |
 
 Правила:
 
-1. Каждой чувствительной операции соответствует отдельное polkit-действие и
-   отдельная группа argv1. Чтение и запись разделены **на уровне действия**,
-   а не «одним действием на модуль».
-2. `allow_active yes` — только у `*-read`. Все записи — `auth_admin_keep`
-   (диалог с админским подтверждением, кэш авторизации в окне polkit).
-   `allow_any`/`allow_inactive` — `no` везде: вне активной сессии привилегий
-   нет.
+1. polkit различает **группу argv1**, не операцию внутри группы. Одна
+   авторизация на группу; выбор `action` внутри группы не авторизуется
+   отдельно (это диспетчеризация Rust, а не polkit). Целевое per-operation —
+   §3.
+2. `allow_active yes` — только у трёх `*-read` групп. Записывающие группы —
+   `auth_admin_keep`. `allow_any`/`allow_inactive` — `no` везде.
 3. Каждая аннотация несёт `org.freedesktop.policykit.exec.path` и
-   `org.freedesktop.policykit.exec.argv1` — pkexec сверяет вызываемый бинарник
-   и первый аргумент с действием. Без совпадения авторизация не проходит.
-4. Действия `status`/группы `status`, записанные в таблице `helper/PROTOCOL.md`,
-   в действующей политике **отсутствуют** (проверено: в файле только шесть
-   действий выше). `status` читается через `vpn-read`. Это расхождение правит
-   Lead в `helper/PROTOCOL.md`; здесь зафиксировано действительное состояние.
+   `org.freedesktop.policykit.exec.argv1` — pkexec сверяет бинарник и первый
+   аргумент с действием. Без совпадения авторизация не проходит.
+4. Записывающие группы дополнительно принимают собственные read-действия при
+   прямом вызове (`vpn` — `list`/`status`, `cert`/`trust` — `list`) и тогда
+   требуют `auth_admin_keep`; `backend.py` использует отдельные `*-read`
+   группы, доступные активной сессии без пароля. Ключи командами чтения не
+   возвращаются. Таблица — в `helper/PROTOCOL.md` (действующая, не расходится).
+5. Группа `status` в действующей политике и в `main.rs` **отсутствует**
+   (проверено: шесть групп; `status` читается через `vpn-read`/`vpn`).
+   `helper/PROTOCOL.md` больше не утверждает обратного.
 
 ### 1.3 Идентичность вызывающего
 
@@ -106,8 +126,9 @@ graph TD
 - **Нет аудита «кто вызвал операцию»**: helper не пишет собственных записей;
   `diagnostics` читает журнал strongSwan, не Niti. Кто вызвал `vpn save` /
   `cert import` / `trust add` из журнала проекта не восстанавливается.
-  Целевое требование «аудит операций с сертификатами» (раздел 8 ввода) — не
-  реализовано.
+  Целевое требование «аудит операций с сертификатами»
+  ([`architecture/TARGET.md`](../architecture/TARGET.md) §3.5/§8; §12 roadmap) —
+  не реализовано.
 - **Нет отдельной идентичности компонента.** polkit различает сессию и UID,
   не «апплет vs CLI vs сторонний процесс».
 
@@ -138,12 +159,12 @@ graph TD
 
 | # | Отклонение | Действующий контроль | Условие вывода (что должно появиться, чтобы снять) |
 |:--|:--|:--|:--|
-| A-1 | Секрет фронтенд→backend в env `NITI_SECRET_B64` (запрет цели: ни argv, ни env, ни журнал) | env не доходит до helper (`run_helper` фильтрует), не логируется, QByteArray обнуляется, QML `exec`-форма не оставляет живой shell | транспорт вне argv/env/journal: D-Bus-контракт с отдельным секретным каналом или Secret Service/`systemd credentials` (ADR 0005, M4). До того — «переходное исключение», не «соответствие» |
+| A-1 | Секрет фронтенд→backend в env `NITI_SECRET_B64` **и транзиентном argv `/bin/sh -c`** (запрет цели: ни argv, ни env, ни журнал) | env не доходит до helper (`run_helper` фильтрует), не логируется; обнуление `QByteArray` только в `kcm_certificates.cpp` — `kcm/kcm.cpp` `QString::clear()` без перезаписи, копия `QProcessEnvironment` не обнуляется; QML строит `NITI_SECRET_B64=<секрет> exec backend.py` для `/bin/sh -c` — секрет транзиентно в argv shell до `exec` (экспозиция, не контроль) | транспорт вне argv/env/journal: D-Bus-контракт с отдельным секретным каналом или Secret Service/`systemd credentials` (ADR 0005, M4). До того — «переходное исключение», не «соответствие» |
 | A-2 | Один root-helper вместо daemon/agent/broker | единственный вход `pkexec`, фиксированные группы, пути из id, env фильтруется | `niti-daemon` (непривилегированный) + `niti-system-agent` + Credential Broker (ADR 0004; M1/M3/M4) |
 | A-3 | `*-read` без пароля для всей активной сессии (blanket) | `allow_active yes` у трёх read-действий; метаданные не содержат секретов (листинг не несёт `eap_secret`, ключи — только публичная половина) | явное per-operation решение в D-Bus API: какие чтения без пароля и почему (ADR 0002); сверка с фактом «закрытые каталоги недоступны пользователю» |
 | A-4 | Широкие префиксные grants `10-plasma-niti.rules` (network1/resolve1/iwd/NetworkManager, manage-units 5 юнитов) для wheel/sudo без пароля | список юнитов сетевой и узкий; blanket manage-units отклонён осознанно | узкий список конкретных действий (не префиксов) и/или роль `niti-network-operator`, привязанная к реально вызываемым из `backend.py` действиям; автоматическая сверка код↔правило |
-| A-5 | Нет аудита «кто/какая операция» | нет | журнал на границе авторизации: UID/сессия, действие, идентификатор объекта (профиль/сертификат/якорь), результат; для сертификатов — обязательно (раздел 8 ввода). Не журнал strongSwan |
-| A-6 | `helper/PROTOCOL.md` таблица прав расходится с действующей политикой | этот документ фиксирует действительное | Lead правит `helper/PROTOCOL.md` в том же изменении, что обнаружил расхождение (правило согласованности docs/README.md §5) |
+| A-5 | Нет аудита «кто/какая операция» | нет | журнал на границе авторизации: UID/сессия, действие, идентификатор объекта (профиль/сертификат/якорь), результат; для сертификатов — обязательно (целевой [`architecture/TARGET.md`](../architecture/TARGET.md) §3.5/§8, §12). Не журнал strongSwan |
+| A-6 | `helper/PROTOCOL.md` таблица прав расходилась с действующей политикой | таблица приведена к шести группам argv1 и реальным `allow_active` (Lead) | расхождение закрыто; правило согласованности docs/README.md §5: таблица PROTOCOL — действующая, дублирующей таблицы в этом документе нет (§1.2 ссылается на PROTOCOL, не копирует) |
 
 ## 5. Проверяемые ожидания (что подтверждается из репозитория)
 
