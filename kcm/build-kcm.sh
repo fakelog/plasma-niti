@@ -4,7 +4,7 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}"
 
-echo "==> Building KCM Networkmanagement plugin..."
+echo "==> Plasma Niti: building KCM Networkmanagement plugin..."
 
 /usr/lib/qt6/moc -I/usr/include/KF6/KCMUtilsQuick -I/usr/include/KF6/KCMUtilsCore -I/usr/include/KF6/KCoreAddons -I/usr/include/qt6 -I/usr/include/qt6/QtCore kcm.h -o moc_kcm_h.cpp
 /usr/lib/qt6/moc -I/usr/include/KF6/KCoreAddons -I/usr/include/qt6 -I/usr/include/qt6/QtCore kcm.cpp -o moc_kcm_cpp.cpp

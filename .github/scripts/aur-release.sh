@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Copyright (c) 2026 lumexren
+# Copyright (c) 2026 Plasma Niti contributors
 #
 # AUR release automation script for GitHub Actions.
 
@@ -16,7 +16,7 @@ echo "$AUR_SSH_KEY" > /root/.ssh/id_ed25519
 chmod 600 /root/.ssh/id_ed25519
 ssh-keyscan aur.archlinux.org >> /root/.ssh/known_hosts
 
-git config --global user.name "lumexren"
+git config --global user.name "fakelog"
 git config --global user.email "$EMAIL"
 git config --global --add safe.directory '*'
 

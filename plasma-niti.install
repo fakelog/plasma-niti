@@ -1,5 +1,5 @@
 post_install() {
-    echo "==> plasma-nm-networkd installed."
+    echo "==> Plasma Niti installed."
     echo "==> Restart Plasma Shell to apply changes:"
     echo "==>   systemctl --user restart plasma-plasmashell.service"
 }

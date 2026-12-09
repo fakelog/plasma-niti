@@ -7,7 +7,7 @@ PACKAGE_DIR="${SCRIPT_DIR}/package"
 TARGET_DIR="${HOME}/.local/share/plasma/plasmoids/${PLUGIN_ID}"
 PLASMA_CONFIG="${HOME}/.config/plasma-org.kde.plasma.desktop-appletsrc"
 
-echo "==> Building translations..."
+echo "==> Plasma Niti: building translations..."
 "${SCRIPT_DIR}/build-translations.sh"
 
 echo "==> Building System Settings KCM..."
@@ -84,9 +84,9 @@ except Exception as e:
 EOF
 fi
 
-echo "==> Installation complete!"
+echo "==> Plasma Niti installation complete!"
 echo "==> Native drop-in applet '${PLUGIN_ID}' is installed."
 echo "==> Supports both systemd-networkd and NetworkManager seamlessly."
 echo "==> For System Settings integration, install the Arch package:"
-echo "    sudo pacman -U plasma-nm-networkd-*.pkg.tar.zst"
+echo "    sudo pacman -U plasma-niti-*.pkg.tar.zst"
 echo "==> Run 'plasmashell --replace &' to apply tray changes immediately."

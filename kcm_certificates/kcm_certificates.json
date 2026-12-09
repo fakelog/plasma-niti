@@ -1,0 +1,18 @@
+{
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Plasma Niti Contributors"
+            }
+        ],
+        "Description": "Import certificates and manage which CAs the system trusts",
+        "Description[tr]": "Sertifika içe aktarın ve sistemin hangi CA'lara güvendiğini yönetin",
+        "Icon": "preferences-security",
+        "Name": "Certificates & Trust",
+        "Name[tr]": "Sertifikalar ve Güven",
+        "Website": "https://github.com/fakelog/plasma-niti"
+    },
+    "X-KDE-ParentApp": "kcontrol",
+    "X-KDE-System-Settings-Parent-Category": "security-privacy",
+    "X-KDE-Weight": 20
+}

@@ -5,7 +5,7 @@ PLUGIN_ID="org.kde.plasma.networkd"
 TARGET_DIR="${HOME}/.local/share/plasma/plasmoids/${PLUGIN_ID}"
 PLASMA_CONFIG="${HOME}/.config/plasma-org.kde.plasma.desktop-appletsrc"
 
-echo "==> Uninstalling ${PLUGIN_ID}..."
+echo "==> Plasma Niti: uninstalling ${PLUGIN_ID}..."
 
 if command -v kpackagetool6 >/dev/null 2>&1; then
     kpackagetool6 --type Plasma/Applet --remove "${PLUGIN_ID}" 2>/dev/null || true

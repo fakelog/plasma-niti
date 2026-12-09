@@ -43,8 +43,8 @@ jobs:
           EMAIL: ${{ secrets.EMAIL }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          git config user.name "lumexren"
-          git config user.email "${EMAIL:-lumexren@users.noreply.github.com}"
+          git config user.name "fakelog"
+          git config user.email "${EMAIL:-fakelog@users.noreply.github.com}"
           git remote set-url origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
 
           TAG="v${VERSION}"
@@ -67,10 +67,11 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          RELEASE_FILENAME="${{ github.event.repository.name }}-v${VERSION}.tar.gz"
+          RELEASE_FILENAME="plasma-niti-v${VERSION}.tar.gz"
           tar --exclude-vcs \
               --exclude="*.pkg.tar.zst" \
               --exclude="pkg" \
+              --exclude=".upstream" \
               --exclude="kcm/*.so" \
               --exclude="kcm/*.desktop" \
               --exclude="kcm/moc_*" \
@@ -81,7 +82,7 @@ jobs:
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: staging-assets
+          name: plasma-niti-staging-assets
           path: |
             ${{ steps.package.outputs.release_filename }}
             release_notes.md
@@ -96,7 +97,7 @@ jobs:
       - name: Download Artifacts
         uses: actions/download-artifact@v4
         with:
-          name: staging-assets
+          name: plasma-niti-staging-assets
 
       - name: Create Release
         uses: softprops/action-gh-release@v2

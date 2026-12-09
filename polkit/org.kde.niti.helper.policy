@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+
+  <vendor>Plasma Niti</vendor>
+  <vendor_url>https://github.com/fakelog/plasma-niti</vendor_url>
+
+  <action id="org.kde.niti.vpn">
+    <description>Manage IKEv2/IPsec VPN profiles</description>
+    <description xml:lang="ru">Управление профилями IKEv2/IPsec VPN</description>
+    <message>Authentication is required to change VPN profiles</message>
+    <message xml:lang="ru">Требуется авторизация для изменения профилей VPN</message>
+    <icon_name>network-vpn</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/niti/niti-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">vpn</annotate>
+  </action>
+
+  <action id="org.kde.niti.vpn.read">
+    <description>Read IKEv2/IPsec VPN profile configuration</description>
+    <description xml:lang="ru">Чтение конфигурации профилей IKEv2/IPsec VPN</description>
+    <message>Read VPN profile settings</message>
+    <message xml:lang="ru">Чтение настроек профилей VPN</message>
+    <icon_name>network-vpn</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/niti/niti-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">vpn-read</annotate>
+  </action>
+
+  <action id="org.kde.niti.cert">
+    <description>Manage certificates</description>
+    <description xml:lang="ru">Управление сертификатами</description>
+    <message>Authentication is required to change certificates</message>
+    <message xml:lang="ru">Требуется авторизация для изменения сертификатов</message>
+    <icon_name>application-x-certificate</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/niti/niti-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">cert</annotate>
+  </action>
+
+  <action id="org.kde.niti.cert.read">
+    <description>Read certificate metadata</description>
+    <description xml:lang="ru">Чтение метаданных сертификатов</description>
+    <message>Read certificate information</message>
+    <message xml:lang="ru">Чтение информации о сертификатах</message>
+    <icon_name>application-x-certificate</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/niti/niti-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">cert-read</annotate>
+  </action>
+
+  <action id="org.kde.niti.trust">
+    <description>Manage the system certificate trust store</description>
+    <description xml:lang="ru">Управление системным хранилищем доверия</description>
+    <message>Authentication is required to change trusted certificate authorities</message>
+    <message xml:lang="ru">Требуется авторизация для изменения доверенных удостоверяющих центров</message>
+    <icon_name>security-high</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/niti/niti-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">trust</annotate>
+  </action>
+
+  <action id="org.kde.niti.trust.read">
+    <description>List system trust anchors</description>
+    <description xml:lang="ru">Просмотр системных якорей доверия</description>
+    <message>List trusted certificate authorities</message>
+    <message xml:lang="ru">Просмотр доверенных удостоверяющих центров</message>
+    <icon_name>security-high</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/niti/niti-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">trust-read</annotate>
+  </action>
+
+</policyconfig>

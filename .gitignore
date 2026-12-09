@@ -7,3 +7,6 @@ kcm/moc_*.cpp
 kcm/qrc_*.cpp
 kcm/*.so
 kcm/*.desktop
+.upstream/
+plasma-niti/
+!helper/src/

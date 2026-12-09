@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Universal plasma-networkd backend helper
+Universal Plasma Niti backend helper
 Supports both systemd-networkd and NetworkManager as drop-in backends.
 Auto-detects running network manager daemon and provides unified JSON API.
 """
@@ -12,10 +12,18 @@ import shutil
 import os
 import re
 import time
+import base64
+import tempfile
 
-def run_cmd(cmd_list, timeout=10):
+from niti import paths, secrets as niti_secrets
+
+
+def run_cmd(cmd_list, timeout=10, input_data=None):
     try:
-        res = subprocess.run(cmd_list, capture_output=True, text=True, timeout=timeout)
+        res = subprocess.run(
+            cmd_list, capture_output=True, text=True, timeout=timeout,
+            input=input_data,
+        )
         return res.returncode, res.stdout.strip(), res.stderr.strip()
     except Exception as e:
         return -1, "", str(e)
@@ -421,15 +429,51 @@ def nm_wifi_scan(iface=None):
     return {"success": True, "networks": networks}
 
 def nm_wifi_connect(ssid, passphrase=None):
-    cmd = ["nmcli", "device", "wifi", "connect", ssid]
     if passphrase:
-        cmd.extend(["password", passphrase])
-    code, out, err = run_cmd(cmd, timeout=20)
+        return _nm_wifi_connect_with_secret(ssid, passphrase)
+    code, out, err = run_cmd(["nmcli", "device", "wifi", "connect", ssid], timeout=20)
     return {
         "success": (code == 0),
         "message": out if code == 0 else err,
         "error": err if code != 0 else None
     }
+
+def _nm_wifi_connect_with_secret(ssid, passphrase):
+    """`nmcli device wifi connect` has no passwd-file in 1.58, but
+    `nmcli connection up ... passwd-file` does, so the PSK stays out of argv."""
+    conn_name = f"niti-{ssid}"
+    code_exists, out_exists, _ = run_cmd(["nmcli", "-g", "NAME", "connection", "show", conn_name])
+    created = not (code_exists == 0 and out_exists.strip())
+
+    if created:
+        code_add, out_add, err_add = run_cmd([
+            "nmcli", "connection", "add", "type", "wifi",
+            "con-name", conn_name, "ssid", ssid,
+            "wifi-sec.key-mgmt", "wpa-psk",
+        ])
+        if code_add != 0:
+            message = redact(err_add or out_add, passphrase)
+            return {"success": False, "message": message, "error": message}
+
+    path = None
+    try:
+        path = write_secret_file(f"802-11-wireless-security.psk:{passphrase}\n")
+        code, out, err = run_cmd([
+            "nmcli", "connection", "up", "id", conn_name, "passwd-file", path,
+        ], timeout=20)
+    finally:
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    if code == 0:
+        return {"success": True, "message": out}
+    if created:
+        run_cmd(["nmcli", "connection", "delete", conn_name])
+    message = redact(err or out, passphrase)
+    return {"success": False, "message": message, "error": message}
 
 def nm_wifi_disconnect(iface=None):
     wlan = iface
@@ -585,7 +629,14 @@ def netd_get_status():
             pass
 
     code_ip, out_ip, _ = run_cmd(["ip", "-j", "addr"])
-    ip_links = json.loads(out_ip) if code_ip == 0 else []
+    ip_links = []
+    if code_ip == 0:
+        try:
+            parsed_links = json.loads(out_ip)
+            if isinstance(parsed_links, list):
+                ip_links = parsed_links
+        except Exception:
+            pass
 
     default_gateways = {}
     code_rt, out_rt, _ = run_cmd(["ip", "-j", "route"])
@@ -741,36 +792,132 @@ def netd_get_status():
         }
     }
 
+IWSCAN_TIMEOUT = 12.0
+IWSCAN_POLL = 0.25
+WPASCAN_TIMEOUT = 12.0
+WPASCAN_POLL = 0.25
+
+
+def iwd_scan_and_wait(target):
+    """iwd scans asynchronously: poll the station state until scanning ends."""
+    code, out, err = run_cmd(["iwctl", "station", target, "scan"], timeout=8)
+    if code != 0:
+        return False, err or out or "iwctl scan failed"
+
+    deadline = time.monotonic() + IWSCAN_TIMEOUT
+    while True:
+        time.sleep(IWSCAN_POLL)
+        code, out, _ = run_cmd(["iwctl", "station", target, "show"], timeout=6)
+        scanning = None
+        if code == 0:
+            m = re.search(r'^\s*Scanning\s+(yes|no)\s*$', strip_ansi(out), re.MULTILINE)
+            if m:
+                scanning = (m.group(1) == "yes")
+        if scanning is False:
+            return True, None
+        if scanning is None and code == 0:
+            # iwd builds without the Settable "Scanning" property cannot be
+            # polled; one settle interval is all the scan needs there.
+            return True, None
+        if time.monotonic() >= deadline:
+            return False, "iwctl scan did not finish in time"
+
+
+def wpa_scan_results(target):
+    code, out, err = run_cmd(["wpa_cli", "-i", target, "scan"], timeout=8)
+    if code != 0 or "FAIL" in out:
+        return False, err or out or "wpa_cli scan failed", []
+
+    deadline = time.monotonic() + WPASCAN_TIMEOUT
+    while True:
+        time.sleep(WPASCAN_POLL)
+        code, out, err = run_cmd(["wpa_cli", "-i", target, "scan_results"], timeout=6)
+        rows = [r for r in out.splitlines() if r and not r.startswith("bssid")]
+        if code != 0:
+            return False, err or out or "wpa_cli scan_results failed", []
+        if rows:
+            return True, None, rows
+        if time.monotonic() >= deadline:
+            return False, "wpa_cli scan did not finish in time", []
+
+
+def wpa_security_from_flags(flags):
+    flags = flags.lower()
+    if "wpa3" in flags or "sae" in flags:
+        return "wpa3"
+    if "wpa2" in flags:
+        return "wpa2"
+    if "wpa" in flags:
+        return "wpa"
+    if "wep" in flags:
+        return "wep"
+    return "open"
+
+
 def netd_wifi_scan(iface=None):
     wifi_info = netd_get_status()["wifi"]
     if not wifi_info["available"]:
         return {"success": False, "error": "Wireless is disabled or unavailable", "networks": []}
 
     target = iface or wifi_info["primary_interface"]
+    if not target:
+        return {"success": False, "error": "No wireless device to scan", "networks": []}
     run_cmd(["ip", "link", "set", target, "up"])
-    time.sleep(0.3)
 
+    backend_w = wifi_info.get("backend")
     networks = []
-    if shutil.which("iwctl") and wifi_info.get("backend") == "iwd":
-        run_cmd(["iwctl", "station", target, "scan"], timeout=8)
-        code, out, _ = run_cmd(["iwctl", "station", target, "get-networks"], timeout=6)
-        if code == 0:
-            for line in out.splitlines():
-                clean = re.sub(r'\x1b\[[0-9;]*m', '', line).strip()
-                if not clean or "Network name" in clean or "---" in clean: continue
-                is_conn = clean.startswith(">") or clean.startswith("*")
-                if is_conn: clean = clean[1:].strip()
-                parts = re.split(r'\s{2,}', clean)
-                if parts:
-                    name = parts[0].strip()
-                    sec = parts[1].strip() if len(parts) > 1 else "open"
-                    stars = parts[2].count("*") if len(parts) > 2 else 3
-                    networks.append({
-                        "ssid": name,
-                        "security": sec.lower(),
-                        "signal": int((stars / 5.0) * 100),
-                        "connected": is_conn
-                    })
+
+    if shutil.which("iwctl") and backend_w in ("iwd", "none"):
+        ok, err = iwd_scan_and_wait(target)
+        if not ok:
+            return {"success": False, "error": err, "networks": []}
+        code, out, err = run_cmd(["iwctl", "station", target, "get-networks"], timeout=6)
+        if code != 0:
+            return {"success": False, "error": err or out or "iwctl get-networks failed",
+                    "networks": []}
+        for line in out.splitlines():
+            clean = strip_ansi(line).strip()
+            if not clean or "Network name" in clean or "---" in clean:
+                continue
+            is_conn = clean.startswith(">") or clean.startswith("*")
+            if is_conn:
+                clean = clean[1:].strip()
+            parts = re.split(r'\s{2,}', clean)
+            if not parts or not parts[0].strip():
+                continue
+            name = parts[0].strip()
+            sec = parts[1].strip() if len(parts) > 1 else "open"
+            stars = parts[2].count("*") if len(parts) > 2 else 3
+            networks.append({
+                "ssid": name,
+                "security": sec.lower(),
+                "signal": int((stars / 5.0) * 100),
+                "connected": is_conn,
+            })
+    elif shutil.which("wpa_cli") and backend_w in ("wpa_supplicant", "none"):
+        ok, err, rows = wpa_scan_results(target)
+        if not ok:
+            return {"success": False, "error": err, "networks": []}
+        for row in rows:
+            parts = row.split("\t")
+            if len(parts) < 5:
+                continue
+            flags = parts[3]
+            ssid = parts[4]
+            if not ssid:
+                continue
+            try:
+                signal = rssi_to_signal(int(parts[2]))
+            except Exception:
+                signal = 0
+            networks.append({
+                "ssid": ssid,
+                "security": wpa_security_from_flags(flags),
+                "signal": signal,
+                "connected": False,
+            })
+    else:
+        return {"success": False, "error": "No wireless tool available", "networks": []}
 
     networks.sort(key=lambda x: (not x["connected"], -x["signal"]))
     return {"success": True, "networks": networks}
@@ -783,16 +930,28 @@ def netd_wifi_connect(ssid, passphrase=None, iface=None):
     run_cmd(["ip", "link", "set", target, "up"])
     time.sleep(0.3)
 
-    if shutil.which("iwctl"):
-        cmd = ["iwctl", "station", target, "connect", ssid]
-        if passphrase: cmd.extend(["-P", passphrase])
-        code, out, err = run_cmd(cmd, timeout=15)
+    backend_w = wifi_info.get("backend")
+    if shutil.which("iwctl") and backend_w in ("iwd", "none"):
+        # iwctl's built-in agent reads the passphrase from stdin; -P would put
+        # it in /proc/<pid>/cmdline.
+        code, out, err = run_cmd(
+            ["iwctl", "station", target, "connect", ssid],
+            timeout=30,
+            input_data=(passphrase + "\n") if passphrase else None,
+        )
         if code == 0:
             run_cmd(["networkctl", "reconfigure", target])
             run_cmd(["networkctl", "renew", target])
             return {"success": True, "message": f"Connected to {ssid}"}
+        message = redact(err or out, passphrase) or "Wi-Fi connection failed"
+        return {"success": False, "error": message, "message": message}
+    if shutil.which("wpa_cli") and backend_w in ("wpa_supplicant", "none"):
+        return {
+            "success": False,
+            "error": "Connecting with wpa_supplicant is not supported by this backend",
+        }
 
-    return {"success": False, "error": "Wi-Fi connection failed"}
+    return {"success": False, "error": "No wireless tool available"}
 
 def netd_wifi_disconnect(iface=None):
     wifi_info = netd_get_status()["wifi"]
@@ -814,15 +973,29 @@ def netd_wifi_disconnect(iface=None):
 def netd_link_action(action, link_name):
     if action in ("connect", "up"):
         run_cmd(["ip", "link", "set", link_name, "up"])
-        run_cmd(["networkctl", "up", link_name])
-        time.sleep(0.3)
+        code, out, err = run_cmd(["networkctl", "up", link_name])
+        if code != 0:
+            return {"success": False, "action": action, "link": link_name,
+                    "message": err or out}
         code, out, err = run_cmd(["networkctl", "reconfigure", link_name])
-        if code != 0: run_cmd(["networkctl", "renew", link_name])
-        return {"success": True, "action": action, "link": link_name, "message": f"{link_name} connected"}
+        if code != 0:
+            code, out, err = run_cmd(["networkctl", "renew", link_name])
+        if code != 0:
+            return {"success": False, "action": action, "link": link_name,
+                    "message": err or out}
+        return {"success": True, "action": action, "link": link_name,
+                "message": f"{link_name} connected"}
     elif action in ("disconnect", "down"):
-        run_cmd(["networkctl", "down", link_name])
-        run_cmd(["ip", "link", "set", link_name, "down"])
-        return {"success": True, "action": action, "link": link_name, "message": f"{link_name} disconnected"}
+        code, out, err = run_cmd(["networkctl", "down", link_name])
+        if code != 0:
+            return {"success": False, "action": action, "link": link_name,
+                    "message": err or out}
+        code_link, out_link, err_link = run_cmd(["ip", "link", "set", link_name, "down"])
+        if code_link != 0:
+            return {"success": False, "action": action, "link": link_name,
+                    "message": err_link or out_link}
+        return {"success": True, "action": action, "link": link_name,
+                "message": f"{link_name} disconnected"}
     elif action == "reconfigure":
         code, out, err = run_cmd(["networkctl", "reconfigure", link_name])
         return {"success": (code == 0), "action": action, "link": link_name, "output": out if code == 0 else err}
@@ -832,13 +1005,383 @@ def netd_link_action(action, link_name):
     return {"success": False, "error": f"Unknown action {action}"}
 
 # ==========================================
+# Helper bridge: VPN, certificates, trust
+# ==========================================
+
+HELPER_BIN = "/usr/lib/niti/niti-helper"
+HELPER_GROUPS = ("vpn", "vpn-read", "cert", "cert-read", "trust", "trust-read")
+HELPER_TIMEOUT = 120
+HELPER_STATUS_TIMEOUT = 5
+
+HELPER_DETAILS = {
+    "auth_required": {
+        "vpn": "Для изменения VPN нужны права администратора.",
+        "cert": "Для работы с сертификатами нужны права администратора.",
+        "trust": "Для изменения доверенных сертификатов нужны права администратора.",
+    },
+    "not_installed": "strongSwan не установлен. Установите пакет strongswan.",
+    "service_unavailable": "Служба strongSwan не запущена. Включите её: systemctl enable --now strongswan.service.",
+    "invalid_arg": "Параметры неполны: проверьте обязательные поля.",
+    "not_found": "Профиль или сертификат не найден. Обновите список.",
+    "failed": "Не удалось выполнить операцию.",
+}
+
+HELPER_HELPER_MISSING = (
+    "Служба niti-helper не установлена. Установите пакет plasma-niti."
+)
+HELPER_PKEXEC_MISSING = "pkexec недоступен, привилегированные операции невозможны."
+
+HELPER_CODE_MAP = {
+    "denied": "auth_required",
+    "invalid_request": "failed",
+    "invalid_arg": "invalid_arg",
+    "not_found": "not_found",
+    "conflict": "failed",
+    "not_installed": "not_installed",
+    "service_unavailable": "service_unavailable",
+    "failed": "failed",
+}
+
+# The helper cannot appear in the middle of a process, so once it reports
+# not_installed further calls are answered from this cache instead of spawning
+# pkexec on every status poll.
+_helper_state = {"skip": None}
+
+_CERT_ID_RE = re.compile(r"^sha256:[0-9a-fA-F]{64}$")
+
+
+def reset_helper_state():
+    _helper_state["skip"] = None
+
+
+def helper_error(code, group, detail=None):
+    text = HELPER_DETAILS.get(code, HELPER_DETAILS["failed"])
+    if isinstance(text, dict):
+        text = text.get(group, HELPER_DETAILS["failed"])
+    return {"ok": False, "error": code, "detail": detail or text}
+
+
+def run_helper(group, action, payload=None, timeout=HELPER_TIMEOUT):
+    """The only path to the privileged helper: one pkexec process per request."""
+    if group not in HELPER_GROUPS:
+        raise ValueError(f"unknown helper group {group}")
+
+    skip = _helper_state["skip"]
+    if skip is not None:
+        return helper_error("not_installed", group, skip)
+
+    if not os.access(HELPER_BIN, os.X_OK):
+        _helper_state["skip"] = HELPER_HELPER_MISSING
+        return helper_error("not_installed", group, HELPER_HELPER_MISSING)
+    if not shutil.which("pkexec"):
+        return helper_error("failed", group, HELPER_PKEXEC_MISSING)
+
+    request = {"action": action}
+    if payload is not None:
+        request["payload"] = payload
+
+    env = {k: v for k, v in os.environ.items() if k != "NITI_SECRET_B64"}
+    try:
+        res = subprocess.run(
+            ["pkexec", HELPER_BIN, group],
+            input=json.dumps(request),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return helper_error("failed", group, "Helper не ответил вовремя.")
+    except OSError:
+        _helper_state["skip"] = HELPER_HELPER_MISSING
+        return helper_error("not_installed", group, HELPER_HELPER_MISSING)
+
+    out = res.stdout.strip()
+    reply = None
+    if out:
+        try:
+            reply = json.loads(out)
+        except ValueError:
+            reply = None
+
+    if not isinstance(reply, dict):
+        if res.returncode in (126, 127):
+            return helper_error("auth_required", group)
+        if res.returncode != 0:
+            return helper_error("failed", group, res.stderr.strip() or None)
+        return helper_error("failed", group, "Некорректный ответ helper.")
+
+    if reply.get("ok") is True:
+        data = reply.get("data")
+        return {"ok": True, "data": data if isinstance(data, dict) else {}}
+
+    code = HELPER_CODE_MAP.get(reply.get("error"), "failed")
+    detail = reply.get("detail")
+    result = helper_error(code, group, detail if isinstance(detail, str) and detail else None)
+    if code == "not_installed":
+        _helper_state["skip"] = result["detail"]
+    return result
+
+
+def load_secret():
+    """Decode NITI_SECRET_B64. Returns (secret, error_text); never logs it."""
+    raw = os.environ.get("NITI_SECRET_B64")
+    if not raw:
+        return None, None
+    try:
+        decoded = base64.b64decode(raw, validate=True)
+    except Exception:
+        return None, "Секрет передан в неверном формате (NITI_SECRET_B64)."
+    if not decoded:
+        return None, None
+    try:
+        return decoded.decode("utf-8"), None
+    except UnicodeDecodeError:
+        return None, "Секрет передан в неверном формате (NITI_SECRET_B64)."
+
+
+def redact(text, *secrets):
+    if not text:
+        return text
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "***")
+    return text
+
+
+def write_secret_file(content):
+    fd, path = tempfile.mkstemp(prefix="niti-secret-")
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, content.encode("utf-8"))
+    finally:
+        os.close(fd)
+    return path
+
+
+def valid_profile_id(profile_id):
+    try:
+        paths.check_id(profile_id)
+        return True
+    except ValueError:
+        return False
+
+
+def read_stdin_json():
+    raw = sys.stdin.read() if not sys.stdin.isatty() else ""
+    if not raw.strip():
+        return None, "Тело запроса не передано в stdin."
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return None, "Тело запроса не является корректным JSON."
+    if not isinstance(body, dict):
+        return None, "Тело запроса должно быть JSON-объектом."
+    return body, None
+
+
+def vpn_status():
+    res = run_helper("vpn-read", "status", timeout=HELPER_STATUS_TIMEOUT)
+    if not res["ok"]:
+        return res
+    data = res["data"]
+    return {
+        "service": data.get("service") if isinstance(data.get("service"), dict) else {},
+        "profiles": data.get("profiles") or [],
+        "sas": data.get("sas") or [],
+    }
+
+
+def strongswan_installed():
+    return shutil.which("swanctl") is not None
+
+
+def vpn_summary(status=None):
+    """Documented `status.vpn` value: vpn_status without profiles."""
+    if status is None:
+        status = vpn_status()
+    if status.get("ok") is False:
+        return {
+            "installed": strongswan_installed(),
+            "active": False,
+            "established": 0,
+            "connected": [],
+            "error": status.get("detail", HELPER_DETAILS["failed"]),
+        }
+    service = status.get("service") or {}
+    names = {}
+    for profile in status.get("profiles") or []:
+        if isinstance(profile, dict) and profile.get("id"):
+            names[profile["id"]] = profile.get("name") or profile["id"]
+    established = [sa for sa in status.get("sas") or [] if isinstance(sa, dict) and sa.get("state") == "ESTABLISHED"]
+    connected = []
+    for sa in established:
+        sa_id = sa.get("id")
+        if sa_id and sa_id not in [c["id"] for c in connected]:
+            connected.append({"id": sa_id, "name": names.get(sa_id, sa_id)})
+    return {
+        "installed": bool(service.get("installed")),
+        "active": bool(service.get("active")),
+        "established": len(established),
+        "connected": connected,
+    }
+
+
+def vpn_save(profile):
+    res = run_helper("vpn", "save", profile)
+    if not res["ok"]:
+        return res
+    return {"ok": True, "id": res["data"].get("id")}
+
+
+def vpn_delete(profile_id):
+    if not valid_profile_id(profile_id):
+        return helper_error("invalid_arg", "vpn", "Недопустимый идентификатор профиля.")
+    res = run_helper("vpn", "delete", {"id": profile_id})
+    if not res["ok"]:
+        return res
+    return {"ok": True, "id": res["data"].get("id", profile_id)}
+
+
+def vpn_connect(profile_id):
+    if not valid_profile_id(profile_id):
+        return helper_error("invalid_arg", "vpn", "Недопустимый идентификатор профиля.")
+    res = run_helper("vpn", "connect", {"id": profile_id})
+    if not res["ok"]:
+        return res
+    return {"ok": True, "id": res["data"].get("id", profile_id),
+            "initiated": bool(res["data"].get("initiated"))}
+
+
+def vpn_disconnect(profile_id):
+    if not valid_profile_id(profile_id):
+        return helper_error("invalid_arg", "vpn", "Недопустимый идентификатор профиля.")
+    res = run_helper("vpn", "disconnect", {"id": profile_id})
+    if not res["ok"]:
+        return res
+    return {"ok": True, "id": res["data"].get("id", profile_id),
+            "terminated": bool(res["data"].get("terminated"))}
+
+
+def vpn_diagnostics(profile_id):
+    if not valid_profile_id(profile_id):
+        return helper_error("invalid_arg", "vpn", "Недопустимый идентификатор профиля.")
+    res = run_helper("vpn", "diagnostics", {"id": profile_id, "lines": 200})
+    if not res["ok"]:
+        return res
+    return {"entries": res["data"].get("entries") or []}
+
+
+def certs_list():
+    res = run_helper("cert-read", "list")
+    if not res["ok"]:
+        return res
+    return {
+        "personal": res["data"].get("personal") or [],
+        "ca": res["data"].get("ca") or [],
+    }
+
+
+def cert_import(body):
+    filename = body.get("filename")
+    content_b64 = body.get("content_b64")
+    if not isinstance(filename, str) or not filename:
+        return helper_error("invalid_arg", "cert", "Не указано имя файла сертификата.")
+    if not isinstance(content_b64, str) or not content_b64:
+        return helper_error("invalid_arg", "cert", "Содержимое сертификата не передано.")
+    payload = {
+        "filename": filename,
+        "content_b64": content_b64,
+        "kind": body.get("kind") or "auto",
+    }
+    secret, err = load_secret()
+    if err:
+        return helper_error("invalid_arg", "cert", err)
+    if secret:
+        payload["password"] = secret
+    res = run_helper("cert", "import", payload)
+    if not res["ok"]:
+        return res
+    return {"ok": True, "imported": res["data"].get("imported") or []}
+
+
+def cert_delete(cert_id):
+    if not isinstance(cert_id, str) or not _CERT_ID_RE.match(cert_id):
+        return helper_error("invalid_arg", "cert", "Недопустимый идентификатор сертификата.")
+    res = run_helper("cert", "delete", {"id": cert_id})
+    if not res["ok"]:
+        return res
+    return {"ok": True, "id": res["data"].get("id", cert_id)}
+
+
+def trust_list():
+    res = run_helper("trust-read", "list")
+    if not res["ok"]:
+        return res
+    return {"anchors": res["data"].get("anchors") or []}
+
+
+def trust_add(cert_id):
+    if not isinstance(cert_id, str) or not _CERT_ID_RE.match(cert_id):
+        return helper_error("invalid_arg", "trust", "Недопустимый идентификатор сертификата.")
+    res = run_helper("trust", "add", {"id": cert_id})
+    if not res["ok"]:
+        return res
+    return {"ok": True, "id": res["data"].get("id", cert_id)}
+
+
+def trust_remove(cert_id):
+    if not isinstance(cert_id, str) or not _CERT_ID_RE.match(cert_id):
+        return helper_error("invalid_arg", "trust", "Недопустимый идентификатор сертификата.")
+    res = run_helper("trust", "remove", {"id": cert_id})
+    if not res["ok"]:
+        return res
+    return {"ok": True, "id": res["data"].get("id", cert_id)}
+
+
+SERVICE_ACTIONS = ("start", "stop", "restart", "reload", "enable", "disable")
+
+
+def service_action(action):
+    if action not in SERVICE_ACTIONS:
+        return {"success": False, "error": f"Unknown service action {action}"}
+    cmd = ["networkctl", "reload"] if action == "reload" else \
+        ["systemctl", action, "systemd-networkd"]
+    code, out, err = run_cmd(cmd, timeout=120)
+    return {
+        "success": code == 0,
+        "action": action,
+        "output": out if code == 0 else (err or out),
+    }
+
+
+def wifi_radio(state, backend_name):
+    """NetworkManager only: `nmcli radio` needs no root, and the networkd/iwd
+    path has no equivalent toggle, so it is refused instead of guessed."""
+    if state not in ("on", "off"):
+        return {"success": False, "error": "Аргумент wifi_radio должен быть on или off"}
+    if backend_name != "NetworkManager":
+        return {
+            "success": False,
+            "error": "Переключение радио поддерживается только через NetworkManager",
+        }
+    code, out, err = run_cmd(["nmcli", "radio", "wifi", state])
+    return {
+        "success": code == 0,
+        "radio": state,
+        "message": out if code == 0 else err,
+    }
+
+
+# ==========================================
 # Dispatcher / Main Entry
 # ==========================================
 
-def open_settings():
+def open_settings(kcm_id=None):
+    kcm = kcm_id or "kcm_networkmanagement"
     if shutil.which("systemsettings"):
         subprocess.Popen(
-            ["systemsettings", "kcm_networkmanagement"],
+            ["systemsettings", kcm],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -847,7 +1390,7 @@ def open_settings():
         return {"success": True}
     elif shutil.which("kcmshell6"):
         subprocess.Popen(
-            ["kcmshell6", "kcm_networkmanagement"],
+            ["kcmshell6", kcm],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -861,26 +1404,48 @@ def main():
 
     if len(sys.argv) < 2 or sys.argv[1] in ("status", "get_status"):
         data = nm_get_status() if backend == "NetworkManager" else netd_get_status()
+        data["vpn"] = vpn_summary()
         print(json.dumps(data, indent=2))
         return
 
     cmd = sys.argv[1]
+    args = sys.argv[2:]
+
+    def arg(index):
+        value = args[index] if len(args) > index else ""
+        return value if value != "" else None
 
     if cmd == "wifi_scan":
-        res = nm_wifi_scan() if backend == "NetworkManager" else netd_wifi_scan()
+        iface = arg(0)
+        res = nm_wifi_scan(iface) if backend == "NetworkManager" else netd_wifi_scan(iface)
         print(json.dumps(res))
     elif cmd == "wifi_connect":
         if len(sys.argv) < 3:
             print(json.dumps({"success": False, "error": "SSID required"}))
             return
         ssid = sys.argv[2]
-        passphrase = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] != "" else None
-        res = nm_wifi_connect(ssid, passphrase) if backend == "NetworkManager" else netd_wifi_connect(ssid, passphrase)
+        passphrase, secret_err = load_secret()
+        if secret_err:
+            print(json.dumps({"success": False, "error": secret_err}))
+            return
+        if not passphrase and niti_secrets.available():
+            stored = niti_secrets.get(f"wifi:{ssid}", "psk")
+            if stored:
+                passphrase = stored
+        if backend == "NetworkManager":
+            res = nm_wifi_connect(ssid, passphrase)
+        else:
+            res = netd_wifi_connect(ssid, passphrase)
+        if res.get("success") and passphrase and niti_secrets.available():
+            niti_secrets.store(f"wifi:{ssid}", "psk", passphrase,
+                               label=f"Wi-Fi: {ssid}")
         print(json.dumps(res))
     elif cmd == "wifi_disconnect":
-        iface = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] != "" else None
+        iface = arg(0)
         res = nm_wifi_disconnect(iface) if backend == "NetworkManager" else netd_wifi_disconnect(iface)
         print(json.dumps(res))
+    elif cmd == "wifi_radio":
+        print(json.dumps(wifi_radio(arg(0), backend)))
     elif cmd == "link_action":
         if len(sys.argv) < 4:
             print(json.dumps({"success": False, "error": "Action and link required"}))
@@ -889,8 +1454,64 @@ def main():
         link_name = sys.argv[3]
         res = nm_link_action(action, link_name) if backend == "NetworkManager" else netd_link_action(action, link_name)
         print(json.dumps(res))
+    elif cmd == "service_action":
+        if len(sys.argv) < 3:
+            print(json.dumps({"success": False, "error": "Service action required"}))
+            return
+        print(json.dumps(service_action(sys.argv[2])))
+    elif cmd == "vpn_status":
+        print(json.dumps(vpn_status()))
+    elif cmd == "vpn_save":
+        body, err = read_stdin_json()
+        if err:
+            print(json.dumps(helper_error("invalid_arg", "vpn", err)))
+            return
+        secret, secret_err = load_secret()
+        if secret_err:
+            print(json.dumps(helper_error("invalid_arg", "vpn", secret_err)))
+            return
+        if secret:
+            body["eap_secret"] = secret
+        print(json.dumps(vpn_save(body)))
+    elif cmd in ("vpn_delete", "vpn_connect", "vpn_disconnect", "vpn_diagnostics"):
+        profile_id = arg(0)
+        if profile_id is None:
+            print(json.dumps(helper_error("invalid_arg", "vpn",
+                                          "Не указан идентификатор профиля.")))
+            return
+        handler = {
+            "vpn_delete": vpn_delete,
+            "vpn_connect": vpn_connect,
+            "vpn_disconnect": vpn_disconnect,
+            "vpn_diagnostics": vpn_diagnostics,
+        }[cmd]
+        print(json.dumps(handler(profile_id)))
+    elif cmd == "certs_list":
+        print(json.dumps(certs_list()))
+    elif cmd == "cert_import":
+        body, err = read_stdin_json()
+        if err:
+            print(json.dumps(helper_error("invalid_arg", "cert", err)))
+            return
+        print(json.dumps(cert_import(body)))
+    elif cmd == "cert_delete":
+        cert_id = arg(0)
+        if cert_id is None:
+            print(json.dumps(helper_error("invalid_arg", "cert",
+                                          "Не указан идентификатор сертификата.")))
+            return
+        print(json.dumps(cert_delete(cert_id)))
+    elif cmd == "trust_list":
+        print(json.dumps(trust_list()))
+    elif cmd in ("trust_add", "trust_remove"):
+        cert_id = arg(0)
+        if cert_id is None:
+            print(json.dumps(helper_error("invalid_arg", "trust",
+                                          "Не указан идентификатор сертификата.")))
+            return
+        print(json.dumps(trust_add(cert_id) if cmd == "trust_add" else trust_remove(cert_id)))
     elif cmd == "open_settings":
-        print(json.dumps(open_settings()))
+        print(json.dumps(open_settings(arg(0))))
     elif cmd == "flush_dns":
         code, out, err = run_cmd(["resolvectl", "flush-caches"])
         if code != 0:

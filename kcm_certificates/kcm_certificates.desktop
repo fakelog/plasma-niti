@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+NoDisplay=true
+X-KDE-AliasFor=systemsettings
+Exec=systemsettings kcm_certificates
+Icon=preferences-security
+Name=Certificates & Trust
+Name[tr]=Sertifikalar ve Güven

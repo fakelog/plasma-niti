@@ -6,5 +6,5 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 "${SCRIPT_DIR}/install.sh"
 
-echo "==> Launching ${PLUGIN_ID} in test window..."
+echo "==> Plasma Niti: launching ${PLUGIN_ID} in test window..."
 plasmawindowed "${PLUGIN_ID}"

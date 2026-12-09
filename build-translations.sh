@@ -19,5 +19,5 @@ if command -v msgfmt >/dev/null 2>&1; then
         cp "${PACKAGE_DIR}/contents/locale/tr/LC_MESSAGES/plasma_applet_org.kde.plasma.networkmanagement.mo" "${HOME}/.local/share/locale/tr/LC_MESSAGES/plasma_applet_org.kde.plasma.networkd.mo"
     fi
     
-    echo "==> Turkish translations compiled successfully."
+    echo "==> Plasma Niti: Turkish translations compiled successfully."
 fi

@@ -2,15 +2,15 @@
     "KPlugin": {
         "Authors": [
             {
-                "Name": "lumexren"
+                "Name": "Plasma Niti Contributors"
             }
         ],
-        "Description": "Manage and configure network connections",
-        "Description[tr]": "Ağ bağlantılarını yönetin ve yapılandırın",
+        "Description": "Manage and configure network, VPN and certificate connections",
+        "Description[tr]": "Ağ, VPN ve sertifika bağlantılarını yönetin ve yapılandırın",
         "Icon": "preferences-system-network",
-        "Name": "Wi-Fi & Networking",
-        "Name[tr]": "Wi-Fi ve Ağ",
-        "Website": "https://github.com/lumexren/plasma-nm-networkd"
+        "Name": "Network, VPN & Certificates",
+        "Name[tr]": "Ağ, VPN ve Sertifikalar",
+        "Website": "https://github.com/fakelog/plasma-niti"
     },
     "X-KDE-ParentApp": "kcontrol",
     "X-KDE-System-Settings-Parent-Category": "networksettings",

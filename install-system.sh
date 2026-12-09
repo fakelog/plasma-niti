@@ -2,13 +2,13 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PKG_NAME="plasma-nm-networkd"
+PKG_NAME="plasma-niti"
 
-echo "==> Building Arch Linux drop-in package..."
+echo "==> Plasma Niti: building Arch Linux drop-in package..."
 cd "${SCRIPT_DIR}"
 makepkg -f --nodeps
 
-PKG_FILE=$(ls -t plasma-nm-networkd-*.pkg.tar* 2>/dev/null | head -n 1)
+PKG_FILE=$(ls -t plasma-niti-*.pkg.tar* 2>/dev/null | head -n 1)
 
 if [ -z "${PKG_FILE}" ]; then
     echo "Error: Package build failed."

@@ -13,6 +13,8 @@ Item {
 
     readonly property var backendData: (plasmoidItem && plasmoidItem.backendData) ? plasmoidItem.backendData : ({})
     readonly property bool isOnline: backendData.online || false
+    readonly property var vpn: backendData.vpn || ({})
+    readonly property bool vpnEstablished: (vpn.established || 0) > 0
     readonly property string activeLink: backendData.active_link || ""
     readonly property var activeLinkObj: {
         const links = backendData.links || [];
@@ -23,6 +25,10 @@ Item {
     }
 
     readonly property string iconName: {
+        // A tunnel reported as established outranks the underlying link icon.
+        if (vpnEstablished && isOnline) {
+            return "network-vpn";
+        }
         if (!isOnline) {
             return "network-offline";
         }

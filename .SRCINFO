@@ -1,13 +1,14 @@
-pkgbase = plasma-nm-networkd
-	pkgdesc = Plasma applet and System Settings module powered by systemd-networkd & NetworkManager, drop-in replacement for plasma-nm
-	pkgver = 6.8.3
+pkgbase = plasma-niti
+	pkgdesc = Plasma applet and System Settings module for network, VPN and certificate management, powered by systemd-networkd & NetworkManager, drop-in replacement for plasma-nm
+	pkgver = 0.1.0
 	pkgrel = 1
-	url = https://github.com/lumexren/plasma-nm-networkd
-	install = plasma-nm-networkd.install
+	url = https://github.com/fakelog/plasma-niti
+	install = plasma-niti.install
 	arch = x86_64
 	arch = aarch64
 	license = GPL-3.0-or-later
 	makedepends = git
+	makedepends = cargo
 	makedepends = qt6-base
 	makedepends = kcmutils
 	makedepends = kcoreaddons
@@ -18,13 +19,18 @@ pkgbase = plasma-nm-networkd
 	depends = kirigami
 	depends = kirigami-addons
 	depends = python
+	depends = p11-kit
+	depends = openssl
+	optdepends = strongswan: IKEv2/IPsec VPN profiles via swanctl
 	optdepends = networkmanager: For NetworkManager backend support
 	optdepends = systemd: For systemd-networkd backend support
 	optdepends = iwd: Intel wireless daemon for Wi-Fi
 	optdepends = wpa_supplicant: Alternative Wi-Fi management
-	provides = plasma-nm=6.8.3
+	provides = plasma-nm
+	provides = plasma-nm-networkd
 	conflicts = plasma-nm
-	source = git+https://github.com/lumexren/plasma-nm-networkd.git#branch=6.x
+	replaces = plasma-nm-networkd
+	source = git+https://github.com/fakelog/plasma-niti.git#branch=main
 	sha256sums = SKIP
 
-pkgname = plasma-nm-networkd
+pkgname = plasma-niti

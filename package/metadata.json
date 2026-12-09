@@ -3,19 +3,19 @@
     "KPlugin": {
         "Authors": [
             {
-                "Name": "lumexren"
+                "Name": "Plasma Niti Contributors"
             }
         ],
         "Category": "Hardware",
-        "Description": "Network management widget powered by systemd-networkd, iwd and resolvectl (plasma-nm drop-in replacement)",
-        "Description[tr]": "systemd-networkd, iwd ve resolvectl tabanlı ağ yönetimi aracı (plasma-nm alternatifi)",
+        "Description": "Network, VPN and certificate management widget powered by systemd-networkd, iwd and resolvectl (plasma-nm drop-in replacement)",
+        "Description[tr]": "systemd-networkd, iwd ve resolvectl tabanlı ağ, VPN ve sertifika yönetimi aracı (plasma-nm alternatifi)",
         "Icon": "network-wired",
         "Id": "org.kde.plasma.networkmanagement",
         "License": "GPL-3.0+",
-        "Name": "Networks",
-        "Name[tr]": "Ağlar",
-        "Version": "6.8.3",
-        "Website": "https://github.com/lumexren/plasma-nm-networkd"
+        "Name": "Plasma Niti",
+        "Name[tr]": "Plasma Niti",
+        "Version": "0.1.0",
+        "Website": "https://github.com/fakelog/plasma-niti"
     },
     "X-Plasma-API-Minimum-Version": "6.0",
     "X-Plasma-NotificationArea": "true",
