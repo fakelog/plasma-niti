@@ -1,0 +1,142 @@
+use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
+
+use niti_core::{ApiError, Result};
+use zbus::{message::Header, Connection};
+use zbus_polkit::policykit1::{AuthorityProxy, CheckAuthorizationFlags, Subject};
+
+#[derive(Clone)]
+pub struct Authorizer {
+    inner: Arc<dyn Authorization>,
+}
+
+impl Authorizer {
+    pub async fn system(connection: &Connection) -> Result<Self> {
+        let proxy = AuthorityProxy::new(connection)
+            .await
+            .map_err(|_| ApiError::ServiceUnavailable)?;
+        Ok(Self {
+            inner: Arc::new(proxy),
+        })
+    }
+
+    pub fn mock(authorized: bool) -> Self {
+        Self {
+            inner: Arc::new(MockAuthorization { authorized }),
+        }
+    }
+
+    pub async fn authorize(&self, header: &Header<'_>, action: &str) -> Result<()> {
+        self.inner.authorize(header, action).await
+    }
+}
+
+pub trait Authorization: Send + Sync + 'static {
+    fn authorize<'a>(
+        &'a self,
+        header: &'a Header<'_>,
+        action: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+}
+
+impl Authorization for AuthorityProxy<'static> {
+    fn authorize<'a>(
+        &'a self,
+        header: &'a Header<'_>,
+        action: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let subject =
+                Subject::new_for_message_header(header).map_err(|_| ApiError::AuthRequired)?;
+            let result = self
+                .check_authorization(
+                    &subject,
+                    action,
+                    &HashMap::new(),
+                    CheckAuthorizationFlags::ALLOW_USER_INTERACTION,
+                    "",
+                )
+                .await
+                .map_err(|_| ApiError::AuthRequired)?;
+            if result.is_authorized {
+                Ok(())
+            } else {
+                Err(ApiError::AuthRequired)
+            }
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct MockAuthorization {
+    authorized: bool,
+}
+
+impl Authorization for MockAuthorization {
+    fn authorize<'a>(
+        &'a self,
+        _header: &'a Header<'_>,
+        _action: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            if self.authorized {
+                Ok(())
+            } else {
+                Err(ApiError::AuthRequired)
+            }
+        })
+    }
+}
+
+pub type NitiResult<T> = std::result::Result<T, NitiError>;
+
+#[derive(Debug, Clone, zbus::DBusError)]
+#[zbus(prefix = "org.niti.error", impl_display = true)]
+pub enum NitiError {
+    AuthRequired(String),
+    InvalidRequest(String),
+    InvalidArg(String),
+    NotFound(String),
+    Conflict(String),
+    NotInstalled(String),
+    ServiceUnavailable(String),
+    Failed(String),
+}
+
+impl From<NitiError> for ApiError {
+    fn from(error: NitiError) -> Self {
+        match error {
+            NitiError::AuthRequired(_) => Self::AuthRequired,
+            NitiError::InvalidRequest(_) => Self::InvalidRequest,
+            NitiError::InvalidArg(_) => Self::InvalidArg,
+            NitiError::NotFound(_) => Self::NotFound,
+            NitiError::Conflict(_) => Self::Conflict,
+            NitiError::NotInstalled(_) => Self::NotInstalled,
+            NitiError::ServiceUnavailable(_) => Self::ServiceUnavailable,
+            NitiError::Failed(_) => Self::Failed,
+        }
+    }
+}
+
+pub fn error(error: ApiError) -> NitiError {
+    let detail = match error {
+        ApiError::AuthRequired => "Операция требует авторизации.",
+        ApiError::InvalidRequest => "Некорректный запрос.",
+        ApiError::InvalidArg => "Параметр не прошёл проверку контракта.",
+        ApiError::NotFound => "Объект не найден.",
+        ApiError::Conflict => "Объект занят другой операцией.",
+        ApiError::NotInstalled => "Требуемый компонент не установлен.",
+        ApiError::ServiceUnavailable => "Служба недоступна.",
+        _ => "Не удалось выполнить операцию.",
+    }
+    .to_string();
+    match error {
+        ApiError::AuthRequired => NitiError::AuthRequired(detail),
+        ApiError::InvalidRequest => NitiError::InvalidRequest(detail),
+        ApiError::InvalidArg => NitiError::InvalidArg(detail),
+        ApiError::NotFound => NitiError::NotFound(detail),
+        ApiError::Conflict => NitiError::Conflict(detail),
+        ApiError::NotInstalled => NitiError::NotInstalled(detail),
+        ApiError::ServiceUnavailable => NitiError::ServiceUnavailable(detail),
+        _ => NitiError::Failed(detail),
+    }
+}

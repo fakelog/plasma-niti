@@ -1,12 +1,12 @@
 # Компоненты целевой платформы
 
 Статус: **Целевое** — раскрывает карту компонентов из
-[`TARGET.md`](TARGET.md) (раздел 1) и границы репозитория (раздел 10). Ничего
-из описанного здесь не реализовано, если это не подтверждено в
-[CURRENT.md](CURRENT.md) (в текущем устройстве подтверждены только Plasmoid,
-два KCM, `backend.py` и одноразовый `niti-helper` — см. [CURRENT.md](CURRENT.md) §7 и
-[TRANSITION.md](TRANSITION.md)). Владелец данных и интерфейсы каждого компонента фиксируются
-здесь; версионированные контракты провайдеров — в
+[`TARGET.md`](TARGET.md) (раздел 1) и границы репозитория (раздел 10). Полная
+карта остаётся целевой; в объёме M1 реализованы только компоненты, помеченные
+«текущий (M1)» и подтверждённые кодом в [`CURRENT.md`](CURRENT.md) §2.1
+(реализация и локальные проверки завершены, независимое ревью M1 закрыто: финальный approve, open findings нет —
+принятое (M1, локальные проверки; ревью закрыто — финальный approve), `[stable]` здесь не ставится). Владельцы данных и интерфейсы каждого
+компонента фиксируются здесь; версионированные контракты провайдеров — в
 [PROVIDER_CONTRACTS.md](PROVIDER_CONTRACTS.md).
 
 Границы ответственности заданы принятыми ADR:
@@ -72,7 +72,9 @@ flowchart TD
 Правило (ADR 0001): клиенты не содержат логики управления; UI не знает, какой
 движок обслуживает запрос (провайдеры раскрывают capabilities, Niti формирует
 UI на их основе — [TARGET.md](TARGET.md) §5). Текущий Plasmoid и KCM — переходные клиенты
-`backend.py` (TRANSITION.md), не целевые D-Bus-клиенты.
+`backend.py` (TRANSITION.md, звенья 1–3), не целевые D-Bus-клиенты; версионированный
+D-Bus API `org.niti.v1` (M1) публикует поверхность, которую M2-клиенты будут
+потреблять (сейчас UI на неё не переходил — `CURRENT.md` §7.2).
 
 ## 3. Niti Public API
 
@@ -81,24 +83,29 @@ UI на их основе — [TARGET.md](TARGET.md) §5). Текущий Plasmo
   `docs/api` (другой раздел); здесь — только факт границы.
 - **Граница привилегий**: polkit-авторизация каждой чувствительной операции;
   непривилегированные приложения (Plasma, KCM, CLI, third-party) не имеют
-  прямого доступа к системному уровню.
+  прямого доступа к системному уровню. M1 (текущее; принятое по локальным проверкам): граница
+  реализована на D-Bus API — 12 действий `org.niti.v1.*` по операции, чтения
+  без polkit, `niti-daemon` непривилегирован (`User=niti`), привилегии —
+  `niti-system-agent` с UID-авторизацией (подробно `CURRENT.md` §2.1.4/§2.1.5;
+  переходная pkexec-граница M0 остаётся действующей для UI-пути).
 
 ## 4. Niti Core Daemon (Rust, Tokio, zbus)
 
 | Модуль | Ответственность | Владелец данных | Примечание |
 |:--|:--|:--|:--|
-| State Manager | единое состояние системы | состояние (SQLite, ADR 0007) | единственный источник правды о состоянии |
-| Connection Manager | жизненный цикл соединений | соединения, текущие состояния | целевой конечный автомат (TARGET.md §5.1) |
-| Profile Manager | конфигурации и профили | `/var/lib/niti/profiles`, ссылки на credential id | профиль хранит ссылку на сертификат, не путь к ключу |
-| Policy Engine | политики и автоматизация (M7) | `/etc/niti/policies.d` | декларативный: желаемое vs фактическое |
-| Provider Registry | регистрация провайдеров, capabilities | `/usr/share/niti/provider-manifests` + runtime | реестр, не сами движки |
-| Lifecycle Manager | управление движками (автозапуск, остановка) | `/run/niti/providers` | процессуальная изоляция сторонних провайдеров |
-| Event Dispatcher | реактивные события | подписки клиентов | вместо постоянного polling |
-| Diagnostics | диагностика, журналы | `/var/lib/niti/state`, journald | аудит операций с сертификатами |
+| State Manager | единое состояние системы | состояние (SQLite, ADR 0007) | единственный источник правды о состоянии; **текущий (M1)** в объёме профилей/линков/состояний/журнала событий/реестра операций (`crates/niti-core/src/state.rs`, `/var/lib/niti/state/state.sqlite3`, `schema_migrations` v1; полный контур `/var/lib/niti/{profiles,credentials,migrations}` — целевой M3/M10) |
+| Connection Manager | жизненный цикл соединений | соединения, текущие состояния | **текущий (M1)** в объёме профильных ссылок: `Validating → … → Connected`, cancel, disconnect no-op, компенсация (`CURRENT.md` §2.1.6); целевой автомат — для всех провайдеров (TARGET.md §5.1) |
+| Profile Manager | конфигурации и профили | `/var/lib/niti/profiles`, ссылки на credential id | **текущий (M1)**: CRUD + connect/disconnect, валидация, компенсация; профиль хранит ссылку на сертификат, не путь к ключу |
+| Policy Engine | политики и автоматизация (M7) | `/etc/niti/policies.d` | декларативный: желаемое vs фактическое; **целевой** (`Policy.*` → `NotInstalled`) |
+| Provider Registry | регистрация провайдеров, capabilities | `/usr/share/niti/provider-manifests` + runtime | реестр, не сами движки; **целевой** (M5/M9; `GetCapabilities` различает declared/implemented из State Manager) |
+| Lifecycle Manager | управление движками (автозапуск, остановка) | `/run/niti/providers` | процессуальная изоляция сторонних провайдеров; **целевой** (M5) |
+| Event Dispatcher | реактивные события | подписки клиентов | вместо постоянного polling; **текущий (M1)** в объёме журнала `CommittedEvent` + `EventPublisher` (сигналы `org.niti.v1.Connection`); полные подписки/тело `CapabilitiesChanged` — целевые |
+| Diagnostics | диагностика, журналы | `/var/lib/niti/state`, journald | аудит операций с сертификатами; **целевой** (`Diagnostics.GetEntries` → `NotInstalled`, M10) |
 
 Daemon **не** является одним root-процессом (ADR 0004): координация, состояние,
-политики — непривилегированно; привилегированные операции — niti-system-agent
-и Credential Broker.
+политики — непривилегированно (M1: `niti-daemon`, `User=niti`); привилегированные
+сетевые операции — `niti-system-agent` (M1, авторизация UID демона, группы
+`vpn`/`vpn-read`/`cert-read`/`trust-read`; Credential Broker — целевой, M3/M5).
 
 ## 5. Функциональные подсистемы (провайдеры)
 
@@ -165,34 +172,58 @@ TPM/Smart Card/Security Token; systemd, systemd-resolved, Polkit, Netlink как
 системные провайдеры. Принцип цели — переиспользование зрелой инфраструктуры
 вместо переписывания.
 
-## 7. Целевая структура репозитория (границы владения, карта)
+## 7. Структура репозитория: текущее (M1) vs целевая карта (границы владения)
 
 Фиксируется в [TARGET.md](TARGET.md) §10 и ADR 0007. Правило: на первых этапах **не**
 создаётся отдельный crate на каждую подсистему; разделение — по мере реальной
-функциональности. Текущее дерево (`kcm/`, `kcm_certificates/`, `package/`,
-`helper/`, `polkit/`) — переходное (TRANSITION.md), не целевые crates.
+функциональности.
+
+Текущее (M1, подтверждено кодом, принятое по локальным проверкам): корневой `Cargo.toml` workspace с
+`crates/niti-core` (SQLite-состояние, типы, API, клиент агента), `crates/niti-daemon`
+(`org.niti.v1` на `/org/niti/v1`, 12 polkit-действий по операции, `EventPublisher`),
+`crates/niti-system-agent` (`org.niti.SystemAgent1`, UID-авторизация, группы
+`vpn`/`vpn-read`/`cert-read`/`trust-read`) и `helper` (lib `niti_helper` + bin).
+Пакет ставит `systemd/` (юниты `niti-daemon.service`, `niti-system-agent.service`,
+sysusers `niti.conf`), `dbus/` (conf + system-services), `polkit/org.niti.v1.policy`.
+Переходное: `kcm/`, `kcm_certificates/`, `package/`, `helper/` как одноразовый
+pkexec-путь (`helper/PROTOCOL.md`), `backend.py`, poll из QTimer (TRANSITION.md).
 
 ```mermaid
 flowchart LR
-  subgraph R["Целевые границы репозитория (карта, не список существующих каталогов)"]
-    CR["crates/<br/>niti-core, niti-daemon, niti-api, niti-client, niti-cli,<br/>niti-network, niti-vpn, niti-credentials, niti-secrets,<br/>niti-routing, niti-dns, niti-policy, niti-diagnostics,<br/>niti-provider, niti-system-agent, niti-storage"]
-    PV["providers/<br/>network, vpn, credentials, secrets"]
-    CL["clients/plasma/<br/>applet, kcm-network, kcm-vpn, kcm-certificates"]
-    SD["sdk/ · systemd/ · polkit/ · dbus/ · packaging/"]
-    TS["tests/<br/>unit, integration, compatibility, e2e"]
+  subgraph R["Границы репозитория: карта цели (пунктир) + существующее M1 (сплошное)"]
+    CR["crates/<br/>niti-core (SQLite, текущий M1), niti-daemon (текущий M1),<br/>niti-system-agent (текущий M1); цель: +niti-api, niti-client, niti-cli,<br/>niti-network, niti-vpn, niti-credentials, niti-secrets,<br/>niti-routing, niti-dns, niti-policy, niti-diagnostics,<br/>niti-provider, niti-storage"]
+    PV["providers/<br/>network, vpn, credentials, secrets (цель)"]
+    CL["clients/plasma/<br/>applet, kcm-network, kcm-vpn, kcm-certificates (цель, M2);<br/>текущие Plasmoid/KCM — переходный M0-путь"]
+    SD["systemd/ · dbus/ · polkit/org.niti.v1.policy (текущие M1)<br/>sdk/ · packaging/ (цель)"]
+    TS["crates/*/tests/* (текущее M1) + tests/<br/>unit, integration, compatibility, e2e (цель)"]
     DX["docs/<br/>architecture (этот раздел), adr, security, api"]
   end
-  CL -->|"D-Bus-клиенты (целевые), не запускатели процессов"| CR
-  CR -->|"контракты (ADR 0003)"| PV
+  CL -->|"D-Bus-клиенты (целевые, M2), не запускатели процессов"| CR
+  CR -->|"контракты (ADR 0003; M1: org.niti.v1 + org.niti.provider.v1 как имя)"| PV
   SYS["Linux System Layer<br/>ядро, XFRM, TUN/TAP, Netlink, systemd, systemd-resolved, Polkit"]
   PV -->|"нативные API"| SYS
 ```
 
-## 8. Чего нет среди реализованных компонентов
+## 8. Чего нет среди реализованных компонентов (и что появилось в M1)
 
-Явно (защита от «planned as implemented»): ни один из компонентов разделов 3–5
-(Registry, Lifecycle Manager, Policy Engine, Event Dispatcher, Diagnostics,
-Credential/Secret/Routing/DNS Frameworks, Versioned Provider API) **не
-существует** в текущем дереве. Их наличие в этом документе — целевое описание.
-Текущие компоненты перечислены в [CURRENT.md](CURRENT.md); их переходная роль — в
-[TRANSITION.md](TRANSITION.md).
+Разделение статусов (защита от «planned as implemented»):
+
+**Текущее в объёме M1** (факт кода — `CURRENT.md` §2.1; ревью M1 закрыто (финальный approve, open findings нет)):
+State Manager (SQLite, ограниченный контур), Connection/Profile Manager
+(CRUD/connect/disconnect/lifecycle/cancel/компенсация/восстановление),
+Event Publisher (журнал `CommittedEvent` → сигналы `org.niti.v1.Connection`;
+`CapabilitiesChanged` без тела), `niti-daemon` (`org.niti.v1` на `/org/niti/v1`,
+непривилегированный, polkit по операции), `niti-system-agent` (UID-авторизация,
+только read-группы + `vpn`), systemd/dbus/polkit-юниты M1, workspace
+(`cargo test --workspace --locked` — 188 passed / 0 failed включая live-polkit sandbox,
+`../development/TESTING.md` §1.2).
+
+**Целевое (не реализовано)**: Provider Registry / Lifecycle Manager (контракт
+провайдеров, автозапуск движков), Policy Engine, Diagnostics как сервис
+(постранично, аудит), Credential/Secret/Routing/DNS Frameworks, Versioned
+Provider API с реестром манифестов, полные подписки Event Dispatcher
+(подписки клиентов, replay/reconciliation — M2-контракт UI), `/var/lib/niti/{profiles,
+credentials,migrations}`, `/etc/niti`, `/run/niti/providers`, `/usr/share/niti`.
+Текущие компоненты M0-пути (`backend.py`, pkexec helper, poll из QTimer,
+`org.kde.plasma.networkmanagement` как единственный интерфейс) и их переходная
+роль — в [TRANSITION.md](TRANSITION.md).

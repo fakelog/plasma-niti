@@ -1,11 +1,17 @@
-# События (EVENTS) — целевой контракт
+# События (EVENTS) — целевой контракт, версионированные события M1 реализованы
 
 > **Статус: Целевое, нестабильно.** Сигналы D-Bus и жизненный цикл соединения
-> целевой платформы. В действующем коде сигналов нет (факт —
-> [CURRENT.md](CURRENT.md): однократный CLI, повторный опрос). Все имена
-> *нестабильно* до milestone M1 (ADR 0002). Расхождение с диаграммой
-> [PUBLIC_API.md §10](PUBLIC_API.md#10-диаграмма-контракта-mermaid) — дефект,
-> устраняемый в том же изменении (правило 4 README раздела).
+> целевой платформы. **M1 (текущее; принятое по локальным проверкам):** `EventPublisher`
+> (`crates/niti-daemon/src/events.rs`) дренирует журнал `CommittedEvent`
+> (SQLite, `crates/niti-core/src/state.rs`; монотонный `id`, `event_type`,
+> `payload` без секретов, `operation_id`, `created_at`) и публикует сигналы
+> `org.niti.v1.Connection` на `/org/niti/v1` — ровно один сигнал на переход
+> (ConnectionStateChanged/ProfileChanged/CredentialChanged/PolicyChanged/
+> CapabilitiesChanged; `CapabilitiesChanged` объявлен без тела — TODO до
+> реестра провайдеров). Реализация и локальные проверки завершены; независимое
+> ревью M1 закрыто (финальный approve, open findings нет), `[stable]` не ставится. Вне объёма M1 (клиентские
+> подписки, replay/reconciliation — поведение UI, тело `CapabilitiesChanged`,
+> события как сервис раздела 1 TARGET) — целевое (M2/M3+/M10).
 
 ## 0. Ссылки (не дублируются)
 
@@ -21,7 +27,11 @@
 1.1. **Событие — факт изменения**, публикуемый Event Dispatcher как сигнал
 D-Bus. Оно не является авторитетным состоянием (ADR 0002, последствия).
 Авторитетное состояние — запрос к State Manager (`GetConnectionState`,
-`GetLink`, `GetProfile` — PUBLIC_API.md §4.2, §6).
+`GetLink`, `GetProfile` — PUBLIC_API.md §4.2, §6). M1 (текущее): тот же принцип
+в коде — `StateManager` (SQLite) единственный источник правды; `EventPublisher`
+публикует факт (идентификаторы, без секретов); демон не восстанавливает
+состояние из событий. События не накапливаются сервером как журнал для replay
+(M1-журнал — внутренний дренаж, не публичный replay API).
 
 1.2. Событие несёт **идентификаторы** (profile_id, link_name, operation_id,
 credential_id — определены в PUBLIC_API.md §3), **не** секреты и не
@@ -30,7 +40,10 @@ credential_id — определены в PUBLIC_API.md §3), **не** секр�
 1.3. События — реактивный механизм вместо постоянного опроса (ADR 0002 §3,
 ADR 0001). Опрос — только запасной вариант для клиентов без D-Bus-событий и
 только по явной причине (ADR 0002, «Рассмотренные альтернативы»); в целевом
-контракте он не является основным путём.
+контракте он не является основным путём. M1 (текущее): `EventPublisher`
+реактивно публикует сигналы подписчикам (тестовый подписчик существует);
+действующий UI (Plasmoid/KCM) остаётся на опросе `m_pollTimer` M0-пути — звено
+10 TRANSITION.md снимается M2 (когда UI подписан).
 
 ## 2. Жизненный цикл соединения (состояния и порядок)
 
@@ -198,7 +211,11 @@ ERRORS §2>)`. Отдельного события или имени «ошиб�
 ## 7. Версионирование событий
 
 7.1. События версионированы вместе с интерфейсом (ADR 0002 §2): имя сигнала
-и его сигнатура `org.niti.v1.Connection` (D-Bus signature фиксирована).
+и его сигнатура на интерфейсе `org.niti.v1.Connection` (D-Bus signature
+фиксирована). M1 (текущее): сигналы публикуются на `org.niti.v1.Connection`
+объекта `/org/niti/v1`; версия интерфейса — `v1` в имени, `GetVersion`
+возвращает `api: "org.niti.v1"`, `milestone: "M1"`, `provider_contract:
+"org.niti.provider.v1"` (маркер реализации, не `[stable]`).
 **Добавление поля в сигнатуру совместимо только если поле — элемент
 расширяемого `a{sv}` (свободный словарь в конце полезной нагрузки); добавление
 поля в жёсткую сигнатуру (например `s`→`sa{sv}u`) ломает совместимость и
@@ -236,8 +253,8 @@ stateDiagram-v2
     Connecting --> Disconnected : reason=cancelled|failed (rollback; одно событие)
     ApplyingNetworkPolicy --> Connected : маршруты, DNS, проверка
     ApplyingNetworkPolicy --> Disconnected : reason=cancelled|failed (rollback; одно событие)
-    Connected --> Disconnected : DisconnectProfile/DisconnectLink (reason=requested|lost; одно событие)
-    Disconnected --> Disconnected : CancelOperation на завершённой операции — accepted=false, события нет
+    Connected --> Disconnected : "DisconnectProfile/DisconnectLink (reason=requested|lost; одно событие)"
+    Disconnected --> Disconnected : "CancelOperation на завершённой операции — accepted=false, события нет"
 
     note right of Disconnected : Каждый переход → ровно один ConnectionStateChanged (§3). Disconnected / Cancelled / Failed — значения `state`/`reason`, не сигналы.
 
@@ -246,8 +263,11 @@ stateDiagram-v2
 
 ## 9. Приёмка (проверяемо)
 
-1. `ConnectionStateChanged` — единственный сигнал (§3), публикуется при каждом переходе
-   §2.1; именованные фильтры §3 и значения `Disconnected`/`Cancelled`/`Failed`
+Статусы: M1-пункты — факт кода (`crates/niti-daemon/tests/{dbus_integration_tests,connect_regression,polkit_live}.rs` + `crates/niti-system-agent/tests/bus.rs`). Полный workspace-прогон `cargo test --workspace --locked` — **188/0** локально; тот же результат на чистом addable-снапшоте. Независимое ревью M1 закрыто — финальный approve без открытых findings; GitHub Actions и `makepkg` не запускались. Пункты без пометки — целевые (M2/M3+/M10).
+
+1. [M1 факт кода] `ConnectionStateChanged` — единственный сигнал перехода (§3),
+   публикуется при каждом переходе (EventPublisher: ровно один сигнал на
+   переход; `connect_regression`/`dbus_integration_tests`), §2.1; именованные фильтры §3 и значения `Disconnected`/`Cancelled`/`Failed`
    не публикуются никогда проверкой отсутствия секрета в payload (§6); за переход ровно
    одно событие (§3.2). `Disconnected`/`Cancelled`/`Failed` не являются
    именами сигналов — подписка на шину не получает событий с этими именами.
@@ -255,9 +275,11 @@ stateDiagram-v2
    состояния `CancelOperation` → один `ConnectionStateChanged(state=Disconnected,
    reason=cancelled)`, метод `{accepted:true}`, не ошибка (§4.3); неизвестный/
    завершённый токен → `{accepted:false}` без события.
-3. Reconnect: клиент после потери сервиса получает состояние запросом, не
-   из replay (§5.1/§5.2) — тест: демон перезапущен между событиями, клиент
-   восстанавливает состояние через `GetConnectionState`.
+3. [целевое, M2] Reconnect: клиент после потери сервиса получает состояние
+   запросом, не из replay (§5.1/§5.2) — тест: демон перезапущен между событиями,
+   клиент восстанавливает состояние через `GetConnectionState`. M1: журнал
+   `CommittedEvent` + `latest_event_id` существуют (reconciliation после
+   перезаписи — поведение подписки клиента, не реализовано: подписчиков-UI нет).
 4. Один факт — одно событие (§3.2): переход порождает ровно один
    `ConnectionStateChanged`; `reason` ∈ `requested`/`cancelled`/`failed`/`lost`;
    `error` — имя ERRORS.md §2.

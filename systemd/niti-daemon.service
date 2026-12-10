@@ -1,0 +1,18 @@
+[Unit]
+Description=Niti network and credential daemon
+After=dbus.service
+
+[Service]
+Type=dbus
+BusName=org.niti.v1
+User=niti
+Group=niti
+Environment=NITI_STATE_DIR=/var/lib/niti/state
+StateDirectory=niti/state
+StateDirectoryMode=0700
+ExecStart=/usr/lib/niti/niti-daemon
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX

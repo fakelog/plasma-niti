@@ -2,10 +2,13 @@
 
 Статус: **Целевое** — принятое архитектурное направление, требующее реализации
 по roadmap ([roadmap/MILESTONES.md](../roadmap/MILESTONES.md)). Начальный фокус работ: M0–M3 — архитектурная база, системный демон, реактивный Plasma UI, независимая PKI. Этот документ —
-полная карта цели, а не сводка и не отчёт о выполнении. Ничего из описанного
-здесь не существует в текущем коде, если только это не подтверждено в
-[CURRENT.md](CURRENT.md) (в этом документе таких мест нет: текущий helper и
-backend.py — переходные конструкции, см. [TRANSITION.md](TRANSITION.md)).
+полная карта цели, а не сводка и не отчёт о выполнении. Описанное здесь не
+существует в текущем коде, если только это не подтверждено в
+[CURRENT.md](CURRENT.md): реализация M1 (Rust workspace, `niti-daemon`,
+`org.niti.v1` на `/org/niti/v1`, версионированные события, polkit по операции,
+`niti-system-agent`, SQLite-состояние) подтверждена там как текущая (не
+принятая: ревью M1 закрыто (финальный approve, open findings нет)); `backend.py`, poll из QTimer и helper-протокол
+остаются переходными конструкциями M0-пути, см. [TRANSITION.md](TRANSITION.md).
 
 Основание: согласованная пользователем целевая архитектура, полностью
 зафиксированная в этом документе, и принятые ADR (см. раздел 14). Границы
@@ -66,7 +69,11 @@ Linux System Layer
   политики; граница привилегий, polkit) → niti-system-agent (привилегированные
   сетевые операции), Credential Broker (контролируемое использование ключей) →
   Linux System Services / Kernel. Существующий `niti-helper` — **основа**
-  привилегированного компонента, не финальная форма (TRANSITION.md).
+  привилегированного компонента M1: отдельный `niti-system-agent`
+  (`crates/niti-system-agent`, `org.niti.SystemAgent1`, авторизация UID демона)
+  переиспользует его обработчики как библиотеку (`niti_helper`); финальная форма —
+  провайдеры по контракту + Credential Broker (M5/M9), не текущий pkexec-путь
+  (TRANSITION.md).
 - **Rust-first без Python в основном runtime**; event-driven вместо постоянного
   polling; переиспользование зрелой Linux-инфраструктуры вместо переписывания.
 
@@ -181,9 +188,13 @@ Disconnected → Validating (профиль и политики)
 
 Из промежуточных состояний возможны **cancel**, **error** и **rollback**
 изменений. Провайдеры сообщают capabilities; Niti формирует UI на их основе.
-Соответствие текущему устройству: текущий helper реализует только часть
-(профили IKEv2/strongSwan, connect/disconnect, без rollback и без общего
-конечного автомата) — это переходный слой, [TRANSITION.md](TRANSITION.md).
+Соответствие текущему устройству: M0-путь (helper `vpn` connect/disconnect)
+реализует только часть — без rollback и без общего автомата; это переходный
+слой ([TRANSITION.md](TRANSITION.md)). M1 реализует общий автомат в объёме
+профильных ссылок (`Validating → PreparingCredentials → StartingProvider →
+Connecting → ApplyingNetworkPolicy → Connected`, cancel/rollback на шагах,
+disconnect no-op на `Disconnected`) в `niti-daemon` (`CURRENT.md` §2.1.6);
+провайдеры по контракту (capabilities/lifecycle для движков) — целевые (M5).
 
 ## 6. Network Framework
 
@@ -240,9 +251,10 @@ polling — Event Dispatcher (раздел 1).
 - аудит операций с сертификатами;
 - восстановление после сбоя.
 
-Существующий `niti-helper` — основа привилегированного компонента; его
-текущий протокол остаётся в `helper/PROTOCOL.md` и является переходным
-(TRANSITION.md), а не стабильным публичным API Niti.
+Существующий `niti-helper` — основа привилегированного компонента M1: отдельный
+`niti-system-agent` (см. §1 и `CURRENT.md` §2.1.5) переиспользует его обработчики
+как библиотеку (`niti_helper`); текущий helper-протокол остаётся в `helper/PROTOCOL.md`
+переходным (TRANSITION.md), а не стабильным публичным API Niti.
 
 ## 9. Физическая организация данных (целевая)
 
@@ -340,9 +352,9 @@ plasma-niti/
 
 | Этап | Содержание |
 |:--|:--|
-| M0 Architecture Baseline | аудит, ADR, документация, регрессионные тесты |
-| M1 Core Daemon | Rust daemon, D-Bus, состояние, события, авторизация |
-| M2 Reactive Plasma | Plasmoid и KCM на D-Bus |
+| M0 Architecture Baseline | аудит, ADR, документация, регрессионные тесты. Документационная часть доставлена и закоммичена (`3e9f7fe`); регрессионный базис подтверждён локальным прогоном `cargo test --locked --manifest-path helper/Cargo.toml` (37 passed / 0 failed); CI-прогон в GitHub Actions не выполнялся. Статус M0 не смешивается со статусом M1 (ворота — `../roadmap/MILESTONES.md` §2) |
+| M1 Core Daemon | **Реализация и локальные проверки завершены, независимое ревью закрыто (финальный approve, open findings нет); M1 принят по локальным проверкам; GitHub Actions/`makepkg` не запускались — не засчитаны; отдельная разметка `[stable]` не применяется)**: Rust workspace (`helper` lib+bin, `crates/niti-core` с SQLite-состоянием, `crates/niti-daemon`, `crates/niti-system-agent`); непривилегированный `niti-daemon` (`org.niti.v1` на `/org/niti/v1`, systemd `Type=dbus`, `User=niti`); версионированные события (`CommittedEvent`-журнал в SQLite, `EventPublisher`, сигналы `org.niti.v1.Connection`); polkit по операции — 12 действий `org.niti.v1.*`, чтения без polkit; отдельный привилегированный `niti-system-agent` (`org.niti.SystemAgent1`, авторизация UID демона, группы `vpn`/`vpn-read`/`cert-read`/`trust-read`) на основе helper; профили CRUD/connect/disconnect, lifecycle `Validating → … → Connected`, cancel, disconnect no-op, компенсация, восстановление после перезапуска (B3). Ворота выхода и снятие звеньев — `../roadmap/MILESTONES.md` §2 M1; что осталось целевым внутри M1-границ (реестр провайдеров, Policy Engine, Diagnostics, Secret/Credential контуры) — `CURRENT.md` §7.2 |
+| M2 Reactive Plasma | Plasmoid и KCM на D-Bus: ни один UI не вызывает `QProcess backend.py` и не опрашивает по `m_pollTimer`; события демона становятся источником реактивности для UI (сейчас UI остаётся на M0-пути — `CURRENT.md` §7.2) |
 | M3 Credential Framework | независимые сертификаты и ключи |
 | M4 Secret Framework | пользовательские и системные секреты |
 | M5 VPN Framework | универсальные провайдеры, strongSwan/VICI |
@@ -389,19 +401,23 @@ security by design вместо избыточных root privileges; desktop-in
 
 ## 15. Чего целевая архитектура НЕ описывает как готовое
 
-Явная негативная карта (защита от «planned capability described as
-implemented»):
+Явная негативная карта (защита от «planned as implemented»). Разделение
+статусов: первая группа — **реализовано в объёме M1** (факт кода в
+[`CURRENT.md`](CURRENT.md) §2.1; ревью M1 закрыто (финальный approve, open findings нет), `[stable]` не ставится,
+этот документ не объявляет этапы принятыми (M1 принят локально — `../roadmap/MILESTONES.md`); вторая группа — **остаётся
+целевым** (M2+/M3+/M4/M5/M6/M7/M9/M10). Подробности и ссылки на код — в
+`CURRENT.md` §2.1, §7.1/§7.2.
 
-- Демон niti-daemon, D-Bus API, события, Provider Registry, Lifecycle Manager,
-  Policy Engine, Event Dispatcher, Diagnostics — **не реализованы**; нет
-  соответствующих crates/бинарников в текущем дереве.
-- Версионированные контракты провайдеров, Versioned Provider API — **не
-  существуют**; текущий helper-протокол (`helper/PROTOCOL.md`) — внутренний
-  контракт переходной реализации, не стабильный публичный API Niti.
-- Credential/Secret Frameworks (System/User/Trust/Hardware Stores,
-  Enrollment/Renewal/Revocation, systemd credentials/TPM контур) — **целевые**.
-- Routing/DNS Frameworks как отдельные компоненты — **целевые**.
-- `org.kde.plasma.networkmanagement` остаётся идентификатором совместимости
-  текущего Plasmoid (CURRENT.md); он **не** является доказательством
-  публичного Niti API ни сейчас, ни в цели — публичный API определяется в
-  `docs/api/PUBLIC_API.md` (другой раздел, не здесь).
+Реализовано в объёме M1 (текущее; принятое по локальным проверкам) — демон `niti-daemon`
+(`org.niti.v1` на `/org/niti/v1`, systemd `Type=dbus`, `User=niti`),
+версионированные интерфейсы `org.niti.v1.*` + сигналы с журналом `CommittedEvent`
+в SQLite, polkit по операции (12 действий `org.niti.v1.*`, чтения без polkit),
+отдельный привилегированный `niti-system-agent` (авторизация UID демона, группы
+`vpn`/`vpn-read`/`cert-read`/`trust-read`), профили CRUD/connect/disconnect,
+lifecycle `Validating → … → Connected`, cancel, disconnect no-op, компенсация,
+восстановление после перезапуска (B3), workspace + SQLite-состояние
+(`StateManager`, `/var/lib/niti/state/state.sqlite3`, `schema_migrations` v1).
+Не реализовано и остаётся целевым: M2 (UI на D-Bus, снятие звеньев 1/2/3/10/11),
+реестр провайдеров/Lifecycle Manager/Policy Engine/Diagnostics как компоненты,
+Credential/Secret/Routing/DNS Frameworks, Versioned Provider API/контракты
+провайдеров, миграции с откатом (M10), e2e/QEMU (`CURRENT.md` §7.2).

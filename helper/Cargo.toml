@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Privileged helper for Plasma Niti"
 
+[lib]
+name = "niti_helper"
+path = "src/lib.rs"
+
 [[bin]]
 name = "niti-helper"
 path = "src/main.rs"

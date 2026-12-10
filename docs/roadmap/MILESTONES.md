@@ -4,27 +4,40 @@
 Этот документ фиксирует только целевые требования приёмки этапов — не текущее
 устройство и не переходный план. Переходный план сосуществования форм —
 `MIGRATION.md` (переходное/целевое), не этот файл. Действительное текущее
-устройство помечено как «текущее» в `../architecture/CURRENT.md`; переходные
-конструкции и их условия вывода — как «переходное» в `../architecture/TRANSITION.md`;
-сами этапы здесь — «целевое» направление, требующее реализации (не «принятое»);
-исключение по статусу — M0, см. ниже.
-О M0: M0 **выполнен по локальным проверкам** — документационная часть
-доставлена, исполняемый регрессионный базис восстановлен (фикстуры
-`../../helper/tests/fixtures/{ca,client}.pem` и
-`../../helper/tests/fixtures/niti-sample.conf` совпадают байт-в-байт с коммитом
-`82fceb8`), а `cargo test --locked --manifest-path helper/Cargo.toml` проходит локально:
-37 passed / 0 failed (`../development/TESTING.md` §1.2.1). Оговорка: GitHub
-Actions фактически **не запускался** — `.github/workflows/test.yml` только
-добавлен и не имеет ни одного выполненного run, поэтому CI-прогон не засчитан и
-M0 не описывается как прошедший проверку в CI. Три статуса не смешиваются: факт
-из `../architecture/CURRENT.md`/`../../helper/PROTOCOL.md` не объявляет этап
-принятым, а документационная базовая линия не объявляет реализацию.
+устройство помечено как «текущее» в `../architecture/CURRENT.md` (§1 — M0-слой,
+§2.1 — M1-слой); переходные конструкции и их условия вывода — как «переходное»
+в `../architecture/TRANSITION.md`; сами этапы здесь — «целевое» направление,
+требующее реализации (не «принятое»); исключение по статусу — M0 и M1, см. ниже.
 
-`../architecture/TARGET.md` §12 только перечисляет этапы как целевые;
+О M0: M0 **выполнен по локальным проверкам** — документационная часть
+доставлена и **закоммичена (`3e9f7fe`, «docs: complete M0 architecture
+baseline»)**; исполняемый регрессионный базис восстановлен (фикстуры совпадают
+байт-в-байт с коммитом `82fceb8`), а `cargo test --locked --manifest-path
+helper/Cargo.toml` проходит локально: 37 passed / 0 failed (`../development/TESTING.md`
+§1.2.1). Оговорка: GitHub Actions фактически **не запускался** —
+`.github/workflows/test.yml` добавлен, но не имеет ни одного выполненного run,
+поэтому CI-прогон не засчитан и M0 не описывается как прошедший проверку в CI.
+Три статуса не смешиваются: факт из `../architecture/CURRENT.md` не объявляет
+этап принятым, а документационная базовая линия не объявляет реализацию.
+
+О M1: **реализация M1 и её локальные проверки завершены; независимое ревью M1
+закрыто** — финальный approve, open findings нет (non-blocking disconnect no-op fix закрыт в ревью). M1 здесь **принимается по локальным проверкам** (не в GitHub Actions/`makepkg` — они не запускались), `[stable]`
+нигде не ставится (`../api/PUBLIC_API.md` §4.4: пометка вводится только
+приёмкой M1). Локальные проверки: `cargo test --workspace --locked` — 188 passed / 0 failed (единичный live-polkit тест `crates/niti-daemon/tests/polkit_live.rs`
+считается отдельно: он подтверждает 12 действий `org.niti.v1.policy` в
+bwrap-песочнице и пропускается без `bwrap`/`dbus-daemon`/`busctl`/`polkitd`);
+тот же результат 188/0 на чистом добавленном снапшоте рабочего дерева
+(`git add -A`); `makepkg` и GitHub Actions (jobs `helper` и `workspace` в
+`.github/workflows/test.yml`) не запускались. Детали и ссылки на код —
+`../architecture/CURRENT.md` §2.1 и `../development/TESTING.md` §1.2.
+
+`../architecture/TARGET.md` §12 перечисляет этапы как целевые (M1 — с пометкой
+«реализация и локальные проверки завершены, ревью M1 закрыто (финальный approve, open findings нет), M1 принят по локальным проверкам»;
 `../architecture/TRANSITION.md` связывает переходные конструкции с этапами и
-условиями вывода. Этот документ не объявляет ни один из этапов M1–M11
-выполненным: критерии сформулированы как проверяемые утверждения, а не как
-намерения.
+условиями вывода. Этот документ не объявляет ни один из этапов M2–M11
+выполненным. M0 выполнен по локальным проверкам (не в CI); M1 реализован и
+локально проверен; независимое ревью M1 закрыто (финальный approve, open findings нет) — M1 принят по локальным проверкам (вне CI: GitHub Actions/`makepkg` не запускались). `Отдельная разметка `[stable]` не применяется. Критерии сформулированы как
+проверяемые утверждения, а не как намерения.
 Наличие этапа в таблице не означает его реализации.
 
 ## 0. Правила чтения (обязательны для приёмки)
@@ -72,8 +85,8 @@ M0 не описывается как прошедший проверку в CI.
 
 | Этап | Название | Фокус (целевые возможности) | Связанные ADR | Переходные звенья (`../architecture/TRANSITION.md` §2) |
 |:--|:--|:--|:--|:--|
-| M0 | Architecture Baseline (выполнен по локальным проверкам: документация, восстановленные фикстуры, `cargo test` 37 passed; **CI-прогон в GitHub Actions не выполнялся**) | аудит, ADR, документация, регрессионные тесты (база, не миграция) | [0001](../adr/0001-independent-framework-and-clients.md)–[0008](../adr/0008-exclusive-interface-ownership.md) | — (§3 — навигация, единственный нормативный источник — §2) |
-| M1 | Core Daemon | Rust-демон, D-Bus, состояние, события, авторизация | [0001](../adr/0001-independent-framework-and-clients.md), [0002](../adr/0002-dbus-versioned-api-and-events.md), [0004](../adr/0004-privilege-separation.md), [0006](../adr/0006-rust-first-incremental-migration.md), [0007](../adr/0007-metadata-storage-and-filesystem-layout.md), [0008](../adr/0008-exclusive-interface-ownership.md) | 4 (частично), 5 (частично), 6 (частично), 10 |
+| M0 | Architecture Baseline (выполнен по локальным проверкам и закоммичен: документационная часть `3e9f7fe`; регрессионный базис helper 37 passed локально; **CI-прогон в GitHub Actions не выполнялся**) | аудит, ADR, документация, регрессионные тесты (база, не миграция) | [0001](../adr/0001-independent-framework-and-clients.md)–[0008](../adr/0008-exclusive-interface-ownership.md) | — (§3 — навигация, единственный нормативный источник — §2) |
+| M1 | Core Daemon — **реализация и локальные проверки завершены; независимое ревью закрыто — финальный approve (open findings нет); M1 принят по локальным проверкам; `[stable]`-пометки — отдельная миграция API-freeze после отметки Lead (здесь не наносятся)** | Rust workspace (`helper` lib+bin, `crates/niti-core` с SQLite-состоянием, `crates/niti-daemon`, `crates/niti-system-agent`); `niti-daemon` `org.niti.v1` на `/org/niti/v1` (systemd `Type=dbus`, `User=niti`), версионированные события (`CommittedEvent` журнал → `EventPublisher` → сигналы `org.niti.v1.Connection`), polkit по операции (12 действий `org.niti.v1.*`, чтения без polkit, live-проверка `polkit_live.rs`), привилегированный `niti-system-agent` (`org.niti.SystemAgent1`, UID-авторизация, группы `vpn`/`vpn-read`/`cert-read`/`trust-read`; запись `cert`/`trust` и секретные поля отклоняются), профили CRUD/connect/disconnect/lifecycle/cancel/restart recovery, `cargo test --workspace --locked` 188/0 + тот же результат на чистом добавляемом снапшоте; `makepkg` и GitHub Actions не запускались | [0001](../adr/0001-independent-framework-and-clients.md), [0002](../adr/0002-dbus-versioned-api-and-events.md), [0004](../adr/0004-privilege-separation.md), [0006](../adr/0006-rust-first-incremental-migration.md), [0007](../adr/0007-metadata-storage-and-filesystem-layout.md), [0008](../adr/0008-exclusive-interface-ownership.md) | 4 (част. — демон существует; UI на M0-пути, полностью M2/M6), 5 (част. — агент не принимает секрета; контур M4), 6 (част. — polkit по операции есть, pkexec-группа остаётся до M5), 10 (част. — `EventPublisher` есть; UI-подписка M2) |
 | M2 | Reactive Plasma | Plasmoid и KCM на D-Bus | [0001](../adr/0001-independent-framework-and-clients.md), [0002](../adr/0002-dbus-versioned-api-and-events.md) | 1, 2, 3 (UI-часть), 10, 11 |
 | M3 | Credential Framework | независимые сертификаты и ключи | [0003](../adr/0003-versioned-provider-contracts.md), [0004](../adr/0004-privilege-separation.md), [0005](../adr/0005-credential-and-secret-separation.md), [0007](../adr/0007-metadata-storage-and-filesystem-layout.md) | 3, часть 9 |
 | M4 | Secret Framework | пользовательские и системные секреты | [0005](../adr/0005-credential-and-secret-separation.md) | 5, 9 |
@@ -126,49 +139,73 @@ M0 не описывается как прошедший проверку в CI.
 3. Проверяемое правило M0 (ADR 0007): «секрет не на диске в контуре метаданных»
    и «идентификатор, не путь» — зафиксированы как регрессионные требования
    приёмки, а не как свойство текущего кода.
-4. **Отрицательное правило приёмки M0:** документационное изменение
-   (`docs/roadmap/**`, `docs/adr/**`, `docs/architecture/**`) не засчитывается
-   как выполнение критериев «существует демон / D-Bus API / события /
-   провайдеры / SQLite / миграции». Эти возможности остаются целевыми
-   (`../architecture/TARGET.md` §15) до кода и проверок.
+4. **Статус M1.** Реализация M1 (Rust workspace, `niti-daemon`
+   `org.niti.v1`/`/org/niti/v1`, версионированные события, polkit по операции
+   12 действий, `niti-system-agent`, SQLite-состояние, профили
+   CRUD/connect/disconnect/lifecycle/cancel/restart recovery) существует и
+   проверена локально: **188 passed / 0 failed**, включая live-polkit sandbox
+   с 12 действиями. Независимое ревью M1 **закрыто**: финальный approve без
+   открытых findings; M1 принят по локальным проверкам. GitHub Actions и
+   `makepkg` не запускались, поэтому CI и сборка пакета не засчитываются.
 5. Ни одна переходная конструкция (`../architecture/TRANSITION.md` §2) не объявлена снятой
    документационным изменением: условия вывода остаются привязанными к
-   этапам M1–M9.
+   этапам M1–M9; частично выполненные условия M1 (демон существует, polkit по
+   операции есть, EventPublisher есть) отмечены в TRANSITION.md §2/§3, не
+   «сняты» здесь.
 
 ### M1 — Core Daemon
 
-**Входные ворота:** M1 начинается после закрытия M0. Исполняемый регрессионный
-базис восстановлен и подтверждён локальным прогоном: все фикстуры
-`../../helper/tests/fixtures/{ca,client}.pem` и
-`../../helper/tests/fixtures/niti-sample.conf` присутствуют, а
-`cargo test --locked --manifest-path helper/Cargo.toml` собирается и проходит
-(37 passed / 0 failed, `../development/TESTING.md` §1.2.1); CI-прогон в GitHub
-Actions ещё не выполнялся и не засчитывается. Также
-зафиксирована целевая граница привилегий
+**Входные ворота:** M1 начинается после закрытия M0 (M0 закоммичен `3e9f7fe`;
+документационная часть доставлена, регрессионный базис helper восстановлен и
+подтверждён локальным прогоном `cargo test --locked --manifest-path helper/Cargo.toml`,
+37 passed / 0 failed; CI-прогон в GitHub Actions не выполнялся и не засчитывается).
+Исполняемый регрессионный базис M1 — `cargo test --workspace --locked`
+(188 passed / 0 failed локально; тот же результат на чистом добавляемом снапшоте;
+live-polkit тест 12 действий считается отдельно и пропускается без песочницы;
+`makepkg` и GitHub Actions не запускались — «CI проходит»/«пакет собирается» не
+утверждается). Полезная нагрузка зафиксирована: целевая граница привилегий
 (`../adr/0004-privilege-separation.md`, `../architecture/TRUST_BOUNDARIES.md`);
 действующий `../../helper/PROTOCOL.md` остаётся внутренним контрактом переходной
-реализации, не объявляется стабильным публичным API.
+реализации (и базой `niti-system-agent`), не объявляется стабильным публичным API.
 
-**Выходные ворота:**
+**Выходные ворота (факт кода; M1 принят по локальным проверкам — финальный approve без открытых findings):**
 1. Существует долгоживущий Rust-демон (`niti-daemon`) с версионированным D-Bus
-   API и состоянием; `backend.py` больше не единственный путь запроса
-   (`../architecture/TRANSITION.md` §3.1).
-2. State Manager — единственный источник правды о состоянии; Event Dispatcher
-   публикует события (факт изменения + идентификаторы, без секретов — ADR 0002);
-   подписка вместо периодического `QProcess`-poll
-   (`../architecture/TRANSITION.md` звено 10; `kcm/kcm.h` `m_pollTimer`).
-3. Авторизация на границе API — polkit по операции, не по группе argv1
-   (ADR 0004); «без пароля» — только явные узкие действия, не общее правило
-   (`../security/AUTHORIZATION.md` §3).
-4. Демон не является одним root-процессом: координация/состояние/политики —
-   непривилегированно; привилегированные сетевые операции — отдельный агент
-   (основа — действующий `niti-helper`, `../../helper/PROTOCOL.md`).
+   API и состоянием: `org.niti.v1` на `/org/niti/v1`, системная шина, systemd-юнит
+   `Type=dbus`/`User=niti`; `GetVersion` возвращает `api: "org.niti.v1"`,
+   `milestone: "M1"`, `provider_contract: "org.niti.provider.v1"`.
+   `backend.py` больше не единственный путь запроса (путь демона есть; UI остаётся
+   на M0-пути — звено 4 снято частично, полностью M2/M6).
+2. State Manager (`niti-core/src/state.rs`, SQLite `/var/lib/niti/state/state.sqlite3`,
+   `schema_migrations` v1) — единственный источник правды о состоянии. Event
+   Publisher дренирует журнал `CommittedEvent` и публикует сигналы
+   `org.niti.v1.Connection` (факт изменения + идентификаторы, без секретов —
+   ADR 0002); подписка вместо периодического `QProcess`-poll существует как механизм
+   (`EventPublisher`), подписантов-UI нет (звено 10 частично, снятие M2;
+   `kcm/kcm.h` `m_pollTimer` остаётся действующим для UI).
+3. Авторизация на границе API — polkit по операции, не по группе argv1 (ADR 0004):
+   12 действий `org.niti.v1.*` в `polkit/org.niti.v1.policy` (write —
+   `auth_admin_keep`, чтения без polkit), `zbus_polkit` в
+   `crates/niti-daemon/src/authorization.rs`; live-проверка
+   `crates/niti-daemon/tests/polkit_live.rs` (12 действий, fail-closed).
+   «Без пароля» — только узкие действия, не общее правило.
+4. Демон не один root-процесс: координация/состояние — непривилегированно
+   (`User=niti`); привилегированные сетевые операции — отдельный
+   `niti-system-agent` (UID-авторизация, группы `vpn`/`vpn-read`/`cert-read`/
+   `trust-read`) на основе действующего `niti-helper` как библиотеки.
 5. Секрет не проходит через демон и не появляется в событиях/журналах
-   (ADR 0002 §4, ADR 0005); транспорт секрета вне argv/env/journal — целевое
-   требование M4, а не выполненное свойство переходного `NITI_SECRET_B64`.
-6. Вход/выход версии интерфейса: версия — часть контракта (имя/мажор);
-   несовместимое изменение — только новая мажорная версия с периодом
-   сосуществования (ADR 0002).
+   (ADR 0002 §4, ADR 0005): интерфейс агента отклоняет секретные поля до
+   обработчика; события несут идентификаторы. Транспорт секрета вне argv/env/journal
+   — целевое требование M4 (переходное исключение `NITI_SECRET_B64` не объявляется
+   соответствием).
+6. Версия интерфейса — часть контракта (имя/мажор): `org.niti.v1`, мажор `v1` в
+   имени; несовместимое изменение — новая мажорная версия с периодом
+   сосуществования (ADR 0002). Версионирование событий — версия интерфейса.
+7. **Итог приёмки.** Независимое ревью M1 закрыто: финальный approve без
+   открытых findings, включая regression no-op для `Disconnect` на `Disconnected`.
+   M1 принят по локальным проверкам (188/0). GitHub Actions и `makepkg` не
+   запускались. M3+/secret/policy/diagnostics объявлены на API, но возвращают
+   `org.niti.error.NotInstalled`; UI (Plasmoid/KCM) остаётся на M0-пути.
+   Факт кода — `../architecture/CURRENT.md` §2.1.
 
 ### M2 — Reactive Plasma
 
@@ -439,8 +476,8 @@ Policy Engine — желаемое; оба сопоставимы.
 
 | Этап | Куда смотреть в §2 | Ворота снятия звена (по §2) |
 |:--|:--|:--|
-| M0 | M0 — Architecture Baseline | — (документационная часть доставлена, регрессионный базис подтверждён локальным прогоном; CI-прогон не выполнялся) |
-| M1 | M1 — Core Daemon | 4 (част.), 5 (част.), 6 (част.), 10 |
+| M0 | M0 — Architecture Baseline | — (документационная часть доставлена и закоммичена `3e9f7fe`; регрессионный базис helper подтверждён локально 37/0; CI-прогон не выполнялся) |
+| M1 | M1 — Core Daemon | 4 (част. — демон существует и держит состояние/события; UI на M0-пути, полностью M2/M6), 5 (част. — агент не принимает секрета; контур M4), 6 (част. — polkit по операции 12 действий, pkexec-группа до M5), 10 (част. — `EventPublisher` есть; UI-подписка M2). M1 принят по локальным проверкам (188/0, финальный approve без открытых findings); `makepkg`/GitHub Actions не запускались, M3+/secret/policy/diagnostics `NotInstalled` |
 | M2 | M2 — Reactive Plasma | 1, 2, 3 (UI), 10, 11 |
 | M3 | M3 — Credential Framework | 3, часть 9 |
 | M4 | M4 — Secret Framework | 5, 9 |
@@ -478,30 +515,55 @@ Policy Engine — желаемое; оба сопоставимы.
 
 ## 5. Не-переобъявление (защита от «planned as implemented»)
 
-Явно, для приёмки и аудита:
+Явно, для приёмки и аудита (статусная лексика: текущее ≠ принятое; M1 не
+засчитывается документацией; ревью M1 закрыто (финальный approve), M1 принят локально (ворота — код+проверки+закрытое ревью, не документация):
 
-- M0 выполнен по **локальным** проверкам: документационная часть доставлена
-  (`MILESTONES.md`, `MIGRATION.md`, связи ADR и разделов `docs/`), фикстуры
-  `../../helper/tests/fixtures/{ca,client}.pem` и
-  `../../helper/tests/fixtures/niti-sample.conf` восстановлены байт-в-байт из
-  коммита `82fceb8`, `cargo test --locked --manifest-path helper/Cargo.toml` даёт
-  37 passed / 0 failed. Это не выполнение критериев «существует демон /
-  D-Bus API / события / провайдеры / SQLite / миграции». **Оговорка:** CI-прогон
-  не состоялся — `.github/workflows/test.yml` добавлен, но GitHub Actions его
-  ещё не запускал; результат 37 passed получен локально и не является отчётом
-  GitHub Actions.
-- В действующем коде нет демона, D-Bus API, событий, Provider Registry,
-  Lifecycle Manager, Policy Engine, Event Dispatcher, Diagnostics, Credential/
-  Secret/Routing/DNS Frameworks, Versioned Provider API, systemd-юнитов,
-  `crates/` workspace, `tests/{unit,integration,compatibility,e2e}/`
-  (`../architecture/CURRENT.md` §7, `../architecture/TARGET.md` §15, `../development/PACKAGING.md` §3).
-- `../../helper/PROTOCOL.md` — внутренний контракт переходной реализации, не
-  стабильный публичный API Niti; его наличие не объявляет версионированный
-  D-Bus API реализованным (ADR 0002, 0006).
+- M0 выполнен по **локальным** проверкам и закоммичен (`3e9f7fe`):
+  документационная часть доставлена (`MILESTONES.md`, `MIGRATION.md`, связи ADR и
+  разделов `docs/`), фикстуры восстановлены байт-в-байт из коммита `82fceb8`,
+  `cargo test --locked --manifest-path helper/Cargo.toml` — 37 passed / 0 failed
+  локально. Это не выполнение критериев «существует демон / D-Bus API / события /
+  провайдеры / SQLite / миграции». **Оговорка:** CI-прогон не состоялся —
+  `.github/workflows/test.yml` добавлен (jobs `helper` и `workspace`), но GitHub
+  Actions его ещё не запускал; результат 37 получен локально и не является
+  отчётом GitHub Actions.
+- **M1 существует как код (текущее; принятое по локальным проверкам):** Rust workspace
+  (`crates/niti-core` SQLite, `crates/niti-daemon`, `crates/niti-system-agent`,
+  `helper` lib+bin), `org.niti.v1` на `/org/niti/v1` с версионированными событиями
+  и polkit по операции (12 действий; чтения без polkit), профили
+  CRUD/connect/disconnect/lifecycle/cancel/restart recovery, systemd/dbus/polkit
+  юниты пакета, `cargo test --workspace --locked` 188/0 локально (live-polkit 12
+  действий — отдельный тест) с тем же результатом на чистом добавляемом снапшоте;
+  `makepkg` и GitHub Actions не запускались (не утверждается «пакет собирается»/
+  «CI проходит»); ревью M1 закрыто (финальный approve, open findings нет) — non-blocking disconnect no-op fix в
+  работе; `[stable]` не ставится (`../api/PUBLIC_API.md` §4.4).
+- **Целевое остаётся целевым (не реализовано, даже если объявлено на API):**
+  M2 — UI на D-Bus (Plasmoid/KCM всё ещё на M0-пути: `QProcess backend.py`,
+  `m_pollTimer`); Provider Registry/Lifecycle Manager/Policy Engine/Diagnostics
+  как компоненты (методы `Policy.*`/`Diagnostics.GetEntries` → `NotInstalled`);
+  Credential/Secret/Routing/DNS Frameworks, Versioned Provider API с реестром
+  контрактов (контракты провайдеров не существуют; `GetVersion` возвращает имя
+  `org.niti.provider.v1` как объявленное); `/etc/niti`, `/var/lib/niti/{profiles,
+  credentials,migrations}`, `/run/niti/providers`, `/usr/share/niti` — не
+  создаются кодом (есть только `/var/lib/niti/state/state.sqlite3` и юниты);
+  `tests/{unit,integration,compatibility,e2e}/` как целевая карта — нет
+  (M1-тесты живут в `crates/*/tests/` и `helper/src/*` `#[cfg(test)]`),
+  QEMU/namespace/e2e — целевые.
+- В действующем коде M0-пути нет демона/событий/провайдеров: верно только для
+  M0-слоя (`backend.py`/`pkexec niti-helper`/poll). M1-слой — отдельный текущий
+  путь (`../architecture/CURRENT.md` §2.1, §7.1/§7.2; `../architecture/TARGET.md`
+  §15: «реализовано в объёме M1» / «остаётся целевым»).
+- `../../helper/PROTOCOL.md` — внутренний контракт переходной реализации (и база
+  `niti-system-agent`), не стабильный публичный API Niti; его наличие не
+  объявляет версионированный D-Bus API принятым (ADR 0002, 0006; ворота M1 — §2).
 - `org.kde.plasma.networkmanagement` — идентификатор совместимости drop-in
-  `plasma-nm`, не доказательство публичного Niti API (`../architecture/CURRENT.md` §7).
+  `plasma-nm`, не доказательство публичного Niti API
+  (`../architecture/CURRENT.md` §7.2); публичный API — `docs/api/`.
 - Любое утверждение «тесты пройдены в CI» без выполненного run'а GitHub Actions
-  — нарушение правила 1 этого документа. Локальный результат 37 passed
-  (`../development/TESTING.md` §1.2.1) CI-прогоном не является.
+  — нарушение правила 1 этого документа. Локальные результаты (37 helper;
+  188 workspace, отдельно live-polkit 12 действий) CI-прогоном не являются.
 - Снятие переходной конструкции засчитывается только её выходными воротами
-  (раздел 2), а не документационным упоминанием этапа.
+  (раздел 2 и `../architecture/TRANSITION.md` §3), а не документационным
+  упоминанием этапа; частично выполненные условия M1 (демон существует, polkit по
+  операции есть, `EventPublisher` есть) отмечены в TRANSITION.md §2/§3 и не
+  «сняты» здесь.

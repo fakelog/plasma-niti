@@ -21,6 +21,7 @@ pkgbase = plasma-niti
 	depends = python
 	depends = p11-kit
 	depends = openssl
+	depends = polkit
 	optdepends = strongswan: IKEv2/IPsec VPN profiles via swanctl
 	optdepends = networkmanager: For NetworkManager backend support
 	optdepends = systemd: For systemd-networkd backend support

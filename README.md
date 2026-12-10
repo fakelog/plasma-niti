@@ -33,7 +33,9 @@ It provides both the native system tray applet and the native System Settings mo
 
 ## Architecture
 
-The current implementation is a Plasma client with two System Settings modules, a single-shot Python backend and a privileged `niti-helper` invoked through `pkexec`. It is **not yet** the standalone Niti daemon or D-Bus platform described by the target architecture.
+The Plasma client (Plasmoid and two C++ KCMs) still runs through the single-shot Python `backend.py` and the privileged `niti-helper` invoked through `pkexec`; that path remains the one used by the current UI and is **transitional** (see [TRANSITION.md](docs/architecture/TRANSITION.md)), not the target form.
+
+M1 adds the first standalone Niti layer, implemented and accepted by an independent review with **188 tests passing locally** (GitHub Actions and `makepkg` were not run): a Rust workspace (`crates/niti-core` with SQLite state, `crates/niti-daemon`, `crates/niti-system-agent`, `helper` as a library used by the agent), the unprivileged `niti-daemon` serving the versioned D-Bus API `org.niti.v1` on `/org/niti/v1` with versioned events and per-operation polkit, and a separate privileged `niti-system-agent` (`org.niti.SystemAgent1`) that routes only `vpn`/`vpn-read`/`cert-read`/`trust-read`. Profiles CRUD, connect/disconnect, the connection lifecycle, cancel and restart recovery are implemented in the daemon; M3+/secret/policy/diagnostics are declared on the API but return `NotInstalled`. systemd units, D-Bus configs/services and the `org.niti.v1` polkit policy are added. The pre-M1 negative maps in this repository are superseded by the M1 facts in [CURRENT.md](docs/architecture/CURRENT.md); the remaining gaps stay target.
 
 The agreed direction is **Niti Linux Network & Credential Framework**: a desktop-independent, provider-based system framework with Plasma as its first graphical client. Current, transitional and target states are documented separately so planned capabilities are not presented as existing features.
 

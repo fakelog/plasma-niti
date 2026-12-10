@@ -95,6 +95,31 @@ impl Profile {
     pub fn validate(&self) -> Result<(), (Error, &'static str)> {
         crate::paths::check_id(&self.id)
             .map_err(|_| (Error::InvalidArg, "Недопустимый идентификатор профиля."))?;
+        for value in [
+            self.name.as_str(),
+            self.gateway.as_str(),
+            self.server_id.as_str(),
+            self.local_id.as_str(),
+            self.eap_id.as_str(),
+            self.proposals_ike.as_str(),
+            self.proposals_esp.as_str(),
+            self.dpd_delay.as_str(),
+        ] {
+            if !is_renderable(value) {
+                return Err((
+                    Error::InvalidArg,
+                    "Значение содержит недопустимые для конфигурации символы.",
+                ));
+            }
+        }
+        for value in self.remote_ts.iter().chain(self.dns.iter()) {
+            if !is_renderable(value) {
+                return Err((
+                    Error::InvalidArg,
+                    "Значение содержит недопустимые для конфигурации символы.",
+                ));
+            }
+        }
         if self.gateway.is_empty() {
             return Err((Error::InvalidArg, "Не указан адрес шлюза VPN."));
         }
@@ -315,6 +340,12 @@ impl Profile {
     }
 }
 
+/// Values are written into `swanctl.conf` verbatim, so control characters and
+/// block delimiters would let a value open or close sections.
+fn is_renderable(value: &str) -> bool {
+    value.chars().all(|ch| !ch.is_control() && !matches!(ch, '{' | '}' | '"'))
+}
+
 fn cert_file(cert_id: &str) -> String {
     format!("niti-{}.pem", cert_id.trim_start_matches("sha256:"))
 }
@@ -463,6 +494,30 @@ mod tests {
         let mut profile = sample();
         profile.id = "../../etc/passwd".into();
         assert!(profile.validate().is_err());
+    }
+
+    #[test]
+    fn values_that_would_inject_sections_are_rejected() {
+        let mut server_id = sample();
+        server_id.server_id = "vpn.example.com\n        }\n    }\n    evil {\n        cacerts = niti-evil.pem".into();
+        assert_eq!(server_id.validate().unwrap_err().0, Error::InvalidArg);
+
+        let mut name = sample();
+        name.name = "Corp\n}\nconnections {".into();
+        assert_eq!(name.validate().unwrap_err().0, Error::InvalidArg);
+
+        let mut proposals = sample();
+        proposals.proposals_ike = "aes256-sha256 { }".into();
+        assert_eq!(proposals.validate().unwrap_err().0, Error::InvalidArg);
+    }
+
+    #[test]
+    fn safe_profiles_still_validate_and_roundtrip() {
+        for profile in [sample(), split_eap()] {
+            assert!(profile.validate().is_ok());
+            let parsed = Profile::from_config(&profile.id, &profile.render()).expect("parsed");
+            assert_eq!(parsed, profile);
+        }
     }
 
     #[test]

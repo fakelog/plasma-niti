@@ -1,5 +1,5 @@
 pkg/
-src/
+/src/
 *.pkg.tar.*
 __pycache__/
 *.pyc
@@ -9,4 +9,4 @@ kcm/*.so
 kcm/*.desktop
 .upstream/
 plasma-niti/
-!helper/src/
+target/

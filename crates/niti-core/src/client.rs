@@ -1,0 +1,270 @@
+use crate::error::{ApiError, Result};
+use crate::types::AgentClient;
+use async_trait::async_trait;
+use serde_json::Value;
+use std::sync::Arc;
+use zbus::proxy;
+
+pub const SYSTEM_AGENT_SERVICE: &str = "org.niti.SystemAgent";
+pub const SYSTEM_AGENT_PATH: &str = "/org/niti/SystemAgent";
+pub const SYSTEM_AGENT_INTERFACE: &str = "org.niti.SystemAgent1";
+
+/// Fields that carry a secret or private key material. They must never cross the
+/// daemon → agent boundary (ADR 0005); the agent rejects them and the client
+/// refuses to send them.
+pub const SECRET_FIELDS: &[&str] = &[
+    "eap_secret",
+    "password",
+    "content_b64",
+    "private_key",
+    "key_pem",
+];
+
+/// First forbidden field found anywhere in the payload, at any nesting depth.
+pub fn secret_field(value: &Value) -> Option<&'static str> {
+    match value {
+        Value::Object(map) => {
+            for (key, nested) in map {
+                if let Some(field) = SECRET_FIELDS
+                    .iter()
+                    .find(|field| key.eq_ignore_ascii_case(field))
+                {
+                    return Some(field);
+                }
+                if let Some(found) = secret_field(nested) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => items.iter().find_map(secret_field),
+        _ => None,
+    }
+}
+
+/// Client-side view of the agent's `Execute` method. Implemented in production
+/// by the generated zbus proxy below; tests implement it with a stub.
+#[async_trait]
+pub trait SystemAgentProxy: Send + Sync + 'static {
+    async fn execute(&self, group: &str, action: &str, payload: &str) -> Result<String>;
+}
+
+#[proxy(
+    interface = "org.niti.SystemAgent1",
+    default_service = "org.niti.SystemAgent",
+    default_path = "/org/niti/SystemAgent"
+)]
+pub trait SystemAgentBus {
+    fn execute(&self, group: &str, action: &str, payload: &str) -> zbus::Result<String>;
+}
+
+#[async_trait]
+impl SystemAgentProxy for SystemAgentBusProxy<'static> {
+    async fn execute(&self, group: &str, action: &str, payload: &str) -> Result<String> {
+        SystemAgentBusProxy::execute(self, group, action, payload)
+            .await
+            .map_err(|_| ApiError::ServiceUnavailable)
+    }
+}
+
+/// Agent client settings. Authorization is enforced by the agent from the
+/// caller's bus UID, so the client has nothing to configure — and nothing it
+/// could widen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AgentClientConfig {}
+
+/// Agent client: one `Execute` call per request, helper `Reply` on the wire.
+pub struct SystemAgentClient<P: SystemAgentProxy> {
+    proxy: Arc<P>,
+}
+
+impl<P: SystemAgentProxy> SystemAgentClient<P> {
+    pub fn new(_config: AgentClientConfig, proxy: Arc<P>) -> Self {
+        Self { proxy }
+    }
+}
+
+#[async_trait]
+impl<P: SystemAgentProxy> AgentClient for SystemAgentClient<P> {
+    async fn execute(&self, group: &str, action: &str, payload: Value) -> Result<Value> {
+        if secret_field(&payload).is_some() {
+            return Err(ApiError::InvalidArg);
+        }
+
+        let payload = serde_json::to_string(&payload).map_err(|_| ApiError::Failed)?;
+        let reply = self.proxy.execute(group, action, &payload).await?;
+        let reply: Value = serde_json::from_str(&reply).map_err(|_| ApiError::Failed)?;
+
+        if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+            return Ok(reply.get("data").cloned().unwrap_or(Value::Null));
+        }
+
+        let code = reply
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("failed");
+        Err(api_error_from_helper_code(code))
+    }
+}
+
+/// Helper reply codes (`niti_helper::errors::Error::code`) to the public API
+/// error space. An unknown code is a plain failure.
+fn api_error_from_helper_code(code: &str) -> ApiError {
+    match code {
+        "invalid_request" => ApiError::InvalidRequest,
+        "invalid_arg" => ApiError::InvalidArg,
+        "not_found" => ApiError::NotFound,
+        "conflict" => ApiError::Conflict,
+        "not_installed" => ApiError::NotInstalled,
+        "service_unavailable" => ApiError::ServiceUnavailable,
+        _ => ApiError::Failed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct StubProxy {
+        reply: Mutex<Option<Result<String>>>,
+        calls: Mutex<Vec<(String, String, String)>>,
+    }
+
+    impl StubProxy {
+        fn answering(reply: Result<String>) -> Arc<Self> {
+            Arc::new(Self {
+                reply: Mutex::new(Some(reply)),
+                calls: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn calls(&self) -> Vec<(String, String, String)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl SystemAgentProxy for StubProxy {
+        async fn execute(&self, group: &str, action: &str, payload: &str) -> Result<String> {
+            self.calls.lock().unwrap().push((
+                group.to_string(),
+                action.to_string(),
+                payload.to_string(),
+            ));
+            self.reply
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(Err(ApiError::ServiceUnavailable))
+        }
+    }
+
+    fn client(reply: &str) -> (SystemAgentClient<StubProxy>, Arc<StubProxy>) {
+        let proxy = StubProxy::answering(Ok(reply.to_string()));
+        (
+            SystemAgentClient::new(AgentClientConfig {}, proxy.clone()),
+            proxy,
+        )
+    }
+
+    #[tokio::test]
+    async fn ok_reply_yields_its_data() {
+        let (client, proxy) = client(r#"{"ok":true,"data":{"profiles":[]}}"#);
+        let data = client.execute("vpn-read", "list", json!({})).await.unwrap();
+        assert_eq!(data, json!({"profiles": []}));
+        assert_eq!(
+            proxy.calls(),
+            vec![("vpn-read".to_string(), "list".to_string(), "{}".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn ok_reply_without_data_is_null() {
+        let (client, _) = client(r#"{"ok":true}"#);
+        assert_eq!(
+            client
+                .execute("vpn", "connect", json!({"id":"x"}))
+                .await
+                .unwrap(),
+            Value::Null
+        );
+    }
+
+    #[tokio::test]
+    async fn helper_error_codes_map_to_api_errors() {
+        let cases = [
+            ("invalid_request", ApiError::InvalidRequest),
+            ("invalid_arg", ApiError::InvalidArg),
+            ("not_found", ApiError::NotFound),
+            ("conflict", ApiError::Conflict),
+            ("not_installed", ApiError::NotInstalled),
+            ("service_unavailable", ApiError::ServiceUnavailable),
+            ("failed", ApiError::Failed),
+            ("something_new", ApiError::Failed),
+        ];
+        for (code, expected) in cases {
+            let (client, _) = client(&format!(r#"{{"ok":false,"error":"{code}"}}"#));
+            let error = client
+                .execute("vpn", "status", json!({}))
+                .await
+                .unwrap_err();
+            assert_eq!(error, expected, "code {code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_reply_is_failed() {
+        let (client, _) = client("not json");
+        assert_eq!(
+            client
+                .execute("vpn-read", "list", json!({}))
+                .await
+                .unwrap_err(),
+            ApiError::Failed
+        );
+    }
+
+    #[tokio::test]
+    async fn transport_error_is_service_unavailable() {
+        let proxy = StubProxy::answering(Err(ApiError::ServiceUnavailable));
+        let client = SystemAgentClient::new(AgentClientConfig {}, proxy);
+        assert_eq!(
+            client
+                .execute("vpn-read", "list", json!({}))
+                .await
+                .unwrap_err(),
+            ApiError::ServiceUnavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn secret_payload_is_refused_without_calling_the_agent() {
+        let (client, proxy) = client(r#"{"ok":true,"data":null}"#);
+        for payload in [
+            json!({"eap_secret": "x"}),
+            json!({"nested": {"password": "x"}}),
+            json!({"items": [{"content_b64": "x"}]}),
+            json!({"private_key": "x"}),
+            json!({"key_pem": "x"}),
+        ] {
+            assert_eq!(
+                client.execute("vpn", "save", payload).await.unwrap_err(),
+                ApiError::InvalidArg
+            );
+        }
+        assert!(proxy.calls().is_empty(), "nothing may reach the agent");
+    }
+
+    #[test]
+    fn secret_field_finds_nested_keys_case_insensitively() {
+        assert_eq!(secret_field(&json!({"Password": "x"})), Some("password"));
+        assert_eq!(
+            secret_field(&json!({"a": {"b": [{"content_b64": "x"}]}})),
+            Some("content_b64")
+        );
+        assert_eq!(secret_field(&json!({"id": "corp", "gateway": "g"})), None);
+    }
+}

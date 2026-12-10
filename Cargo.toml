@@ -1,0 +1,14 @@
+[workspace]
+members = ["helper", "crates/niti-core", "crates/niti-daemon", "crates/niti-system-agent"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.89"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.53", features = ["macros", "rt-multi-thread", "sync", "time", "fs", "io-util"] }
+zbus = { version = "6.6", features = ["tokio"] }

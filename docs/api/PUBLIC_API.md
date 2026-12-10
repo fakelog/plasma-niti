@@ -1,11 +1,14 @@
-# Публичный D-Bus API (PUBLIC_API) — целевой контракт
+# Публичный D-Bus API (PUBLIC_API) — контракт и состояние реализации M1
 
-> **Статус: Целевое, нестабильно.** Описывает **не реализованный** контракт.
-> В действующем коде D-Bus API отсутствует (факт — [CURRENT.md](CURRENT.md)).
-> До milestone версионирования (M1, ADR 0002) все имена предварительные;
-> помечены *нестабильно*. Выполняющийся код не объявляет их на шине, клиенты
-> не считают их стабильными. Диаграмма в конце — часть контракта, не
-> иллюстрация.
+> **Статус: M1 реализован и принят по локальным проверкам.** `crates/niti-daemon`
+> обслуживает `org.niti.v1` на `/org/niti/v1` с версионированными событиями и
+> polkit по операции. Полный workspace проходит **188/0** локально, включая
+> D-Bus contract tests и live-polkit sandbox; независимое ревью закрыто —
+> финальный approve без открытых findings. GitHub Actions и `makepkg` не
+> запускались. Вне объёма M1 (M2 UI на D-Bus, M3+ credential/secret/policy/
+> diagnostics и контракты провайдеров) — целевое; соответствующие методы
+> возвращают `org.niti.error.NotInstalled`. Отдельная разметка `[stable]` в
+> этом документе не применяется.
 
 ## 0. Нормативные ссылки (не дублируются)
 
@@ -31,23 +34,33 @@ Certificates & Trust KCM, Niti CLI, SDK и сторонние приложени
 интерфейс и не даёт ему дополнительных возможностей (ADR 0002). CLI —
 клиент API, а не сам API (ADR 0002, «Рассмотренные альтернативы»).
 
-1.3. **Стабильность.** Все имена в этом документе до milestone M1 —
+1.3. **Стабильность.** Все имена в этом документе до приёмки M1 —
 *нестабильно*: могут измениться без периода сосуществования. Стабильность
 начинается с фиксации версии (ADR 0002 §2); сломать мажорную версию можно
 только новой мажорной версией с совместимым периодом сосуществования.
-До этого момента:
+M1 реализован и принят по локальным проверкам (независимое ревью закрыто — финальный approve без открытых findings; GitHub Actions не запускался):
 
-- демон не публикует эти интерфейсы как «org.niti.v1» с претензией на
-  стабильность; тестовые/внутренние имена — отдельно и явно помечены;
-- клиенты (Plasma/KCM/CLI/SDK) обращаются к ним только как к нестабильным;
-- приёмка контракта (M1) — проверяемая, не декларативная: наличие
-  XML-описания интерфейса на шине, прохождение acceptance-тестов из
-  `roadmap/MILESTONES.md`.
+- демон публикует интерфейсы `org.niti.v1.*` на `/org/niti/v1` в объёме M1 с
+  маркером `milestone: "M1"` в `Connection.GetVersion` — маркер реализации,
+  **не** `[stable]`; тестовые/внутренние имена отделены и явно помечены
+  (`MockAuthorization`; тесты `crates/niti-daemon/tests/{polkit_live,
+  dbus_integration_tests,connect_regression}.rs`);
+- клиенты (Plasma/KCM) остаются на M0-контуре (`backend.py`); к D-Bus API —
+  только как к нестабильному до M2/приёмки;
+- приёмка контракта (M1) — проверяемая, не декларативная: интерфейсы объявлены на шине `/org/niti/v1` (zbus), контрактные тесты
+  объявлены на шине на `/org/niti/v1` (zbus), контрактные тесты —
+  `crates/niti-daemon/tests/{dbus_integration_tests,connect_regression,
+  polkit_live}.rs` (методы/сигналы/коды/12 polkit-действий fail-closed),
+  правила §5/§6/§7/§9 (`../development/TESTING.md` §1.2/§2.3). Приёмка M1
+  завершена по локальным проверкам; отдельная разметка `[stable]` не применяется.
 
 1.4. **Один контракт, один владелец.** Объект и интерфейс принадлежат
 State Manager / Connection Manager (ADR 0008). Провайдеры не публикуют
 собственную клиентскую поверхность; их поверхность — Versioned Provider API
-(внутренний, ADR 0003), не этот раздел.
+(внутренний, ADR 0003), не этот раздел. M1: `GetCapabilities` различает
+`declared` (vpn-profile + connect/disconnect/save/delete/list/get + lifecycle
+states) и `implemented` (что реально в State Manager); реестр провайдеров и
+контракты движков — целевые (M5/M9).
 
 ## 2. Версионирование
 
@@ -114,7 +127,20 @@ ADR 0008). Дополнительные объекты не вводятся б�
 объекты — внутренняя поверхность Versioned Provider API, не публичная.
 
 4.2. Конкретный набор методов (таблица — контракт; имена не помечены
-`[stable]`, все *нестабильно* до M1):
+`[stable]`, все *нестабильно* до приёмки M1). Статус объёма M1 (реализовано
+демоном, принято по локальным проверкам, не в CI): `GetVersion` (`api: "org.niti.v1"`, `milestone: "M1"`,
+`provider_contract: "org.niti.provider.v1"`), `ListLinks`/`GetLink`,
+`GetCapabilities` (declared/implemented из State Manager), `ConnectLink`/
+`DisconnectLink`/`CancelOperation`/`GetConnectionState`, `Profile`
+`ListProfiles`/`GetProfile`/`SaveProfile`/`DeleteProfile`/`ConnectProfile`/
+`DisconnectProfile` (идемпотентность §7, конфликт §7.3, disconnect no-op на
+`Disconnected`), `Credential.ListCredentials` (метаданные через агента
+`cert-read`; без секретов). **Вне объёма M1 — объявлены, возвращают
+`org.niti.error.NotInstalled`** (M3+/secret/policy/diagnostics не реализованы):
+`Credential.ImportCredential`/`DeleteCredential`/`SetTrust`, `Secret.AuthorizeSecret`
+(polkit-действие есть, реализация `NotInstalled` — M4), `Policy.GetPolicy`/
+`SetPolicy` (M7), `Diagnostics.GetEntries` (M10). Таблица ниже — полный контракт;
+столбец «Реализовано (M1)» помечает объём.
 
 | Интерфейс | Метод | Чтение/запись | Операция | Возвращает (секретов нет) |
 |:--|:--|:--|:--|:--|
@@ -143,14 +169,28 @@ ADR 0008). Дополнительные объекты не вводятся б�
 
 4.3. **Состав полей объектов не дублирует схемы helper.** Полные схемы
 `Profile`/`Sa`/`Cert`/`Service` — только в
-[`helper/PROTOCOL.md`](../../helper/PROTOCOL.md) (текущее) и
+[`helper/PROTOCOL.md`](../../helper/PROTOCOL.md) (M0 переходный контур) и
 `architecture/PROVIDER_CONTRACTS.md` (целевое). Здесь фиксируется граница:
 `GetProfile` возвращает профиль **без** секретных полей (`eap_secret`,
 пароль, закрытый ключ); аналогично `ListCredentials` — метаданные, не
 ключи. Секретное значение через метод не возвращается никогда (§9, ADR 0005).
+M1: агент отклоняет секретные поля до обработчика — демон не переносит
+секрет; события не несут секретов.
 
-4.4. **`[stable]`-пометка вводится только после M1-приёмки.** До неё в этом
-документе нет ни одного стабильного метода; таблица §4.2 вся *нестабильно*.
+4.4. **Легенда объёма M1.** Методы без пометки в §4.2 реализованы демоном
+(`crates/niti-daemon/src/{connection,profile,other}.rs`). Строки `Credential`
+import/delete/trust, `Secret.AuthorizeSecret`, `Policy.*`,
+`Diagnostics.GetEntries` объявлены на шине, но возвращают
+`org.niti.error.NotInstalled`: M3/M4/M7/M10 не реализованы, это целевой объём.
+
+4.5. **Разметка стабильности.** Отдельная пометка `[stable]` в этом документе
+не применяется. Опубликованный `milestone: "M1"` обозначает реализацию и
+локальную приёмку M1, а не дополнительную гарантию стабильности.
+
+4.6. **M1-реализация.** Демон объявляет `org.niti.v1.*` на `/org/niti/v1`
+(системная шина, `User=niti`). Контракт подтверждён тестами
+`dbus_integration_tests`, `connect_regression`, `polkit_live` (12 действий
+fail-closed) и независимым ревью — финальный approve без открытых findings.
 
 ## 5. Discovery возможностей
 
@@ -369,8 +409,8 @@ stateDiagram-v2
     Connecting --> Disconnected : reason=cancelled|failed (rollback; одно событие §3)
     ApplyingNetworkPolicy --> Connected : маршруты, DNS, проверка
     ApplyingNetworkPolicy --> Disconnected : reason=cancelled|failed (rollback; одно событие §3)
-    Connected --> Disconnected : DisconnectProfile/DisconnectLink (reason=requested|lost; одно событие §3)
-    Disconnected --> Disconnected : CancelOperation на завершённой операции — accepted=false, события нет
+    Connected --> Disconnected : "DisconnectProfile/DisconnectLink (reason=requested|lost; одно событие §3)"
+    Disconnected --> Disconnected : "CancelOperation на завершённой операции — accepted=false, события нет"
     note right of Disconnected : Каждый переход → ровно один ConnectionStateChanged (EVENTS §3). Disconnected/Cancelled/Failed — значения state/reason, не сигналы.
 
     note right of PreparingCredentials : Секрет не в методе, событии или журнале. Отказ канала даёт reason=failed и стабильное имя error в единственном событии.

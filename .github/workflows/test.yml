@@ -1,0 +1,28 @@
+name: Tests
+
+permissions:
+  contents: read
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  helper:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run helper test suite
+        run: cargo test --locked --manifest-path helper/Cargo.toml
+
+  workspace:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run workspace test suite
+        run: cargo test --locked --workspace

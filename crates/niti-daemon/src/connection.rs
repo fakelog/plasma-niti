@@ -1,0 +1,459 @@
+use std::sync::Arc;
+
+use niti_core::{
+    AgentClient, ApiError, ConnectionState, DaemonApi, DisconnectReason, Link, OperationId,
+};
+use zbus::{
+    interface, message::Header, object_server::SignalEmitter, Array, OwnedVariant, Signature, Str,
+    Variant,
+};
+
+use crate::{
+    api::{dictionary, parse_operation_id, text, Dictionary},
+    authorization::{error, Authorizer, NitiResult as Result},
+    events::EventPublisher,
+};
+
+#[derive(Clone)]
+pub struct ConnectionApi {
+    pub api: Arc<DaemonApi>,
+    pub agent: Arc<dyn AgentClient>,
+    pub authorizer: Authorizer,
+    pub milestone: String,
+    pub publisher: Arc<EventPublisher>,
+    pub cancellation_registry:
+        Arc<tokio::sync::Mutex<std::collections::HashMap<String, (String, String)>>>, // operation_id -> (link_name, profile_id)
+}
+
+#[interface(name = "org.niti.v1.Connection")]
+impl ConnectionApi {
+    async fn get_version(&self) -> Dictionary {
+        dictionary([
+            ("api", text("org.niti.v1")),
+            ("milestone", text(self.milestone.clone())),
+            ("provider_contract", text("org.niti.provider.v1")),
+        ])
+    }
+
+    async fn list_links(&self) -> Result<Vec<Dictionary>> {
+        // Query connection_states for all links
+        let links = self.api.state().list_links().await.map_err(error)?;
+        Ok(links
+            .into_iter()
+            .map(|link: Link| {
+                dictionary([
+                    ("link_name", text(link.name)),
+                    ("type", text(link.link_type)),
+                    ("state", text(link.state.to_string())),
+                    ("carrier", crate::api::boolean(link.carrier)),
+                    (
+                        "profile_id",
+                        text(
+                            link.profile_id
+                                .map(|p| p.as_str().to_string())
+                                .unwrap_or_default(),
+                        ),
+                    ),
+                    ("provider_id", text(link.provider_id.unwrap_or_default())),
+                ])
+            })
+            .collect())
+    }
+
+    async fn get_link(&self, link_name: &str) -> Result<Dictionary> {
+        if link_name.is_empty() {
+            return Err(error(ApiError::InvalidArg));
+        }
+        let link = self.api.state().get_link(link_name).await.map_err(error)?;
+        Ok(dictionary([
+            ("link_name", text(link.name)),
+            ("type", text(link.link_type)),
+            ("state", text(link.state.to_string())),
+            ("carrier", crate::api::boolean(link.carrier)),
+            (
+                "profile_id",
+                text(
+                    link.profile_id
+                        .map(|p| p.as_str().to_string())
+                        .unwrap_or_default(),
+                ),
+            ),
+            ("provider_id", text(link.provider_id.unwrap_or_default())),
+        ]))
+    }
+
+    async fn get_capabilities(&self) -> Result<Dictionary> {
+        // Capabilities from provider registry - distinguish declared vs implemented
+        // Return proper a{sv} dicts, not JSON strings
+        let str_sig = Signature::from_bytes(b"s").unwrap();
+
+        // Declared: profile-backed links; no physical network provider is claimed.
+        let mut declared_links_arr = Array::new(&str_sig);
+        declared_links_arr
+            .append(Variant::from(Str::from("vpn-profile")))
+            .unwrap();
+        let declared_links_owned = OwnedVariant::try_from(declared_links_arr).unwrap();
+
+        let mut declared_profiles_vec = Array::new(&str_sig);
+        declared_profiles_vec
+            .append(Variant::from(Str::from("connect")))
+            .unwrap();
+        declared_profiles_vec
+            .append(Variant::from(Str::from("disconnect")))
+            .unwrap();
+        declared_profiles_vec
+            .append(Variant::from(Str::from("save")))
+            .unwrap();
+        declared_profiles_vec
+            .append(Variant::from(Str::from("delete")))
+            .unwrap();
+        declared_profiles_vec
+            .append(Variant::from(Str::from("list")))
+            .unwrap();
+        declared_profiles_vec
+            .append(Variant::from(Str::from("get")))
+            .unwrap();
+        let declared_profiles_owned = OwnedVariant::try_from(declared_profiles_vec).unwrap();
+
+        let mut declared_lifecycle_vec = Array::new(&str_sig);
+        declared_lifecycle_vec
+            .append(Variant::from(Str::from("Validating")))
+            .unwrap();
+        declared_lifecycle_vec
+            .append(Variant::from(Str::from("PreparingCredentials")))
+            .unwrap();
+        declared_lifecycle_vec
+            .append(Variant::from(Str::from("StartingProvider")))
+            .unwrap();
+        declared_lifecycle_vec
+            .append(Variant::from(Str::from("Connecting")))
+            .unwrap();
+        declared_lifecycle_vec
+            .append(Variant::from(Str::from("ApplyingNetworkPolicy")))
+            .unwrap();
+        declared_lifecycle_vec
+            .append(Variant::from(Str::from("Connected")))
+            .unwrap();
+        declared_lifecycle_vec
+            .append(Variant::from(Str::from("Disconnected")))
+            .unwrap();
+        let declared_lifecycle_owned = OwnedVariant::try_from(declared_lifecycle_vec).unwrap();
+
+        // Implemented: only link types present in the State Manager.
+        let links = self.api.state().list_links().await.map_err(error)?;
+        let link_types: std::collections::BTreeSet<String> =
+            links.into_iter().map(|link| link.link_type).collect();
+        let mut implemented_links_arr = Array::new(&str_sig);
+        for link_type in link_types {
+            implemented_links_arr
+                .append(Variant::from(Str::from(link_type)))
+                .unwrap();
+        }
+        let implemented_links_owned = OwnedVariant::try_from(implemented_links_arr).unwrap();
+
+        let mut implemented_profiles_vec = Array::new(&str_sig);
+        implemented_profiles_vec
+            .append(Variant::from(Str::from("connect")))
+            .unwrap();
+        implemented_profiles_vec
+            .append(Variant::from(Str::from("disconnect")))
+            .unwrap();
+        implemented_profiles_vec
+            .append(Variant::from(Str::from("save")))
+            .unwrap();
+        implemented_profiles_vec
+            .append(Variant::from(Str::from("delete")))
+            .unwrap();
+        implemented_profiles_vec
+            .append(Variant::from(Str::from("list")))
+            .unwrap();
+        implemented_profiles_vec
+            .append(Variant::from(Str::from("get")))
+            .unwrap();
+        let implemented_profiles_owned = OwnedVariant::try_from(implemented_profiles_vec).unwrap();
+
+        let mut implemented_lifecycle_vec = Array::new(&str_sig);
+        implemented_lifecycle_vec
+            .append(Variant::from(Str::from("Validating")))
+            .unwrap();
+        implemented_lifecycle_vec
+            .append(Variant::from(Str::from("PreparingCredentials")))
+            .unwrap();
+        implemented_lifecycle_vec
+            .append(Variant::from(Str::from("StartingProvider")))
+            .unwrap();
+        implemented_lifecycle_vec
+            .append(Variant::from(Str::from("Connecting")))
+            .unwrap();
+        implemented_lifecycle_vec
+            .append(Variant::from(Str::from("ApplyingNetworkPolicy")))
+            .unwrap();
+        implemented_lifecycle_vec
+            .append(Variant::from(Str::from("Connected")))
+            .unwrap();
+        implemented_lifecycle_vec
+            .append(Variant::from(Str::from("Disconnected")))
+            .unwrap();
+        let implemented_lifecycle_owned =
+            OwnedVariant::try_from(implemented_lifecycle_vec).unwrap();
+
+        let declared = dictionary([
+            ("links", declared_links_owned),
+            ("profiles", declared_profiles_owned),
+            ("lifecycle", declared_lifecycle_owned),
+        ]);
+        let implemented = dictionary([
+            ("links", implemented_links_owned),
+            ("profiles", implemented_profiles_owned),
+            ("lifecycle", implemented_lifecycle_owned),
+        ]);
+        Ok(dictionary([
+            ("declared", OwnedVariant::try_from(declared).unwrap()),
+            ("implemented", OwnedVariant::try_from(implemented).unwrap()),
+        ]))
+    }
+
+    async fn connect_link(
+        &self,
+        link_name: &str,
+        operation_id: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<Dictionary> {
+        self.authorizer
+            .authorize(&header, "org.niti.v1.connection.connect")
+            .await
+            .map_err(error)?;
+        let op_id = parse_operation_id(operation_id).unwrap_or_default();
+
+        // Check if link exists and has an associated profile
+        let link = self.api.state().get_link(link_name).await.map_err(error)?;
+
+        // If link has no profile, we can't connect it - NotFound
+        let profile_id = link.profile_id.ok_or_else(|| error(ApiError::NotFound))?;
+        let _ = self.api.get_profile(&profile_id).await.map_err(error)?;
+
+        // Start connect using the profile - all state ops by link_name
+        let result = self
+            .api
+            .start_connect(link_name, &profile_id, Some(op_id.clone()))
+            .await
+            .map_err(error)?;
+
+        // Register operation for cancellation
+        {
+            let mut registry = self.cancellation_registry.lock().await;
+            registry.insert(
+                op_id.as_str().to_string(),
+                (link_name.to_string(), profile_id.as_str().to_string()),
+            );
+        }
+
+        // Publish initial Validating state (already recorded by StateManager)
+        let _ = self.publisher.publish_new().await;
+
+        // Only spawn lifecycle if this is a new operation (changed=true)
+        if result.changed {
+            let api_clone = self.api.clone();
+            let agent_clone = self.agent.clone();
+            let publisher_clone = self.publisher.clone();
+            let op_for_lifecycle = op_id.clone();
+            let link_for_lifecycle = link_name.to_string();
+            let profile_id_for_lifecycle = profile_id.clone();
+            tokio::spawn(async move {
+                crate::profile::run_connection_lifecycle(
+                    api_clone,
+                    agent_clone,
+                    publisher_clone,
+                    link_for_lifecycle,
+                    profile_id_for_lifecycle,
+                    op_for_lifecycle,
+                )
+                .await;
+            });
+        }
+
+        Ok(dictionary([("operation_id", text(op_id.as_str()))]))
+    }
+
+    async fn disconnect_link(
+        &self,
+        link_name: &str,
+        operation_id: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<Dictionary> {
+        self.authorizer
+            .authorize(&header, "org.niti.v1.connection.disconnect")
+            .await
+            .map_err(error)?;
+        let op_id = parse_operation_id(operation_id).unwrap_or_default();
+
+        // Get the link to check if it exists and has a profile
+        let link = self.api.state().get_link(link_name).await.map_err(error)?;
+
+        // If no profile associated, can't disconnect via agent
+        let profile_id = link.profile_id.ok_or_else(|| error(ApiError::NotFound))?;
+
+        // PREVALIDATION: check for running connect conflict BEFORE agent call
+        let current_state = self
+            .api
+            .get_connection_state(link_name)
+            .await
+            .map_err(error)?;
+        if matches!(
+            current_state,
+            ConnectionState::Validating
+                | ConnectionState::PreparingCredentials
+                | ConnectionState::StartingProvider
+                | ConnectionState::Connecting
+                | ConnectionState::ApplyingNetworkPolicy
+        ) {
+            // Running connect - conflict without agent call
+            return Err(error(ApiError::Conflict));
+        }
+
+        // Already Disconnected: idempotent no-op, nothing for the agent to stop
+        if current_state == ConnectionState::Disconnected {
+            let result = self
+                .api
+                .disconnect(link_name, DisconnectReason::Requested, Some(op_id.clone()))
+                .await
+                .map_err(error)?;
+            let _ = self.publisher.publish_new().await;
+            return Ok(dictionary([(
+                "operation_id",
+                text(result.operation_id.as_str()),
+            )]));
+        }
+
+        let was_connected = matches!(current_state, ConnectionState::Connected);
+
+        // Call agent first to disconnect
+        let agent_result = self
+            .agent
+            .execute(
+                "vpn",
+                "disconnect",
+                serde_json::json!({"id": profile_id.as_str()}),
+            )
+            .await;
+
+        if let Err(e) = agent_result {
+            // Agent failed - return error, don't transition state, no false disconnected
+            return Err(error(e));
+        }
+
+        // Agent succeeded - now transition state via disconnect
+        let result = self
+            .api
+            .disconnect(link_name, DisconnectReason::Requested, Some(op_id.clone()))
+            .await;
+
+        if let Err(e) = result {
+            // Compensation: if state disconnect fails but agent succeeded, reconnect agent ONLY if was Connected
+            if was_connected {
+                let agent = self.agent.clone();
+                let _ = agent
+                    .execute(
+                        "vpn",
+                        "connect",
+                        serde_json::json!({"id": profile_id.as_str()}),
+                    )
+                    .await;
+            }
+            return Err(error(e));
+        }
+        let result = result.unwrap();
+
+        // Remove from cancellation registry
+        {
+            let mut registry = self.cancellation_registry.lock().await;
+            registry.retain(|_, (ln, _)| ln != link_name);
+        }
+
+        // Publish the disconnect event
+        let _ = self.publisher.publish_new().await;
+
+        Ok(dictionary([(
+            "operation_id",
+            text(result.operation_id.as_str()),
+        )]))
+    }
+
+    async fn cancel_operation(
+        &self,
+        operation_id: &str,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<Dictionary> {
+        self.authorizer
+            .authorize(&header, "org.niti.v1.connection.cancel")
+            .await
+            .map_err(error)?;
+
+        let target = self
+            .cancellation_registry
+            .lock()
+            .await
+            .get(operation_id)
+            .cloned();
+
+        let accepted = self
+            .api
+            .cancel_operation(&OperationId::from_string(operation_id.to_string()))
+            .await
+            .map_err(error)?;
+
+        if accepted {
+            if let Some((_, profile_id)) = target {
+                let _ = self
+                    .agent
+                    .execute("vpn", "disconnect", serde_json::json!({"id": profile_id}))
+                    .await;
+            }
+            self.cancellation_registry.lock().await.remove(operation_id);
+            let _ = self.publisher.publish_new().await;
+        }
+
+        Ok(dictionary([("accepted", crate::api::boolean(accepted))]))
+    }
+
+    async fn get_connection_state(&self, link_name: &str) -> Result<String> {
+        if link_name.is_empty() {
+            return Err(error(ApiError::InvalidArg));
+        }
+        self.api
+            .get_connection_state(link_name)
+            .await
+            .map(|state| state.to_string())
+            .map_err(error)
+    }
+
+    #[zbus(signal)]
+    pub async fn connection_state_changed(
+        emitter: &SignalEmitter<'_>,
+        change: Dictionary,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    pub async fn profile_changed(
+        emitter: &SignalEmitter<'_>,
+        change: Dictionary,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    pub async fn credential_changed(
+        emitter: &SignalEmitter<'_>,
+        change: Dictionary,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    pub async fn policy_changed(
+        emitter: &SignalEmitter<'_>,
+        change: Dictionary,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    pub async fn capabilities_changed(
+        emitter: &SignalEmitter<'_>,
+        change: Dictionary,
+    ) -> zbus::Result<()>;
+}

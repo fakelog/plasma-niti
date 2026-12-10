@@ -5,14 +5,20 @@
 не приёмка этапов и не описание текущего устройства. Требования приёмки этапов
 M0–M11 живут только в `MILESTONES.md` §2 (целевые требования приёмки); здесь они
 не формулируются и не дублируются. Действительное текущее устройство помечено
-как «текущее» (раздел 1, `../architecture/CURRENT.md`,
+как «текущее» (раздел 1, `../architecture/CURRENT.md` — §1 M0-слой, §2.1 M1-слой,
 `../../helper/PROTOCOL.md`) и не объявляет этап принятым. Три статуса не
 смешиваются:
-- **текущее** — факт кода/конфигураций (раздел 1 и ссылки на `../architecture/CURRENT.md`);
+- **текущее** — факт кода/конфигураций (раздел 1 и ссылки на `../architecture/CURRENT.md`).
+  M1-слой (`org.niti.v1` демон, версионированные события, polkit по операции 12
+  действий, `niti-system-agent`, SQLite-состояние, systemd/dbus/polkit-юниты,
+  workspace) — текущее; принятое по локальным проверкам: ревью M1 закрыто (финальный approve, open findings нет; non-blocking disconnect
+  no-op fix в работе), `[stable]` не ставится;
 - **переходное** — сосуществование форм, порядок вытеснения, условия вывода
-  конструкций (разделы 2, 8–10), таблица 1 (`../architecture/TRANSITION.md`);
+  конструкций (разделы 2, 8–10), таблица 1 (`../architecture/TRANSITION.md`).
+  M0-звенья (backend.py/poll/pkexec helper/helper-группы) остаются переходными до
+  ворот этапов; M1-компоненты не переходные — их ворота: приёмка M1 (ревью не
+  закрыто) и снятие M0-звеньев M2+/M5/M6;
 - **целевое** — направление этапов (`MILESTONES.md`, `../architecture/TARGET.md`).
-
 Описывает переход от действующего устройства `plasma-niti` (`backend.py` +
 `niti-helper` + Plasmoid/KCM) к целевым границам `../architecture/TARGET.md`
 этапами M0–M11. Сосуществование форм, условия вывода и ворота приёмки — в
@@ -46,23 +52,27 @@ M0–M11 живут только в `MILESTONES.md` §2 (целевые треб
 
 ## 1. Действующее устройство (что мигрирует — подтверждено кодом)
 
-Единственный фактический путь данных сегодня — переходный поток
-`../architecture/DATA_FLOWS.md` §5; каждая строка — звено с условием замены в
-`../architecture/TRANSITION.md` §2. План ниже обязан сохранять это устройство
-рабочим, пока новая форма не приняла его выходные ворота.
+Действующий путь данных UI сегодня — переходный поток
+`../architecture/DATA_FLOWS.md` §5 (UI → `backend.py` → `pkexec niti-helper`); после
+M1 есть второй текущий путь (D-Bus API `org.niti.v1`), который UI не потребляет
+(M2). Каждая строка таблицы 1 — звено с условием замены в
+`../architecture/TRANSITION.md` §2/§2.1 (M1-компоненты выведены из переходной
+инвентаризации: они не снимаются документацией, только воротами этапов). План
+ниже обязан сохранять M0-устройство рабочим, пока новая форма не приняла его
+выходные ворота.
 
 | # | Действующее звено | Подтверждение | Целевая замена | Ворота вывода |
 |:--|:--|:--|:--|:--|
 | 1 | Plasmoid `org.kde.plasma.networkmanagement` как drop-in `plasma-nm` | `package/metadata.json`, `../architecture/CURRENT.md` §3.1 | Plasma-клиент версионированного D-Bus API | M2 |
 | 2 | Network & VPN KCM через `QProcess backend.py` | `kcm/kcm.cpp:88-96,107-137` | KCM-клиент D-Bus API + события | M2 |
 | 3 | Certificates & Trust KCM через тот же `backend.py` | `kcm_certificates/kcm_certificates.cpp` | D-Bus-клиент Credential/Trust-провайдера | M3 |
-| 4 | `backend.py`: один процесс на команду, `detect_backend()` на вызов | `package/contents/scripts/backend.py`, `../architecture/CURRENT.md` §4 | niti-daemon (State/Connection/Profile Manager, Provider Registry, Lifecycle Manager) | M1 частично, M6 полностью |
+| 4 | `backend.py`: один процесс на команду, `detect_backend()` на вызов | `package/contents/scripts/backend.py`, `../architecture/CURRENT.md` §4 (M0-слой; M1: демон существует — §2.1) | niti-daemon (State/Connection/Profile Manager, Provider Registry, Lifecycle Manager) | M1 частично: путь демона (`org.niti.v1`/`/org/niti/v1`, SQLite-состояние, события) существует — `backend.py` остаётся единственным UI-путём (звенья 1/2), полностью снимается M2 (UI на D-Bus) и M6 (`detect_backend()` не выбирает драйвер) | M1 частично, M2, M6 |
 | 5 | `NITI_SECRET_B64` (env) как одноразовый канал секрета | `backend.py` `load_secret()`, `main.qml:290` | Secret Framework, User/System контуры (ADR 0005) | M4 |
-| 6 | `pkexec niti-helper <group>`, один процесс на запрос, гранулярность по argv1 | `../../helper/src/main.rs`, `../../helper/PROTOCOL.md` | niti-system-agent + Credential Broker + polkit по операции (ADR 0004) | M1 частично, M5 |
+| 6 | `pkexec niti-helper <group>`, один процесс на запрос, гранулярность по argv1 | `../../helper/src/main.rs`, `../../helper/PROTOCOL.md`, `CURRENT.md` §5 | niti-system-agent + Credential Broker + polkit по операции (ADR 0004) | M1 частично: демон авторизует API `org.niti.v1` по операции (12 действий, чтения без polkit); pkexec-группа остаётся границей helper-контура (M0-путь UI и сам агент) до M5 | M1 частично, M5 |
 | 7 | helper-группы `vpn`/`vpn-read`/`cert`/`cert-read`/`trust`/`trust-read`, фиксированный набор без версии контракта | `../../helper/PROTOCOL.md`, `../architecture/CURRENT.md` §5 | Версионированные контракты провайдеров (ADR 0003) | M5, M9 |
 | 8 | Профили IKEv2 как файлы `niti-<id>.conf` + `swanctl --initiate/--terminate` | `../../helper/src/vpn.rs`, `../architecture/CURRENT.md` §5 | VPN-провайдер `niti-vpn-ikev2` (strongSwan/VICI) по контракту | M5 |
 | 9 | `niti_secrets` (KWallet/Secret Service) только User-контур для Wi-Fi PSK | `package/contents/scripts/niti/secrets.py` | Secret Framework: User-контур + System-контур (systemd credentials/TPM) | M4 |
-| 10 | poll `backend.py` из QTimer (`m_pollTimer`) как «реактивность» | `kcm/kcm.h`, `../architecture/CURRENT.md` §7 | Event Dispatcher (реактивные события, без polling) | M1, M2 |
+| 10 | poll `backend.py` из QTimer (`m_pollTimer`) как «реактивность» | `kcm/kcm.h`, `../architecture/CURRENT.md` §7.2 | Event Dispatcher (реактивные события, без polling) | M1 частично: `EventPublisher` существует (журнал `CommittedEvent` → сигналы `org.niti.v1.Connection`); снятие при UI-подписке (M2) | M1 (частично), M2 |
 | 11 | `org.kde.plasma.networkmanagement` = совместимость, не публичный API | `package/metadata.json`, `../architecture/CURRENT.md` §7 | Публичный Niti API в `../api/PUBLIC_API.md` | M2, M9 |
 
 ### 1.1. Текущая привилегированная граница (что обязано пережить ранний перенос)
@@ -70,10 +80,17 @@ M0–M11 живут только в `MILESTONES.md` §2 (целевые треб
 - Единственный вход — `pkexec /usr/lib/niti/niti-helper <group>`; один процесс на
   запрос, тело stdin JSON, ответ stdout JSON; `NITI_SECRET_B64` удаляется из env
   дочернего процесса (`backend.py` `run_helper`).
-- Права: одна политика `org.kde.niti.helper.policy` (6 действий;
-  `allow_active=yes` только у трёх `*-read`), `10-plasma-niti.rules` открывает
-  только сетевые префиксы и 5 сетевых юнитов для `wheel`/`sudo`
-  (`../security/AUTHORIZATION.md` §5).
+- Права (M0-путь, переходная граница): одна политика `org.kde.niti.helper.policy`
+  (6 действий по argv1-группе; `allow_active=yes` только у трёх `*-read`),
+  `10-plasma-niti.rules` открывает только сетевые префиксы и 5 сетевых юнитов для
+  `wheel`/`sudo` (`../security/AUTHORIZATION.md` §5).
+- Граница M1 (текущая для D-Bus API, принятая по локальным проверкам): `polkit/org.niti.v1.policy` —
+  12 действий `org.niti.v1.*` по операции (записи `auth_admin_keep`, чтения без
+  polkit), проверка в демоне `crates/niti-daemon/src/authorization.rs`; live-тест
+  `crates/niti-daemon/tests/polkit_live.rs` (12 действий, fail-closed).
+  Привилегированная половина — `niti-system-agent` (UID демона, группы
+  `vpn`/`vpn-read`/`cert-read`/`trust-read`; запись `cert`/`trust` и секретные
+  поля отклоняются). Две политики сосуществуют: снятие M0-границы — ворота M5.
 - Идентификаторы: профиль `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`, сертификат
   `sha256:` + 64 hex; пути не принимаются от клиента, вычисляются из
   проверенного id (`../../helper/src/paths.rs`).
@@ -93,7 +110,11 @@ M0–M11 живут только в `MILESTONES.md` §2 (целевые треб
 
 1. **Сосуществование.** Старая форма (например, `QProcess backend.py` для KCM)
    и новая форма (D-Bus-клиент + события) живут одновременно; выбор формы —
-   по версии контракта, а не по флагу «включено/выключено».
+   по версии контракта, а не по флагу «включено/выключено». M1 добавляет вторую
+   форму (демон `org.niti.v1` с событиями и состоянием), которая уже не
+   переходная: она не имеет условия вывода в TRANSITION.md §2.1, только ворота
+   этапов; UI её не потребляет (M2), поэтому M0-звенья 1/2/3/10/11 остаются
+   действующими переходными звеньями.
 2. **Двойное чтение и владение состоянием.** Пока обе формы живы, авторитетное
    состояние читается из одного источника (State Manager после M1; до M1 — из
    действующего `backend.py` как единственного фактического пути, `../architecture/CURRENT.md`
@@ -120,7 +141,7 @@ broker) → M4 (Secret Framework, снятие env-канала) → M5 (VPN-п�
 | Этап | Правило заморозки | Проверяемое утверждение приёмки |
 |:--|:--|:--|
 | M0 | Контракты ещё не зафиксированы: имена `docs/api/**` предварительные и нестабильные до M1 (`../api/README.md`, `../api/PUBLIC_API.md` §1.3). | Ни один документационный артефакт не объявляет D-Bus API существующим; `../../helper/PROTOCOL.md` остаётся внутренним контрактом переходной реализации (ADR 0002, 0006). |
-| M1 | Поверхность API фиксируется **на этом этапе, а не после M2/M3** (ADR 0002 §«Связь с реализацией»): версия — часть D-Bus-имени/мажора; несовместимое изменение — только новая мажорная версия с периодом сосуществования. | Существует долгоживущий Rust-демон с версионированным D-Bus API; неизвестный метод → документированный `org.freedesktop.DBus.Error`; событие — факт изменения без секретов (ADR 0002, `../development/TESTING.md` §2.3). |
+| M1 | Поверхность API фиксируется **на этом этапе, а не после M2/M3** (ADR 0002 §«Связь с реализацией»): версия — часть D-Bus-имени/мажора; несовместимое изменение — только новая мажорная версия с периодом сосуществования. | **Выполнено и принято по локальным проверкам (ревью закрыто):** `org.niti.v1` на `/org/niti/v1` (systemd `Type=dbus`, `User=niti`), `GetVersion` → `api: "org.niti.v1"`, `milestone: "M1"`, `provider_contract: "org.niti.provider.v1"`; версионированные события (журнал `CommittedEvent` → сигналы `org.niti.v1.Connection`); polkit по операции (12 действий, чтения без polkit); неизвестный метод → документированный `org.freedesktop.DBus.Error` (`crates/niti-daemon/src/api.rs`, тесты контрактные `dbus_integration_tests`/`connect_regression`); отдельная разметка `[stable]` не применяется (ревью M1 закрыто — финальный approve, open findings нет). |
 | M2–M5 | Версия контракта провайдера принадлежит версии (ADR 0003); добавление движка — по контракту, без нового частного пути; сосуществование старой и новой формы обязательно. | UI не знает движок (возможности из контракта); провайдер зарегистрирован в Provider Registry с версией контракта (M5/M9). |
 | M6 | Перенос обвязок не меняет контракт: Netlink/rtnetlink вместо `networkctl`/`nmcli` — новая форма провайдера, старые клиенты не ломаются (ADR 0006). | `detect_backend()` не выбирает драйвер на вызов; клиенты продолжают работать без смены контракта. |
 | M9 | `../../helper/PROTOCOL.md` перестаёт быть единственным контрактом: публичный версионированный API доступен сторонним клиентам на равных условиях (ADR 0001, 0002); снятие звеньев 7/11 — ворота M9. | D-Bus contract tests покрывают методы/сигналы/коды ошибок; `org.kde.plasma.networkmanagement` — идентификатор совместимости, не единственный интерфейс. |
@@ -245,7 +266,7 @@ broker) → M4 (Secret Framework, снятие env-канала) → M5 (VPN-п�
 | Стадия | Уникальная пользовательски-видимая проверка (не приёмка) |
 |:--|:--|
 | M0 | `MILESTONES.md` и `MIGRATION.md` существуют и связаны ADR; ни один компонент не объявлен реализованным; `cargo test --locked --manifest-path helper/Cargo.toml` проходит локально на восстановленных фикстурах (37 passed), прогон в GitHub Actions не выполнялся |
-| M1 | `backend.py` больше не единственный путь запроса; `m_pollTimer` не единственный механизм реактивности |
+| M1 | `backend.py` больше не единственный путь запроса (демон `org.niti.v1` существует: D-Bus API, события, SQLite-состояние, агент, polkit 12 действий — `../architecture/CURRENT.md` §2.1; ревью M1 закрыто (финальный approve, open findings нет)); `m_pollTimer` остаётся механизмом реактивности UI (снятие — M2, звено 10) |
 | M2 | Апплет в System Tray (`shownItems`/`extraItems`/`knownItems`), KCM в System Settings; смена `systemd-networkd` ↔ `NetworkManager` не ломает Plasma 6; возврат к `plasma-nm` возможен |
 | M3 | «Импорт не делает доверенным» остаётся правилом контракта; файл с секретом в контуре метаданных — регрессия границы |
 | M4 | Секрет не проходит через env ни одного дочернего процесса контура; системный контур не пишет в `/var/lib/niti/credentials` |
@@ -284,8 +305,11 @@ broker) → M4 (Secret Framework, снятие env-канала) → M5 (VPN-п�
 
 | Конструкция | Условие удаления (ссылка на ворота §2 `MILESTONES.md`) | Этап | Что остаётся до ворот |
 |:--|:--|:--|:--|
-| `backend.py` (Python dispatcher) | демон существует/держит состояние/события; `detect_backend()` не выбирает драйвер на вызов (ворота M6 §2) | M1 (частично), M6 (полностью) | Единственный фактический путь запроса (`../architecture/CURRENT.md` §4) |
-| Polling (`m_pollTimer` в `kcm/kcm.h`) | изменение состояния приходит событием подписки, не периодическим QProcess-poll (ворота M1/M2 §2) | M1, M2 | Действующий механизм «реактивности» |
+| `backend.py` (Python dispatcher) | демон существует/держит состояние/события И UI-путь больше не `QProcess backend.py` (ворота M1 частично: путь демона есть — `org.niti.v1`; снятие «единственного пути» — M2 UI на D-Bus; звено 4 полностью M6: `detect_backend()` не выбирает драйвер) | M1 (частично: путь существует), M2 (UI), M6 (полностью) | Единственный фактический путь UI (`../architecture/CURRENT.md` §4, §7.2); второй путь данных — D-Bus API демона — существует, UI его не использует |
+| `org.niti.v1` (демон/события/SQLite/агент/polkit 12/systemd-dbus-polkit) | не переходная конструкция: текущий M1 (ворота — приёмка M1 `MILESTONES.md` §2 (M1 принят по локальным проверкам, ревью закрыто — финальный approve, open findings нет); снятие M0-звеньев по условиям §9) | — (текущее, не снимается документацией) | Действующий слой: `crates/niti-daemon`, `crates/niti-system-agent`, `crates/niti-core` (SQLite), `systemd/`, `dbus/`, `polkit/org.niti.v1.policy` (`../architecture/CURRENT.md` §2.1) |
+| Polling (`m_pollTimer` в `kcm/kcm.h`) | изменение состояния приходит событием подписки, не периодическим QProcess-poll (M1: `EventPublisher` существует — журнал `CommittedEvent` → сигналы `org.niti.v1.Connection`; снятие звена — M2, когда UI подписан) | M1 (частично: событие существует), M2 (UI-подписка) | Действующий механизм «реактивности» UI |
+| helper-группы `vpn`/`vpn-read`/`cert`/`cert-read`/`trust`/`trust-read` (фиксированный набор как интерфейс демона) | M1: агент `niti-system-agent` допускает только `vpn`/`vpn-read`/`cert-read`/`trust-read`; запись `cert`/`trust` (M3) отклоняется; полные версионированные контракты провайдеров — M5/M9 | M5, M9 | Внутренний контракт переходной реализации (`helper/PROTOCOL.md`), база агента |
+| `niti-helper` как одноразовый pkexec-процесс | M1: переиспользуется как библиотека `niti_helper` внутри `niti-system-agent`; pkexec-путь остаётся для M0-контура до M5 | M1 (библиотека), M5 (pkexec-путь) | Действующий одноразовый путь для `backend.py` |
 | `pkexec niti-helper <group>` (один процесс на запрос) | каждая чувствительная операция авторизуется по операции, не по группе; helper не единственный привилегированный путь (ворота M1/M5 §2) | M1 (частично), M5 | Действующая привилегированная граница (`../../helper/PROTOCOL.md`) |
 | Фиксированные helper-группы без версии контракта | провайдер зарегистрирован в Provider Registry с версией контракта; `../../helper/PROTOCOL.md` перестаёт быть единственным контрактом (ворота M5/M9 §2) | M5, M9 | Внутренний контракт переходной реализации |
 | Файлы профилей `niti-<id>.conf` + `swanctl --initiate/--terminate` | движок управляется Lifecycle Manager по контракту (capabilities/lifecycle), не pkexec-группой (ворота M5 §2) | M5 | Действующая запись профилей |
@@ -311,15 +335,26 @@ broker) → M4 (Secret Framework, снятие env-канала) → M5 (VPN-п�
   объявляют этап принятым и не являются целевым устройством.
 
 **Чего этот план не объявляет:**
-- Ни один из этапов M1–M11 не принят этим документом: ворота сформулированы
-  как проверяемые утверждения (`MILESTONES.md` §2), их прохождение — факт кода и
-  проверок, а не текста. M0 подтверждён только локальным прогоном
-  `cargo test`; прогон в GitHub Actions не выполнялся.
-- Действующего демона, D-Bus API, событий, Provider Registry, Lifecycle
-  Manager, Policy Engine, Event Dispatcher, Diagnostics, Credential/Secret/
-  Routing/DNS Frameworks, Versioned Provider API, systemd-юнитов, `crates/`
-  workspace, `tests/{unit,integration,compatibility,e2e}/` в коде нет
-  (`../architecture/CURRENT.md` §7, `../architecture/TARGET.md` §15, `../development/PACKAGING.md` §3).
+- M1 принят по локальным проверкам (ворота §2: факт кода `CURRENT.md` §2.1, 188/0 + закрытое ревью); ни один из этапов M2–M11 не принят этим документом (ворота — проверяемые
+  утверждения `MILESTONES.md` §2; прохождение — факт кода и проверок, не текст).
+  M0 подтверждён локальным прогоном helper (37/0) и закоммичен `3e9f7fe`; CI-прогон
+  не выполнялся. M1 реализован и локально проверен (188/0 workspace + тот же
+  результат на чистом добавляемом снапшоте; live-polkit 12 действий отдельно;
+  `makepkg`/GitHub Actions не запускались), ревью M1 закрыто (финальный approve, open findings нет) — M1 принят по локальным проверкам,
+  `[stable]` не ставится (`../api/PUBLIC_API.md` §4.4).
+- В M0-слое (UI-путь `backend.py`/`pkexec niti-helper`/poll) ни демона, ни
+  D-Bus API, ни событий, ни Provider Registry/Lifecycle Manager/Policy Engine/Event
+  Dispatcher/Diagnostics, ни Credential/Secret/Routing/DNS Frameworks, ни Versioned
+  Provider API, ни системного контура секретов нет (`../architecture/CURRENT.md` §7.2).
+- M1-слой — текущее, принятое по локальным проверкам: `org.niti.v1` (API, события,
+  polkit 12 действий), `niti-system-agent`, SQLite-состояние, systemd/dbus/polkit
+  юниты, workspace, `cargo test --workspace --locked` 188/0 (live-polkit 12 отдельно),
+  ревью M1 закрыто (`../architecture/CURRENT.md` §2.1, §7.1; `../roadmap/MILESTONES.md` §2 M1).
+- M2+ целевые: UI на D-Bus (звенья 1/2/3/10/11), Provider Registry/Lifecycle
+  Manager/Policy Engine/Diagnostics как компоненты, Frameworks, Versioned Provider
+  API с реестром контрактов, `/etc/niti`, `/var/lib/niti/{profiles,credentials,migrations}`,
+  `/run/niti/providers`, `/usr/share/niti`, `tests/{unit,integration,compatibility,e2e}/`
+  (`../architecture/TARGET.md` §15, `../architecture/COMPONENTS.md` §8).
 - `../../helper/PROTOCOL.md` — внутренний контракт переходной реализации, не
   стабильный публичный API Niti; его наличие не объявляет версионированный
   D-Bus API реализованным (ADR 0002, 0006).

@@ -1,0 +1,474 @@
+use std::sync::Arc;
+
+use niti_core::{
+    AgentClient, ApiError, ConnectionState, CredentialId, DaemonApi, DisconnectReason, OperationId,
+    Profile, ProfileId,
+};
+use zbus::{interface, message::Header, object_server::SignalEmitter};
+
+use crate::{
+    api::{
+        operation_result, parse_operation_id, profile_id as parse_profile_id, profile_to_dict,
+        Dictionary,
+    },
+    authorization::{error, Authorizer, NitiResult as Result},
+    events::EventPublisher,
+};
+
+#[derive(Clone)]
+pub struct ProfileApi {
+    pub api: Arc<DaemonApi>,
+    pub agent: Arc<dyn AgentClient>,
+    pub authorizer: Authorizer,
+    pub emitter: SignalEmitter<'static>,
+    pub publisher: Arc<EventPublisher>,
+    pub cancellation_registry:
+        Arc<tokio::sync::Mutex<std::collections::HashMap<String, (String, String)>>>,
+}
+
+#[interface(name = "org.niti.v1.Profile")]
+impl ProfileApi {
+    async fn list_profiles(&self) -> Result<Vec<Dictionary>> {
+        let profiles = self.api.list_profiles().await.map_err(error)?;
+        Ok(profiles.into_iter().map(profile_to_dict).collect())
+    }
+
+    async fn get_profile(&self, profile_id: &str) -> Result<Dictionary> {
+        let profile = self
+            .api
+            .get_profile(&parse_profile_id(profile_id).map_err(error)?)
+            .await
+            .map_err(error)?;
+        Ok(profile_to_dict(profile))
+    }
+
+    async fn save_profile(
+        &self,
+        profile: Dictionary,
+        operation_id: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<Dictionary> {
+        self.authorizer
+            .authorize(&header, "org.niti.v1.profile.save")
+            .await
+            .map_err(error)?;
+
+        // Extract fields from Dictionary manually since OwnedVariant doesn't serialize to JSON directly
+        let get_string = |dict: &Dictionary, key: &str| -> Result<String> {
+            dict.get(key)
+                .and_then(|v| {
+                    let variant: zbus::Result<zbus::Variant<'_>> = v.try_into();
+                    variant
+                        .ok()?
+                        .try_into()
+                        .ok()
+                        .map(|s: zbus::Str| s.to_string())
+                })
+                .ok_or_else(|| error(ApiError::InvalidArg))
+        };
+        let get_bool = |dict: &Dictionary, key: &str, default: bool| -> bool {
+            dict.get(key)
+                .and_then(|v| v.try_into().ok())
+                .unwrap_or(default)
+        };
+
+        // Support both profile_id (contract) and id (fallback)
+        let id_str = get_string(&profile, "profile_id").or_else(|_| get_string(&profile, "id"))?;
+        let id = ProfileId::new(id_str).map_err(|_| error(ApiError::InvalidArg))?;
+
+        // Get previous profile for potential compensation
+        let previous = self.api.get_profile(&id).await.ok();
+
+        let name = get_string(&profile, "name")?;
+        let enabled = get_bool(&profile, "enabled", true); // default true
+        let gateway = get_string(&profile, "gateway")?;
+        let server_id = get_string(&profile, "server_id")?;
+        let auth = get_string(&profile, "auth")?;
+        let local_id = get_string(&profile, "local_id").unwrap_or_default();
+        let cert_id = CredentialId::new(get_string(&profile, "cert_id")?)
+            .map_err(|_| error(ApiError::InvalidArg))?;
+        let ca_id = CredentialId::new(get_string(&profile, "ca_id")?)
+            .map_err(|_| error(ApiError::InvalidArg))?;
+        let eap_id = get_string(&profile, "eap_id").unwrap_or_default();
+        let proposals_ike = get_string(&profile, "proposals_ike")
+            .unwrap_or_else(|_| "aes256-sha256-modp2048".to_string());
+        let proposals_esp =
+            get_string(&profile, "proposals_esp").unwrap_or_else(|_| "aes256-sha256".to_string());
+        let mode = get_string(&profile, "mode").unwrap_or_else(|_| "full".to_string());
+
+        // Handle Vec<String> fields (remote_ts, dns)
+        let remote_ts: Vec<String> = profile
+            .get("remote_ts")
+            .and_then(|v| {
+                let variant: zbus::Result<zbus::Variant<'_>> = v.try_into();
+                let arr: zbus::Result<zbus::Array<'_>> = variant.ok()?.try_into();
+                arr.ok()?
+                    .iter()
+                    .map(|item| {
+                        let item_variant: zbus::Result<zbus::Variant<'_>> = item.try_into();
+                        item_variant.ok()?.try_into().ok()
+                    })
+                    .collect::<Option<Vec<String>>>()
+            })
+            .unwrap_or_default();
+
+        let dns: Vec<String> = profile
+            .get("dns")
+            .and_then(|v| {
+                let variant: zbus::Result<zbus::Variant<'_>> = v.try_into();
+                let arr: zbus::Result<zbus::Array<'_>> = variant.ok()?.try_into();
+                arr.ok()?
+                    .iter()
+                    .map(|item| {
+                        let item_variant: zbus::Result<zbus::Variant<'_>> = item.try_into();
+                        item_variant.ok()?.try_into().ok()
+                    })
+                    .collect::<Option<Vec<String>>>()
+            })
+            .unwrap_or_default();
+
+        let dpd_delay = get_string(&profile, "dpd_delay").unwrap_or_else(|_| "30s".to_string());
+        let always_on = get_bool(&profile, "always_on", false);
+
+        let profile = Profile {
+            id,
+            name,
+            enabled,
+            gateway,
+            server_id,
+            auth,
+            local_id,
+            cert_id,
+            ca_id,
+            eap_id,
+            proposals_ike,
+            proposals_esp,
+            mode,
+            remote_ts,
+            dns,
+            dpd_delay,
+            always_on,
+        };
+
+        // Prevalidation: validate profile before any agent call
+        profile.validate().map_err(error)?;
+
+        let operation = parse_operation_id(operation_id).unwrap_or_default();
+        let data = serde_json::to_value(&profile).map_err(|_| error(ApiError::Failed))?;
+
+        // Call agent first - agent saves config files
+        let agent_result = self.agent.execute("vpn", "save", data).await;
+
+        if let Err(e) = agent_result {
+            // Agent failed - no state change, no event
+            return Err(error(e));
+        }
+
+        // Agent succeeded - now commit to state (emits ProfileChanged via record_event)
+        let saved = match self
+            .api
+            .save_profile(profile.clone(), Some(operation.clone()))
+            .await
+        {
+            Ok(saved) => saved,
+            Err(e) => {
+                if let Some(previous) = previous {
+                    let data =
+                        serde_json::to_value(&previous).map_err(|_| error(ApiError::Failed))?;
+                    let _ = self.agent.execute("vpn", "save", data).await;
+                } else {
+                    let _ = self
+                        .agent
+                        .execute(
+                            "vpn",
+                            "delete",
+                            serde_json::json!({"id": profile.id.as_str()}),
+                        )
+                        .await;
+                }
+                return Err(error(e));
+            }
+        };
+
+        // Publish the event immediately after successful state mutation
+        let _ = self.publisher.publish_new().await;
+
+        crate::api::operation_result_save(&saved).map_err(error)
+    }
+
+    async fn delete_profile(
+        &self,
+        profile_id: &str,
+        operation_id: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<Dictionary> {
+        self.authorizer
+            .authorize(&header, "org.niti.v1.profile.delete")
+            .await
+            .map_err(error)?;
+        let id = parse_profile_id(profile_id).map_err(error)?;
+        let operation = parse_operation_id(operation_id).unwrap_or_default();
+
+        // Prevalidation: check profile exists and capture it for compensation
+        let previous = self.api.get_profile(&id).await.map_err(error)?;
+
+        // Call agent first to remove config files
+        let agent_result = self
+            .agent
+            .execute("vpn", "delete", serde_json::json!({"id": id.as_str()}))
+            .await;
+
+        if let Err(e) = agent_result {
+            // Agent failed - no state change, no event
+            return Err(error(e));
+        }
+
+        // Agent succeeded - now delete from state (emits ProfileChanged via record_event)
+        let deleted = match self.api.delete_profile(&id, Some(operation.clone())).await {
+            Ok(deleted) => deleted,
+            Err(e) => {
+                let data = serde_json::to_value(&previous).map_err(|_| error(ApiError::Failed))?;
+                let _ = self.agent.execute("vpn", "save", data).await;
+                return Err(error(e));
+            }
+        };
+
+        // Publish the event immediately after successful state mutation
+        let _ = self.publisher.publish_new().await;
+
+        crate::api::operation_result_delete(&deleted).map_err(error)
+    }
+
+    async fn connect_profile(
+        &self,
+        profile_id: &str,
+        operation_id: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<Dictionary> {
+        self.authorizer
+            .authorize(&header, "org.niti.v1.profile.connect")
+            .await
+            .map_err(error)?;
+        let id = parse_profile_id(profile_id).map_err(error)?;
+        let _ = self.api.get_profile(&id).await.map_err(error)?;
+        let operation = parse_operation_id(operation_id).unwrap_or_default();
+        let link_name = id.as_str();
+        let result = self
+            .api
+            .start_connect(link_name, &id, Some(operation.clone()))
+            .await
+            .map_err(error)?;
+        let _current_state = result.state;
+        let op_for_api = operation.clone();
+        self.cancellation_registry.lock().await.insert(
+            op_for_api.as_str().to_string(),
+            (link_name.to_string(), id.as_str().to_string()),
+        );
+
+        // Initial Validating state is already recorded by StateManager via record_event
+        // Publish it immediately for D-Bus
+        let _ = self.publisher.publish_new().await;
+
+        // Spawn the connection lifecycle that calls the system agent at StartingProvider
+        let op_for_lifecycle = op_for_api.clone();
+        let api_clone = self.api.clone();
+        let agent_clone = self.agent.clone();
+        let publisher_clone = self.publisher.clone();
+        let link_name_for_lifecycle = link_name.to_string();
+        let profile_id_for_lifecycle = id.clone();
+        // Only spawn lifecycle if this is a new operation (changed=true)
+        if result.changed {
+            tokio::spawn(run_connection_lifecycle(
+                api_clone,
+                agent_clone,
+                publisher_clone,
+                link_name_for_lifecycle,
+                profile_id_for_lifecycle,
+                op_for_lifecycle,
+            ));
+        }
+
+        operation_result(&op_for_api).map_err(error)
+    }
+
+    async fn disconnect_profile(
+        &self,
+        profile_id: &str,
+        operation_id: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<Dictionary> {
+        self.authorizer
+            .authorize(&header, "org.niti.v1.profile.disconnect")
+            .await
+            .map_err(error)?;
+        let id = parse_profile_id(profile_id).map_err(error)?;
+        let link_name = id.as_str();
+        let operation = parse_operation_id(operation_id).unwrap_or_default();
+
+        // PREVALIDATION: check for running connect conflict BEFORE agent call
+        let current_state = self
+            .api
+            .get_connection_state(link_name)
+            .await
+            .map_err(error)?;
+        if matches!(
+            current_state,
+            ConnectionState::Validating
+                | ConnectionState::PreparingCredentials
+                | ConnectionState::StartingProvider
+                | ConnectionState::Connecting
+                | ConnectionState::ApplyingNetworkPolicy
+        ) {
+            // Running connect - conflict without agent call
+            return Err(error(ApiError::Conflict));
+        }
+
+        // Already Disconnected: idempotent no-op, nothing for the agent to stop
+        if current_state == ConnectionState::Disconnected {
+            let result = self
+                .api
+                .disconnect(
+                    link_name,
+                    DisconnectReason::Requested,
+                    Some(operation.clone()),
+                )
+                .await
+                .map_err(error)?;
+            let _ = self.publisher.publish_new().await;
+            return operation_result(&result.operation_id).map_err(error);
+        }
+
+        let was_connected = matches!(current_state, ConnectionState::Connected);
+
+        // Call agent first to disconnect
+        let agent_result = self
+            .agent
+            .execute("vpn", "disconnect", serde_json::json!({"id": link_name}))
+            .await;
+
+        if let Err(e) = agent_result {
+            // Agent failed - return error, don't transition state, no false disconnected
+            return Err(error(e));
+        }
+
+        // Agent succeeded - now transition state via disconnect
+        let result = self
+            .api
+            .disconnect(
+                link_name,
+                DisconnectReason::Requested,
+                Some(operation.clone()),
+            )
+            .await;
+
+        if let Err(e) = result {
+            // Compensation: if state disconnect fails but agent succeeded, reconnect agent ONLY if was Connected
+            if was_connected {
+                let agent = self.agent.clone();
+                let ln = link_name.to_string();
+                let _ = agent
+                    .execute("vpn", "connect", serde_json::json!({"id": ln}))
+                    .await;
+            }
+            return Err(error(e));
+        }
+        let result = result.unwrap();
+
+        // Disconnect event is recorded by StateManager, publish it immediately
+        let _ = self.publisher.publish_new().await;
+
+        operation_result(&result.operation_id).map_err(error)
+    }
+}
+
+pub async fn run_connection_lifecycle(
+    api: Arc<DaemonApi>,
+    agent: Arc<dyn AgentClient>,
+    publisher: Arc<EventPublisher>,
+    link_name: String,
+    profile_id: niti_core::ProfileId,
+    operation: OperationId,
+) {
+    // Define lifecycle states in order (Validating is already set by start_connect)
+    let lifecycle_states = [
+        ConnectionState::PreparingCredentials,
+        ConnectionState::StartingProvider,
+        ConnectionState::Connecting,
+        ConnectionState::ApplyingNetworkPolicy,
+        ConnectionState::Connected,
+    ];
+
+    for state in lifecycle_states {
+        // Check if operation was cancelled by checking current connection state
+        if let Ok(current_state) = api.get_connection_state(&link_name).await {
+            if current_state == ConnectionState::Disconnected {
+                // Operation was cancelled - StateManager already emitted cancelled event
+                return;
+            }
+        }
+
+        // Transition to next state using advance_state (by link_name)
+        let result = api
+            .advance_state(&link_name, state, Some(operation.clone()))
+            .await;
+
+        match result {
+            Ok(_) => {
+                // Check if we just transitioned to Disconnected (cancelled)
+                if let Ok(current_state) = api.get_connection_state(&link_name).await {
+                    if current_state == ConnectionState::Disconnected {
+                        return; // StateManager already emitted cancelled event
+                    }
+                }
+
+                // At StartingProvider, call agent to initiate connection with profile_id
+                if state == ConnectionState::StartingProvider {
+                    let payload = serde_json::json!({"id": profile_id.as_str()});
+                    if let Err(_e) = agent.execute("vpn", "connect", payload).await {
+                        // Agent failed - do agent disconnect cleanup + core rollback reason=failed
+                        let _ = agent
+                            .execute(
+                                "vpn",
+                                "disconnect",
+                                serde_json::json!({"id": profile_id.as_str()}),
+                            )
+                            .await;
+                        let _ = api
+                            .disconnect(
+                                &link_name,
+                                DisconnectReason::Failed,
+                                Some(operation.clone()),
+                            )
+                            .await;
+                        // StateManager records the event, publish it
+                        let _ = publisher.publish_new().await;
+                        return;
+                    }
+                    // Agent connect succeeded - continue to next state (Connecting)
+                    // State will be advanced by the loop
+                }
+
+                // Publish state change event after successful advance_state
+                let _ = publisher.publish_new().await;
+            }
+            Err(_e) => {
+                // Transition failed (e.g. invalid transition, conflict)
+                // Only emit failed if not already disconnected
+                if let Ok(current_state) = api.get_connection_state(&link_name).await {
+                    if current_state != ConnectionState::Disconnected {
+                        let _ = api
+                            .disconnect(
+                                &link_name,
+                                DisconnectReason::Failed,
+                                Some(operation.clone()),
+                            )
+                            .await;
+                        // StateManager records the event, publish it
+                        let _ = publisher.publish_new().await;
+                    }
+                }
+                return;
+            }
+        }
+    }
+}

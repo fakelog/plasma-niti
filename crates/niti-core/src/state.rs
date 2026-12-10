@@ -1,0 +1,4070 @@
+use crate::error::{ApiError, Result};
+use crate::types::{
+    AdvanceResult, CommittedEvent, ConnectResult, ConnectionState, CredentialChange,
+    CredentialChangeType, CredentialId, DeleteProfileResult, DisconnectReason, Link, OperationId,
+    PolicyChange, Profile, ProfileChange, ProfileChangeType, ProfileId, SaveProfileResult,
+    StateChange,
+};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::Serialize;
+use std::path::Path;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+/// Helper to validate control characters in swanctl fields
+fn has_control_chars(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_control() && c != '\t' && c != '\n' && c != '\r')
+}
+
+/// Default state directory
+const DEFAULT_STATE_DIR: &str = "/var/lib/niti/state";
+const DEFAULT_DB_NAME: &str = "state.sqlite3";
+
+/// Current schema version
+const SCHEMA_VERSION: i32 = 1;
+
+/// State Manager - single source of truth for Niti state
+#[derive(Clone)]
+pub struct StateManager {
+    conn: Arc<Mutex<Connection>>,
+    state_dir: String,
+}
+
+impl StateManager {
+    /// Create a new StateManager with default paths (can be overridden by config)
+    pub async fn new(state_dir: Option<String>) -> Result<Self> {
+        let state_dir = state_dir.unwrap_or_else(|| DEFAULT_STATE_DIR.to_string());
+        std::fs::create_dir_all(&state_dir).map_err(|_| ApiError::Failed)?;
+
+        let db_path = Path::new(&state_dir).join(DEFAULT_DB_NAME);
+        let conn = Connection::open(&db_path).map_err(|_| ApiError::Failed)?;
+
+        // Enable WAL mode for better concurrency (optional - may not be supported on all platforms)
+        let _ = conn.execute("PRAGMA journal_mode = WAL", []);
+        conn.execute("PRAGMA foreign_keys = ON", [])
+            .map_err(|_| ApiError::Failed)?;
+
+        let manager = Self {
+            conn: Arc::new(Mutex::new(conn)),
+            state_dir,
+        };
+
+        manager.run_migrations().await?;
+        // B3: Reconciliation - handle running operations after process loss
+        let _interrupted = manager.reconcile_running_operations().await?;
+        Ok(manager)
+    }
+
+    /// Get recovery events after reconciliation for daemon to process
+    /// Returns list of (link_name, profile_id) pairs that were interrupted
+    /// One-shot: clears cs.profile_id and cs.operation_id for processed lost records
+    /// so subsequent calls return empty and GetLink doesn't show stale profile_id
+    pub async fn take_recovery_events(&self) -> Result<Vec<(String, Option<ProfileId>)>> {
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
+
+        // First, select all interrupted links
+        let mut interrupted = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT cs.link_name, cs.profile_id
+                     FROM connection_states cs
+                     LEFT JOIN links l ON cs.link_name = l.name
+                     WHERE cs.state = 'Disconnected' AND cs.reason = 'lost'
+                     AND cs.profile_id IS NOT NULL
+                     AND (l.profile_id IS NULL OR l.profile_id = '')",
+                )
+                .map_err(|_| ApiError::Failed)?;
+
+            let rows = stmt
+                .query_map([], |row| {
+                    let link_name: String = row.get(0)?;
+                    let profile_id_str: Option<String> = row.get(1)?;
+                    Ok((
+                        link_name,
+                        profile_id_str.and_then(|p| ProfileId::new(p).ok()),
+                    ))
+                })
+                .map_err(|_| ApiError::Failed)?;
+
+            for row in rows {
+                interrupted.push(row.map_err(|_| ApiError::Failed)?);
+            }
+        }
+
+        // One-shot: clear cs.profile_id and cs.operation_id for processed lost records
+        // This makes subsequent calls return empty and GetLink won't show stale profile_id
+        if !interrupted.is_empty() {
+            let link_names: Vec<String> =
+                interrupted.iter().map(|(name, _)| name.clone()).collect();
+            let placeholders = link_names.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "UPDATE connection_states SET profile_id = NULL, operation_id = NULL WHERE link_name IN ({}) AND state = 'Disconnected' AND reason = 'lost'",
+                placeholders
+            );
+            let params: Vec<&dyn rusqlite::ToSql> = link_names
+                .iter()
+                .map(|s| s as &dyn rusqlite::ToSql)
+                .collect();
+            tx.execute(&sql, params.as_slice())
+                .map_err(|_| ApiError::Failed)?;
+        }
+
+        tx.commit().map_err(|_| ApiError::Failed)?;
+        Ok(interrupted)
+    }
+
+    /// Run versioned migrations
+
+    /// B3: Reconcile running operations after process loss
+    /// Transfers all running connect/disconnect to terminal cancelled/failed,
+    /// links to Disconnected reason=lost, old tokens no longer advance
+    /// Returns list of (link_name, profile_id) pairs that were recovered
+    pub async fn reconcile_running_operations(&self) -> Result<Vec<(String, Option<ProfileId>)>> {
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
+
+        // Find all running connect/disconnect operations
+        let mut running_ops: Vec<(String, String, String, String)> = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, operation_kind, target_id, payload FROM operations
+                     WHERE status = 'running' AND operation_kind IN ('connect', 'disconnect')",
+                )
+                .map_err(|_| ApiError::Failed)?;
+
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .map_err(|_| ApiError::Failed)?;
+
+            for row in rows {
+                running_ops.push(row.map_err(|_| ApiError::Failed)?);
+            }
+        }
+
+        let mut recovered = Vec::new();
+
+        for (op_id, _op_kind, target_id, _payload) in running_ops {
+            // Mark operation as cancelled (not failed, since it was interrupted by process loss)
+            tx.execute(
+                "UPDATE operations SET status = 'cancelled', completed_at = datetime('now'), error = 'process_lost' WHERE id = ?",
+                params![op_id],
+            )
+            .map_err(|_| ApiError::Failed)?;
+
+            // Update link to Disconnected with lost reason
+            tx.execute(
+                "UPDATE connection_states SET state = 'Disconnected', reason = 'lost', error = NULL, updated_at = datetime('now') WHERE link_name = ?",
+                params![target_id],
+            )
+            .map_err(|_| ApiError::Failed)?;
+
+            // Also update links table
+            tx.execute(
+                "UPDATE links SET state = 'Disconnected', profile_id = NULL, updated_at = datetime('now') WHERE name = ?",
+                params![target_id],
+            )
+            .map_err(|_| ApiError::Failed)?;
+
+            // Record exactly one lost event with profile_id from connection_states
+            let profile_id_str: Option<String> = tx
+                .query_row(
+                    "SELECT profile_id FROM connection_states WHERE link_name = ?",
+                    params![target_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| ApiError::Failed)?;
+
+            let profile_id = profile_id_str.map(|p| ProfileId::new(p).ok()).flatten();
+            recovered.push((target_id.clone(), profile_id.clone()));
+
+            self.record_event(
+                &tx,
+                "ConnectionStateChanged",
+                &StateChange {
+                    link_name: target_id.clone(),
+                    profile_id: profile_id.clone(),
+                    state: ConnectionState::Disconnected,
+                    operation_id: Some(OperationId::from_string(op_id)),
+                    reason: Some(DisconnectReason::Lost),
+                    error: None,
+                },
+            )?;
+        }
+
+        tx.commit().map_err(|_| ApiError::Failed)?;
+        Ok(recovered)
+    }
+
+    /// Run versioned migrations
+    async fn run_migrations(&self) -> Result<()> {
+        let mut conn = self.conn.lock().await;
+
+        // Check if schema_migrations table exists first
+        let table_exists: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'",
+                [],
+                |row| Ok(row.get::<_, i64>(0).map(|v| v > 0).unwrap_or(false)),
+            )
+            .unwrap_or(false);
+
+        let version: i32 = if table_exists {
+            conn.query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0)
+        } else {
+            0
+        };
+
+        if version >= SCHEMA_VERSION {
+            // Future schema rejection - don't read newer schemas
+            if version > SCHEMA_VERSION {
+                return Err(ApiError::Failed);
+            }
+            return Ok(());
+        }
+
+        // Run migrations in transaction
+        let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
+
+        if version < 1 {
+            Self::migration_001_initial(&tx)?;
+        }
+
+        // Record migration
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?, datetime('now'))",
+            params![SCHEMA_VERSION],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        tx.commit().map_err(|_| ApiError::Failed)?;
+        Ok(())
+    }
+
+    /// Migration 001: Initial schema
+    fn migration_001_initial(tx: &Transaction) -> Result<()> {
+        // Schema migrations table
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            )",
+            [],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        // Profiles table - no secrets stored
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS profiles (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                gateway TEXT NOT NULL,
+                server_id TEXT NOT NULL,
+                auth TEXT NOT NULL,
+                local_id TEXT NOT NULL DEFAULT '',
+                cert_id TEXT NOT NULL,
+                ca_id TEXT NOT NULL,
+                eap_id TEXT NOT NULL DEFAULT '',
+                proposals_ike TEXT NOT NULL,
+                proposals_esp TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                remote_ts TEXT NOT NULL DEFAULT '[]',
+                dns TEXT NOT NULL DEFAULT '[]',
+                dpd_delay TEXT NOT NULL,
+                always_on INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )",
+            [],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        // Links/interfaces table
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS links (
+                name TEXT PRIMARY KEY,
+                link_type TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'Disconnected',
+                carrier INTEGER NOT NULL DEFAULT 0,
+                profile_id TEXT,
+                provider_id TEXT,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE SET NULL
+            )",
+            [],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        // Connection states (lifecycle)
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS connection_states (
+                link_name TEXT PRIMARY KEY,
+                state TEXT NOT NULL DEFAULT 'Disconnected',
+                profile_id TEXT,
+                operation_id TEXT,
+                reason TEXT,
+                error TEXT,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                FOREIGN KEY (link_name) REFERENCES links(name) ON DELETE CASCADE,
+                FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE SET NULL
+            )",
+            [],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        // Operations table for idempotency and replay
+        // operation_kind: connect, disconnect, save_profile, delete_profile, import_credential, delete_credential, trust, policy
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS operations (
+                id TEXT PRIMARY KEY,
+                operation_kind TEXT NOT NULL,
+                target_type TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                result TEXT,
+                error TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                completed_at TEXT
+            )",
+            [],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        // Unique index for locking: prevent concurrent 'running' operations on same target
+        // Only for connect/disconnect kinds which are long-running
+        tx.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_operations_lock
+             ON operations(target_type, target_id)
+             WHERE status = 'running' AND operation_kind IN ('connect', 'disconnect')",
+            [],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        // Event journal for replay/reconciliation (no secrets)
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS event_journal (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_type TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                operation_id TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )",
+            [],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        // Credentials metadata (no secrets)
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS credentials (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                issuer TEXT NOT NULL,
+                serial TEXT NOT NULL,
+                not_before TEXT NOT NULL,
+                not_after TEXT NOT NULL,
+                expired INTEGER NOT NULL DEFAULT 0,
+                san TEXT NOT NULL DEFAULT '[]',
+                eku TEXT NOT NULL DEFAULT '[]',
+                has_private_key INTEGER NOT NULL DEFAULT 0,
+                is_ca INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )",
+            [],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        // Trust anchors
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS trust_anchors (
+                credential_id TEXT PRIMARY KEY,
+                added_at TEXT NOT NULL DEFAULT (datetime('now')),
+                FOREIGN KEY (credential_id) REFERENCES credentials(id) ON DELETE CASCADE
+            )",
+            [],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        Ok(())
+    }
+
+    /// Get a profile by ID (without secrets)
+    pub async fn get_profile(&self, id: &ProfileId) -> Result<Profile> {
+        let conn = self.conn.lock().await;
+        let row = conn
+            .query_row(
+                "SELECT id, name, enabled, gateway, server_id, auth, local_id, cert_id, ca_id,
+                        eap_id, proposals_ike, proposals_esp, mode, remote_ts, dns, dpd_delay, always_on
+                 FROM profiles WHERE id = ?",
+                params![id.as_str()],
+                |row| {
+                    Ok(Profile {
+                        id: ProfileId::new(row.get(0)?).map_err(|_| rusqlite::Error::InvalidColumnType(0, "id".into(), rusqlite::types::Type::Text))?,
+                        name: row.get(1)?,
+                        enabled: row.get::<_, i64>(2)? != 0,
+                        gateway: row.get(3)?,
+                        server_id: row.get(4)?,
+                        auth: row.get(5)?,
+                        local_id: row.get(6)?,
+                        cert_id: CredentialId::new(row.get(7)?).map_err(|_| rusqlite::Error::InvalidColumnType(7, "cert_id".into(), rusqlite::types::Type::Text))?,
+                        ca_id: CredentialId::new(row.get(8)?).map_err(|_| rusqlite::Error::InvalidColumnType(8, "ca_id".into(), rusqlite::types::Type::Text))?,
+                        eap_id: row.get(9)?,
+                        proposals_ike: row.get(10)?,
+                        proposals_esp: row.get(11)?,
+                        mode: row.get(12)?,
+                        remote_ts: serde_json::from_str(&row.get::<_, String>(13)?).unwrap_or_default(),
+                        dns: serde_json::from_str(&row.get::<_, String>(14)?).unwrap_or_default(),
+                        dpd_delay: row.get(15)?,
+                        always_on: row.get::<_, i64>(16)? != 0,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?
+            .ok_or(ApiError::NotFound)?;
+        Ok(row)
+    }
+
+    /// List all profiles
+    pub async fn list_profiles(&self) -> Result<Vec<Profile>> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, enabled, gateway, server_id, auth, local_id, cert_id, ca_id,
+                        eap_id, proposals_ike, proposals_esp, mode, remote_ts, dns, dpd_delay, always_on
+                 FROM profiles ORDER BY id",
+            )
+            .map_err(|_| ApiError::Failed)?;
+
+        let profiles = stmt
+            .query_map([], |row| {
+                Ok(Profile {
+                    id: ProfileId::new(row.get(0)?).map_err(|_| {
+                        rusqlite::Error::InvalidColumnType(
+                            0,
+                            "id".into(),
+                            rusqlite::types::Type::Text,
+                        )
+                    })?,
+                    name: row.get(1)?,
+                    enabled: row.get::<_, i64>(2)? != 0,
+                    gateway: row.get(3)?,
+                    server_id: row.get(4)?,
+                    auth: row.get(5)?,
+                    local_id: row.get(6)?,
+                    cert_id: CredentialId::new(row.get(7)?).map_err(|_| {
+                        rusqlite::Error::InvalidColumnType(
+                            7,
+                            "cert_id".into(),
+                            rusqlite::types::Type::Text,
+                        )
+                    })?,
+                    ca_id: CredentialId::new(row.get(8)?).map_err(|_| {
+                        rusqlite::Error::InvalidColumnType(
+                            8,
+                            "ca_id".into(),
+                            rusqlite::types::Type::Text,
+                        )
+                    })?,
+                    eap_id: row.get(9)?,
+                    proposals_ike: row.get(10)?,
+                    proposals_esp: row.get(11)?,
+                    mode: row.get(12)?,
+                    remote_ts: serde_json::from_str(&row.get::<_, String>(13)?).unwrap_or_default(),
+                    dns: serde_json::from_str(&row.get::<_, String>(14)?).unwrap_or_default(),
+                    dpd_delay: row.get(15)?,
+                    always_on: row.get::<_, i64>(16)? != 0,
+                })
+            })
+            .map_err(|_| ApiError::Failed)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| ApiError::Failed)?;
+
+        Ok(profiles)
+    }
+
+    /// Get a link/interface by name
+    /// H3: JOIN connection_states for current state/profile_id (not stale links snapshot)
+    pub async fn get_link(&self, name: &str) -> Result<Link> {
+        let conn = self.conn.lock().await;
+        let row = conn
+            .query_row(
+                "SELECT l.name, l.link_type, COALESCE(cs.state, l.state) as state, l.carrier,
+                        COALESCE(cs.profile_id, l.profile_id) as profile_id, l.provider_id
+                 FROM links l
+                 LEFT JOIN connection_states cs ON l.name = cs.link_name
+                 WHERE l.name = ?",
+                params![name],
+                |row| {
+                    let state_str: String = row.get(2)?;
+                    let profile_id_str: Option<String> = row.get(4)?;
+                    Ok(Link {
+                        name: row.get(0)?,
+                        link_type: row.get(1)?,
+                        state: state_str.parse().unwrap_or(ConnectionState::Disconnected),
+                        carrier: row.get::<_, i64>(3)? != 0,
+                        profile_id: profile_id_str.map(ProfileId::new).transpose().map_err(
+                            |_| {
+                                rusqlite::Error::InvalidColumnType(
+                                    4,
+                                    "profile_id".into(),
+                                    rusqlite::types::Type::Text,
+                                )
+                            },
+                        )?,
+                        provider_id: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?
+            .ok_or(ApiError::NotFound)?;
+        Ok(row)
+    }
+
+    /// List all links/interfaces
+    /// H3: JOIN connection_states for current state/profile_id (not stale links snapshot)
+    pub async fn list_links(&self) -> Result<Vec<Link>> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn
+            .prepare(
+                "SELECT l.name, l.link_type, COALESCE(cs.state, l.state) as state, l.carrier,
+                        COALESCE(cs.profile_id, l.profile_id) as profile_id, l.provider_id
+                 FROM links l
+                 LEFT JOIN connection_states cs ON l.name = cs.link_name
+                 ORDER BY l.name",
+            )
+            .map_err(|_| ApiError::Failed)?;
+
+        let links = stmt
+            .query_map([], |row| {
+                let state_str: String = row.get(2)?;
+                let profile_id_str: Option<String> = row.get(4)?;
+                Ok(Link {
+                    name: row.get(0)?,
+                    link_type: row.get(1)?,
+                    state: state_str.parse().unwrap_or(ConnectionState::Disconnected),
+                    carrier: row.get::<_, i64>(3)? != 0,
+                    profile_id: profile_id_str
+                        .map(ProfileId::new)
+                        .transpose()
+                        .map_err(|_| {
+                            rusqlite::Error::InvalidColumnType(
+                                4,
+                                "profile_id".into(),
+                                rusqlite::types::Type::Text,
+                            )
+                        })?,
+                    provider_id: row.get(5)?,
+                })
+            })
+            .map_err(|_| ApiError::Failed)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| ApiError::Failed)?;
+
+        Ok(links)
+    }
+
+    /// Save a profile (insert or update)
+    pub async fn save_profile(
+        &self,
+        profile: &Profile,
+        operation_id: &OperationId,
+    ) -> Result<SaveProfileResult> {
+        profile.validate()?;
+
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
+
+        // Check for existing operation with same id (idempotency) - must match kind
+        let existing: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT id, operation_kind, payload FROM operations WHERE id = ?",
+                params![operation_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+
+        let new_payload = serde_json::to_string(profile).map_err(|_| ApiError::Failed)?;
+
+        if let Some((_existing_id, existing_kind, existing_payload)) = existing {
+            // Operation already exists - idempotent, check if same target, kind, and payload
+            if existing_kind != "save_profile" {
+                return Err(ApiError::Conflict); // Different operation_kind = Conflict
+            }
+
+            let existing_target: Option<String> = tx
+                .query_row(
+                    "SELECT target_id FROM operations WHERE id = ?",
+                    params![operation_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| ApiError::Failed)?;
+
+            if existing_target.as_deref() == Some(profile.id.as_str()) {
+                // H1: Compare payload - identical save = changed:false, different payload = Conflict
+                if existing_payload == new_payload {
+                    tx.commit().map_err(|_| ApiError::Failed)?;
+                    return Ok(SaveProfileResult {
+                        operation_id: operation_id.clone(),
+                        changed: false, // Identical save - no change
+                    });
+                } else {
+                    return Err(ApiError::Conflict); // Same token, same target, different payload
+                }
+            } else {
+                return Err(ApiError::Conflict); // Same token, different target
+            }
+        }
+
+        // Use a mutex-like approach: try to update a "lock" record for this profile
+        // Insert a lock record with a unique constraint on (target_type, target_id, status='running')
+        // If we can insert it, we have the lock. If not, someone else has it.
+        let lock_id = format!("lock-{}", operation_id.as_str());
+        let claim_result = tx.execute(
+            "INSERT OR IGNORE INTO operations (id, operation_kind, target_type, target_id, payload, status)
+             VALUES (?, 'lock', 'profile', ?, '{}', 'running')",
+            params![lock_id, profile.id.as_str()],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        // Check if our lock was inserted
+        if claim_result == 0 {
+            return Err(ApiError::Conflict);
+        }
+
+        // Record operation
+        let payload = serde_json::to_string(profile).map_err(|_| ApiError::Failed)?;
+        tx.execute(
+            "INSERT INTO operations (id, operation_kind, target_type, target_id, payload, status)
+             VALUES (?, 'save_profile', 'profile', ?, ?, 'pending')",
+            params![operation_id.as_str(), profile.id.as_str(), payload],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        // Upsert profile
+        tx.execute(
+            "INSERT INTO profiles (id, name, enabled, gateway, server_id, auth, local_id, cert_id, ca_id,
+                                  eap_id, proposals_ike, proposals_esp, mode, remote_ts, dns, dpd_delay, always_on,
+                                  created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                     datetime('now'), datetime('now'))
+             ON CONFLICT(id) DO UPDATE SET
+                 name = excluded.name,
+                 enabled = excluded.enabled,
+                 gateway = excluded.gateway,
+                 server_id = excluded.server_id,
+                 auth = excluded.auth,
+                 local_id = excluded.local_id,
+                 cert_id = excluded.cert_id,
+                 ca_id = excluded.ca_id,
+                 eap_id = excluded.eap_id,
+                 proposals_ike = excluded.proposals_ike,
+                 proposals_esp = excluded.proposals_esp,
+                 mode = excluded.mode,
+                 remote_ts = excluded.remote_ts,
+                 dns = excluded.dns,
+                 dpd_delay = excluded.dpd_delay,
+                 always_on = excluded.always_on,
+                 updated_at = datetime('now')",
+            params![
+                profile.id.as_str(),
+                profile.name,
+                profile.enabled as i64,
+                profile.gateway,
+                profile.server_id,
+                profile.auth,
+                profile.local_id,
+                profile.cert_id.as_str(),
+                profile.ca_id.as_str(),
+                profile.eap_id,
+                profile.proposals_ike,
+                profile.proposals_esp,
+                profile.mode,
+                serde_json::to_string(&profile.remote_ts).unwrap(),
+                serde_json::to_string(&profile.dns).unwrap(),
+                profile.dpd_delay,
+                profile.always_on as i64,
+            ],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        // Mark operation complete
+        tx.execute(
+            "UPDATE operations SET status = 'completed', completed_at = datetime('now') WHERE id = ?",
+            params![operation_id.as_str()],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        // Release the lock
+        tx.execute(
+            "DELETE FROM operations WHERE id = ? AND operation_kind = 'lock'",
+            params![lock_id],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        // Record event
+        self.record_event(
+            &tx,
+            "ProfileChanged",
+            &ProfileChange {
+                profile_id: profile.id.clone(),
+                change: ProfileChangeType::Saved,
+                operation_id: operation_id.clone(),
+            },
+        )?;
+
+        tx.commit().map_err(|_| ApiError::Failed)?;
+        Ok(SaveProfileResult {
+            operation_id: operation_id.clone(),
+            changed: true, // For now, always true on first save; idempotent replay would return early
+        })
+    }
+
+    /// Delete a profile
+    pub async fn delete_profile(
+        &self,
+        id: &ProfileId,
+        operation_id: &OperationId,
+    ) -> Result<DeleteProfileResult> {
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
+
+        // Check idempotency - must match kind
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT id, operation_kind FROM operations WHERE id = ?",
+                params![operation_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+
+        if let Some((_existing_id, existing_kind)) = existing {
+            // Must be same kind for idempotency
+            if existing_kind != "delete_profile" {
+                return Err(ApiError::Conflict); // Different operation_kind = Conflict
+            }
+
+            let existing_target: Option<String> = tx
+                .query_row(
+                    "SELECT target_id FROM operations WHERE id = ?",
+                    params![operation_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| ApiError::Failed)?;
+
+            if existing_target.as_deref() == Some(id.as_str()) {
+                tx.commit().map_err(|_| ApiError::Failed)?;
+                return Ok(DeleteProfileResult {
+                    operation_id: operation_id.clone(),
+                    changed: false, // Idempotent - no change
+                });
+            } else {
+                return Err(ApiError::Conflict);
+            }
+        }
+
+        // Check for concurrent operation
+        let concurrent: Option<String> = tx
+            .query_row(
+                "SELECT id FROM operations
+                 WHERE target_type = 'profile' AND target_id = ? AND status = 'pending'
+                 AND id != ?",
+                params![id.as_str(), operation_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+
+        if concurrent.is_some() {
+            return Err(ApiError::Conflict);
+        }
+
+        // Verify profile exists
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM profiles WHERE id = ?",
+                params![id.as_str()],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?
+            .is_some();
+
+        if !exists {
+            return Err(ApiError::NotFound);
+        }
+
+        // Record operation
+        tx.execute(
+            "INSERT INTO operations (id, operation_kind, target_type, target_id, payload, status)
+             VALUES (?, 'delete_profile', 'profile', ?, '{}', 'pending')",
+            params![operation_id.as_str(), id.as_str()],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        // Delete profile (cascades to connection_states)
+        tx.execute("DELETE FROM profiles WHERE id = ?", params![id.as_str()])
+            .map_err(|_| ApiError::Failed)?;
+
+        // Mark operation complete
+        tx.execute(
+            "UPDATE operations SET status = 'completed', completed_at = datetime('now') WHERE id = ?",
+            params![operation_id.as_str()],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        // Record event
+        self.record_event(
+            &tx,
+            "ProfileChanged",
+            &ProfileChange {
+                profile_id: id.clone(),
+                change: ProfileChangeType::Deleted,
+                operation_id: operation_id.clone(),
+            },
+        )?;
+
+        tx.commit().map_err(|_| ApiError::Failed)?;
+        Ok(DeleteProfileResult {
+            operation_id: operation_id.clone(),
+            changed: true,
+        })
+    }
+
+    /// Check if a state is an intermediate (cancellable) state
+    fn is_intermediate_state(state: ConnectionState) -> bool {
+        matches!(
+            state,
+            ConnectionState::Validating
+                | ConnectionState::PreparingCredentials
+                | ConnectionState::StartingProvider
+                | ConnectionState::Connecting
+                | ConnectionState::ApplyingNetworkPolicy
+        )
+    }
+
+    /// Start a new connect operation (idempotent by operation_id)
+    /// Creates a single 'connect' operation spanning multiple intermediate states
+    /// Idempotent: same token+same target => current state, changed:false (regardless of running status)
+    pub async fn start_connect(
+        &self,
+        link_name: &str,
+        profile_id: &ProfileId,
+        operation_id: &OperationId,
+    ) -> Result<ConnectResult> {
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
+
+        // Check idempotency - same operation_id with operation_kind + target + payload
+        let existing: Option<(String, String, String, String)> = tx
+            .query_row(
+                "SELECT id, status, operation_kind, COALESCE(error, '') FROM operations WHERE id = ?",
+                params![operation_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+
+        if let Some((_existing_id, _existing_status, existing_kind, _existing_error)) = existing {
+            let existing_target: Option<String> = tx
+                .query_row(
+                    "SELECT target_id FROM operations WHERE id = ?",
+                    params![operation_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| ApiError::Failed)?;
+            let existing_payload: String = tx
+                .query_row(
+                    "SELECT payload FROM operations WHERE id = ?",
+                    params![operation_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| ApiError::Failed)?
+                .unwrap_or_default();
+
+            if existing_kind != "connect"
+                || existing_target.as_deref() != Some(link_name)
+                || serde_json::from_str::<serde_json::Value>(&existing_payload)
+                    .ok()
+                    .and_then(|payload| payload.get("profile_id")?.as_str().map(str::to_string))
+                    .as_deref()
+                    != Some(profile_id.as_str())
+            {
+                return Err(ApiError::Conflict);
+            }
+
+            let current: ConnectionState = tx
+                .query_row(
+                    "SELECT state FROM connection_states WHERE link_name = ?",
+                    params![link_name],
+                    |row| {
+                        let state: String = row.get(0)?;
+                        Ok(state.parse().map_err(|_| rusqlite::Error::InvalidQuery)?)
+                    },
+                )
+                .optional()
+                .map_err(|_| ApiError::Failed)?
+                .unwrap_or(ConnectionState::Disconnected);
+            tx.commit().map_err(|_| ApiError::Failed)?;
+            return Ok(ConnectResult {
+                operation_id: operation_id.clone(),
+                state: current,
+                changed: false,
+            });
+        }
+
+        // Check for concurrent connect/disconnect on same link (running operation)
+        let concurrent: Option<String> = tx
+            .query_row(
+                "SELECT id FROM operations
+                 WHERE target_type = 'link' AND target_id = ? AND status = 'running'
+                 AND operation_kind IN ('connect', 'disconnect')
+                 AND id != ?",
+                params![link_name, operation_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+
+        if concurrent.is_some() {
+            return Err(ApiError::Conflict);
+        }
+
+        let profile_exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM profiles WHERE id = ?",
+                params![profile_id.as_str()],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?
+            .is_some();
+        if !profile_exists {
+            return Err(ApiError::NotFound);
+        }
+
+        // Get current state and profile_id from connection_states
+        let current_state: ConnectionState = tx
+            .query_row(
+                "SELECT state FROM connection_states WHERE link_name = ?",
+                params![link_name],
+                |row| {
+                    let s: String = row.get(0)?;
+                    Ok(s.parse().unwrap_or(ConnectionState::Disconnected))
+                },
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?
+            .unwrap_or(ConnectionState::Disconnected);
+
+        let current_profile_id: Option<String> = tx
+            .query_row(
+                "SELECT profile_id FROM connection_states WHERE link_name = ?",
+                params![link_name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+
+        // If Connected with same profile -> idempotent success
+        if current_state == ConnectionState::Connected
+            && current_profile_id.as_deref() == Some(profile_id.as_str())
+        {
+            tx.commit().map_err(|_| ApiError::Failed)?;
+            return Ok(ConnectResult {
+                operation_id: operation_id.clone(),
+                state: current_state,
+                changed: false, // Semantically identical connect - success without new operation
+            });
+        }
+
+        // Different profile on same link -> Conflict
+        if current_profile_id.is_some()
+            && current_profile_id.as_deref() != Some(profile_id.as_str())
+        {
+            return Err(ApiError::Conflict);
+        }
+
+        // Validate: must be in Disconnected state to start connect (for other states)
+        if current_state != ConnectionState::Disconnected {
+            return Err(ApiError::InvalidArg);
+        }
+
+        // Ensure link exists
+        tx.execute(
+            "INSERT OR IGNORE INTO links (name, link_type, state, carrier, profile_id, provider_id, updated_at)
+             VALUES (?, 'vpn-profile', ?, 0, ?, '', datetime('now'))",
+            params![link_name, ConnectionState::Validating.to_string(), profile_id.as_str()],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        // Record connect operation as running
+        let payload = serde_json::json!({
+            "link_name": link_name,
+            "profile_id": profile_id.as_str(),
+        });
+        tx.execute(
+            "INSERT INTO operations (id, operation_kind, target_type, target_id, payload, status)
+             VALUES (?, 'connect', 'link', ?, ?, 'running')",
+            params![operation_id.as_str(), link_name, payload.to_string()],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        // Update connection state to Validating (first intermediate state)
+        tx.execute(
+            "INSERT INTO connection_states (link_name, state, profile_id, operation_id, reason, error, updated_at)
+             VALUES (?, ?, ?, ?, NULL, NULL, datetime('now'))
+             ON CONFLICT(link_name) DO UPDATE SET
+                 state = excluded.state,
+                 profile_id = excluded.profile_id,
+                 operation_id = excluded.operation_id,
+                 reason = excluded.reason,
+                 error = excluded.error,
+                 updated_at = datetime('now')",
+            params![
+                link_name,
+                ConnectionState::Validating.to_string(),
+                profile_id.as_str(),
+                operation_id.as_str(),
+            ],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        // Record event
+        self.record_event(
+            &tx,
+            "ConnectionStateChanged",
+            &StateChange {
+                link_name: link_name.to_string(),
+                profile_id: Some(profile_id.clone()),
+                state: ConnectionState::Validating,
+                operation_id: Some(operation_id.clone()),
+                reason: None,
+                error: None,
+            },
+        )?;
+
+        tx.commit().map_err(|_| ApiError::Failed)?;
+        Ok(ConnectResult {
+            operation_id: operation_id.clone(),
+            state: ConnectionState::Validating,
+            changed: true,
+        })
+    }
+
+    /// Advance a connect operation to the next state
+    /// Only valid for a running 'connect' operation on the same link
+    pub async fn advance_state(
+        &self,
+        link_name: &str,
+        target_state: ConnectionState,
+        operation_id: &OperationId,
+    ) -> Result<AdvanceResult> {
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
+
+        // Verify operation exists and is the running connect operation for this link
+        let op: Option<(String, String)> = tx
+            .query_row(
+                "SELECT id, status FROM operations
+                 WHERE id = ? AND target_type = 'link' AND target_id = ?
+                 AND operation_kind = 'connect'",
+                params![operation_id.as_str(), link_name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+
+        let (_op_id, op_status) = match op {
+            Some(v) => v,
+            None => return Err(ApiError::NotFound),
+        };
+
+        // If operation is already completed/cancelled, it's not a running connect
+        if op_status != "running" {
+            // Idempotent: if already completed, return current state
+            let current: ConnectionState = tx
+                .query_row(
+                    "SELECT state FROM connection_states WHERE link_name = ?",
+                    params![link_name],
+                    |row| {
+                        let s: String = row.get(0)?;
+                        Ok(s.parse().unwrap_or(ConnectionState::Disconnected))
+                    },
+                )
+                .optional()
+                .map_err(|_| ApiError::Failed)?
+                .unwrap_or(ConnectionState::Disconnected);
+            tx.commit().map_err(|_| ApiError::Failed)?;
+            return Ok(AdvanceResult {
+                operation_id: operation_id.clone(),
+                state: current,
+                is_terminal: !Self::is_intermediate_state(current),
+                changed: false, // Idempotent replay - no change
+            });
+        }
+
+        // Validate state transition from current state
+        let current_state: ConnectionState = tx
+            .query_row(
+                "SELECT state FROM connection_states WHERE link_name = ?",
+                params![link_name],
+                |row| {
+                    let s: String = row.get(0)?;
+                    Ok(s.parse().unwrap_or(ConnectionState::Disconnected))
+                },
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?
+            .unwrap_or(ConnectionState::Disconnected);
+
+        // Idempotent: if already at target state, return current state with changed=false
+        if current_state == target_state {
+            tx.commit().map_err(|_| ApiError::Failed)?;
+            return Ok(AdvanceResult {
+                operation_id: operation_id.clone(),
+                state: current_state,
+                is_terminal: !Self::is_intermediate_state(current_state),
+                changed: false,
+            });
+        }
+
+        if !Self::valid_transition(current_state, target_state) {
+            return Err(ApiError::InvalidArg);
+        }
+
+        // Cannot advance from Disconnected in a connect operation
+        if current_state == ConnectionState::Disconnected {
+            return Err(ApiError::InvalidArg);
+        }
+
+        // Update connection state
+        let is_terminal = target_state == ConnectionState::Connected;
+
+        tx.execute(
+            "UPDATE connection_states SET state = ?, operation_id = ?, updated_at = datetime('now') WHERE link_name = ?",
+            params![target_state.to_string(), operation_id.as_str(), link_name],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        // Update operation status if terminal
+        if is_terminal {
+            tx.execute(
+                "UPDATE operations SET status = 'completed', completed_at = datetime('now') WHERE id = ?",
+                params![operation_id.as_str()],
+            )
+            .map_err(|_| ApiError::Failed)?;
+        }
+
+        // Get current profile_id from connection_states before update
+        let current_profile_id: Option<String> = tx
+            .query_row(
+                "SELECT profile_id FROM connection_states WHERE link_name = ?",
+                params![link_name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+
+        // Record event
+        self.record_event(
+            &tx,
+            "ConnectionStateChanged",
+            &StateChange {
+                link_name: link_name.to_string(),
+                profile_id: current_profile_id.map(|p| ProfileId::new(p).ok()).flatten(),
+                state: target_state,
+                operation_id: Some(operation_id.clone()),
+                reason: None,
+                error: None,
+            },
+        )?;
+
+        tx.commit().map_err(|_| ApiError::Failed)?;
+        Ok(AdvanceResult {
+            operation_id: operation_id.clone(),
+            state: target_state,
+            is_terminal,
+            changed: true,
+        })
+    }
+
+    /// Start a disconnect operation (idempotent by operation_id)
+    /// If token belongs to running connect on same link, rolls back that connect to Disconnected
+    /// with the given reason, marks connect operation completed, records one event.
+    pub async fn disconnect(
+        &self,
+        link_name: &str,
+        reason: DisconnectReason,
+        operation_id: &OperationId,
+    ) -> Result<ConnectResult> {
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
+
+        let link_exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM links WHERE name = ?",
+                params![link_name],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?
+            .is_some();
+        if !link_exists {
+            return Err(ApiError::NotFound);
+        }
+
+        let current_state: ConnectionState = tx
+            .query_row(
+                "SELECT state FROM connection_states WHERE link_name = ?",
+                params![link_name],
+                |row| {
+                    let state: String = row.get(0)?;
+                    Ok(state.parse().map_err(|_| rusqlite::Error::InvalidQuery)?)
+                },
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?
+            .unwrap_or(ConnectionState::Disconnected);
+        let current_profile_id: Option<String> = tx
+            .query_row(
+                "SELECT profile_id FROM connection_states WHERE link_name = ?",
+                params![link_name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+        let event_profile_id = current_profile_id
+            .as_deref()
+            .and_then(|id| ProfileId::new(id.to_string()).ok());
+
+        let existing: Option<(String, String, String, String)> = tx
+            .query_row(
+                "SELECT id, status, operation_kind, COALESCE(error, '') FROM operations WHERE id = ?",
+                params![operation_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+
+        if let Some((_id, status, kind, operation_error)) = existing {
+            let target: Option<String> = tx
+                .query_row(
+                    "SELECT target_id FROM operations WHERE id = ?",
+                    params![operation_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| ApiError::Failed)?;
+            if target.as_deref() != Some(link_name) {
+                return Err(ApiError::Conflict);
+            }
+
+            if kind == "connect" && status == "running" {
+                if reason != DisconnectReason::Failed {
+                    return Err(ApiError::Conflict);
+                }
+                tx.execute(
+                    "UPDATE connection_states SET state = 'Disconnected', operation_id = ?, reason = 'failed', error = ?, updated_at = datetime('now') WHERE link_name = ?",
+                    params![operation_id.as_str(), ApiError::Failed.code(), link_name],
+                )
+                .map_err(|_| ApiError::Failed)?;
+                tx.execute(
+                    "UPDATE operations SET status = 'completed', completed_at = datetime('now'), error = 'failed' WHERE id = ?",
+                    params![operation_id.as_str()],
+                )
+                .map_err(|_| ApiError::Failed)?;
+                self.record_event(
+                    &tx,
+                    "ConnectionStateChanged",
+                    &StateChange {
+                        link_name: link_name.to_string(),
+                        profile_id: event_profile_id,
+                        state: ConnectionState::Disconnected,
+                        operation_id: Some(operation_id.clone()),
+                        reason: Some(DisconnectReason::Failed),
+                        error: Some(ApiError::Failed),
+                    },
+                )?;
+                tx.commit().map_err(|_| ApiError::Failed)?;
+                return Ok(ConnectResult {
+                    operation_id: operation_id.clone(),
+                    state: ConnectionState::Disconnected,
+                    changed: true,
+                });
+            }
+
+            if kind == "connect"
+                && status == "completed"
+                && operation_error == "failed"
+                && reason == DisconnectReason::Failed
+            {
+                tx.commit().map_err(|_| ApiError::Failed)?;
+                return Ok(ConnectResult {
+                    operation_id: operation_id.clone(),
+                    state: current_state,
+                    changed: false,
+                });
+            }
+
+            if kind == "disconnect" {
+                let payload: String = tx
+                    .query_row(
+                        "SELECT payload FROM operations WHERE id = ?",
+                        params![operation_id.as_str()],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|_| ApiError::Failed)?
+                    .unwrap_or_default();
+                let stored_reason = serde_json::from_str::<serde_json::Value>(&payload)
+                    .ok()
+                    .and_then(|value| value.get("reason")?.as_str().map(str::to_string));
+                if stored_reason.as_deref() != Some(reason.to_string().as_str()) {
+                    return Err(ApiError::Conflict);
+                }
+                tx.commit().map_err(|_| ApiError::Failed)?;
+                return Ok(ConnectResult {
+                    operation_id: operation_id.clone(),
+                    state: current_state,
+                    changed: false,
+                });
+            }
+
+            return Err(ApiError::Conflict);
+        }
+
+        if current_state == ConnectionState::Disconnected {
+            tx.commit().map_err(|_| ApiError::Failed)?;
+            return Ok(ConnectResult {
+                operation_id: operation_id.clone(),
+                state: ConnectionState::Disconnected,
+                changed: false,
+            });
+        }
+
+        let concurrent: Option<String> = tx
+            .query_row(
+                "SELECT id FROM operations
+                 WHERE target_type = 'link' AND target_id = ? AND status = 'running'
+                 AND operation_kind IN ('connect', 'disconnect') AND id != ?",
+                params![link_name, operation_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+        if concurrent.is_some() {
+            return Err(ApiError::Conflict);
+        }
+
+        let payload = serde_json::json!({
+            "link_name": link_name,
+            "reason": reason.to_string(),
+        });
+        tx.execute(
+            "INSERT INTO operations (id, operation_kind, target_type, target_id, payload, status)
+             VALUES (?, 'disconnect', 'link', ?, ?, 'running')",
+            params![operation_id.as_str(), link_name, payload.to_string()],
+        )
+        .map_err(|_| ApiError::Failed)?;
+        tx.execute(
+            "UPDATE connection_states SET state = 'Disconnected', operation_id = ?, reason = ?, error = NULL, updated_at = datetime('now') WHERE link_name = ?",
+            params![operation_id.as_str(), reason.to_string(), link_name],
+        )
+        .map_err(|_| ApiError::Failed)?;
+        tx.execute(
+            "UPDATE operations SET status = 'completed', completed_at = datetime('now') WHERE id = ?",
+            params![operation_id.as_str()],
+        )
+        .map_err(|_| ApiError::Failed)?;
+        self.record_event(
+            &tx,
+            "ConnectionStateChanged",
+            &StateChange {
+                link_name: link_name.to_string(),
+                profile_id: event_profile_id,
+                state: ConnectionState::Disconnected,
+                operation_id: Some(operation_id.clone()),
+                reason: Some(reason),
+                error: None,
+            },
+        )?;
+        tx.commit().map_err(|_| ApiError::Failed)?;
+        Ok(ConnectResult {
+            operation_id: operation_id.clone(),
+            state: ConnectionState::Disconnected,
+            changed: true,
+        })
+    }
+
+    /// Cancel a running connect/disconnect operation
+    /// Returns true if operation was cancelled, false if already completed/unknown
+    pub async fn cancel_operation(&self, operation_id: &OperationId) -> Result<bool> {
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
+
+        // Get operation details
+        let op: Option<(String, String, String, String)> = tx
+            .query_row(
+                "SELECT id, status, operation_kind, target_id FROM operations WHERE id = ?",
+                params![operation_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+
+        let (_op_id, op_status, op_kind, target_id) = match op {
+            Some(v) => v,
+            None => {
+                // Unknown operation - accepted=false, no event
+                tx.commit().map_err(|_| ApiError::Failed)?;
+                return Ok(false);
+            }
+        };
+
+        // Only cancel running connect/disconnect operations
+        if op_status != "running" || !matches!(op_kind.as_str(), "connect" | "disconnect") {
+            // Already completed/cancelled/other kind - accepted=false, no event
+            tx.commit().map_err(|_| ApiError::Failed)?;
+            return Ok(false);
+        }
+
+        // Get current profile_id before update (H4)
+        let current_profile_id: Option<String> = tx
+            .query_row(
+                "SELECT profile_id FROM connection_states WHERE link_name = ?",
+                params![target_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+
+        // Mark operation as cancelled
+        tx.execute(
+            "UPDATE operations SET status = 'cancelled', completed_at = datetime('now'), error = 'cancelled' WHERE id = ?",
+            params![operation_id.as_str()],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        // Update connection state to Disconnected with cancelled reason
+        tx.execute(
+            "UPDATE connection_states SET state = 'Disconnected', reason = 'cancelled', error = NULL, updated_at = datetime('now') WHERE link_name = ?",
+            params![target_id],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        // Record exactly one cancelled event with profile_id (H4)
+        self.record_event(
+            &tx,
+            "ConnectionStateChanged",
+            &StateChange {
+                link_name: target_id,
+                profile_id: current_profile_id.map(|p| ProfileId::new(p).ok()).flatten(),
+                state: ConnectionState::Disconnected,
+                operation_id: Some(operation_id.clone()),
+                reason: Some(DisconnectReason::Cancelled),
+                error: None,
+            },
+        )?;
+
+        tx.commit().map_err(|_| ApiError::Failed)?;
+        Ok(true)
+    }
+
+    /// Drain committed events from the event journal since a given event ID
+    /// Returns events in order for daemon to publish on D-Bus
+    pub async fn drain_events(&self, since_id: i64) -> Result<Vec<CommittedEvent>> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, event_type, payload, operation_id, created_at
+                 FROM event_journal
+                 WHERE id > ?
+                 ORDER BY id ASC",
+            )
+            .map_err(|_| ApiError::Failed)?;
+
+        let events = stmt
+            .query_map(params![since_id], |row| {
+                let payload_str: String = row.get(2)?;
+                let payload: serde_json::Value =
+                    serde_json::from_str(&payload_str).unwrap_or(serde_json::Value::Null);
+                Ok(CommittedEvent {
+                    id: row.get(0)?,
+                    event_type: row.get(1)?,
+                    payload,
+                    operation_id: row.get(3)?,
+                    created_at: row.get(4)?,
+                })
+            })
+            .map_err(|_| ApiError::Failed)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| ApiError::Failed)?;
+
+        Ok(events)
+    }
+
+    /// Get the latest event ID from the journal
+    pub async fn latest_event_id(&self) -> Result<i64> {
+        let conn = self.conn.lock().await;
+        let id: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM event_journal",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| ApiError::Failed)?;
+        Ok(id)
+    }
+
+    /// Get current connection state for a link
+    /// Returns NotFound if link doesn't exist in connection_states
+    /// Returns Failed if state value is corrupt (invalid parse)
+    pub async fn get_connection_state(&self, link_name: &str) -> Result<ConnectionState> {
+        let conn = self.conn.lock().await;
+        let state: Option<String> = conn
+            .query_row(
+                "SELECT state FROM connection_states WHERE link_name = ?",
+                params![link_name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+
+        let state_str = state.ok_or(ApiError::NotFound)?; // NotFound if link doesn't exist
+        state_str.parse().map_err(|_| ApiError::Failed) // Failed if corrupt state value
+    }
+
+    /// Record an event in the journal
+    fn record_event<T: Serialize + HasOperationId>(
+        &self,
+        tx: &Transaction,
+        event_type: &str,
+        payload: &T,
+    ) -> Result<()> {
+        let payload_str = serde_json::to_string(payload).map_err(|_| ApiError::Failed)?;
+        tx.execute(
+            "INSERT INTO event_journal (event_type, payload, operation_id)
+             VALUES (?, ?, ?)",
+            params![event_type, payload_str, payload.get_operation_id()],
+        )
+        .map_err(|_| ApiError::Failed)?;
+        Ok(())
+    }
+
+    /// Credential operations
+    pub async fn save_credential(
+        &self,
+        cred: &crate::types::CredentialMetadata,
+        operation_id: &OperationId,
+    ) -> Result<()> {
+        // H7: Validate CredentialId format
+        CredentialId::is_valid(cred.id.as_str())
+            .then(|| ())
+            .ok_or(ApiError::InvalidArg)?;
+
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
+
+        // Check idempotency
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT id FROM operations WHERE id = ?",
+                params![operation_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+
+        if let Some(_) = existing {
+            let existing_target: Option<String> = tx
+                .query_row(
+                    "SELECT target_id FROM operations WHERE id = ?",
+                    params![operation_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| ApiError::Failed)?;
+
+            if existing_target.as_deref() == Some(cred.id.as_str()) {
+                tx.commit().map_err(|_| ApiError::Failed)?;
+                return Ok(());
+            } else {
+                return Err(ApiError::Conflict);
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO credentials (id, kind, subject, issuer, serial, not_before, not_after,
+                                     expired, san, eku, has_private_key, is_ca, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+             ON CONFLICT(id) DO UPDATE SET
+                 kind = excluded.kind,
+                 subject = excluded.subject,
+                 issuer = excluded.issuer,
+                 serial = excluded.serial,
+                 not_before = excluded.not_before,
+                 not_after = excluded.not_after,
+                 expired = excluded.expired,
+                 san = excluded.san,
+                 eku = excluded.eku,
+                 has_private_key = excluded.has_private_key,
+                 is_ca = excluded.is_ca,
+                 updated_at = datetime('now')",
+            params![
+                cred.id.as_str(),
+                cred.kind,
+                cred.subject,
+                cred.issuer,
+                cred.serial,
+                cred.not_before,
+                cred.not_after,
+                cred.expired as i64,
+                serde_json::to_string(&cred.san).unwrap(),
+                serde_json::to_string(&cred.eku).unwrap(),
+                cred.has_private_key as i64,
+                cred.is_ca as i64,
+            ],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        tx.execute(
+            "INSERT INTO operations (id, operation_kind, target_type, target_id, payload, status)
+             VALUES (?, 'import_credential', 'credential', ?, ?, 'completed')",
+            params![
+                operation_id.as_str(),
+                cred.id.as_str(),
+                serde_json::to_string(cred).unwrap()
+            ],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        self.record_event(
+            &tx,
+            "CredentialChanged",
+            &CredentialChange {
+                credential_id: cred.id.clone(),
+                change: CredentialChangeType::Imported,
+                operation_id: operation_id.clone(),
+            },
+        )?;
+
+        tx.commit().map_err(|_| ApiError::Failed)?;
+        Ok(())
+    }
+
+    pub async fn delete_credential(
+        &self,
+        id: &CredentialId,
+        operation_id: &OperationId,
+    ) -> Result<()> {
+        // H7: Validate CredentialId format
+        CredentialId::is_valid(id.as_str())
+            .then(|| ())
+            .ok_or(ApiError::InvalidArg)?;
+
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
+
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT id FROM operations WHERE id = ?",
+                params![operation_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+
+        if let Some(_) = existing {
+            let existing_target: Option<String> = tx
+                .query_row(
+                    "SELECT target_id FROM operations WHERE id = ?",
+                    params![operation_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| ApiError::Failed)?;
+
+            if existing_target.as_deref() == Some(id.as_str()) {
+                tx.commit().map_err(|_| ApiError::Failed)?;
+                return Ok(());
+            } else {
+                return Err(ApiError::Conflict);
+            }
+        }
+
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM credentials WHERE id = ?",
+                params![id.as_str()],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?
+            .is_some();
+
+        if !exists {
+            return Err(ApiError::NotFound);
+        }
+
+        tx.execute("DELETE FROM credentials WHERE id = ?", params![id.as_str()])
+            .map_err(|_| ApiError::Failed)?;
+
+        tx.execute(
+            "INSERT INTO operations (id, operation_kind, target_type, target_id, payload, status)
+             VALUES (?, 'delete_credential', 'credential', ?, '{}', 'completed')",
+            params![operation_id.as_str(), id.as_str()],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        self.record_event(
+            &tx,
+            "CredentialChanged",
+            &CredentialChange {
+                credential_id: id.clone(),
+                change: CredentialChangeType::Deleted,
+                operation_id: operation_id.clone(),
+            },
+        )?;
+
+        tx.commit().map_err(|_| ApiError::Failed)?;
+        Ok(())
+    }
+
+    pub async fn set_trust(
+        &self,
+        id: &CredentialId,
+        trusted: bool,
+        operation_id: &OperationId,
+    ) -> Result<()> {
+        // H7: Validate CredentialId format
+        CredentialId::is_valid(id.as_str())
+            .then(|| ())
+            .ok_or(ApiError::InvalidArg)?;
+
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
+
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT id FROM operations WHERE id = ?",
+                params![operation_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+
+        if let Some(_) = existing {
+            let existing_target: Option<String> = tx
+                .query_row(
+                    "SELECT target_id FROM operations WHERE id = ?",
+                    params![operation_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| ApiError::Failed)?;
+
+            if existing_target.as_deref() == Some(id.as_str()) {
+                tx.commit().map_err(|_| ApiError::Failed)?;
+                return Ok(());
+            } else {
+                return Err(ApiError::Conflict);
+            }
+        }
+
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM credentials WHERE id = ?",
+                params![id.as_str()],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?
+            .is_some();
+
+        if !exists {
+            return Err(ApiError::NotFound);
+        }
+
+        if trusted {
+            tx.execute(
+                "INSERT OR IGNORE INTO trust_anchors (credential_id, added_at) VALUES (?, datetime('now'))",
+                params![id.as_str()],
+            )
+            .map_err(|_| ApiError::Failed)?;
+        } else {
+            tx.execute(
+                "DELETE FROM trust_anchors WHERE credential_id = ?",
+                params![id.as_str()],
+            )
+            .map_err(|_| ApiError::Failed)?;
+        }
+
+        tx.execute(
+            "INSERT INTO operations (id, operation_kind, target_type, target_id, payload, status)
+             VALUES (?, 'trust', 'credential', ?, ?, 'completed')",
+            params![
+                operation_id.as_str(),
+                id.as_str(),
+                serde_json::json!({"trusted": trusted}).to_string(),
+            ],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        self.record_event(
+            &tx,
+            "CredentialChanged",
+            &CredentialChange {
+                credential_id: id.clone(),
+                change: if trusted {
+                    CredentialChangeType::TrustAdded
+                } else {
+                    CredentialChangeType::TrustRemoved
+                },
+                operation_id: operation_id.clone(),
+            },
+        )?;
+
+        tx.commit().map_err(|_| ApiError::Failed)?;
+        Ok(())
+    }
+
+    fn valid_transition(from: ConnectionState, to: ConnectionState) -> bool {
+        use ConnectionState::*;
+        match (from, to) {
+            (Disconnected, Validating) => true,
+            (Validating, PreparingCredentials) => true,
+            (Validating, Disconnected) => true,
+            (PreparingCredentials, StartingProvider) => true,
+            (PreparingCredentials, Disconnected) => true,
+            (StartingProvider, Connecting) => true,
+            (StartingProvider, Disconnected) => true,
+            (Connecting, ApplyingNetworkPolicy) => true,
+            (Connecting, Disconnected) => true,
+            (ApplyingNetworkPolicy, Connected) => true,
+            (ApplyingNetworkPolicy, Disconnected) => true,
+            (Connected, Disconnected) => true,
+            (Validating, Validating)
+            | (PreparingCredentials, PreparingCredentials)
+            | (StartingProvider, StartingProvider)
+            | (Connecting, Connecting)
+            | (ApplyingNetworkPolicy, ApplyingNetworkPolicy)
+            | (Connected, Connected) => true,
+            (Disconnected, Disconnected) => true, // Idempotent disconnect
+            _ => false,
+        }
+    }
+}
+
+/// Trait to extract operation_id from event payloads
+trait HasOperationId {
+    fn get_operation_id(&self) -> Option<String>;
+}
+
+impl HasOperationId for ProfileChange {
+    fn get_operation_id(&self) -> Option<String> {
+        Some(self.operation_id.as_str().to_string())
+    }
+}
+
+impl HasOperationId for CredentialChange {
+    fn get_operation_id(&self) -> Option<String> {
+        Some(self.operation_id.as_str().to_string())
+    }
+}
+
+impl HasOperationId for PolicyChange {
+    fn get_operation_id(&self) -> Option<String> {
+        Some(self.operation_id.as_str().to_string())
+    }
+}
+
+impl HasOperationId for StateChange {
+    fn get_operation_id(&self) -> Option<String> {
+        self.operation_id.as_ref().map(|o| o.as_str().to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    async fn create_test_manager() -> (StateManager, tempfile::TempDir) {
+        let dir = tempdir().unwrap();
+        let path = dir.path().to_str().unwrap().to_string();
+        let manager = StateManager::new(Some(path.clone())).await.unwrap();
+        // Keep the tempdir alive - it will be dropped when the tuple is dropped
+        (manager, dir)
+    }
+
+    fn get_temp_path(dir: &tempfile::TempDir) -> String {
+        dir.path().to_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn state_survives_reopen() {
+        let (manager, dir) = create_test_manager().await;
+        let path = get_temp_path(&dir);
+
+        let profile = Profile {
+            id: ProfileId::new("test-vpn".to_string()).unwrap(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let op_id = OperationId::new();
+
+        // First check the profile validation
+        if let Err(e) = profile.validate() {
+            eprintln!("Profile validation failed: {:?}", e);
+        }
+
+        let result = manager.save_profile(&profile, &op_id).await;
+        if let Err(e) = &result {
+            eprintln!("Error: {:?}", e);
+        }
+        result.unwrap();
+
+        // Reopen and verify
+        drop(manager); // Explicitly drop to close the connection
+        let manager2 = StateManager::new(Some(path)).await.unwrap();
+        let profile = manager2
+            .get_profile(&ProfileId::new("test-vpn".to_string()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(profile.name, "Test VPN");
+        assert_eq!(profile.gateway, "vpn.example.com");
+        // No secrets in stored profile
+    }
+
+    #[tokio::test]
+    async fn valid_credential_id_format() {
+        // Test that 64-char hex is valid
+        let id = "sha256:".to_string() + &"a".repeat(64);
+        assert!(CredentialId::is_valid(&id));
+
+        // Test that 32-char hex is invalid
+        let id = "sha256:".to_string() + &"a".repeat(32);
+        assert!(!CredentialId::is_valid(&id));
+    }
+
+    #[tokio::test]
+    async fn operations_are_transactional() {
+        let (manager, _dir) = create_test_manager().await;
+        let profile = Profile {
+            id: ProfileId::new("test-vpn".to_string()).unwrap(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+
+        let op_id = OperationId::new();
+        manager.save_profile(&profile, &op_id).await.unwrap();
+
+        // Second save with same operation_id is idempotent
+        manager.save_profile(&profile, &op_id).await.unwrap();
+
+        // Same operation_id with different profile fails
+        let profile2 = Profile {
+            id: ProfileId::new("other-vpn".to_string()).unwrap(),
+            ..profile.clone()
+        };
+        let result = manager.save_profile(&profile2, &op_id).await;
+        assert!(matches!(result, Err(ApiError::Conflict)));
+    }
+
+    #[tokio::test]
+    async fn connect_start_and_advance_idempotency() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        // First create a profile since start_connect needs it
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let save_op = OperationId::new();
+        manager.save_profile(&profile, &save_op).await.unwrap();
+
+        // Start connect - Validating
+        let result = manager.start_connect("wlan0", &profile_id, &op_id).await;
+        if let Err(e) = &result {
+            eprintln!("start_connect error: {:?}", e);
+        }
+        let result = result.unwrap();
+        assert_eq!(result.state, ConnectionState::Validating);
+        assert_eq!(result.operation_id, op_id);
+        assert!(result.changed);
+
+        // Complete the connect operation
+        manager
+            .advance_state("wlan0", ConnectionState::PreparingCredentials, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::StartingProvider, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::Connecting, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::ApplyingNetworkPolicy, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::Connected, &op_id)
+            .await
+            .unwrap();
+
+        // Now operation is completed - idempotent replay should return changed=false
+        let result = manager
+            .start_connect("wlan0", &profile_id, &op_id)
+            .await
+            .unwrap();
+        assert!(!result.changed);
+        assert_eq!(result.state, ConnectionState::Connected);
+    }
+
+    #[tokio::test]
+    async fn connect_advance_through_lifecycle() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        // First create a profile
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let save_op = OperationId::new();
+        manager.save_profile(&profile, &save_op).await.unwrap();
+
+        // Start connect
+        let result = manager
+            .start_connect("wlan0", &profile_id, &op_id)
+            .await
+            .unwrap();
+        assert_eq!(result.state, ConnectionState::Validating);
+
+        // Advance through each intermediate state
+        let states = [
+            ConnectionState::PreparingCredentials,
+            ConnectionState::StartingProvider,
+            ConnectionState::Connecting,
+            ConnectionState::ApplyingNetworkPolicy,
+            ConnectionState::Connected,
+        ];
+
+        for state in states {
+            let result = manager.advance_state("wlan0", state, &op_id).await.unwrap();
+            assert_eq!(result.state, state);
+            assert_eq!(result.operation_id, op_id);
+            assert_eq!(result.is_terminal, state == ConnectionState::Connected);
+        }
+
+        // After Connected, advancing to same state is idempotent
+        let result = manager
+            .advance_state("wlan0", ConnectionState::Connected, &op_id)
+            .await
+            .unwrap();
+        assert_eq!(result.state, ConnectionState::Connected);
+        assert_eq!(result.is_terminal, true);
+    }
+
+    #[tokio::test]
+    async fn concurrent_connect_conflict() {
+        let (manager, _dir) = create_test_manager().await;
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+        let op1 = OperationId::new();
+        let op2 = OperationId::new();
+
+        // First create a profile
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let save_op = OperationId::new();
+        manager.save_profile(&profile, &save_op).await.unwrap();
+
+        // Start first connect
+        let r1 = manager.start_connect("wlan0", &profile_id, &op1).await;
+        assert!(r1.is_ok(), "First connect should succeed");
+
+        // Second connect with different operation_id on same link should conflict
+        let r2 = manager.start_connect("wlan0", &profile_id, &op2).await;
+        assert!(
+            matches!(r2, Err(ApiError::Conflict)),
+            "Second connect should conflict, got {:?}",
+            r2
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_idempotency() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        // First create a profile and link, and connect it
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        manager
+            .save_profile(&profile, &OperationId::new())
+            .await
+            .unwrap();
+
+        // Complete a full connect to Connected state, so link exists and is not running
+        let connect_op = OperationId::new();
+        manager
+            .start_connect("wlan0", &profile_id, &connect_op)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::PreparingCredentials, &connect_op)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::StartingProvider, &connect_op)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::Connecting, &connect_op)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::ApplyingNetworkPolicy, &connect_op)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::Connected, &connect_op)
+            .await
+            .unwrap();
+
+        // Now disconnect with a new operation_id - should work since connect is completed
+        let result = manager
+            .disconnect("wlan0", DisconnectReason::Requested, &op_id)
+            .await
+            .unwrap();
+        assert_eq!(result.state, ConnectionState::Disconnected);
+
+        // Replay same operation_id - idempotent
+        let result = manager
+            .disconnect("wlan0", DisconnectReason::Requested, &op_id)
+            .await
+            .unwrap();
+        assert_eq!(result.state, ConnectionState::Disconnected);
+    }
+
+    #[tokio::test]
+    async fn disconnect_conflict_with_running_connect() {
+        let (manager, _dir) = create_test_manager().await;
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+        let op1 = OperationId::new();
+        let op2 = OperationId::new();
+
+        // First create a profile
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let save_op = OperationId::new();
+        manager.save_profile(&profile, &save_op).await.unwrap();
+
+        // Start connect
+        manager
+            .start_connect("wlan0", &profile_id, &op1)
+            .await
+            .unwrap();
+
+        // Try to disconnect with different operation_id - should conflict
+        let result = manager
+            .disconnect("wlan0", DisconnectReason::Requested, &op2)
+            .await;
+        assert!(
+            matches!(result, Err(ApiError::Conflict)),
+            "Disconnect should conflict with running connect, got {:?}",
+            result
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_running_connect() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        // First create a profile
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let save_op = OperationId::new();
+        manager.save_profile(&profile, &save_op).await.unwrap();
+
+        // Start connect (intermediate state)
+        manager
+            .start_connect("wlan0", &profile_id, &op_id)
+            .await
+            .unwrap();
+
+        // Cancel it
+        let accepted = manager.cancel_operation(&op_id).await.unwrap();
+        assert!(accepted);
+
+        // State should be Disconnected with cancelled reason
+        let state = manager.get_connection_state("wlan0").await.unwrap();
+        assert_eq!(state, ConnectionState::Disconnected);
+
+        // Cancel again - idempotent, accepted=false
+        let accepted = manager.cancel_operation(&op_id).await.unwrap();
+        assert!(!accepted);
+
+        // Cancel unknown operation - accepted=false
+        let unknown = OperationId::new();
+        let accepted = manager.cancel_operation(&unknown).await.unwrap();
+        assert!(!accepted);
+    }
+
+    #[tokio::test]
+    async fn cancel_completed_operation_returns_false() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        // First create a profile
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let save_op = OperationId::new();
+        manager.save_profile(&profile, &save_op).await.unwrap();
+
+        // Complete a full connect
+        manager
+            .start_connect("wlan0", &profile_id, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::PreparingCredentials, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::StartingProvider, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::Connecting, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::ApplyingNetworkPolicy, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::Connected, &op_id)
+            .await
+            .unwrap();
+
+        // Try to cancel completed operation - should return false, no event
+        let accepted = manager.cancel_operation(&op_id).await.unwrap();
+        assert!(!accepted);
+
+        // State should remain Connected
+        let state = manager.get_connection_state("wlan0").await.unwrap();
+        assert_eq!(state, ConnectionState::Connected);
+    }
+
+    #[tokio::test]
+    async fn cancel_disconnect_operation() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        // First create a profile
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let save_op = OperationId::new();
+        manager.save_profile(&profile, &save_op).await.unwrap();
+
+        // Complete a full connect first
+        manager
+            .start_connect("wlan0", &profile_id, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::PreparingCredentials, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::StartingProvider, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::Connecting, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::ApplyingNetworkPolicy, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::Connected, &op_id)
+            .await
+            .unwrap();
+
+        // Start disconnect with new token
+        let disconnect_op = OperationId::new();
+        manager
+            .disconnect("wlan0", DisconnectReason::Requested, &disconnect_op)
+            .await
+            .unwrap();
+
+        // Disconnect is terminal, cannot cancel (already completed)
+        let accepted = manager.cancel_operation(&disconnect_op).await.unwrap();
+        assert!(!accepted);
+    }
+
+    #[tokio::test]
+    async fn same_operation_id_reused_on_different_object_conflicts() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id1 = ProfileId::new("test-vpn".to_string()).unwrap();
+        let profile_id2 = ProfileId::new("other-vpn".to_string()).unwrap();
+
+        // First create profiles
+        let profile1 = Profile {
+            id: profile_id1.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let profile2 = Profile {
+            id: profile_id2.clone(),
+            ..profile1.clone()
+        };
+        let save_op1 = OperationId::new();
+        let save_op2 = OperationId::new();
+        manager.save_profile(&profile1, &save_op1).await.unwrap();
+        manager.save_profile(&profile2, &save_op2).await.unwrap();
+
+        // Use op_id for first profile
+        manager
+            .start_connect("wlan0", &profile_id1, &op_id)
+            .await
+            .unwrap();
+
+        // Try to use same op_id for different profile on different link - Conflict
+        let result = manager.start_connect("eth0", &profile_id2, &op_id).await;
+        assert!(
+            matches!(result, Err(ApiError::Conflict)),
+            "Same operation_id on different object should conflict, got {:?}",
+            result
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_connected_event_only_once() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        // First create a profile
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let save_op = OperationId::new();
+        manager.save_profile(&profile, &save_op).await.unwrap();
+
+        // Complete a full connect
+        manager
+            .start_connect("wlan0", &profile_id, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::PreparingCredentials, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::StartingProvider, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::Connecting, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::ApplyingNetworkPolicy, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::Connected, &op_id)
+            .await
+            .unwrap();
+
+        // Advance to Connected again (idempotent) - should not create duplicate event
+        let result = manager
+            .advance_state("wlan0", ConnectionState::Connected, &op_id)
+            .await
+            .unwrap();
+        assert_eq!(result.state, ConnectionState::Connected);
+
+        // Drain events - should have exactly one Connected event for this operation
+        let events = manager.drain_events(0).await.unwrap();
+        let connected_events: Vec<_> = events
+            .iter()
+            .filter(|e| e.event_type == "ConnectionStateChanged")
+            .filter(|e| e.payload.get("state").and_then(|v| v.as_str()) == Some("Connected"))
+            .filter(|e| {
+                e.payload.get("operation_id").and_then(|v| v.as_str()) == Some(op_id.as_str())
+            })
+            .collect();
+        assert_eq!(
+            connected_events.len(),
+            1,
+            "Should have exactly one Connected event, got {:?}",
+            connected_events
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_disconnected_event_only_once() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        // First create a profile
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let save_op = OperationId::new();
+        manager.save_profile(&profile, &save_op).await.unwrap();
+
+        // Complete a full connect
+        manager
+            .start_connect("wlan0", &profile_id, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::PreparingCredentials, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::StartingProvider, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::Connecting, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::ApplyingNetworkPolicy, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::Connected, &op_id)
+            .await
+            .unwrap();
+
+        // Disconnect with a NEW operation_id
+        let disconnect_op = OperationId::new();
+        manager
+            .disconnect("wlan0", DisconnectReason::Requested, &disconnect_op)
+            .await
+            .unwrap();
+
+        // Disconnect again (idempotent) with SAME disconnect operation_id
+        manager
+            .disconnect("wlan0", DisconnectReason::Requested, &disconnect_op)
+            .await
+            .unwrap();
+
+        // Drain events - should have exactly one Disconnected event
+        let events = manager.drain_events(0).await.unwrap();
+        let disconnected_events: Vec<_> = events
+            .iter()
+            .filter(|e| e.event_type == "ConnectionStateChanged")
+            .filter(|e| e.payload.get("state").and_then(|v| v.as_str()) == Some("Disconnected"))
+            .filter(|e| {
+                e.payload.get("operation_id").and_then(|v| v.as_str())
+                    == Some(disconnect_op.as_str())
+            })
+            .collect();
+        assert_eq!(
+            disconnected_events.len(),
+            1,
+            "Should have exactly one Disconnected event, got {:?}",
+            disconnected_events
+        );
+    }
+
+    #[tokio::test]
+    async fn event_drain_since_id() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        // First create a profile
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let save_op = OperationId::new();
+        manager.save_profile(&profile, &save_op).await.unwrap();
+
+        // Get initial event ID
+        let initial_id = manager.latest_event_id().await.unwrap();
+
+        // Start connect - generates Validating event
+        manager
+            .start_connect("wlan0", &profile_id, &op_id)
+            .await
+            .unwrap();
+
+        // Drain events since initial
+        let events = manager.drain_events(initial_id).await.unwrap();
+        assert!(!events.is_empty());
+        assert_eq!(events[0].event_type, "ConnectionStateChanged");
+        assert_eq!(events[0].payload["state"], "Validating");
+
+        // Advance to next state
+        let mid_id = manager.latest_event_id().await.unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::PreparingCredentials, &op_id)
+            .await
+            .unwrap();
+
+        // Drain events since mid_id
+        let events = manager.drain_events(mid_id).await.unwrap();
+        assert!(!events.is_empty());
+        assert_eq!(events[0].payload["state"], "PreparingCredentials");
+    }
+
+    #[tokio::test]
+    async fn profile_without_secrets() {
+        let (manager, _dir) = create_test_manager().await;
+        let profile = Profile {
+            id: ProfileId::new("test-vpn".to_string()).unwrap(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "eap-tls".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: "eap@example.com".to_string(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+
+        let op_id = OperationId::new();
+        manager.save_profile(&profile, &op_id).await.unwrap();
+
+        let stored = manager.get_profile(&profile.id).await.unwrap();
+        // Verify no secret fields exist in stored profile
+        let json = serde_json::to_value(&stored).unwrap();
+        assert!(json.get("eap_secret").is_none());
+        assert!(json.get("password").is_none());
+        assert!(json.get("content_b64").is_none());
+        // Private key paths not stored
+    }
+
+    #[tokio::test]
+    async fn link_get_and_list() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        // First create a profile
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let save_op = OperationId::new();
+        manager.save_profile(&profile, &save_op).await.unwrap();
+
+        // Start connect - creates link
+        let result = manager
+            .start_connect("wlan0", &profile_id, &op_id)
+            .await
+            .unwrap();
+        assert!(result.changed);
+
+        // get_link should return the link
+        let link = manager.get_link("wlan0").await.unwrap();
+        assert_eq!(link.name, "wlan0");
+        assert_eq!(link.link_type, "vpn-profile");
+        assert_eq!(link.state, ConnectionState::Validating);
+        assert!(!link.carrier);
+        assert_eq!(link.profile_id, Some(profile_id.clone()));
+        assert_eq!(link.provider_id, Some("".to_string()));
+
+        // list_links should contain it
+        let links = manager.list_links().await.unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].name, "wlan0");
+    }
+
+    #[tokio::test]
+    async fn link_unknown_not_found() {
+        let (manager, _dir) = create_test_manager().await;
+        let result = manager.get_link("nonexistent").await;
+        assert!(matches!(result, Err(ApiError::NotFound)));
+    }
+
+    #[tokio::test]
+    async fn connect_result_changed_detection() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        // First create a profile
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let save_op = OperationId::new();
+        manager.save_profile(&profile, &save_op).await.unwrap();
+
+        // First start_connect - changed=true
+        let result = manager
+            .start_connect("wlan0", &profile_id, &op_id)
+            .await
+            .unwrap();
+        assert!(result.changed);
+        assert_eq!(result.state, ConnectionState::Validating);
+
+        // Complete the connect operation
+        manager
+            .advance_state("wlan0", ConnectionState::PreparingCredentials, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::StartingProvider, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::Connecting, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::ApplyingNetworkPolicy, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::Connected, &op_id)
+            .await
+            .unwrap();
+
+        // Now operation is completed - idempotent replay should return changed=false
+        let result = manager
+            .start_connect("wlan0", &profile_id, &op_id)
+            .await
+            .unwrap();
+        assert!(!result.changed);
+        assert_eq!(result.state, ConnectionState::Connected);
+    }
+
+    #[tokio::test]
+    async fn advance_result_changed_detection() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        // First create a profile
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let save_op = OperationId::new();
+        manager.save_profile(&profile, &save_op).await.unwrap();
+
+        // Start connect
+        manager
+            .start_connect("wlan0", &profile_id, &op_id)
+            .await
+            .unwrap();
+
+        // First advance - changed=true
+        let result = manager
+            .advance_state("wlan0", ConnectionState::PreparingCredentials, &op_id)
+            .await
+            .unwrap();
+        assert!(result.changed);
+        assert_eq!(result.state, ConnectionState::PreparingCredentials);
+
+        // Idempotent replay - changed=false
+        let result = manager
+            .advance_state("wlan0", ConnectionState::PreparingCredentials, &op_id)
+            .await
+            .unwrap();
+        assert!(!result.changed);
+        assert_eq!(result.state, ConnectionState::PreparingCredentials);
+    }
+
+    #[tokio::test]
+    async fn save_profile_changed_detection() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+
+        // First save - changed=true
+        let result = manager.save_profile(&profile, &op_id).await.unwrap();
+        assert!(result.changed);
+
+        // Idempotent replay - changed=false
+        let result = manager.save_profile(&profile, &op_id).await.unwrap();
+        assert!(!result.changed);
+    }
+
+    #[tokio::test]
+    async fn delete_profile_changed_detection() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let save_op = OperationId::new();
+        manager.save_profile(&profile, &save_op).await.unwrap();
+
+        // First delete - changed=true
+        let result = manager.delete_profile(&profile_id, &op_id).await.unwrap();
+        assert!(result.changed);
+
+        // Idempotent replay - changed=false
+        let result = manager.delete_profile(&profile_id, &op_id).await.unwrap();
+        assert!(!result.changed);
+    }
+
+    // B2: start_connect with same token = idempotent; disconnect with same token rolls back only with reason=Failed
+    #[tokio::test]
+    async fn b2_start_connect_idempotent_disconnect_rolls_back() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        // First create a profile
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let save_op = OperationId::new();
+        manager.save_profile(&profile, &save_op).await.unwrap();
+
+        // Start connect - Validating
+        let result = manager
+            .start_connect("wlan0", &profile_id, &op_id)
+            .await
+            .unwrap();
+        assert!(result.changed);
+        assert_eq!(result.state, ConnectionState::Validating);
+
+        // Advance to PreparingCredentials
+        manager
+            .advance_state("wlan0", ConnectionState::PreparingCredentials, &op_id)
+            .await
+            .unwrap();
+
+        // start_connect again with SAME token - B2: idempotent replay, NO rollback
+        let result = manager
+            .start_connect("wlan0", &profile_id, &op_id)
+            .await
+            .unwrap();
+        assert!(!result.changed); // Idempotent - no change
+        assert_eq!(result.state, ConnectionState::PreparingCredentials);
+
+        // disconnect with SAME token - B2: rolls back running connect to Disconnected(reason=Failed)
+        let result = manager
+            .disconnect("wlan0", DisconnectReason::Failed, &op_id)
+            .await
+            .unwrap();
+        assert!(result.changed);
+        assert_eq!(result.state, ConnectionState::Disconnected);
+
+        // Verify event has error=Failed for rollback
+        let events = manager.drain_events(0).await.unwrap();
+        let rollback_event = events.iter().find(|e| {
+            e.event_type == "ConnectionStateChanged"
+                && e.payload["state"] == "Disconnected"
+                && e.payload["operation_id"] == op_id.as_str()
+                && e.payload["reason"] == "failed"
+        });
+        assert!(rollback_event.is_some(), "Should have rollback event");
+        let event = rollback_event.unwrap();
+        assert_eq!(
+            event.payload["error"], "Failed",
+            "Rollback event should have error=Failed"
+        );
+        assert_eq!(
+            event.payload["profile_id"],
+            profile_id.as_str(),
+            "Rollback event should have profile_id"
+        );
+
+        // After rollback, new connect with NEW token should work
+        let new_op_id = OperationId::new();
+        let result = manager
+            .start_connect("wlan0", &profile_id, &new_op_id)
+            .await
+            .unwrap();
+        assert!(result.changed);
+        assert_eq!(result.state, ConnectionState::Validating);
+    }
+
+    // B2: disconnect with connect token but reason=Requested = Conflict
+    #[tokio::test]
+    async fn b2_disconnect_connect_token_requested_conflict() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let save_op = OperationId::new();
+        manager.save_profile(&profile, &save_op).await.unwrap();
+
+        manager
+            .start_connect("wlan0", &profile_id, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::PreparingCredentials, &op_id)
+            .await
+            .unwrap();
+
+        // disconnect with connect token but reason=Requested = Conflict
+        let result = manager
+            .disconnect("wlan0", DisconnectReason::Requested, &op_id)
+            .await;
+        assert!(
+            matches!(result, Err(ApiError::Conflict)),
+            "Requested with connect token should Conflict, got {:?}",
+            result
+        );
+    }
+
+    // B2: disconnect with same disconnect token same reason = idempotent
+    #[tokio::test]
+    async fn b2_disconnect_idempotent_same_token_same_reason() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let save_op = OperationId::new();
+        manager.save_profile(&profile, &save_op).await.unwrap();
+
+        manager
+            .start_connect("wlan0", &profile_id, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::PreparingCredentials, &op_id)
+            .await
+            .unwrap();
+
+        // First disconnect with Failed
+        let result = manager
+            .disconnect("wlan0", DisconnectReason::Failed, &op_id)
+            .await
+            .unwrap();
+        assert!(result.changed);
+
+        // Second disconnect with SAME token and SAME reason = idempotent
+        let result = manager
+            .disconnect("wlan0", DisconnectReason::Failed, &op_id)
+            .await
+            .unwrap();
+        assert!(!result.changed);
+        assert_eq!(result.state, ConnectionState::Disconnected);
+
+        // Event should be exactly one
+        let events = manager.drain_events(0).await.unwrap();
+        let failed_events: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                e.event_type == "ConnectionStateChanged"
+                    && e.payload["state"] == "Disconnected"
+                    && e.payload["operation_id"] == op_id.as_str()
+                    && e.payload["reason"] == "failed"
+            })
+            .collect();
+        assert_eq!(
+            failed_events.len(),
+            1,
+            "Should have exactly one Failed event"
+        );
+    }
+
+    // B2: disconnect with same disconnect token but different reason = Conflict
+    #[tokio::test]
+    async fn b2_disconnect_same_token_different_reason_conflict() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let save_op = OperationId::new();
+        manager.save_profile(&profile, &save_op).await.unwrap();
+
+        manager
+            .start_connect("wlan0", &profile_id, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::PreparingCredentials, &op_id)
+            .await
+            .unwrap();
+
+        // First disconnect with Failed
+        manager
+            .disconnect("wlan0", DisconnectReason::Failed, &op_id)
+            .await
+            .unwrap();
+
+        // Second disconnect with SAME token but different reason = Conflict
+        let result = manager
+            .disconnect("wlan0", DisconnectReason::Requested, &op_id)
+            .await;
+        assert!(
+            matches!(result, Err(ApiError::Conflict)),
+            "Same token different reason should Conflict, got {:?}",
+            result
+        );
+    }
+
+    // B2: disconnect with completed connect token = Conflict (different method)
+    #[tokio::test]
+    async fn b2_disconnect_completed_connect_token_conflict() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let save_op = OperationId::new();
+        manager.save_profile(&profile, &save_op).await.unwrap();
+
+        // Complete a full connect
+        manager
+            .start_connect("wlan0", &profile_id, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::PreparingCredentials, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::StartingProvider, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::Connecting, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::ApplyingNetworkPolicy, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::Connected, &op_id)
+            .await
+            .unwrap();
+
+        // disconnect with completed connect token = Conflict (different method)
+        let result = manager
+            .disconnect("wlan0", DisconnectReason::Requested, &op_id)
+            .await;
+        assert!(
+            matches!(result, Err(ApiError::Conflict)),
+            "Completed connect token disconnect should Conflict, got {:?}",
+            result
+        );
+    }
+
+    // B3: Reconciliation after reopen - running operations become cancelled
+    #[tokio::test]
+    async fn reopen_reconciles_running_operations() {
+        let (manager, dir) = create_test_manager().await;
+        let path = get_temp_path(&dir);
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        // First create a profile
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let save_op = OperationId::new();
+        manager.save_profile(&profile, &save_op).await.unwrap();
+
+        // Start connect - creates running operation
+        manager
+            .start_connect("wlan0", &profile_id, &op_id)
+            .await
+            .unwrap();
+
+        // Verify running state
+        let state = manager.get_connection_state("wlan0").await.unwrap();
+        assert_eq!(state, ConnectionState::Validating);
+
+        // Drop manager and reopen - should reconcile
+        drop(manager);
+        let manager2 = StateManager::new(Some(path)).await.unwrap();
+
+        // Link should be Disconnected with lost reason
+        let state = manager2.get_connection_state("wlan0").await.unwrap();
+        assert_eq!(state, ConnectionState::Disconnected);
+
+        // Old token should replay and return current state (idempotent)
+        let result = manager2
+            .advance_state("wlan0", ConnectionState::PreparingCredentials, &op_id)
+            .await
+            .unwrap();
+        assert!(!result.changed); // Old token replay returns current state without change
+        assert_eq!(result.state, ConnectionState::Disconnected);
+
+        // New connect with new token should work
+        let new_op_id = OperationId::new();
+        let result = manager2
+            .start_connect("wlan0", &profile_id, &new_op_id)
+            .await
+            .unwrap();
+        assert!(result.changed);
+        assert_eq!(result.state, ConnectionState::Validating);
+    }
+
+    // B3: take_recovery_events - one-shot, clears cs.profile_id/operation_id
+    #[tokio::test]
+    async fn take_recovery_events_one_shot() {
+        let (manager, dir) = create_test_manager().await;
+        let path = get_temp_path(&dir);
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        // First create a profile
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let save_op = OperationId::new();
+        manager.save_profile(&profile, &save_op).await.unwrap();
+
+        // Start connect - creates running operation
+        manager
+            .start_connect("wlan0", &profile_id, &op_id)
+            .await
+            .unwrap();
+
+        // Drop manager and reopen - should reconcile and create lost event
+        drop(manager);
+        let manager2 = StateManager::new(Some(path)).await.unwrap();
+
+        // Verify link is Disconnected with lost reason
+        let state = manager2.get_connection_state("wlan0").await.unwrap();
+        assert_eq!(state, ConnectionState::Disconnected);
+
+        // take_recovery_events should return the interrupted link with profile_id
+        let recovery = manager2.take_recovery_events().await.unwrap();
+        assert_eq!(recovery.len(), 1);
+        assert_eq!(recovery[0].0, "wlan0");
+        assert_eq!(recovery[0].1, Some(profile_id.clone()));
+
+        // After one-shot, cs.profile_id and cs.operation_id should be cleared
+        // GetLink should NOT show the stale profile_id
+        let link = manager2.get_link("wlan0").await.unwrap();
+        assert_eq!(
+            link.profile_id, None,
+            "GetLink should not show stale profile_id after recovery"
+        );
+
+        // Second call to take_recovery_events should return empty (one-shot)
+        let recovery2 = manager2.take_recovery_events().await.unwrap();
+        assert_eq!(recovery2.len(), 0, "Second take should be empty (one-shot)");
+    }
+
+    // H1: save->delete with same token = Conflict
+    #[tokio::test]
+    async fn save_delete_same_token_conflict() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+
+        // Save with token
+        manager.save_profile(&profile, &op_id).await.unwrap();
+
+        // Delete with SAME token - H1: should Conflict
+        let result = manager.delete_profile(&profile_id, &op_id).await;
+        assert!(
+            matches!(result, Err(ApiError::Conflict)),
+            "save->delete same token should Conflict, got {:?}",
+            result
+        );
+    }
+
+    // H1: Identical save with same token = changed:false
+    #[tokio::test]
+    async fn identical_save_same_token_changed_false() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+
+        // First save - changed=true
+        let result = manager.save_profile(&profile, &op_id).await.unwrap();
+        assert!(result.changed);
+
+        // Identical save with SAME token - changed:false
+        let result = manager.save_profile(&profile, &op_id).await.unwrap();
+        assert!(!result.changed);
+    }
+
+    // H1: Save with same token, different payload = Conflict
+    #[tokio::test]
+    async fn save_same_token_different_payload_conflict() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        let profile1 = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+
+        let mut profile2 = profile1.clone();
+        profile2.name = "Test VPN 2".to_string(); // Different payload
+
+        // First save
+        manager.save_profile(&profile1, &op_id).await.unwrap();
+
+        // Save different payload with SAME token - Conflict
+        let result = manager.save_profile(&profile2, &op_id).await;
+        assert!(
+            matches!(result, Err(ApiError::Conflict)),
+            "save same token different payload should Conflict, got {:?}",
+            result
+        );
+    }
+
+    // M1: Unknown get_connection_state = NotFound without event
+    #[tokio::test]
+    async fn unknown_get_connection_state_not_found() {
+        let (manager, _dir) = create_test_manager().await;
+        let result = manager.get_connection_state("nonexistent").await;
+        // M1: Returns NotFound for unknown link
+        assert!(
+            matches!(result, Err(ApiError::NotFound)),
+            "Unknown link should return NotFound, got {:?}",
+            result
+        );
+    }
+
+    // M1: Unknown disconnect = NotFound without event
+    #[tokio::test]
+    async fn unknown_disconnect_not_found() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let result = manager
+            .disconnect("nonexistent", DisconnectReason::Requested, &op_id)
+            .await;
+        // M1: NotFound without event (should not emit event)
+        // We can't easily test event emission here, but NotFound is expected
+        assert!(
+            matches!(result, Err(ApiError::NotFound)),
+            "Unknown disconnect should NotFound, got {:?}",
+            result
+        );
+    }
+
+    // M2: start_connect with non-existent profile = NotFound
+    #[tokio::test]
+    async fn start_connect_nonexistent_profile_not_found() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("nonexistent".to_string()).unwrap();
+
+        let result = manager.start_connect("wlan0", &profile_id, &op_id).await;
+        assert!(
+            matches!(result, Err(ApiError::NotFound)),
+            "start_connect with nonexistent profile should NotFound, got {:?}",
+            result
+        );
+    }
+
+    // H8: Profile::validate rejects control chars in swanctl fields
+    #[tokio::test]
+    async fn profile_validate_rejects_control_chars() {
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+        let valid_ca_id = CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap();
+        let valid_cert_id = CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap();
+
+        // Test control char in name
+        let mut profile = Profile {
+            id: profile_id.clone(),
+            name: "Test\nVPN".to_string(), // \n control char
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: valid_cert_id.clone(),
+            ca_id: valid_ca_id.clone(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        assert!(profile.validate().is_err());
+
+        // Test control char in gateway
+        profile.name = "Test VPN".to_string();
+        profile.gateway = "vpn\texample.com".to_string(); // \t is allowed, but \r is not
+        profile.gateway = "vpn\r.example.com".to_string(); // \r control char
+        assert!(profile.validate().is_err());
+
+        // Test control char in server_id
+        profile.gateway = "vpn.example.com".to_string();
+        profile.server_id = "server\nid".to_string();
+        assert!(profile.validate().is_err());
+
+        // Test control char in auth
+        profile.server_id = "vpn.example.com".to_string();
+        profile.auth = "cert\n".to_string();
+        assert!(profile.validate().is_err());
+
+        // Test control char in local_id
+        profile.auth = "cert".to_string();
+        profile.local_id = "user\n@example.com".to_string();
+        assert!(profile.validate().is_err());
+
+        // Test control char in eap_id
+        profile.local_id = "user@example.com".to_string();
+        profile.eap_id = "eap\n@example.com".to_string();
+        assert!(profile.validate().is_err());
+
+        // Test control char in proposals_ike
+        profile.eap_id = String::new();
+        profile.proposals_ike = "aes256\n-sha256".to_string();
+        assert!(profile.validate().is_err());
+
+        // Test control char in proposals_esp
+        profile.proposals_ike = "aes256-sha256-modp2048".to_string();
+        profile.proposals_esp = "aes256\n-sha256".to_string();
+        assert!(profile.validate().is_err());
+
+        // Test control char in mode
+        profile.proposals_esp = "aes256-sha256".to_string();
+        profile.mode = "full\n".to_string();
+        assert!(profile.validate().is_err());
+
+        // Test control char in dpd_delay
+        profile.mode = "full".to_string();
+        profile.dpd_delay = "30\ns".to_string();
+        assert!(profile.validate().is_err());
+
+        // Test control char in remote_ts
+        profile.dpd_delay = "30s".to_string();
+        profile.remote_ts = vec!["10.0\n.0.0/8".to_string()];
+        assert!(profile.validate().is_err());
+
+        // Test control char in dns
+        profile.remote_ts = vec![];
+        profile.dns = vec!["8.8\n.8.8".to_string()];
+        assert!(profile.validate().is_err());
+
+        // Valid profile should pass
+        profile.dns = vec!["8.8.8.8".to_string()];
+        assert!(profile.validate().is_ok());
+    }
+
+    // H8: Profile::validate rejects invalid ProfileId format
+    #[tokio::test]
+    async fn profile_validate_rejects_invalid_profile_id() {
+        let _invalid_id = ProfileId::new("-invalid".to_string()).unwrap_err(); // starts with -
+        let valid_id = ProfileId::new("valid-vpn".to_string()).unwrap();
+
+        // Profile with valid ProfileId should pass (if other fields valid)
+        let profile = Profile {
+            id: valid_id,
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        assert!(profile.validate().is_ok());
+    }
+
+    // H7: save_credential validates CredentialId
+    #[tokio::test]
+    async fn save_credential_validates_credential_id() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+
+        // Valid CredentialId should work
+        let cred = crate::types::CredentialMetadata {
+            id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            kind: "x509".to_string(),
+            subject: "CN=test".to_string(),
+            issuer: "CN=ca".to_string(),
+            serial: "1".to_string(),
+            not_before: "2024-01-01".to_string(),
+            not_after: "2025-01-01".to_string(),
+            expired: false,
+            san: vec![],
+            eku: vec![],
+            has_private_key: false,
+            is_ca: false,
+        };
+        let result = manager.save_credential(&cred, &op_id).await;
+        assert!(result.is_ok());
+    }
+
+    // start_connect: after rollback disconnect with same token, start_connect is idempotent (not Conflict)
+    // The rollback marks connect as completed with error='failed', not as a disconnect operation
+    #[tokio::test]
+    async fn start_connect_after_rollback_idempotent() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        // First create a profile
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let save_op = OperationId::new();
+        manager.save_profile(&profile, &save_op).await.unwrap();
+
+        // Start connect first to create the link
+        manager
+            .start_connect("wlan0", &profile_id, &op_id)
+            .await
+            .unwrap();
+
+        // Now disconnect with same token rolls back the connect
+        manager
+            .disconnect("wlan0", DisconnectReason::Failed, &op_id)
+            .await
+            .unwrap();
+
+        // Now start_connect with same token - should be idempotent (not Conflict)
+        // The token is still associated with a "connect" operation (completed with error='failed')
+        let result = manager
+            .start_connect("wlan0", &profile_id, &op_id)
+            .await
+            .unwrap();
+        assert!(!result.changed); // Idempotent replay
+        assert_eq!(result.state, ConnectionState::Disconnected);
+    }
+
+    // start_connect: token connect with different profile_id = Conflict
+    #[tokio::test]
+    async fn start_connect_token_different_profile_conflict() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id1 = ProfileId::new("test-vpn".to_string()).unwrap();
+        let profile_id2 = ProfileId::new("other-vpn".to_string()).unwrap();
+
+        // Create two profiles
+        let profile1 = Profile {
+            id: profile_id1.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let profile2 = Profile {
+            id: profile_id2.clone(),
+            ..profile1.clone()
+        };
+        let save_op1 = OperationId::new();
+        let save_op2 = OperationId::new();
+        manager.save_profile(&profile1, &save_op1).await.unwrap();
+        manager.save_profile(&profile2, &save_op2).await.unwrap();
+
+        // Start connect with profile1
+        manager
+            .start_connect("wlan0", &profile_id1, &op_id)
+            .await
+            .unwrap();
+
+        // Try start_connect with SAME token but DIFFERENT profile - Conflict
+        let result = manager.start_connect("wlan0", &profile_id2, &op_id).await;
+        assert!(
+            matches!(result, Err(ApiError::Conflict)),
+            "Token connect with different profile_id should Conflict, got {:?}",
+            result
+        );
+    }
+
+    // start_connect: Connected state with same profile = success changed:false
+    #[tokio::test]
+    async fn start_connect_connected_same_profile_idempotent() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let save_op = OperationId::new();
+        manager.save_profile(&profile, &save_op).await.unwrap();
+
+        // Complete full connect
+        manager
+            .start_connect("wlan0", &profile_id, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::PreparingCredentials, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::StartingProvider, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::Connecting, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::ApplyingNetworkPolicy, &op_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state("wlan0", ConnectionState::Connected, &op_id)
+            .await
+            .unwrap();
+
+        // start_connect with SAME token and SAME profile on Connected = success changed:false
+        let result = manager
+            .start_connect("wlan0", &profile_id, &op_id)
+            .await
+            .unwrap();
+        assert!(!result.changed); // Semantically identical connect - success without new operation
+        assert_eq!(result.state, ConnectionState::Connected);
+
+        // Verify no new event was created
+        let events = manager.drain_events(0).await.unwrap();
+        let connected_events: Vec<_> = events
+            .iter()
+            .filter(|e| e.event_type == "ConnectionStateChanged")
+            .filter(|e| e.payload["state"] == "Connected")
+            .filter(|e| e.payload["operation_id"] == op_id.as_str())
+            .collect();
+        assert_eq!(
+            connected_events.len(),
+            1,
+            "Should have exactly one Connected event"
+        );
+    }
+
+    // start_connect: different profile on busy link = Conflict
+    #[tokio::test]
+    async fn start_connect_different_profile_on_busy_link_conflict() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let profile_id1 = ProfileId::new("test-vpn".to_string()).unwrap();
+        let profile_id2 = ProfileId::new("other-vpn".to_string()).unwrap();
+
+        // Create two profiles
+        let profile1 = Profile {
+            id: profile_id1.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        let profile2 = Profile {
+            id: profile_id2.clone(),
+            ..profile1.clone()
+        };
+        let save_op1 = OperationId::new();
+        let save_op2 = OperationId::new();
+        manager.save_profile(&profile1, &save_op1).await.unwrap();
+        manager.save_profile(&profile2, &save_op2).await.unwrap();
+
+        // Start connect with profile1
+        manager
+            .start_connect("wlan0", &profile_id1, &op_id)
+            .await
+            .unwrap();
+
+        // Advance to intermediate state
+        manager
+            .advance_state("wlan0", ConnectionState::PreparingCredentials, &op_id)
+            .await
+            .unwrap();
+
+        // Try start_connect with DIFFERENT profile on same busy link = Conflict
+        let result = manager.start_connect("wlan0", &profile_id2, &op_id).await;
+        assert!(
+            matches!(result, Err(ApiError::Conflict)),
+            "Different profile on busy link should Conflict, got {:?}",
+            result
+        );
+    }
+}

@@ -1,0 +1,13 @@
+[Unit]
+Description=Niti privileged system agent
+After=dbus.service
+
+[Service]
+Type=dbus
+BusName=org.niti.SystemAgent
+Environment=NITI_DAEMON_USER=niti
+Environment=NITI_SESSION_BUS=0
+ExecStart=/usr/lib/niti/niti-system-agent
+Restart=on-failure
+PrivateTmp=yes
+ProtectHome=yes

@@ -1,0 +1,183 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+
+  <vendor>Plasma Niti</vendor>
+  <vendor_url>https://github.com/fakelog/plasma-niti</vendor_url>
+
+  <!-- One action per write operation exposed on org.niti.v1. Read methods are
+       not authorized through polkit. The owner annotation lets the unprivileged
+       niti-daemon ask polkit about its callers; without it only root could
+       query another user's authorization. -->
+
+  <action id="org.niti.v1.connection.connect">
+    <description>Connect a network link</description>
+    <description xml:lang="ru">Подключение сетевого интерфейса</description>
+    <message>Authentication is required to connect a network link</message>
+    <message xml:lang="ru">Требуется авторизация для подключения сетевого интерфейса</message>
+    <icon_name>network-connect</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:niti</annotate>
+  </action>
+
+  <action id="org.niti.v1.connection.disconnect">
+    <description>Disconnect a network link</description>
+    <description xml:lang="ru">Отключение сетевого интерфейса</description>
+    <message>Authentication is required to disconnect a network link</message>
+    <message xml:lang="ru">Требуется авторизация для отключения сетевого интерфейса</message>
+    <icon_name>network-disconnect</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:niti</annotate>
+  </action>
+
+  <action id="org.niti.v1.connection.cancel">
+    <description>Cancel an in-flight connection operation</description>
+    <description xml:lang="ru">Отмена выполняемой операции соединения</description>
+    <message>Authentication is required to cancel a connection operation</message>
+    <message xml:lang="ru">Требуется авторизация для отмены операции соединения</message>
+    <icon_name>process-stop</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:niti</annotate>
+  </action>
+
+  <action id="org.niti.v1.profile.save">
+    <description>Create or change a network profile</description>
+    <description xml:lang="ru">Создание или изменение сетевого профиля</description>
+    <message>Authentication is required to change a network profile</message>
+    <message xml:lang="ru">Требуется авторизация для изменения сетевого профиля</message>
+    <icon_name>document-save</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:niti</annotate>
+  </action>
+
+  <action id="org.niti.v1.profile.delete">
+    <description>Delete a network profile</description>
+    <description xml:lang="ru">Удаление сетевого профиля</description>
+    <message>Authentication is required to delete a network profile</message>
+    <message xml:lang="ru">Требуется авторизация для удаления сетевого профиля</message>
+    <icon_name>edit-delete</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:niti</annotate>
+  </action>
+
+  <action id="org.niti.v1.profile.connect">
+    <description>Connect using a network profile</description>
+    <description xml:lang="ru">Подключение по сетевому профилю</description>
+    <message>Authentication is required to connect using a network profile</message>
+    <message xml:lang="ru">Требуется авторизация для подключения по сетевому профилю</message>
+    <icon_name>network-vpn</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:niti</annotate>
+  </action>
+
+  <action id="org.niti.v1.profile.disconnect">
+    <description>Disconnect a network profile</description>
+    <description xml:lang="ru">Отключение сетевого профиля</description>
+    <message>Authentication is required to disconnect a network profile</message>
+    <message xml:lang="ru">Требуется авторизация для отключения сетевого профиля</message>
+    <icon_name>network-vpn</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:niti</annotate>
+  </action>
+
+  <action id="org.niti.v1.credential.import">
+    <description>Import a certificate or key</description>
+    <description xml:lang="ru">Импорт сертификата или ключа</description>
+    <message>Authentication is required to import a credential</message>
+    <message xml:lang="ru">Требуется авторизация для импорта учётных данных</message>
+    <icon_name>application-x-certificate</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:niti</annotate>
+  </action>
+
+  <action id="org.niti.v1.credential.delete">
+    <description>Delete a certificate or key</description>
+    <description xml:lang="ru">Удаление сертификата или ключа</description>
+    <message>Authentication is required to delete a credential</message>
+    <message xml:lang="ru">Требуется авторизация для удаления учётных данных</message>
+    <icon_name>edit-delete</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:niti</annotate>
+  </action>
+
+  <action id="org.niti.v1.credential.trust">
+    <description>Change the trust status of a certificate</description>
+    <description xml:lang="ru">Изменение статуса доверия сертификата</description>
+    <message>Authentication is required to change certificate trust</message>
+    <message xml:lang="ru">Требуется авторизация для изменения доверия сертификата</message>
+    <icon_name>security-high</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:niti</annotate>
+  </action>
+
+  <action id="org.niti.v1.secret.authorize">
+    <description>Authorize a secret channel for an operation</description>
+    <description xml:lang="ru">Разрешение канала секрета для операции</description>
+    <message>Authentication is required to authorize a secret channel</message>
+    <message xml:lang="ru">Требуется авторизация для разрешения канала секрета</message>
+    <icon_name>dialog-password</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:niti</annotate>
+  </action>
+
+  <action id="org.niti.v1.policy.set">
+    <description>Change a Niti policy</description>
+    <description xml:lang="ru">Изменение политики Niti</description>
+    <message>Authentication is required to change a Niti policy</message>
+    <message xml:lang="ru">Требуется авторизация для изменения политики Niti</message>
+    <icon_name>preferences-system</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:niti</annotate>
+  </action>
+
+</policyconfig>

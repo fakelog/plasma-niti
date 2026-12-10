@@ -1,9 +1,11 @@
 # Границы доверия
 
-Статус: **Целевое** (границы целевой платформы) с явно помеченным **Переходным**
-слоем (текущая граница — `pkexec` по группе argv1). Диаграммы валидны для
-Mermaid (flowchart; метки в кавычках, без неэкранированных `|` внутри узлов).
-Нормативные требования авторизации — в [`../security/AUTHORIZATION.md`](../security/AUTHORIZATION.md)
+Статус: **Целевое** (границы целевой платформы) с явно помеченными **Переходным**
+слоем (текущая граница M0-пути — `pkexec` по группе argv1) и **Текущим M1**
+(граница D-Bus API: polkit по операции, 12 действий `org.niti.v1.*`; агент —
+UID-авторизация). Диаграммы валидны для Mermaid (flowchart; метки в кавычках,
+без неэкранированных `|` внутри узлов). Нормативные требования авторизации — в
+[`../security/AUTHORIZATION.md`](../security/AUTHORIZATION.md)
 и [`../security/THREAT_MODEL.md`](../security/THREAT_MODEL.md); здесь —
 архитектурное расположение границ и соответствие им потоков
 ([`DATA_FLOWS.md`](DATA_FLOWS.md)), а не сами правила.
@@ -55,19 +57,32 @@ flowchart TD
   SS -.->|"ИЗОЛЯЦИЯ: нет доступа"| US
 ```
 
-Границы (целевые, не реализованы):
+Границы (целевые). Отметка «M1 — текущее» показывает реализованное в объёме M1
+(принятое по локальным проверкам — ревью M1 закрыто, финальный approve, open findings нет; отдельная разметка `[stable]` не применяется):
 
 1. **Клиент ↔ Public API**: клиенты не имеют прямого доступа к системному
    уровню и не запускают процессы-операции (ADR 0001). `org.kde.plasma.networkmanagement`
    текущего Plasmoid — идентификатор совместимости, не доказательство этой границы.
+   M1: API `org.niti.v1` на `/org/niti/v1` существует (тесты, не UI-клиенты).
 2. **Public API ↔ daemon**: polkit-авторизация каждой чувствительной операции
-   (не по группе argv1, как сегодня). Обход границы через другое звено запрещён.
+   (не по группе argv1). Обход границы через другое звено запрещён. **M1 —
+   текущее**: 12 действий `org.niti.v1.*` по операции в
+   `polkit/org.niti.v1.policy` (write — `auth_admin_keep`, чтения без polkit),
+   проверка `zbus_polkit` в `crates/niti-daemon/src/authorization.rs`;
+   live-проверка `crates/niti-daemon/tests/polkit_live.rs` (fail-closed).
 3. **daemon ↔ agent/broker**: daemon координирует и хранит состояние
    непривилегированно; привилегированные сетевые операции — только agent;
-   ключи — только broker, без извлечения из хранилища (ADR 0004, 0005).
+   ключи — только broker, без извлечения из хранилища (ADR 0004, 0005). **M1 —
+   текущее**: `niti-system-agent` (отдельный бинарник, системная шина,
+   `org.niti.SystemAgent1`, авторизация UID демона, группы `vpn`/`vpn-read`/
+   `cert-read`/`trust-read`; отклонение `cert`/`trust`-записи и секретных полей
+   до обработчика). Credential Broker — целевой (M3/M5).
 4. **User/System secret contours**: изолированы друг от друга (TARGET.md §4).
+   M0/M1: только User-контур (`niti_secrets`/`NITI_SECRET_B64`); `Secret.AuthorizeSecret`
+   объявлен → `NotInstalled` (M4).
 5. **Сторонние провайдеры**: процессуальная изоляция (Lifecycle Manager,
-   `/run/niti/providers`), без доступа к системному уровню и чужим секретам.
+   `/run/niti/providers`), без доступа к системному уровню и чужим секретам —
+   целевое (M5).
 
 ## 2. Где живут секреты (целевое, ADR 0005)
 
@@ -78,17 +93,22 @@ flowchart TD
 - Секреты остаются в защищённых хранилищах; в `/var/lib/niti/credentials/`
   — метаданные и ссылки (ADR 0007), не ключи.
 
-## 3. Переходная граница (фактическая, подтверждена кодом)
+## 3. Переходная граница M0 (фактическая для UI-пути, подтверждена кодом)
 
-Статус: **Переходное**. Единственная действующая граница сегодня —
-`pkexec /usr/lib/niti/niti-helper <group>` с гранулярностью по **группе argv1**
-(`vpn`, `vpn-read`, `cert`, `cert-read`, `trust`, `trust-read`), чтение групп `*-read` — `allow_active=yes`; запись групп `vpn`/`cert`/`trust` —
-`auth_admin_keep` (одна политика
+Статус: **Переходное** (действующая граница Plasmoid/KCM сегодня). M1 добавляет
+вторую, **текущую** границу для D-Bus API (см. §3.1), а не заменяет эту: звено 6
+TRANSITION.md снимается M1 частично / M5.
+
+Единственная действующая граница UI-пути — `pkexec /usr/lib/niti/niti-helper <group>`
+с гранулярностью по **группе argv1** (`vpn`, `vpn-read`, `cert`, `cert-read`,
+`trust`, `trust-read`), чтение групп `*-read` — `allow_active=yes`; запись групп
+`vpn`/`cert`/`trust` — `auth_admin_keep` (политика
 `/usr/share/polkit-1/actions/org.kde.niti.helper.policy`,
 `helper/PROTOCOL.md` «Права»; ссылка, не копия). Секрет не пишется в
 stdout/stderr/журнал/argv (подтверждено `helper/src/vpn.rs`, `backend.py`):
 `NITI_SECRET_B64` удаляется из env дочернего pkexec-процесса; Wi-Fi PSK — через
-passwd-file/stdin.
+passwd-file/stdin. После M1 у демона есть и вторая практика секретов: агент
+отклоняет секретные поля до обработчика; события не несут секретов.
 
 ```mermaid
 flowchart TD
@@ -106,11 +126,40 @@ flowchart TD
   Q -.->|"сеть: nmcli/networkctl/resolvectl — БЕЗ pkexec (README Passwordless Actions)"| SW
 ```
 
-Это НЕ целевые границы: гранулярность по группе заменяется авторизацией по
-операции (условие замены — в [TRANSITION.md](TRANSITION.md) §3); pkexec-путь
+Это НЕ целевые границы (гранулярность по группе заменяется авторизацией по
+операции — условие замены в [TRANSITION.md](TRANSITION.md) §3; pkexec-путь
 заменяется daemon → agent + polkit (ADR 0004); одноразовый helper — провайдером
-по контракту (ADR 0003). `helper/PROTOCOL.md` остаётся источником переходного
+по контракту (ADR 0003)). `helper/PROTOCOL.md` остаётся источником переходного
 контракта и не объявляется стабильным публичным API Niti.
+
+## 3.1. Текущая граница M1 (фактическая для D-Bus API, подтверждена кодом)
+
+Статус: **Текущее (M1)** — реализация и локальные проверки завершены, ревью M1
+закрыто (финальный approve; M1 принята локально). Не снимает звено 6 TRANSITION.md (pkexec-граница M0-пути остаётся
+действующей для UI); вторая граница сосуществует.
+
+- **Демон → polkit по операции (не pkexec, не группа)**: каждый чувствительный
+  метод `org.niti.v1.*` авторизуется действием `org.niti.v1.<ресурс>.<операция>`
+  через `zbus_polkit` (`crates/niti-daemon/src/authorization.rs`,
+  `Authorizer::system` + `MockAuthorization` для тестов). 12 действий в
+  `polkit/org.niti.v1.policy`: `connection.{connect,disconnect,cancel}`,
+  `profile.{save,delete,connect,disconnect}`, `credential.{import,delete,trust}`,
+  `secret.authorize`, `policy.set`. Записи — `allow_active=auth_admin_keep`,
+  чтения (`ListLinks/GetLink/GetCapabilities/GetConnectionState/ListProfiles/
+  GetProfile/GetPolicy/GetEntries`) polkit не проверяют. `owner`-аннотация
+  `unix-user:niti` позволяет непривилегированному демону спрашивать polkit о
+  вызывающих. Live-проверка: `crates/niti-daemon/tests/polkit_live.rs` —
+  ровно 12 действий, fail-closed для `org.niti.v1.unknown`.
+- **Демон → агент**: отдельная привилегированная граница — не по polkit, а по
+  факту шины: `niti-system-agent` выполняет только вызовы от UID демона
+  (`daemon_uid` из конфигурации, `.service`/`main.rs`: системная шина,
+  `NITI_SESSION_BUS=0`); всё прочее — `denied` без деталей. Группы M1:
+  `vpn`, `vpn-read`, `cert-read`, `trust-read` (чтения через helper-обработчики,
+  read-only по правилу протокола); запись `cert`/`trust` (M3) отклоняется даже
+  для UID демона; секретные поля отвергаются до обработчика.
+- **События/состояние**: журнал `CommittedEvent` в SQLite (без секретов),
+  демон дренирует и публикует сигналы — граница «событие не несёт секретов»
+  (ADR 0002/0005) проверяема в M1 (тесты).
 
 ## 4. Секреты: переходный контур vs целевой
 
@@ -133,13 +182,25 @@ flowchart TD
 broker: секрет проходит через env→payload→файл 0600 в одноразовом процессе.
 Это целевое направление, не выполненное (CURRENT.md §7).
 
-## 5. Чего нет (защита от «planned as implemented»)
+## 5. Чего нет (защита от «planned as implemented») — и что появилось в M1
 
-- Целевые границы 1–5 (раздел 1) **не реализованы**: нет демона, нет
-  polkit-по-операции, нет agent/broker, нет изоляции контуров как сервиса.
-- `helper/PROTOCOL.md` **не** является стабильным публичным API Niti; это
-  переходный внутренний контракт (ссылка, без копирования схем).
-- `org.kde.plasma.networkmanagement` — идентификатор совместимости Plasmoid,
-  не доказательство границы «клиент ↔ публичный API».
-- Требования авторизации (что именно polkit-авторизуется и как) — в
-  `docs/security`, не в этом разделе (правило согласованности docs/README).
+**Текущее в объёме M1** (факт кода — `CURRENT.md` §2.1; ревью M1 закрыто (финальный approve, open findings нет)):
+- Граница 2 (polkit по операции) реализована для D-Bus API: 12 действий
+  `org.niti.v1.*` (§3.1), чтения без polkit, live-тест fail-closed; демон
+  непривилегирован (`User=niti`), агент — отдельная привилегированная граница
+  (UID демона). Обход через другое звено запрещён и проверяемо для API-пути.
+- Граница 3 (daemon ↔ agent) реализована в M1-форме: `niti-system-agent`
+  (без pkexec, без собственного polkit-совета; UID-авторизация, только группы
+  чтения + `vpn`). Credential Broker — целевой.
+- `helper/PROTOCOL.md` остаётся переходным внутренним контрактом и базой агента
+  (не стабильный публичный API Niti; ADR 0002/0006).
+- `org.kde.plasma.networkmanagement` — идентификатор совместимости Plasmoid, не
+  доказательство границы «клиент ↔ публичный API» (UI на M0-пути, M2).
+
+**Остаётся целевым** (не реализовано):
+- Границы 1 (клиенты не запускают процессы-операции — UI на `QProcess backend.py`
+  до M2), 4 (изоляция User/System контуров как сервис — только User-контур M0 +
+  `Secret.AuthorizeSecret` → `NotInstalled`), 5 (сторонние провайдеры, Lifecycle
+  Manager реестр — M5/M9).
+- Целевая карта 1–5 «полностью как сервис» не выполнена: 2/3 — в объёме M1
+  (принятое по локальным проверкам); брокер ключей, изоляция контуров, реестр провайдеров — целевые.

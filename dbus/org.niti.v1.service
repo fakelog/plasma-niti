@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=org.niti.v1
+Exec=/bin/false
+User=niti
+SystemdService=niti-daemon.service
