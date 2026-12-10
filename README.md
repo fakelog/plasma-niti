@@ -9,6 +9,7 @@
 - [Overview](#overview)
 - [Features](#features)
 - [Architecture](#architecture)
+- [Documentation](#documentation)
 - [Installation](#installation)
 - [Reverting to Upstream](#reverting-to-upstream)
 - [Development](#development)
@@ -32,12 +33,24 @@ It provides both the native system tray applet and the native System Settings mo
 
 ## Architecture
 
-| Component | Path / Identifier | Description |
-|:----------|:------------------|:------------|
-| **Tray Applet** | `org.kde.plasma.networkmanagement` | Native Plasma 6 plasmoid providing compact and full representations |
-| **System Settings KCM** | `kcm_networkmanagement.so` | C++ Qt6/KF6 KCM module using dual-pane `Kirigami.Page` & `FormLayout` |
-| **Backend Engine** | `backend.py` | Asynchronous Python daemon interfacing with `networkctl`, `resolvectl`, `nmcli`, `iwctl`, `wpa_cli` |
-| **Polkit Rules** | `10-plasma-niti.rules` | Passwordless execution for network actions without sudo prompts |
+The current implementation is a Plasma client with two System Settings modules, a single-shot Python backend and a privileged `niti-helper` invoked through `pkexec`. It is **not yet** the standalone Niti daemon or D-Bus platform described by the target architecture.
+
+The agreed direction is **Niti Linux Network & Credential Framework**: a desktop-independent, provider-based system framework with Plasma as its first graphical client. Current, transitional and target states are documented separately so planned capabilities are not presented as existing features.
+
+See [Current architecture](docs/architecture/CURRENT.md), [Target architecture](docs/architecture/TARGET.md) and [Migration plan](docs/roadmap/MIGRATION.md).
+
+## Documentation
+
+The normative documentation index is [docs/README.md](docs/README.md). It covers:
+
+- [Architecture](docs/architecture/OVERVIEW.md), components, provider contracts, data flows and trust boundaries;
+- [Architecture Decision Records](docs/adr/README.md);
+- [Security model, authorization, keys and secrets](docs/security/THREAT_MODEL.md);
+- [Milestones, acceptance criteria and migration](docs/roadmap/MILESTONES.md);
+- [Current internal and target public APIs](docs/api/README.md);
+- [Development, testing and packaging](docs/development/DEVELOPMENT.md).
+
+The active privileged-helper contract remains in [helper/PROTOCOL.md](helper/PROTOCOL.md); it is an internal interface, not a stable public Niti API. Repository-wide guidance for contributors and agents is in [AGENTS.md](AGENTS.md).
 
 ## Installation
 
@@ -50,6 +63,9 @@ git clone https://github.com/fakelog/plasma-niti.git -b main
 cd plasma-niti
 makepkg -si
 ```
+
+> [!NOTE]
+> The current `PKGBUILD` fetches the remote `main` branch. Uncommitted or unpushed local changes are not included in this package build; see [Development](docs/development/DEVELOPMENT.md) for local workflows.
 
 Apply the changes to your running Plasma session:
 
@@ -78,21 +94,13 @@ Because `plasma-niti` installs with `conflicts=('plasma-nm')`, pacman asks to re
 
 ### Upstream sync
 
-This repository is a fork of `upstream` (the original `plasma-nm-networkd`), whose objects are SHA-1 while this repository uses SHA-256. Git therefore refuses to fetch directly between the two, so upstream commits are brought in through a separate mirror clone kept under the gitignored `.upstream/` directory.
+This repository is a fork of `upstream` (the original `plasma-nm-networkd`), whose objects are SHA-1 while this repository uses SHA-256. Git therefore refuses to fetch directly between the two, so upstream commits were brought in through a separate mirror clone kept under the gitignored `.upstream/` directory.
 
-```bash
-./scripts/upstream-sync.sh            # fetch, generate patches, apply them with git am --3way
-./scripts/upstream-sync.sh --dry-run  # only fetch and regenerate .upstream/patches
-./scripts/upstream-sync.sh --set <sha1>  # record the upstream commit to sync from next time
-```
-
-- The mirror lives in `.upstream/mirror` and the generated patches in `.upstream/patches`.
-- The last processed upstream commit is stored in `.upstream/SYNCED_UPSTREAM`. On a fresh clone it is seeded from the `v6.8.3` tag, the release this fork started from.
-- The script never pushes and never creates commits of its own; commits come only from `git am` applying upstream patches. If a patch does not apply, it stops with the `git am` state intact: upstream blobs are SHA-1, so `--3way` cannot synthesize the pre-image and you apply the failing patch by hand (`patch -p1 < .upstream/patches/0001-*.patch`, then `git add -A && git am --continue`), or discard the sync with `git am --abort`.
+The `scripts/upstream-sync.sh` helper is not present in the current tree, so the former automated sync commands are not available. Restoring upstream synchronization is an open development task; the remaining local mirror conventions are recorded in [Development](docs/development/DEVELOPMENT.md).
 
 ### Documentation
 
-`ARCHITECTURE.md`, `ROADMAP.md` and `STATUS.md` are maintained separately by the project owner and are not part of this upstream-derived tree.
+The [normative documentation](docs/README.md) is part of this repository. It records the current implementation separately from the target Niti platform and tracks migration and acceptance in the roadmap.
 
 ## Acknowledgments
 
