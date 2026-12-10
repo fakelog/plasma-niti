@@ -13,7 +13,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        run: |
+          git clone --no-tags --single-branch --branch "${{ github.event.pull_request.head.ref || github.ref_name }}" "https://github.com/${{ github.event.pull_request.head.repo.full_name || github.repository }}.git" .
+          git checkout "${{ github.event.pull_request.head.sha || github.sha }}"
 
       - name: Run helper test suite
         run: cargo test --locked --manifest-path helper/Cargo.toml
@@ -22,7 +24,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        run: |
+          git clone --no-tags --single-branch --branch "${{ github.event.pull_request.head.ref || github.ref_name }}" "https://github.com/${{ github.event.pull_request.head.repo.full_name || github.repository }}.git" .
+          git checkout "${{ github.event.pull_request.head.sha || github.sha }}"
 
       - name: Run workspace test suite
         run: cargo test --locked --workspace
