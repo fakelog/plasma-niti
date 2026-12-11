@@ -56,9 +56,9 @@ PlasmaExtras.ExpandableListItem {
             }
             return speedStr;
         }
-        if (isWifi) {
+        if (isWifi && itemData.scanSsid) {
             const secStr = isSecured ? itemData.security.toUpperCase() : i18n("Open");
-            return secStr + " • %" + (itemData.signal || 50);
+            return secStr + " • %" + (itemData.signal ?? 0);
         }
         return itemData.statusText || "";
     }
@@ -120,7 +120,8 @@ PlasmaExtras.ExpandableListItem {
     defaultActionButtonAction: QQC2.Action {
         icon.name: root.isConnected ? "network-disconnect-symbolic" : "network-connect-symbolic"
         text: root.isConnected ? i18n("Disconnect") : i18n("Connect")
-        enabled: root.isVpn ? Boolean(root.itemData.vpnId) && !root.itemData.vpnBusy : true
+        enabled: root.isVpn ? Boolean(root.itemData.vpnId && root.itemData.vpnCanToggle)
+            : !root.isWifi || root.isConnected || Boolean(root.itemData.scanSsid)
         onTriggered: {
             if (root.isVpn) {
                 if (!root.itemData.vpnId) {
@@ -136,10 +137,10 @@ PlasmaExtras.ExpandableListItem {
             if (root.isConnected) {
                 root.disconnectRequested(root.itemData.type, root.itemData.name);
             } else if (root.isWifi) {
-                if (root.isSecured) {
+                if (root.isSecured && !root.itemData.known) {
                     root.expand();
                 } else {
-                    root.connectRequested("wifi", root.itemData.title, "");
+                    root.connectRequested("wifi", root.itemData.scanSsid, "");
                 }
             } else {
                 // Wired ethernet connect (bring up + DHCP renew)
@@ -159,7 +160,7 @@ PlasmaExtras.ExpandableListItem {
 
             // If it's a Wi-Fi network not yet connected: show inline password prompt
             RowLayout {
-                visible: root.isWifi && !root.isConnected
+                visible: root.isWifi && !root.isConnected && Boolean(root.itemData.scanSsid)
                 Layout.fillWidth: true
                 spacing: Kirigami.Units.smallSpacing
 
@@ -170,7 +171,7 @@ PlasmaExtras.ExpandableListItem {
                     echoMode: showPwdBtn.checked ? TextInput.Normal : TextInput.Password
                     onAccepted: {
                         if (text.length > 0 || !root.isSecured) {
-                            root.connectRequested("wifi", root.itemData.title, text);
+                            root.connectRequested("wifi", root.itemData.scanSsid, text);
                             root.collapse();
                         }
                     }
@@ -188,7 +189,7 @@ PlasmaExtras.ExpandableListItem {
                     icon.name: "network-connect-symbolic"
                     enabled: pwdInput.text.length >= 8 || !root.isSecured
                     onClicked: {
-                        root.connectRequested("wifi", root.itemData.title, pwdInput.text);
+                        root.connectRequested("wifi", root.itemData.scanSsid, pwdInput.text);
                         root.collapse();
                     }
                 }
@@ -328,6 +329,7 @@ PlasmaExtras.ExpandableListItem {
                 PlasmaComponents3.Button {
                     text: i18n("Renew IP")
                     icon.name: "network-connect"
+                    visible: Boolean(root.itemData.canRenew)
                     font.pointSize: Kirigami.Theme.smallFont.pointSize * 0.9
                     onClicked: root.actionRequested("renew", root.itemData.name)
                 }
@@ -337,15 +339,6 @@ PlasmaExtras.ExpandableListItem {
                 visible: root.isVpn
                 Layout.fillWidth: true
                 spacing: Kirigami.Units.smallSpacing
-
-                PlasmaComponents3.Label {
-                    Layout.fillWidth: true
-                    visible: Boolean(root.itemData.vpnFailure)
-                    text: root.itemData.vpnFailure || ""
-                    color: Kirigami.Theme.negativeTextColor
-                    wrapMode: Text.WordWrap
-                    font.pointSize: Kirigami.Theme.smallFont.pointSize
-                }
 
                 GridLayout {
                     visible: root.isConnected
@@ -459,6 +452,7 @@ PlasmaExtras.ExpandableListItem {
                         }
                         PlasmaComponents3.Label {
                             Layout.fillWidth: true
+                            textFormat: Text.PlainText
                             text: "[" + (modelData.level || "") + "] " + (modelData.message || "")
                             font.family: "monospace"
                             font.pointSize: Kirigami.Theme.smallFont.pointSize * 0.9
@@ -479,7 +473,7 @@ PlasmaExtras.ExpandableListItem {
                     PlasmaComponents3.Button {
                         text: root.isConnected ? i18n("Disconnect") : i18n("Connect")
                         icon.name: root.isConnected ? "network-disconnect-symbolic" : "network-connect-symbolic"
-                        enabled: Boolean(root.itemData.vpnId) && !root.itemData.vpnBusy
+                        enabled: Boolean(root.itemData.vpnId && root.itemData.vpnCanToggle)
                         font.pointSize: Kirigami.Theme.smallFont.pointSize * 0.9
                         onClicked: {
                             if (root.isConnected) {

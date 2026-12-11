@@ -7,6 +7,14 @@ PACKAGE_DIR="${SCRIPT_DIR}/package"
 TARGET_DIR="${HOME}/.local/share/plasma/plasmoids/${PLUGIN_ID}"
 PLASMA_CONFIG="${HOME}/.config/plasma-org.kde.plasma.desktop-appletsrc"
 
+# An applet-only overlay cannot supply the Qt module used by both clients.
+# Stop before replacing a working applet if the package is missing.
+QML_MODULE_DIR=/usr/lib/qt6/qml/org/niti/qml
+if [[ ! -r "$QML_MODULE_DIR/qmldir" || ! -r "$QML_MODULE_DIR/libnitiqmlplugin.so" ]]; then
+    echo "The local overlay requires the packaged org.niti.qml module." >&2
+    exit 1
+fi
+
 echo "==> Plasma Niti: building translations..."
 "${SCRIPT_DIR}/build-translations.sh"
 
@@ -24,7 +32,8 @@ if [ -d "${TARGET_DIR}" ]; then
     rm -rf "${TARGET_DIR}"
 fi
 
-cp -r "${PACKAGE_DIR}" "${TARGET_DIR}"
+mkdir -p "${TARGET_DIR}"
+cp -r "${PACKAGE_DIR}/contents" "${PACKAGE_DIR}/metadata.json" "${TARGET_DIR}/"
 cp "${SCRIPT_DIR}/kcm/kcm_networkmanagement.desktop" "${HOME}/.local/share/applications/"
 
 # If passwordless sudo is available, install KCM plugin system-wide immediately
@@ -36,57 +45,27 @@ fi
 
 # Ensure it's in System Tray shownItems
 if [ -f "${PLASMA_CONFIG}" ]; then
-    python3 - << 'EOF'
-import re, os
+    python3 - "${PACKAGE_DIR}/contents/scripts" "${PLASMA_CONFIG}" "${PLUGIN_ID}" << 'EOF'
+from pathlib import Path
+import sys
 
-config_path = os.path.expanduser("~/.config/plasma-org.kde.plasma.desktop-appletsrc")
+sys.path.insert(0, sys.argv[1])
 try:
-    with open(config_path, "r", encoding="utf-8") as f:
-        content = f.read()
+    from niti.tray import configure_tray
 
-    def update_tray_list(line, item, add=True):
-        if not line: return line
-        key, _, val = line.partition("=")
-        items = [x.strip() for x in val.split(",") if x.strip()]
-        if add:
-            if item not in items: items.append(item)
-        else:
-            items = [x for x in items if x != item]
-        return f"{key}={','.join(items)}"
-
-    lines = content.splitlines()
-    new_lines = []
-    in_tray_general = False
-
-    for line in lines:
-        if re.match(r"^\[Containments\]\[\d+\]\[Applets\]\[\d+\]\[General\]", line):
-            in_tray_general = True
-            new_lines.append(line)
-            continue
-        elif line.startswith("["):
-            in_tray_general = False
-
-        if in_tray_general:
-            if line.startswith("extraItems="):
-                line = update_tray_list(line, "org.kde.plasma.networkmanagement", add=True)
-            elif line.startswith("knownItems="):
-                line = update_tray_list(line, "org.kde.plasma.networkmanagement", add=True)
-            elif line.startswith("shownItems="):
-                line = update_tray_list(line, "org.kde.plasma.networkmanagement", add=True)
-
-        new_lines.append(line)
-
-    with open(config_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(new_lines) + "\n")
-    print("==> System Tray config verified!")
-except Exception as e:
-    print("Warning updating tray config:", e)
+    config = Path(sys.argv[2])
+    content = config.read_text(encoding="utf-8")
+    updated = configure_tray(content, sys.argv[3])
+    if updated != content:
+        config.write_text(updated, encoding="utf-8")
+except Exception as error:
+    print("Warning updating tray config:", error)
 EOF
 fi
 
 echo "==> Plasma Niti installation complete!"
 echo "==> Native drop-in applet '${PLUGIN_ID}' is installed."
-echo "==> Supports both systemd-networkd and NetworkManager seamlessly."
+echo "==> The applet uses the packaged org.niti.qml module."
 echo "==> For System Settings integration, install the Arch package:"
 echo "    sudo pacman -U plasma-niti-*.pkg.tar.zst"
 echo "==> Run 'plasmashell --replace &' to apply tray changes immediately."

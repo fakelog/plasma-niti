@@ -1,5 +1,10 @@
 <RCC>
 <qresource prefix="/kcm/kcm_networkmanagement">
 <file alias="main.qml">ui/main.qml</file>
+<file alias="LinkToggle.qml">ui/LinkToggle.qml</file>
+</qresource>
+<qresource prefix="/package/contents/ui">
+<file alias="NetworkPresentation.qml">../package/contents/ui/NetworkPresentation.qml</file>
+<file alias="VpnProfileJob.qml">../package/contents/ui/VpnProfileJob.qml</file>
 </qresource>
 </RCC>

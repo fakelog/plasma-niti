@@ -9,7 +9,7 @@ import org.kde.plasma.extras as PlasmaExtras
 Item {
     id: root
 
-    property PlasmoidItem plasmoidItem: null
+    property var plasmoidItem: null
 
     Layout.preferredWidth: Kirigami.Units.gridUnit * 22
     Layout.preferredHeight: Kirigami.Units.gridUnit * 26
@@ -20,34 +20,26 @@ Item {
     implicitHeight: Layout.preferredHeight
 
     readonly property var backendData: (plasmoidItem && plasmoidItem.backendData) ? plasmoidItem.backendData : ({})
-    readonly property var wifi: backendData.wifi || ({ available: false })
+    readonly property var wifi: network.wifi
+    readonly property var wifiRows: network.availableWifiRows.concat(network.disconnectedWifiRows)
 
     readonly property var vpnProfiles: (plasmoidItem && plasmoidItem.vpnProfiles) ? plasmoidItem.vpnProfiles : []
     readonly property var vpnSas: (plasmoidItem && plasmoidItem.vpnSas) ? plasmoidItem.vpnSas : []
     readonly property var vpnService: (plasmoidItem && plasmoidItem.vpnService) ? plasmoidItem.vpnService : ({})
     readonly property bool vpnInstalled: Boolean(plasmoidItem && plasmoidItem.vpnInstalled)
+    readonly property bool vpnStatesKnown: Boolean(plasmoidItem && plasmoidItem.vpnStatesKnown)
     readonly property string vpnServiceError: (plasmoidItem && plasmoidItem.vpnServiceError) || ""
     readonly property string vpnStatusError: (plasmoidItem && plasmoidItem.vpnStatusError) || ""
 
-    function vpnSaLines(profileId) {
-        const result = [];
-        for (let i = 0; i < vpnSas.length; i++) {
-            const sa = vpnSas[i];
-            if (sa && sa.state === "ESTABLISHED" && (sa.id === profileId || sa.ike === "niti-" + profileId)) {
-                result.push(sa);
-            }
-        }
-        return result;
-    }
-
-    function vpnAnySa(profileId) {
-        for (let i = 0; i < vpnSas.length; i++) {
-            const sa = vpnSas[i];
-            if (sa && (sa.id === profileId || sa.ike === "niti-" + profileId)) {
-                return sa;
-            }
-        }
-        return null;
+    VpnProfileJob { id: profileJob }
+    NetworkPresentation {
+        id: network
+        snapshot: root.backendData
+        scanResults: root.plasmoidItem ? root.plasmoidItem.wifiNetworks : []
+        disconnectedText: i18n("Disconnected")
+        connectingText: i18n("Connecting")
+        availableText: i18n("Available")
+        hiddenNetworkText: i18n("Hidden Network")
     }
 
     function splitList(text) {
@@ -80,112 +72,59 @@ Item {
         id: connectionsModel
     }
 
+    property bool modelReady: false
+
     function updateConnectionsModel() {
+        if (!modelReady) return;
         const search = toolbar.searchText.toLowerCase().trim();
-        const links = root.backendData.links || [];
-        const wifiNets = (root.plasmoidItem && root.plasmoidItem.wifiNetworks) ? root.plasmoidItem.wifiNetworks : [];
+        const links = network.links;
         const targetList = [];
-        const connectedSsids = {};
 
         // 1. Connected Networks (Wired or Wireless)
         for (let i = 0; i < links.length; i++) {
             const l = links[i];
             if (l.type === "bridge" || l.name === "lo") continue;
 
-            const isConn = (l.state === "routable" || l.state === "connected") && l.ipv4 && l.ipv4.length > 0;
+            const isConn = network.isConnected(l);
             if (isConn) {
-                let wifiSsid = "";
-                let wifiSignal = 100;
-                if (l.type === "wlan") {
-                    const connWifi = root.wifi && root.wifi.connected;
-                    const matchesGlobalWifi = connWifi && (!connWifi.interface || connWifi.interface === l.name);
-                    wifiSsid = l.ssid || (matchesGlobalWifi && connWifi.ssid) || "";
-                    if (wifiSsid) {
-                        connectedSsids[wifiSsid] = true;
-                    }
-                    if (l.signal && l.signal > 0) {
-                        wifiSignal = l.signal;
-                    } else if (matchesGlobalWifi && connWifi.signal && connWifi.signal > 0) {
-                        wifiSignal = connWifi.signal;
-                    }
-                }
-
-                const title = (l.type === "ether" ? i18n("Wired connection") : (l.type === "wlan" ? (wifiSsid || l.name) : l.name));
+                const wifiDetails = l.type === "wlan" ? network.wifiDetails(l) : {};
+                const title = l.type === "ether" ? i18n("Wired connection") : wifiDetails.ssid || l.name;
                 if (search && !title.toLowerCase().includes(search) && !l.name.toLowerCase().includes(search)) continue;
-
-                let connIcon = "network-wired-activated";
-                if (l.type === "wlan") {
-                    if (wifiSignal >= 80) connIcon = "network-wireless-connected-100";
-                    else if (wifiSignal >= 60) connIcon = "network-wireless-connected-75";
-                    else if (wifiSignal >= 40) connIcon = "network-wireless-connected-50";
-                    else connIcon = "network-wireless-connected-25";
-                } else if (l.type === "wireguard" || l.type === "vpn") {
-                    connIcon = "network-vpn";
-                }
 
                 targetList.push({
                     key: "conn_" + l.name,
                     section: i18n("Connected"),
                     type: l.type === "wlan" ? "wifi" : "ethernet",
+                    scanSsid: "",
                     name: l.name,
                     title: title,
-                    icon: connIcon,
+                    icon: network.linkIcon(l),
                     isConnected: true,
-                    ip: l.ipv4[0] || "",
+                    canRenew: network.canRenew(l),
+                    ip: (l.ipv4 || [])[0] || "",
                     gateway: l.gateway || "",
                     dns: l.dns || [],
                     mac: l.mac || "",
                     mtu: l.mtu || 1500,
                     rx_speed: l.rx_speed || 0,
                     tx_speed: l.tx_speed || 0,
-                    security: l.security || "",
-                    signal: wifiSignal,
+                    security: wifiDetails.security || "",
+                    signal: wifiDetails.signal ?? 0,
                     statusText: ""
                 });
             }
         }
 
-        // 2. Available Wi-Fi Networks
-        for (let j = 0; j < wifiNets.length; j++) {
-            const w = wifiNets[j];
-            if (w.connected || connectedSsids[w.ssid]) continue;
-
-            const ssid = w.ssid || i18n("Hidden Network");
-            if (search && !ssid.toLowerCase().includes(search)) continue;
-
-            let sigIcon = "network-wireless-signal-none";
-            const sig = w.signal || 50;
-            if (sig >= 80) sigIcon = "network-wireless-signal-excellent";
-            else if (sig >= 60) sigIcon = "network-wireless-signal-good";
-            else if (sig >= 40) sigIcon = "network-wireless-signal-ok";
-            else if (sig >= 20) sigIcon = "network-wireless-signal-weak";
-
-            targetList.push({
-                key: "wifi_" + ssid,
-                section: i18n("Available"),
-                type: "wifi",
-                name: ssid,
-                title: ssid,
-                icon: sigIcon,
-                isConnected: false,
-                ip: "",
-                gateway: "",
-                dns: [],
-                mac: "",
-                mtu: 1500,
-                rx_speed: 0,
-                tx_speed: 0,
-                security: w.security || "open",
-                signal: sig,
-                statusText: ""
-            });
+        for (const row of wifiRows) {
+            if (search && !row.title.toLowerCase().includes(search)) continue;
+            targetList.push(Object.assign({}, row, {section: i18n("Available")}));
         }
 
         // 3. Disconnected Wired links (unplugged or down)
         for (let k = 0; k < links.length; k++) {
             const l = links[k];
             if (l.type === "bridge" || l.name === "lo" || l.type === "wlan") continue;
-            const isConn = (l.state === "routable" || l.state === "connected") && l.ipv4 && l.ipv4.length > 0;
+            const isConn = network.isConnected(l);
             if (!isConn) {
                 const title = (l.type === "ether" ? i18n("Wired connection") : l.name);
                 if (search && !title.toLowerCase().includes(search)) continue;
@@ -198,6 +137,7 @@ Item {
                     title: title,
                     icon: "network-wired",
                     isConnected: false,
+                    canRenew: false,
                     ip: "",
                     gateway: "",
                     dns: [],
@@ -207,12 +147,12 @@ Item {
                     tx_speed: 0,
                     security: "",
                     signal: 0,
-                    statusText: l.state === "no-carrier" ? i18n("Cable unplugged") : i18n("Disconnected")
+                    statusText: profileJob.statusText(l) === "unplugged" ? i18n("Cable unplugged") : i18n("Disconnected")
                 });
             }
         }
 
-        // 4. IKEv2/IPsec profiles reported by vpn_status
+        // 4. IKEv2/IPsec profiles
         for (let v = 0; v < vpnProfiles.length; v++) {
             const profile = vpnProfiles[v];
             if (!profile || !profile.id) continue;
@@ -221,16 +161,11 @@ Item {
             const gateway = profile.gateway || "";
             if (search && !title.toLowerCase().includes(search) && !gateway.toLowerCase().includes(search)) continue;
 
-            const established = vpnSaLines(profile.id);
-            const sa = established.length > 0 ? established[0] : null;
-            const anySa = vpnAnySa(profile.id);
-            // Only an ESTABLISHED SA reported by vpn_status counts as connected.
-            const isEstablished = Boolean(sa);
+            const state = profileJob.stateFor(vpnSas, profile, vpnStatesKnown);
+            const isEstablished = state?.state === "ESTABLISHED";
+            const sa = isEstablished ? state : null;
 
             const isBusy = Boolean(root.plasmoidItem && root.plasmoidItem.vpnPendingProfileId === profile.id);
-            const failure = (root.plasmoidItem
-                             && root.plasmoidItem.vpnLastErrorProfileId === profile.id)
-                ? root.plasmoidItem.vpnLastError : "";
 
             // Only claim a mode the backend reported; an older profile may omit it.
             let modeText = "";
@@ -268,30 +203,23 @@ Item {
                 signal: 0,
                 vpnId: profile.id,
                 vpnBusy: isBusy,
-                vpnFailure: failure,
+                vpnCanToggle: profileJob.stateKnown(profile, vpnStatesKnown) && !root.plasmoidItem.vpnBusy,
                 vpnDiagnostics: diagnostics,
                 vpnDiagnosticsLoading: Boolean(root.plasmoidItem && root.plasmoidItem.vpnDiagnosticsLoading
                                                && root.plasmoidItem.vpnDiagnosticsProfileId === profile.id),
-                statusText: isEstablished
-                    ? i18n("Connected")
-                    : (anySa ? anySa.state : i18n("Not connected"))
+                statusText: profileJob.stateText(vpnSas, profile, vpnStatesKnown,
+                    i18n("Connected"), i18n("Not connected"), i18n("State unknown"))
             });
         }
 
-        const isInteracting = root.hasAnyExpandedItem();
-
-        // Remove obsolete entries (only if no item is currently expanded to prevent delegate disruption)
-        if (!isInteracting) {
-            for (let m = connectionsModel.count - 1; m >= 0; m--) {
-                const k = connectionsModel.get(m).key;
-                let found = false;
-                for (let t = 0; t < targetList.length; t++) {
-                    if (targetList[t].key === k) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) connectionsModel.remove(m);
+        // An expanded delegate must not keep a disconnected network visible.
+        // Keep the delegates that still exist, including their input fields.
+        const keys = new Set(targetList.map(item => item.key))
+        for (let m = connectionsModel.count - 1; m >= 0; m--) {
+            const key = connectionsModel.get(m).key
+            if (!keys.has(key)) {
+                delete expandedItems[key]
+                connectionsModel.remove(m)
             }
         }
 
@@ -317,7 +245,8 @@ Item {
                         connectionsModel.setProperty(existingIdx, prop, next);
                     }
                 }
-            } else if (!isInteracting) {
+                if (existingIdx !== t) connectionsModel.move(existingIdx, t, 1);
+            } else {
                 if (t < connectionsModel.count) {
                     connectionsModel.insert(t, target);
                 } else {
@@ -328,27 +257,32 @@ Item {
     }
 
     onBackendDataChanged: updateConnectionsModel()
+    onWifiRowsChanged: updateConnectionsModel()
+    onVpnProfilesChanged: updateConnectionsModel()
+    onVpnSasChanged: updateConnectionsModel()
+    onVpnStatesKnownChanged: updateConnectionsModel()
 
     Connections {
         target: root.plasmoidItem || null
-        function onWifiNetworksChanged() {
-            root.updateConnectionsModel()
-        }
-        function onVpnStatusChanged() {
-            root.updateConnectionsModel()
-        }
         function onVpnDiagnosticsEntriesChanged() {
             root.updateConnectionsModel()
         }
-        function onVpnLastErrorChanged() {
+        function onVpnDiagnosticsLoadingChanged() {
+            root.updateConnectionsModel()
+        }
+        function onVpnDiagnosticsProfileIdChanged() {
             root.updateConnectionsModel()
         }
         function onVpnPendingProfileIdChanged() {
             root.updateConnectionsModel()
         }
+        function onVpnBusyChanged() {
+            root.updateConnectionsModel()
+        }
     }
 
     Component.onCompleted: {
+        modelReady = true
         updateConnectionsModel()
     }
 
@@ -365,8 +299,9 @@ Item {
             Layout.topMargin: Kirigami.Units.smallSpacing / 2
 
             wifiAvailable: Boolean(root.plasmoidItem && (root.plasmoidItem.wifiHardwarePresent || (root.wifi && root.wifi.available)))
+            onRadioRequested: enabled => root.plasmoidItem.setRadio(enabled)
             wifiEnabled: Boolean(root.plasmoidItem && root.plasmoidItem.wifiRadioOn)
-            vpnAvailable: root.vpnInstalled
+            vpnAvailable: root.vpnInstalled && Boolean(root.plasmoidItem && root.plasmoidItem.vpnStatusLoaded)
 
             onSearchTextChanged: root.updateConnectionsModel()
             onRefreshRequested: {
@@ -389,38 +324,48 @@ Item {
             onAddVpnRequested: root.openVpnEditor("")
         }
 
-        // Inline Notification Banner
         Kirigami.InlineMessage {
-            id: bannerMsg
+            Layout.fillWidth: true
+            Layout.margins: Kirigami.Units.smallSpacing
+            text: root.plasmoidItem ? root.plasmoidItem.statusError : ""
+            visible: text.length > 0
+            type: Kirigami.MessageType.Error
+        }
+
+        Kirigami.InlineMessage {
             Layout.fillWidth: true
             Layout.margins: Kirigami.Units.smallSpacing
             visible: (root.plasmoidItem && root.plasmoidItem.actionMessage.length > 0) || false
             text: root.plasmoidItem ? root.plasmoidItem.actionMessage : ""
             type: (root.plasmoidItem && root.plasmoidItem.actionIsError) ? Kirigami.MessageType.Error : Kirigami.MessageType.Positive
-            showCloseButton: true
-            onVisibleChanged: {
-                if (!visible && root.plasmoidItem) root.plasmoidItem.actionMessage = "";
+            actions: Kirigami.Action {
+                text: i18n("Dismiss")
+                icon.name: "dialog-close"
+                onTriggered: root.plasmoidItem.clearBanner()
             }
+        }
+
+        Kirigami.InlineMessage {
+            Layout.fillWidth: true
+            Layout.margins: Kirigami.Units.smallSpacing
+            text: root.vpnStatusError ? i18n("VPN error: %1", root.vpnStatusError) : ""
+            visible: text.length > 0
+            type: Kirigami.MessageType.Error
         }
 
         // strongSwan availability is reported by the backend, never assumed
         Kirigami.InlineMessage {
             Layout.fillWidth: true
             Layout.margins: Kirigami.Units.smallSpacing
-            visible: !root.vpnInstalled || root.vpnServiceError.length > 0 || root.vpnStatusError.length > 0
+            visible: text.length > 0
             type: Kirigami.MessageType.Warning
             text: {
-                if (!root.vpnInstalled) {
+                if (root.vpnServiceError) return root.vpnServiceError
+                if (root.vpnService.installed === false) {
                     return i18n("strongSwan is not installed. Install the strongswan package to manage IPsec tunnels.");
                 }
-                if (!root.plasmoidItem || !root.plasmoidItem.vpnServiceActive) {
-                    return i18n("strongSwan is not running. Enable strongswan.service to list tunnels.");
-                }
-                if (root.vpnServiceError.length > 0) {
-                    return root.vpnServiceError;
-                }
-                if (root.vpnStatusError.length > 0) {
-                    return root.vpnStatusError;
+                if (root.vpnService.active === false) {
+                    return i18n("strongSwan is not running.");
                 }
                 return "";
             }
@@ -456,9 +401,12 @@ Item {
                         key: model.key,
                         type: model.type,
                         name: model.name,
+                        scanSsid: model.scanSsid || "",
+                        known: Boolean(model.known),
                         title: model.title,
                         icon: model.icon,
                         isConnected: model.isConnected,
+                        canRenew: Boolean(model.canRenew),
                         ip: model.ip,
                         remoteIp: model.remoteIp,
                         gateway: model.gateway,
@@ -473,7 +421,7 @@ Item {
                         statusText: model.statusText,
                         vpnId: model.vpnId,
                         vpnBusy: model.vpnBusy,
-                        vpnFailure: model.vpnFailure,
+                        vpnCanToggle: model.vpnCanToggle,
                         vpnDiagnostics: model.vpnDiagnostics,
                         vpnDiagnosticsLoading: model.vpnDiagnosticsLoading
                     })
@@ -483,10 +431,9 @@ Item {
                             return;
                         }
                         if (type === "vpn") {
-                            const profile = root.plasmoidItem.vpnProfileById(name);
-                            root.plasmoidItem.connectVpn(name, profile ? profile.name : name);
+                            root.plasmoidItem.connectVpn(name);
                         } else if (type === "wifi") {
-                            root.plasmoidItem.connectWifi(name, password);
+                            root.plasmoidItem.connectWifi(name, password, model.iface || "");
                         } else {
                             root.plasmoidItem.executeLinkAction("connect", name);
                         }
@@ -496,8 +443,7 @@ Item {
                             return;
                         }
                         if (type === "vpn") {
-                            const profile = root.plasmoidItem.vpnProfileById(name);
-                            root.plasmoidItem.disconnectVpn(name, profile ? profile.name : name);
+                            root.plasmoidItem.disconnectVpn(name);
                         } else if (type === "wifi") {
                             root.plasmoidItem.disconnectWifi(name);
                         } else {
@@ -533,7 +479,10 @@ Item {
     }
 
     function openVpnEditor(profileId) {
-        vpnEditor.resetFromProfile(profileId ? (root.plasmoidItem ? root.plasmoidItem.vpnProfileById(profileId) : null) : null);
+        if (!root.plasmoidItem || root.plasmoidItem.vpnBusy) return;
+        const profile = profileJob.findProfile(root.vpnProfiles, profileId);
+        if (profileId && !profile) return;
+        vpnEditor.resetFromProfile(profile);
         if (root.plasmoidItem) {
             root.plasmoidItem.refreshVpnCertificates();
         }
@@ -572,6 +521,8 @@ Item {
         property string fieldDpd: "30s"
         property bool fieldAlwaysOn: false
         property bool detailsReported: true
+        readonly property bool profileMissing: editingId.length > 0
+            && !profileJob.findProfile(root.vpnProfiles, editingId)
 
         readonly property var personalCerts: (root.plasmoidItem && root.plasmoidItem.vpnCertificates.personal) ? root.plasmoidItem.vpnCertificates.personal : []
         readonly property var caCerts: (root.plasmoidItem && root.plasmoidItem.vpnCertificates.ca) ? root.plasmoidItem.vpnCertificates.ca : []
@@ -581,9 +532,12 @@ Item {
         readonly property bool subnetsMissing: fieldMode === "split" && splitList(fieldSubnets).length === 0
 
         function resetFromProfile(profile) {
+            const identity = profileJob.editorIdentity(profile);
+            editingId = identity.id;
+            fieldEnabled = identity.enabled;
+            fieldEapId = identity.eap_id;
+            detailsReported = !profile || Boolean(profile.gateway && profile.server_id);
             if (!profile) {
-                editingId = "";
-                fieldEnabled = true;
                 fieldName = "";
                 fieldGateway = "";
                 fieldServerId = "";
@@ -591,7 +545,6 @@ Item {
                 fieldCertId = "";
                 fieldCaId = "";
                 fieldLocalId = "";
-                fieldEapId = "";
                 fieldEapSecret = "";
                 fieldIke = "aes256-sha256-modp2048";
                 fieldEsp = "aes256-sha256";
@@ -601,11 +554,6 @@ Item {
                 fieldDpd = "30s";
                 fieldAlwaysOn = false;
             } else {
-                editingId = profile.id || "";
-                // vpn_status may list a profile without its fields; the editor
-                // then starts empty instead of pretending to have loaded it.
-                detailsReported = Boolean(profile.gateway && profile.server_id);
-                fieldEnabled = profile.enabled !== false;
                 fieldName = profile.name || profile.id || "";
                 fieldGateway = profile.gateway || "";
                 fieldServerId = profile.server_id || "";
@@ -613,7 +561,6 @@ Item {
                 fieldCertId = profile.cert_id || "";
                 fieldCaId = profile.ca_id || "";
                 fieldLocalId = profile.local_id || "";
-                fieldEapId = profile.eap_id || "";
                 fieldEapSecret = "";
                 fieldIke = profile.proposals_ike || "aes256-sha256-modp2048";
                 fieldEsp = profile.proposals_esp || "aes256-sha256";
@@ -684,10 +631,7 @@ Item {
                 always_on: fieldAlwaysOn
             };
             const secret = fieldAuth === "eap-tls" ? fieldEapSecret : "";
-            if (root.plasmoidItem.saveVpnProfile(job, secret)) {
-                fieldEapSecret = "";
-                close();
-            }
+            root.plasmoidItem.saveVpnProfile(job, secret);
         }
 
         title: editingId ? i18n("Edit VPN Profile") : i18n("New VPN Profile")
@@ -698,6 +642,13 @@ Item {
 
         Connections {
             target: root.plasmoidItem || null
+            function onVpnSaveFinished(ok) {
+                if (ok && vpnEditor.opened) {
+                    vpnEditor.fieldEapSecret = ""
+                    eapSecretField.clear()
+                    vpnEditor.close()
+                }
+            }
             function onVpnCertificatesChanged() {
                 vpnEditor.syncCertSelections()
             }
@@ -711,6 +662,14 @@ Item {
                 id: content
                 width: vpnEditor.width - Kirigami.Units.largeSpacing * 2
                 spacing: Kirigami.Units.smallSpacing
+
+                Kirigami.InlineMessage {
+                    Layout.fillWidth: true
+                    type: Kirigami.MessageType.Error
+                    text: vpnEditor.profileMissing ? i18n("This VPN profile is no longer available.")
+                        : root.plasmoidItem ? root.plasmoidItem.editorError : ""
+                    visible: text.length > 0
+                }
 
                 PlasmaComponents3.Label {
                     Layout.fillWidth: true
@@ -953,6 +912,7 @@ Item {
                 icon.name: "document-save"
                 enabled: !vpnEditor.serverIdMissing && !vpnEditor.caMissing
                          && !vpnEditor.certMissing && !vpnEditor.subnetsMissing
+                         && !vpnEditor.profileMissing && root.plasmoidItem && !root.plasmoidItem.vpnBusy
                          && vpnEditor.fieldName.trim().length > 0
                          && vpnEditor.fieldGateway.trim().length > 0
                 onClicked: vpnEditor.submit()
@@ -981,7 +941,7 @@ Item {
                 text: i18n("Delete")
                 icon.name: "edit-delete"
                 onClicked: {
-                    if (root.plasmoidItem && vpnDeleteDialog.profileId) {
+                    if (root.plasmoidItem && profileJob.findProfile(root.vpnProfiles, vpnDeleteDialog.profileId)) {
                         root.plasmoidItem.deleteVpnProfile(vpnDeleteDialog.profileId);
                     }
                     vpnDeleteDialog.close();

@@ -1,9 +1,11 @@
 import QtQuick
+import org.niti.qml 1.0
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
 import org.kde.coreaddons as KCoreAddons
 import org.kde.kquickcontrolsaddons as KQuickControlsAddons
+import "../../package/contents/ui" as Presentation
 
 Kirigami.Page {
     id: root
@@ -18,19 +20,43 @@ Kirigami.Page {
         id: clipboard
     }
 
-    readonly property var backendData: (typeof kcm !== "undefined" && kcm.backendData) ? kcm.backendData : ({})
-    readonly property var links: backendData.links || []
-    readonly property var wifi: backendData.wifi || ({ available: false })
-    readonly property var wifiNets: (typeof kcm !== "undefined" && kcm.wifiNetworks) ? kcm.wifiNetworks : []
+    NitiClient {
+        id: client
+    }
+    readonly property var backendData: client.backendData
+    readonly property var links: network.links
+    readonly property var wifi: network.wifi
+    readonly property var wifiRows: network.availableWifiRows.concat(network.disconnectedWifiRows)
+    property bool modelReady: false
+
+    Presentation.NetworkPresentation {
+        id: network
+        snapshot: root.backendData
+        scanResults: client.wifiNetworks
+        disconnectedText: i18n("Disconnected")
+        connectingText: i18n("Connecting")
+        availableText: i18n("Available")
+        hiddenNetworkText: i18n("Hidden Network")
+    }
+
+    Presentation.VpnProfileJob { id: vpnPresentation }
+
+    function linkHasCarrier(link) {
+        return !link || link.carrier === undefined || Boolean(link.carrier);
+    }
 
     // Top notification message
     header: Kirigami.InlineMessage {
         id: importFeedback
         position: Kirigami.InlineMessage.Header
-        visible: (typeof kcm !== "undefined" && kcm.bannerMessage && kcm.bannerMessage.length > 0) || false
-        text: (typeof kcm !== "undefined" && kcm.bannerMessage) ? kcm.bannerMessage : ""
-        type: (typeof kcm !== "undefined" && kcm.bannerIsError) ? Kirigami.MessageType.Error : Kirigami.MessageType.Positive
-        showCloseButton: true
+        visible: (client.bannerMessage && client.bannerMessage.length > 0) || false
+        text: client.bannerMessage
+        type: (client.bannerIsError) ? Kirigami.MessageType.Error : Kirigami.MessageType.Positive
+        actions: Kirigami.Action {
+            text: i18n("Dismiss")
+            icon.name: "dialog-close"
+            onTriggered: client.clearBanner()
+        }
     }
 
     ListModel {
@@ -38,62 +64,42 @@ Kirigami.Page {
     }
 
     function updateConnectionsModel() {
+        if (!modelReady) return;
         const search = searchField.text.toLowerCase().trim();
         const targetList = [];
-        const connectedSsids = {};
 
         // 1. Connected Networks
         for (let i = 0; i < root.links.length; i++) {
             const l = root.links[i];
             if (l.type === "bridge" || l.name === "lo") continue;
-            const isConn = (l.state === "routable" || l.state === "connected") && l.ipv4 && l.ipv4.length > 0;
+            // Only the provider snapshot can confirm the link is connected.
+            const isConn = network.isConnected(l);
             if (isConn) {
-                let wifiSsid = "";
-                let wifiSignal = 100;
-                if (l.type === "wlan") {
-                    const connWifi = root.wifi && root.wifi.connected;
-                    const matchesGlobalWifi = connWifi && (!connWifi.interface || connWifi.interface === l.name);
-                    wifiSsid = l.ssid || (matchesGlobalWifi && connWifi.ssid) || "";
-                    if (wifiSsid) {
-                        connectedSsids[wifiSsid] = true;
-                    }
-                    if (l.signal && l.signal > 0) {
-                        wifiSignal = l.signal;
-                    } else if (matchesGlobalWifi && connWifi.signal && connWifi.signal > 0) {
-                        wifiSignal = connWifi.signal;
-                    }
-                }
-
-                const title = (l.type === "ether" ? i18n("Wired connection") : (l.type === "wlan" ? (wifiSsid || l.name) : l.name));
+                const wifiDetails = l.type === "wlan" ? network.wifiDetails(l) : {};
+                const title = l.type === "ether" ? i18n("Wired connection") : wifiDetails.ssid || l.name;
                 if (search && !title.toLowerCase().includes(search) && !l.name.toLowerCase().includes(search)) continue;
 
-                let connIcon = "network-wired-activated";
-                if (l.type === "wlan") {
-                    if (wifiSignal >= 80) connIcon = "network-wireless-connected-100";
-                    else if (wifiSignal >= 60) connIcon = "network-wireless-connected-75";
-                    else if (wifiSignal >= 40) connIcon = "network-wireless-connected-50";
-                    else connIcon = "network-wireless-connected-25";
-                } else if (l.type === "wireguard" || l.type === "vpn") {
-                    connIcon = "network-vpn";
-                }
-
-                const rx = l.rx_speed || 0;
-                const tx = l.tx_speed || 0;
+                const ipv4 = l.ipv4 || [];
+                const rx = Number(l.rx_speed || 0);
+                const tx = Number(l.tx_speed || 0);
                 const speedStr = i18nc("Download and upload rates in some unit per second", "↓ %1/s, ↑ %2/s",
                     KCoreAddons.Format.formatByteSize(rx),
                     KCoreAddons.Format.formatByteSize(tx));
 
                 targetList.push({
                     key: "conn_" + l.name,
+                    provider: l.provider_id || "",
                     section: i18n("Connected"),
                     type: l.type === "wlan" ? "wifi" : "ethernet",
+                    scanSsid: "",
                     name: l.name,
                     title: title,
-                    subtitle: (l.ipv4 && l.ipv4[0] ? l.ipv4[0] + " • " : "") + speedStr,
-                    icon: connIcon,
+                    subtitle: (ipv4.length > 0 ? ipv4[0] + " • " : "") + speedStr,
+                    icon: network.linkIcon(l),
                     isConnected: true,
-                    ip: (l.ipv4 && l.ipv4[0]) || "",
-                    ipv4_all: (l.ipv4 && l.ipv4.join(", ")) || "",
+                    canRenew: network.canRenew(l),
+                    ip: ipv4[0] || "",
+                    ipv4_all: ipv4.join(", "),
                     gateway: l.gateway || "",
                     dns: (l.dns && l.dns.join(", ")) || "",
                     mac: l.mac || "",
@@ -101,71 +107,49 @@ Kirigami.Page {
                     rx_speed: rx,
                     tx_speed: tx,
                     speed_text: speedStr,
-                    security: l.security || "",
-                    signal: wifiSignal,
+                    security: wifiDetails.security || "",
+                    signal: wifiDetails.signal ?? 0,
                     statusText: l.state || i18n("Connected")
                 });
             }
         }
 
-        // 2. Available Wi-Fi Networks
-        for (let j = 0; j < root.wifiNets.length; j++) {
-            const w = root.wifiNets[j];
-            if (w.connected || connectedSsids[w.ssid]) continue;
-            const ssid = w.ssid || i18n("Hidden Network");
-            if (search && !ssid.toLowerCase().includes(search)) continue;
-
-            let sigIcon = "network-wireless-signal-none";
-            const sig = w.signal || 50;
-            if (sig >= 80) sigIcon = "network-wireless-signal-excellent";
-            else if (sig >= 60) sigIcon = "network-wireless-signal-good";
-            else if (sig >= 40) sigIcon = "network-wireless-signal-ok";
-            else if (sig >= 20) sigIcon = "network-wireless-signal-weak";
-
-            const secStr = (w.security && w.security !== "open" && w.security !== "none") ? w.security.toUpperCase() : i18n("Open");
-
-            targetList.push({
-                key: "wifi_" + ssid,
-                section: i18n("Available"),
-                type: "wifi",
-                name: ssid,
-                title: ssid,
-                subtitle: secStr + " • %" + sig,
-                icon: sigIcon,
-                isConnected: false,
-                ip: "",
+        for (const row of wifiRows) {
+            if (search && !row.title.toLowerCase().includes(search)) continue;
+            const security = row.security && row.security !== "open" && row.security !== "none"
+                ? row.security.toUpperCase() : i18n("Open");
+            targetList.push(Object.assign({}, row, {
+                section: row.scanSsid ? i18n("Available") : i18n("Other Connections"),
+                provider: "",
+                subtitle: row.scanSsid ? security + " • %" + row.signal : row.statusText,
+                canRenew: false,
                 ipv4_all: "",
-                gateway: "",
                 dns: "",
-                mac: "",
-                mtu: 1500,
-                rx_speed: 0,
-                tx_speed: 0,
-                speed_text: "",
-                security: w.security || "open",
-                signal: sig,
-                statusText: i18n("Available")
-            });
+                speed_text: ""
+            }));
         }
 
         // 3. Disconnected / Other Interfaces
         for (let k = 0; k < root.links.length; k++) {
             const l = root.links[k];
             if (l.type === "bridge" || l.name === "lo" || l.type === "wlan") continue;
-            const isConn = (l.state === "routable" || l.state === "connected") && l.ipv4 && l.ipv4.length > 0;
+            const isConn = network.isConnected(l);
             if (!isConn) {
                 const title = (l.type === "ether" ? i18n("Wired connection") : l.name);
                 if (search && !title.toLowerCase().includes(search)) continue;
 
                 targetList.push({
                     key: "wire_" + l.name,
+                    provider: l.provider_id || "",
                     section: i18n("Other Connections"),
                     type: "ethernet",
+                    scanSsid: "",
                     name: l.name,
                     title: title,
-                    subtitle: l.state === "no-carrier" ? i18n("Cable unplugged") : i18n("Disconnected"),
+                    subtitle: linkHasCarrier(l) ? i18n("Disconnected") : i18n("Cable unplugged"),
                     icon: "network-wired",
                     isConnected: false,
+                    canRenew: false,
                     ip: "",
                     ipv4_all: "",
                     gateway: "",
@@ -177,7 +161,7 @@ Kirigami.Page {
                     speed_text: "",
                     security: "",
                     signal: 0,
-                    statusText: l.state === "no-carrier" ? i18n("Cable unplugged") : i18n("Disconnected")
+                    statusText: linkHasCarrier(l) ? i18n("Disconnected") : i18n("Cable unplugged")
                 });
             }
         }
@@ -212,6 +196,7 @@ Kirigami.Page {
                         connectionsModel.setProperty(existingIdx, prop, target[prop]);
                     }
                 }
+                if (existingIdx !== t) connectionsModel.move(existingIdx, t, 1);
             } else {
                 if (t < connectionsModel.count) {
                     connectionsModel.insert(t, target);
@@ -228,10 +213,14 @@ Kirigami.Page {
     }
 
     Connections {
-        target: (typeof kcm !== "undefined") ? kcm : null
+        target: client
 
         function onVpnSaveFinished(ok, savedId) {
+            if (!profileEditor.opened) {
+                return;
+            }
             if (!ok) {
+                profileEditor.saveFailed = true;
                 return;
             }
             profileEditor.eapSecret = "";
@@ -239,10 +228,18 @@ Kirigami.Page {
         }
     }
 
+    onVisibleChanged: {
+        if (modelReady) client.setMeterVisible(visible);
+    }
     onBackendDataChanged: updateConnectionsModel()
-    onWifiNetsChanged: updateConnectionsModel()
+    onWifiRowsChanged: updateConnectionsModel()
 
-    Component.onCompleted: updateConnectionsModel()
+    Component.onCompleted: {
+        modelReady = true;
+        updateConnectionsModel();
+        client.start();
+        client.setMeterVisible(visible);
+    }
 
     // One KCM page holds two pages: the interface list and the VPN profiles. They need
     // different lists and detail views, so a tab bar switches between two dual-pane views.
@@ -260,19 +257,40 @@ Kirigami.Page {
 
         QQC2.TabButton {
             text: {
-                const established = (typeof kcm !== "undefined" && kcm.vpnSummary && kcm.vpnSummary.established)
-                    ? Number(kcm.vpnSummary.established)
-                    : 0;
+                const established = vpnPresentation.establishedCount(client.vpnProfiles, client.vpnSas, client.vpnStatesKnown);
                 return established > 0 ? i18n("VPN (%1)", established) : i18n("VPN");
             }
         }
 
         onCurrentIndexChanged: {
-            if (currentIndex === 1 && typeof kcm !== "undefined") {
-                kcm.refreshVpn();
-                vpnPane.loadSelectedDiagnostics();
+            if (currentIndex === 1) {
+                client.refreshVpn();
             }
         }
+    }
+
+    QQC2.Dialog {
+        id: wifiPrompt
+        property string ssid
+        property string iface
+        function openForNetwork(network) {
+            ssid = network.scanSsid;
+            iface = network.iface;
+            open();
+        }
+        title: i18n("Connect to %1", ssid)
+        anchors.centerIn: parent
+        modal: true
+        standardButtons: QQC2.Dialog.Ok | QQC2.Dialog.Cancel
+        contentItem: QQC2.TextField {
+            id: passphrase
+            placeholderText: i18n("Wi-Fi password")
+            echoMode: TextInput.Password
+            onAccepted: wifiPrompt.accept()
+        }
+        onOpened: passphrase.forceActiveFocus()
+        onAccepted: client.connectWifi(ssid, passphrase.text, iface)
+        onClosed: passphrase.clear()
     }
 
     // PAGE 1: Network — dual-pane layout matching official plasma-nm
@@ -327,6 +345,7 @@ Kirigami.Page {
                     }
 
                     delegate: QQC2.ItemDelegate {
+                        readonly property var connectionData: model
                         width: connectionView.width
                         highlighted: connectionView.currentIndex === index
                         onClicked: connectionView.currentIndex = index
@@ -389,10 +408,8 @@ Kirigami.Page {
                     QQC2.ToolTip.text: i18n("Scan / Refresh")
                     QQC2.ToolTip.visible: hovered
                     onClicked: {
-                        if (typeof kcm !== "undefined") {
-                            kcm.refreshStatus();
-                            kcm.scanWifi();
-                        }
+                        client.refreshStatus();
+                        client.scanWifi();
                     }
                 }
 
@@ -402,24 +419,35 @@ Kirigami.Page {
                     QQC2.ToolTip.text: i18n("Flush DNS Cache")
                     QQC2.ToolTip.visible: hovered
                     onClicked: {
-                        if (typeof kcm !== "undefined") kcm.flushDns();
+                        client.flushDns();
                     }
                 }
 
                 Item { Layout.fillWidth: true }
 
-                QQC2.Switch {
+                LinkToggle {
                     id: wifiToggle
-                    visible: Boolean(root.wifi && root.wifi.available)
-                    checked: Boolean(root.wifi && root.wifi.available)
+                    readonly property var wifiLink: {
+                        const iface = String(root.wifi && root.wifi.interface ? root.wifi.interface : "");
+                        for (let i = 0; i < root.links.length; i++) {
+                            const l = root.links[i];
+                            if (l && l.type === "wlan" && (!iface || l.name === iface)) {
+                                return l;
+                            }
+                        }
+                        return null;
+                    }
+                    link: wifiLink
                     display: QQC2.AbstractButton.IconOnly
                     icon.name: checked ? "network-wireless-on" : "network-wireless-off"
-                    QQC2.ToolTip.text: i18n("Enable Wi-Fi")
+                    QQC2.ToolTip.text: checked ? i18n("Disconnect Wi-Fi") : i18n("Find Wi-Fi networks")
                     QQC2.ToolTip.visible: hovered
-                    onToggled: {
-                        const iface = (root.wifi && root.wifi.primary_interface) ? root.wifi.primary_interface : "wlan0";
-                        if (typeof kcm !== "undefined") {
-                            kcm.executeLinkAction(checked ? "connect" : "disconnect", iface);
+                    onToggleRequested: (up) => {
+                        if (up) {
+                            if (root.wifi.available) client.scanWifi()
+                            else client.setRadio(true)
+                        } else {
+                            client.disconnectWifi(wifiLink.name)
                         }
                     }
                 }
@@ -434,8 +462,8 @@ Kirigami.Page {
             Layout.fillWidth: true
             Layout.fillHeight: true
 
-            readonly property var selectedItem: (connectionView.currentIndex >= 0 && connectionView.currentIndex < connectionsModel.count)
-                ? connectionsModel.get(connectionView.currentIndex)
+            readonly property var selectedItem: connectionView.currentItem
+                ? connectionView.currentItem.connectionData
                 : null
 
             QQC2.ScrollView {
@@ -452,9 +480,9 @@ Kirigami.Page {
                         Layout.leftMargin: Kirigami.Units.largeSpacing
                         Layout.rightMargin: Kirigami.Units.largeSpacing
                         Layout.topMargin: Kirigami.Units.largeSpacing
-                        visible: typeof kcm !== "undefined" && Boolean(kcm.statusError) && kcm.statusError.length > 0
+                        visible: Boolean(client.statusError) && client.statusError.length > 0
                         type: Kirigami.MessageType.Error
-                        text: i18n("Network status unavailable: %1", (typeof kcm !== "undefined" && kcm.statusError) ? kcm.statusError : "")
+                        text: i18n("Network status unavailable: %1", client.statusError)
                     }
 
                     // 1. Connection Header & Actions
@@ -488,8 +516,10 @@ Kirigami.Page {
                             QQC2.Label {
                                 text: {
                                     if (!rightPanel.selectedItem) return "";
-                                    const eng = root.backendData.backend || "systemd-networkd";
-                                    return rightPanel.selectedItem.statusText + " • " + eng;
+                                    // Show the opaque provider ID as reported.
+                                    const owner = rightPanel.selectedItem.provider;
+                                    return owner ? rightPanel.selectedItem.statusText + " • " + owner
+                                                 : rightPanel.selectedItem.statusText;
                                 }
                                 color: (rightPanel.selectedItem && rightPanel.selectedItem.isConnected)
                                     ? Kirigami.Theme.positiveTextColor
@@ -506,24 +536,30 @@ Kirigami.Page {
                                 QQC2.Button {
                                     text: (rightPanel.selectedItem && rightPanel.selectedItem.isConnected) ? i18n("Disconnect") : i18n("Connect")
                                     icon.name: (rightPanel.selectedItem && rightPanel.selectedItem.isConnected) ? "network-disconnect" : "network-connect"
+                                    enabled: rightPanel.selectedItem !== null
+                                        && Boolean(rightPanel.selectedItem.scanSsid || rightPanel.selectedItem.provider)
                                     onClicked: {
-                                        if (!rightPanel.selectedItem || typeof kcm === "undefined") return;
+                                        if (!rightPanel.selectedItem) return;
                                         if (rightPanel.selectedItem.isConnected) {
-                                            if (rightPanel.selectedItem.type === "wifi") kcm.disconnectWifi(rightPanel.selectedItem.name);
-                                            else kcm.executeLinkAction("disconnect", rightPanel.selectedItem.name);
-                                        } else {
-                                            if (rightPanel.selectedItem.type === "wifi") {
-                                                if (rightPanel.selectedItem.security && rightPanel.selectedItem.security !== "open" && rightPanel.selectedItem.security !== "none") {
-                                                    pwdBox.visible = true;
-                                                    wifiPwdInput.forceActiveFocus();
-                                                } else {
-                                                    kcm.connectWifi(rightPanel.selectedItem.name, "");
-                                                }
+                                            if (rightPanel.selectedItem.type === "wifi") client.disconnectWifi(rightPanel.selectedItem.name);
+                                            else client.executeLinkAction("disconnect", rightPanel.selectedItem.name);
+                                        } else if (rightPanel.selectedItem.type === "wifi") {
+                                            const item = rightPanel.selectedItem
+                                            if (item.known || item.security === "open" || item.security === "none") {
+                                                client.connectWifi(item.scanSsid, "", item.iface)
                                             } else {
-                                                kcm.executeLinkAction("connect", rightPanel.selectedItem.name);
+                                                wifiPrompt.openForNetwork(item)
                                             }
+                                        } else {
+                                            client.executeLinkAction("connect", rightPanel.selectedItem.name);
                                         }
                                     }
+                                }
+
+                                QQC2.Button {
+                                    text: i18n("Connect with a new password…")
+                                    visible: network.canEnterNewPassword(rightPanel.selectedItem)
+                                    onClicked: wifiPrompt.openForNetwork(rightPanel.selectedItem)
                                 }
 
                                 QQC2.Button {
@@ -531,8 +567,8 @@ Kirigami.Page {
                                     icon.name: "view-refresh"
                                     visible: rightPanel.selectedItem && rightPanel.selectedItem.isConnected && rightPanel.selectedItem.type === "ethernet"
                                     onClicked: {
-                                        if (typeof kcm !== "undefined" && rightPanel.selectedItem) {
-                                            kcm.executeLinkAction("reconfigure", rightPanel.selectedItem.name);
+                                        if (rightPanel.selectedItem) {
+                                            client.executeLinkAction("reconfigure", rightPanel.selectedItem.name);
                                         }
                                     }
                                 }
@@ -540,61 +576,13 @@ Kirigami.Page {
                                 QQC2.Button {
                                     text: i18n("Renew IP")
                                     icon.name: "network-connect"
-                                    visible: rightPanel.selectedItem && rightPanel.selectedItem.isConnected && rightPanel.selectedItem.type === "ethernet"
+                                    visible: Boolean(rightPanel.selectedItem && rightPanel.selectedItem.canRenew)
                                     onClicked: {
-                                        if (typeof kcm !== "undefined" && rightPanel.selectedItem) {
-                                            kcm.executeLinkAction("renew", rightPanel.selectedItem.name);
+                                        if (rightPanel.selectedItem) {
+                                            client.executeLinkAction("renew", rightPanel.selectedItem.name);
                                         }
                                     }
                                 }
-                            }
-                        }
-                    }
-
-                    // Inline Wi-Fi Password box if connecting
-                    RowLayout {
-                        id: pwdBox
-                        Layout.fillWidth: true
-                        Layout.leftMargin: Kirigami.Units.largeSpacing
-                        Layout.rightMargin: Kirigami.Units.largeSpacing
-                        visible: false
-                        spacing: Kirigami.Units.smallSpacing
-
-                        QQC2.TextField {
-                            id: wifiPwdInput
-                            Layout.fillWidth: true
-                            placeholderText: i18n("Enter Wi-Fi Password…")
-                            echoMode: showPwdCheck.checked ? TextInput.Normal : TextInput.Password
-                            onAccepted: connectBtn.clicked()
-                        }
-
-                        QQC2.ToolButton {
-                            id: showPwdCheck
-                            checkable: true
-                            icon.name: checked ? "visibility" : "hint"
-                            QQC2.ToolTip.text: i18n("Show password")
-                            QQC2.ToolTip.visible: hovered
-                        }
-
-                        QQC2.Button {
-                            id: connectBtn
-                            text: i18n("Connect")
-                            icon.name: "network-connect"
-                            enabled: wifiPwdInput.text.length >= 8 || (rightPanel.selectedItem && rightPanel.selectedItem.security === "open")
-                            onClicked: {
-                                if (typeof kcm !== "undefined" && rightPanel.selectedItem) {
-                                    kcm.connectWifi(rightPanel.selectedItem.name, wifiPwdInput.text);
-                                    wifiPwdInput.text = "";
-                                    pwdBox.visible = false;
-                                }
-                            }
-                        }
-
-                        QQC2.Button {
-                            text: i18n("Cancel")
-                            onClicked: {
-                                wifiPwdInput.text = "";
-                                pwdBox.visible = false;
                             }
                         }
                     }
@@ -615,7 +603,7 @@ Kirigami.Page {
 
                         QQC2.Label {
                             Kirigami.FormData.label: i18n("Interface:")
-                            text: rightPanel.selectedItem ? rightPanel.selectedItem.name : ""
+                            text: rightPanel.selectedItem ? (rightPanel.selectedItem.iface || rightPanel.selectedItem.name) : ""
                             font.family: "monospace"
                         }
 
@@ -709,7 +697,7 @@ Kirigami.Page {
                         QQC2.Label {
                             Kirigami.FormData.label: i18n("Security:")
                             text: (rightPanel.selectedItem && rightPanel.selectedItem.security) ? rightPanel.selectedItem.security.toUpperCase() : i18n("Open")
-                            visible: rightPanel.selectedItem && rightPanel.selectedItem.type === "wifi" && (!rightPanel.selectedItem.isConnected || Boolean(rightPanel.selectedItem.security))
+                            visible: Boolean(rightPanel.selectedItem && rightPanel.selectedItem.type === "wifi" && rightPanel.selectedItem.security)
                         }
                     }
 
@@ -737,54 +725,43 @@ Kirigami.Page {
         visible: pageTabs.currentIndex === 1
         spacing: Kirigami.Units.largeSpacing
 
-        readonly property var profiles: (typeof kcm !== "undefined" && kcm.vpnProfiles) ? kcm.vpnProfiles : []
-        readonly property var sas: (typeof kcm !== "undefined" && kcm.vpnSas) ? kcm.vpnSas : []
-        readonly property var service: (typeof kcm !== "undefined" && kcm.vpnService) ? kcm.vpnService : ({})
-        readonly property var personal: (typeof kcm !== "undefined" && kcm.personalCerts) ? kcm.personalCerts : []
-        readonly property var authorities: (typeof kcm !== "undefined" && kcm.caCerts) ? kcm.caCerts : []
-        readonly property var diagnostics: (typeof kcm !== "undefined" && kcm.vpnDiagnostics) ? kcm.vpnDiagnostics : []
-        readonly property var summary: (typeof kcm !== "undefined" && kcm.vpnSummary) ? kcm.vpnSummary : ({})
-        // vpn_status reports the full service block; before it arrives `status.vpn` answers.
-        readonly property bool serviceKnown: service.installed !== undefined || summary.installed !== undefined
-        readonly property bool serviceInstalled: (service.installed !== undefined) ? Boolean(service.installed) : Boolean(summary.installed)
-        readonly property bool serviceActive: (service.active !== undefined) ? Boolean(service.active) : Boolean(summary.active)
-        readonly property bool diagnosticsLoading: (typeof kcm !== "undefined" && kcm.vpnDiagnosticsLoading) ? kcm.vpnDiagnosticsLoading : false
-        readonly property bool statusLoaded: (typeof kcm !== "undefined" && kcm.vpnStatusLoaded) ? kcm.vpnStatusLoaded : false
-        readonly property bool certificatesLoaded: (typeof kcm !== "undefined" && kcm.certificatesLoaded) ? kcm.certificatesLoaded : false
+        readonly property var profiles: client.vpnProfiles
+        readonly property var sas: client.vpnSas
+        readonly property var service: client.vpnService
+        readonly property var personal: client.personalCerts
+        readonly property var authorities: client.caCerts
+        readonly property bool diagnosticsRequested: selectedId.length > 0 && client.diagnosticsProfile === selectedId
+        readonly property var diagnostics: diagnosticsRequested ? client.vpnDiagnostics : []
+        readonly property bool statesKnown: client.vpnStatesKnown
+        readonly property bool serviceKnown: service.active !== undefined
+        readonly property bool serviceActive: service.active === true
+        readonly property bool diagnosticsLoading: diagnosticsRequested && client.vpnDiagnosticsLoading
+        readonly property string errorDetail: client.vpnError || service.error || ""
+        readonly property bool errorVisible: errorDetail.length > 0
+        readonly property bool statusLoaded: client.vpnStatusLoaded
+        readonly property bool certificatesLoaded: client.certificatesLoaded
 
-        readonly property var selectedProfile: (profileList.currentIndex >= 0 && profileList.currentIndex < profiles.length)
-            ? profiles[profileList.currentIndex]
-            : null
+        property string requestedProfileId: ""
+        property bool initialProfileSelected: false
+        readonly property var selectedProfile: vpnPresentation.findProfile(profiles, requestedProfileId)
         readonly property string selectedId: selectedProfile ? String(selectedProfile.id || "") : ""
 
-        function saState(id) {
-            if (!id) {
-                return "";
-            }
-            for (let i = 0; i < sas.length; i++) {
-                if (sas[i] && String(sas[i].id || "") === id) {
-                    return String(sas[i].state || "");
-                }
-            }
-            return "";
+        function saFor(profile) {
+            return vpnPresentation.stateFor(sas, profile, statesKnown);
         }
 
-        function saFor(id) {
-            for (let i = 0; i < sas.length; i++) {
-                if (sas[i] && String(sas[i].id || "") === id) {
-                    return sas[i];
-                }
-            }
-            return null;
+        function stateText(profile) {
+            return vpnPresentation.stateText(sas, profile, statesKnown,
+                i18n("Connected"), i18n("Not connected"), i18n("State unknown"));
         }
 
-        function isEstablished(id) {
-            return saState(id) === "ESTABLISHED";
+        function isEstablished(profile) {
+            return saFor(profile)?.state === "ESTABLISHED";
         }
 
         function loadSelectedDiagnostics() {
-            if (typeof kcm !== "undefined" && selectedId.length > 0) {
-                kcm.loadVpnDiagnostics(selectedId);
+            if (selectedId.length > 0) {
+                client.loadVpnDiagnostics(selectedId);
             }
         }
 
@@ -840,19 +817,16 @@ Kirigami.Page {
         }
 
         onProfilesChanged: {
-            if (profileList.currentIndex >= profiles.length || profileList.currentIndex === -1) {
-                profileList.currentIndex = profiles.length > 0 ? 0 : -1;
+            if (!initialProfileSelected && profiles.length > 0) {
+                initialProfileSelected = true;
+                requestedProfileId = profiles[0].id;
+            } else if (requestedProfileId && !vpnPresentation.findProfile(profiles, requestedProfileId)) {
+                requestedProfileId = "";
             }
         }
 
         onSelectedIdChanged: {
-            if (typeof kcm !== "undefined") {
-                if (selectedId.length > 0) {
-                    kcm.loadVpnDiagnostics(selectedId);
-                } else {
-                    kcm.loadVpnDiagnostics("");
-                }
-            }
+            client.loadVpnDiagnostics(selectedId);
         }
 
         // ---------- LEFT PANE: profile list ----------
@@ -867,16 +841,9 @@ Kirigami.Page {
 
                 Kirigami.InlineMessage {
                     Layout.fillWidth: true
-                    visible: vpnPane.serviceKnown && !vpnPane.serviceInstalled
-                    type: Kirigami.MessageType.Warning
-                    text: i18n("strongSwan is not installed. Install the strongswan package to use VPN profiles.")
-                }
-
-                Kirigami.InlineMessage {
-                    Layout.fillWidth: true
-                    visible: vpnPane.serviceKnown && vpnPane.serviceInstalled && !vpnPane.serviceActive
+                    visible: vpnPane.serviceKnown && !vpnPane.serviceActive
                     type: Kirigami.MessageType.Information
-                    text: i18n("The strongSwan service is not running. Enable it with: systemctl enable --now strongswan.service")
+                    text: i18n("The VPN service is not running: %1", (vpnPane.serviceActive ? "active" : "inactive"))
                 }
 
                 QQC2.ScrollView {
@@ -893,15 +860,15 @@ Kirigami.Page {
 
                         delegate: QQC2.ItemDelegate {
                             width: profileList.width
-                            highlighted: profileList.currentIndex === index
-                            onClicked: profileList.currentIndex = index
+                            highlighted: vpnPane.selectedId === modelData.id
+                            onClicked: vpnPane.requestedProfileId = modelData.id
 
                             contentItem: RowLayout {
                                 spacing: Kirigami.Units.smallSpacing
 
                                 Kirigami.Icon {
                                     source: "network-vpn"
-                                    color: vpnPane.isEstablished(String(modelData.id || ""))
+                                    color: vpnPane.isEstablished(modelData)
                                         ? Kirigami.Theme.positiveTextColor
                                         : Kirigami.Theme.disabledTextColor
                                     Layout.preferredWidth: Kirigami.Units.iconSizes.medium
@@ -915,7 +882,7 @@ Kirigami.Page {
                                     QQC2.Label {
                                         Layout.fillWidth: true
                                         elide: Text.ElideRight
-                                        font.weight: vpnPane.isEstablished(String(modelData.id || "")) ? Font.DemiBold : Font.Normal
+                                        font.weight: vpnPane.isEstablished(modelData) ? Font.DemiBold : Font.Normal
                                         text: String(modelData.name || modelData.id || "")
                                     }
 
@@ -923,14 +890,8 @@ Kirigami.Page {
                                         Layout.fillWidth: true
                                         elide: Text.ElideRight
                                         font: Kirigami.Theme.smallFont
-                                        text: {
-                                            const state = vpnPane.saState(String(modelData.id || ""));
-                                            if (state === "ESTABLISHED") {
-                                                return i18n("Connected");
-                                            }
-                                            return state.length > 0 ? state : i18n("Not connected");
-                                        }
-                                        color: vpnPane.isEstablished(String(modelData.id || ""))
+                                        text: vpnPane.stateText(modelData)
+                                        color: vpnPane.isEstablished(modelData)
                                             ? Kirigami.Theme.positiveTextColor
                                             : Kirigami.Theme.disabledTextColor
                                     }
@@ -947,18 +908,12 @@ Kirigami.Page {
                                 if (vpnPane.statusLoaded) {
                                     return i18n("No VPN profiles");
                                 }
-                                return typeof kcm !== "undefined" && kcm.vpnError.length > 0
+                                return vpnPane.errorVisible
                                     ? i18n("Profiles could not be read")
                                     : i18n("Loading VPN profiles…");
                             }
-                            explanation: {
-                                if (vpnPane.statusLoaded) {
-                                    return i18n("Create an IKEv2/IPsec profile to connect to a VPN gateway.");
-                                }
-                                return typeof kcm !== "undefined" && kcm.vpnError.length > 0
-                                    ? i18n("Reading profiles needs authorization for the privileged helper.")
-                                    : i18n("Reading profiles from the privileged helper requires authorization.");
-                            }
+                            explanation: vpnPane.statusLoaded
+                                ? i18n("Create an IKEv2/IPsec profile to connect to a VPN gateway.") : ""
                         }
                     }
                 }
@@ -970,6 +925,7 @@ Kirigami.Page {
                     QQC2.Button {
                         text: i18n("New Profile")
                         icon.name: "list-add"
+                        enabled: client.vpnStatusLoaded && !client.vpnBusy
                         onClicked: profileEditor.openForProfile(null)
                     }
 
@@ -979,9 +935,7 @@ Kirigami.Page {
                         QQC2.ToolTip.text: i18n("Refresh VPN state")
                         QQC2.ToolTip.visible: hovered
                         onClicked: {
-                            if (typeof kcm !== "undefined") {
-                                kcm.refreshVpn();
-                            }
+                            client.refreshVpn();
                         }
                     }
 
@@ -1010,12 +964,13 @@ Kirigami.Page {
                         Layout.rightMargin: Kirigami.Units.largeSpacing
                         Layout.topMargin: Kirigami.Units.largeSpacing
                         spacing: Kirigami.Units.smallSpacing
-                        visible: typeof kcm !== "undefined" && Boolean(kcm.vpnError) && kcm.vpnError.length > 0
+                        visible: vpnPane.errorVisible
 
                         Kirigami.InlineMessage {
+                            visible: vpnPane.errorVisible
                             Layout.fillWidth: true
                             type: Kirigami.MessageType.Error
-                            text: (typeof kcm !== "undefined" && kcm.vpnErrorDetail) ? kcm.vpnErrorDetail : ""
+                            text: i18n("VPN error: %1", vpnPane.errorDetail)
                         }
 
                         QQC2.ToolButton {
@@ -1023,7 +978,7 @@ Kirigami.Page {
                             display: QQC2.AbstractButton.IconOnly
                             QQC2.ToolTip.text: i18n("Dismiss")
                             QQC2.ToolTip.visible: hovered
-                            onClicked: if (typeof kcm !== "undefined") kcm.clearVpnError()
+                            onClicked: client.clearVpnError()
                         }
                     }
 
@@ -1041,7 +996,7 @@ Kirigami.Page {
                             Layout.preferredWidth: Kirigami.Units.iconSizes.huge
                             Layout.preferredHeight: Kirigami.Units.iconSizes.huge
                             source: "network-vpn"
-                            color: vpnPane.isEstablished(vpnPane.selectedId)
+                            color: vpnPane.isEstablished(vpnPane.selectedProfile)
                                 ? Kirigami.Theme.positiveTextColor
                                 : Kirigami.Theme.disabledTextColor
                         }
@@ -1063,32 +1018,22 @@ Kirigami.Page {
                             QQC2.Label {
                                 Layout.fillWidth: true
                                 font.pointSize: Kirigami.Theme.smallFont.pointSize
-                                color: vpnPane.isEstablished(vpnPane.selectedId)
+                                color: vpnPane.isEstablished(vpnPane.selectedProfile)
                                     ? Kirigami.Theme.positiveTextColor
                                     : Kirigami.Theme.disabledTextColor
                                 text: {
                                     if (vpnPane.selectedProfile === null) {
                                         return "";
                                     }
-                                    const state = vpnPane.saState(vpnPane.selectedId);
-                                    if (state === "ESTABLISHED") {
-                                        const sa = vpnPane.saFor(vpnPane.selectedId);
+                                    const sa = vpnPane.saFor(vpnPane.selectedProfile);
+                                    if (sa?.state === "ESTABLISHED") {
                                         const local = sa ? String(sa.local_ip || "") : "";
                                         const remote = sa ? String(sa.remote_ip || "") : "";
                                         return (local.length > 0 || remote.length > 0)
                                             ? i18n("Connected • local %1, remote %2", local, remote)
                                             : i18n("Connected");
                                     }
-                                    if (state.length > 0) {
-                                        return state;
-                                    }
-                                    if (vpnPane.serviceKnown && !vpnPane.serviceInstalled) {
-                                        return i18n("strongSwan is not installed");
-                                    }
-                                    if (vpnPane.serviceKnown && !vpnPane.serviceActive) {
-                                        return i18n("strongSwan service is inactive");
-                                    }
-                                    return i18n("Not connected");
+                                    return vpnPane.stateText(vpnPane.selectedProfile);
                                 }
                             }
 
@@ -1099,36 +1044,33 @@ Kirigami.Page {
                                 QQC2.Button {
                                     icon.name: "network-connect"
                                     text: i18n("Connect")
-                                    enabled: typeof kcm !== "undefined" && !kcm.vpnBusy && !vpnPane.isEstablished(vpnPane.selectedId)
+                                    enabled: vpnPresentation.stateKnown(vpnPane.selectedProfile, vpnPane.statesKnown)
+                                        && !client.vpnBusy && !vpnPane.isEstablished(vpnPane.selectedProfile)
                                     onClicked: {
-                                        if (typeof kcm !== "undefined") {
-                                            kcm.connectVpn(vpnPane.selectedId);
-                                        }
+                                        client.connectVpn(vpnPane.selectedId);
                                     }
                                 }
 
                                 QQC2.Button {
                                     icon.name: "network-disconnect"
                                     text: i18n("Disconnect")
-                                    enabled: typeof kcm !== "undefined" && !kcm.vpnBusy && vpnPane.isEstablished(vpnPane.selectedId)
+                                    enabled: !client.vpnBusy && vpnPane.isEstablished(vpnPane.selectedProfile)
                                     onClicked: {
-                                        if (typeof kcm !== "undefined") {
-                                            kcm.disconnectVpn(vpnPane.selectedId);
-                                        }
+                                        client.disconnectVpn(vpnPane.selectedId);
                                     }
                                 }
 
                                 QQC2.Button {
                                     icon.name: "document-edit"
                                     text: i18n("Edit")
-                                    enabled: typeof kcm !== "undefined" && !kcm.vpnBusy
+                                    enabled: !client.vpnBusy
                                     onClicked: profileEditor.openForProfile(vpnPane.selectedProfile)
                                 }
 
                                 QQC2.Button {
                                     icon.name: "edit-delete"
                                     text: i18n("Delete")
-                                    enabled: typeof kcm !== "undefined" && !kcm.vpnBusy
+                                    enabled: !client.vpnBusy
                                     onClicked: deleteDialog.openForProfile(vpnPane.selectedProfile)
                                 }
                             }
@@ -1260,14 +1202,14 @@ Kirigami.Page {
 
                             QQC2.Label {
                                 Layout.fillWidth: true
-                                text: i18n("strongSwan log")
+                                text: i18n("strongSwan events")
                                 font.weight: Font.DemiBold
                             }
 
                             QQC2.ToolButton {
                                 icon.name: "view-refresh"
                                 display: QQC2.AbstractButton.IconOnly
-                                QQC2.ToolTip.text: i18n("Reload log entries")
+                                QQC2.ToolTip.text: i18n("Reload event labels")
                                 QQC2.ToolTip.visible: hovered
                                 onClicked: vpnPane.loadSelectedDiagnostics()
                             }
@@ -1279,8 +1221,10 @@ Kirigami.Page {
                             wrapMode: Text.WordWrap
                             color: Kirigami.Theme.disabledTextColor
                             text: vpnPane.diagnosticsLoading
-                                ? i18n("Loading log entries…")
-                                : i18n("No log entries were reported for this profile.")
+                                ? i18n("Loading events…")
+                                : vpnPane.diagnosticsRequested
+                                    ? i18n("No events were reported for this profile.")
+                                    : i18n("Events have not been loaded.")
                         }
 
                         Repeater {
@@ -1307,7 +1251,8 @@ Kirigami.Page {
                                 QQC2.Label {
                                     Layout.fillWidth: true
                                     wrapMode: Text.WrapAnywhere
-                                    text: String(modelData.message || "")
+                                    text: String(modelData.message || "vpn-event")
+                                    textFormat: Text.PlainText
                                 }
                             }
                         }
@@ -1319,7 +1264,7 @@ Kirigami.Page {
                         visible: vpnPane.selectedProfile === null
                         icon.name: "network-vpn"
                         text: i18n("Select a VPN profile")
-                        explanation: i18n("Select a profile on the left to connect to it, edit it or read its log.")
+                        explanation: i18n("Select a profile on the left to connect to it, edit it or read its events.")
                     }
                 }
             }
@@ -1341,14 +1286,14 @@ Kirigami.Page {
         }
 
         onAccepted: {
-            if (target && typeof kcm !== "undefined") {
-                kcm.deleteVpnProfile(String(target.id || ""));
+            if (target && vpnPresentation.findProfile(vpnPane.profiles, target.id)) {
+                client.deleteVpnProfile(String(target.id || ""));
             }
         }
 
         QQC2.Label {
             text: deleteDialog.target
-                ? i18n("The profile “%1” and its stored secret will be removed.", String(deleteDialog.target.name || deleteDialog.target.id || ""))
+                ? i18n("The profile “%1” will be removed.", String(deleteDialog.target.name || deleteDialog.target.id || ""))
                 : ""
             wrapMode: Text.WordWrap
         }
@@ -1357,9 +1302,12 @@ Kirigami.Page {
     Kirigami.Dialog {
         id: profileEditor
 
-        property string profileId: ""
-        property bool isNewProfile: true
+        property var profileIdentity: vpnPresentation.editorIdentity(null)
+        readonly property bool isNewProfile: profileIdentity.id.length === 0
+        readonly property bool profileMissing: !isNewProfile
+            && !vpnPresentation.findProfile(vpnPane.profiles, profileIdentity.id)
         property bool settingsReported: true
+        property bool saveFailed: false
         property string eapSecret: ""
 
         readonly property bool missingName: nameField.text.trim().length === 0
@@ -1368,7 +1316,7 @@ Kirigami.Page {
         readonly property bool missingCa: caPicker.currentValue.length === 0
         readonly property bool missingCert: certPicker.currentValue.length === 0
         readonly property bool missingSubnets: modePicker.currentValue === "split" && remoteTsField.text.trim().length === 0
-        readonly property bool canSave: !missingName && !missingGateway && !missingServerId && !missingCa
+        readonly property bool canSave: !profileMissing && !missingName && !missingGateway && !missingServerId && !missingCa
             && !missingCert && !missingSubnets
 
         title: isNewProfile ? i18n("New VPN profile") : i18n("Edit VPN profile")
@@ -1383,9 +1331,9 @@ Kirigami.Page {
         }
 
         function openForProfile(profile) {
+            profileIdentity = vpnPresentation.editorIdentity(profile);
+            saveFailed = false;
             if (profile) {
-                profileId = String(profile.id || "");
-                isNewProfile = false;
                 // vpn_status only publishes identifiers, so a stored profile may arrive bare.
                 settingsReported = profile.gateway !== undefined;
                 nameField.text = String(profile.name || "");
@@ -1403,8 +1351,6 @@ Kirigami.Page {
                 dpdField.text = String(profile.dpd_delay || "");
                 alwaysOnCheck.checked = Boolean(profile.always_on);
             } else {
-                profileId = "";
-                isNewProfile = true;
                 settingsReported = true;
                 nameField.text = "";
                 gatewayField.text = "";
@@ -1423,19 +1369,16 @@ Kirigami.Page {
             }
             eapSecret = "";
             secretField.text = "";
-            if (typeof kcm !== "undefined") {
-                kcm.clearVpnError();
-                kcm.refreshCertificates();
-            }
+            client.refreshCertificates();
             open();
         }
 
         function save() {
-            if (!canSave || typeof kcm === "undefined") {
+            if (!canSave) {
                 return;
             }
-            const body = {
-                "id": profileId,
+            saveFailed = false;
+            const body = Object.assign({}, profileIdentity, {
                 "name": nameField.text.trim(),
                 "gateway": gatewayField.text.trim(),
                 "server_id": serverIdField.text.trim(),
@@ -1450,17 +1393,14 @@ Kirigami.Page {
                 "dns": subnetsToList(dnsField.text),
                 "dpd_delay": dpdField.text.trim(),
                 "always_on": alwaysOnCheck.checked
-            };
-            kcm.saveVpnProfile(body, authPicker.currentValue === "eap-tls" ? eapSecret : "");
+            });
+            client.saveVpnProfile(body, authPicker.currentValue === "eap-tls" ? eapSecret : "");
         }
 
         onClosed: {
-            profileId = "";
+            profileIdentity = vpnPresentation.editorIdentity(null);
             secretField.text = "";
             eapSecret = "";
-            if (typeof kcm !== "undefined") {
-                kcm.clearVpnError();
-            }
         }
 
         ColumnLayout {
@@ -1469,8 +1409,10 @@ Kirigami.Page {
             Kirigami.InlineMessage {
                 Layout.fillWidth: true
                 type: Kirigami.MessageType.Error
-                visible: typeof kcm !== "undefined" && Boolean(kcm.vpnError) && kcm.vpnError.length > 0
-                text: (typeof kcm !== "undefined" && kcm.vpnErrorDetail) ? kcm.vpnErrorDetail : ""
+                visible: text.length > 0
+                text: profileEditor.profileMissing
+                    ? i18n("This VPN profile is no longer available.")
+                    : profileEditor.saveFailed ? i18n("Could not save the VPN profile.") : ""
             }
 
             Kirigami.InlineMessage {
@@ -1497,7 +1439,7 @@ Kirigami.Page {
             Kirigami.InlineMessage {
                 Layout.fillWidth: true
                 type: Kirigami.MessageType.Information
-                visible: !profileEditor.canSave
+                visible: !profileEditor.profileMissing && !profileEditor.canSave
                 text: {
                     const reasons = [];
                     if (profileEditor.missingName) {
@@ -1569,7 +1511,7 @@ Kirigami.Page {
                     options: vpnPane.certOptions(vpnPane.personal)
                     currentValue: ""
                     allowReload: true
-                    onOpenRequested: if (typeof kcm !== "undefined") kcm.refreshCertificates()
+                    onOpenRequested: client.refreshCertificates()
                 }
 
                 ListPicker {
@@ -1578,7 +1520,7 @@ Kirigami.Page {
                     options: vpnPane.certOptions(vpnPane.authorities)
                     currentValue: ""
                     allowReload: true
-                    onOpenRequested: if (typeof kcm !== "undefined") kcm.refreshCertificates()
+                    onOpenRequested: client.refreshCertificates()
                 }
 
                 QQC2.TextField {
@@ -1587,8 +1529,16 @@ Kirigami.Page {
                     Layout.fillWidth: true
                     visible: authPicker.currentValue === "eap-tls"
                     echoMode: TextInput.Password
-                    placeholderText: i18n("Leave empty to keep the stored secret")
+                    placeholderText: i18n("Not stored in this milestone")
                     onTextChanged: profileEditor.eapSecret = text
+                }
+
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    visible: authPicker.currentValue === "eap-tls"
+                    wrapMode: Text.WordWrap
+                    color: Kirigami.Theme.disabledTextColor
+                    text: i18n("The Niti secret channel is not available yet, so a profile cannot store an EAP secret. Clear the field and save to store the profile without one.")
                 }
 
                 QQC2.TextField {
@@ -1649,7 +1599,7 @@ Kirigami.Page {
             Kirigami.Action {
                 text: profileEditor.isNewProfile ? i18n("Create") : i18n("Save")
                 icon.name: "dialog-ok-apply"
-                enabled: profileEditor.canSave && typeof kcm !== "undefined" && !kcm.vpnBusy
+                enabled: profileEditor.canSave && !client.vpnBusy
                 onTriggered: profileEditor.save()
             },
             Kirigami.Action {

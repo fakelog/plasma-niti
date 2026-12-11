@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+NoDisplay=true
+X-KDE-AliasFor=systemsettings
+Exec=systemsettings kcm_networkmanagement
+Icon=preferences-system-network
+Name=Network, VPN & Certificates
+Name[tr]=Ağ, VPN ve Sertifikalar

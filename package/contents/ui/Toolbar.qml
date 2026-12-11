@@ -17,15 +17,7 @@ RowLayout {
     signal configureRequested()
     signal addVpnRequested()
 
-    // The applet owns the only backend runner (main.qml), so the request goes
-    // through it; the reply lands in the existing banner/error path and the
-    // next status poll reports the radio state back.
-    function requestRadio(enable) {
-        if (typeof plasmoidItem === "undefined" || !plasmoidItem || !plasmoidItem.runBackendCmd) {
-            return;
-        }
-        plasmoidItem.runBackendCmd(["wifi_radio", enable ? "on" : "off"]);
-    }
+    signal radioRequested(bool on)
 
     spacing: Kirigami.Units.smallSpacing
 
@@ -42,7 +34,7 @@ RowLayout {
         onClicked: {
             const wantEnabled = !root.wifiEnabled;
             wifiSwitch.checked = Qt.binding(function () { return root.wifiEnabled; });
-            root.requestRadio(wantEnabled);
+            root.radioRequested(wantEnabled);
         }
         PlasmaComponents3.ToolTip {
             text: i18n("Wi-Fi radio is %1", root.wifiEnabled ? i18n("on") : i18n("off"))
