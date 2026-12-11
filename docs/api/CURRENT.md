@@ -1,36 +1,22 @@
 # Текущие интерфейсы (CURRENT)
 
-> **Статус: Текущее.** Внутренний контракт текущей реализации, нестабильный как публичный API (нестабильно до milestone версионирования M1, ADR 0002). Только то, что подтверждено кодом
-> репозитория: `package/contents/scripts/backend.py` (CLI/JSON-dispatcher) и
-> `helper/PROTOCOL.md` (протокол привилегированного процесса). Никаких D-Bus-файлов, XML-описаний интерфейсов или стабильных
-> контрактов в репозитории нет; раздел не изобретает их задним числом.
+Статус — **текущее и переходное**. [M2](../roadmap/MILESTONES.md#m2--reactive-plasma)
+использует [интерфейсы M1](PUBLIC_API.md) без новых публичных методов.
+Апплет и Network & VPN KCM читают `ListProfiles`, `ListLinks` и
+`ListCredentials(personal|ca)`. [Сигналы](EVENTS.md) вызывают повторное чтение.
+Состояние профиля берётся по `profile_id` из `vpn-profile`. Данные переходного
+`vpn_status` дополняют сведения о службе и профилях вне каталога демона.
+Запись профиля Niti проходит по `org.niti.v1.Profile`, отказ не повторяется
+через helper. Диагностика и управление старыми профилями остаются переходными.
+Статус: проверено на заглушках; приёмка M2 открыта.
 
-## 0. Граница: что здесь есть и чего нет
+## 0. Границы
 
-Есть:
-
-- однократный JSON/CLI-диспетчер `backend.py` — CLI для QML-клиентов
-  (апплет, KCM), один процесс на команду, stdout — печатный JSON;
-- внутренний протокол `niti-helper` поверх `pkexec` — один процесс на один
-  запрос, тело в stdin, ответ в stdout
-  ([`helper/PROTOCOL.md`](../../helper/PROTOCOL.md)). Единственный источник
-  его полной схемы (группы `vpn`/`cert`/`trust`, `Profile`/`Sa`/`Cert`,
-  коды ошибок, права polkit). Этот раздел границу описывает, схемы **не**
-  дублирует.
-
-Нет (явно, чтобы не переобъявить желаемое существующим):
-
-- **нет** публичного D-Bus API, системного имени, объектов и интерфейсов;
-- **нет** сигналов/событий на шине; реактивность UI сегодня —
-  повторный вызов CLI по таймеру, а не подписка;
-- **нет** стабильной совместимости: ни версионирования, ни периода
-  сосуществования форм; имена команд и коды ошибок меняются вместе с кодом;
-- **нет** контракта провайдера и capabilities-обнаружения в публичном виде
-  (целевое — ADR 0003, `architecture/PROVIDER_CONTRACTS.md`);
-- секреты не появляются в stdout/stderr/argv/журнале helper, но закрытые ключи
-  и PKCS#12-контейнеры сохраняются в `/etc/swanctl` (правила и ограничения —
-  `helper/PROTOCOL.md`) — это свойство текущей реализации, а не заявление о
-  целевом API.
+`backend.py` обрабатывает одну команду за процесс. Внутренний протокол
+[niti-helper](../../helper/PROTOCOL.md) не является публичным API.
+Внутри графического клиента `state` нормализуется к `Connected`,
+`Connecting` или `Disconnected`. Поля `provider_state` и `provider_id` описывают
+исходное состояние и владельца. При конфликте запись запрещена.
 
 ## 1. CLI `backend.py` — диспетчер команд
 
@@ -43,12 +29,13 @@
 | Команда | Аргументы | Что делает | Источник |
 |:--|:--|:--|:--|
 | `status` / `get_status` / без аргумента | — | статус бэкенда + `vpn_summary` | `main()` |
-| `wifi_scan` | `[iface]` | скан сетей текущего бэкенда | `nm_wifi_scan`/`netd_wifi_scan` |
-| `wifi_connect` | `ssid` | подключение; секрет приходит от фронтенда в `NITI_SECRET_B64` (env текущего процесса backend), иначе читается из Secret Service; stdin и argv команды секрет не содержат | `nm_wifi_connect`/`netd_wifi_connect` |
-| `wifi_disconnect` | `[iface]` | отключение | `nm_wifi_disconnect`/`netd_wifi_disconnect` |
-| `wifi_radio` | `on|off` | радио Wi-Fi (только NetworkManager; иначе отказ) | `wifi_radio` |
-| `link_action` | `action link` | up/down/reconfigure/renew | `nm_link_action`/`netd_link_action` |
-| `service_action` | `start|stop|...` | `systemctl`/`networkctl reload` для `systemd-networkd` | `service_action` |
+| `network_status` | — | состояние интерфейсов без запроса VPN | `Network.status` |
+| `wifi_scan` | `[iface]` | список сетей с именем интерфейса | `Network.scan` |
+| `wifi_connect` | `ssid [iface]` | для Plasma пароль в stdin при флаге `--stdin` после iface, запасной источник — Secret Service | `Network.connect` |
+| `wifi_disconnect` | `[iface]` | отключение от станции | `Network.disconnect` |
+| `wifi_radio` | `on/off [iface]` | радио только для NetworkManager; для networkd и iwd — отказ `radio_unavailable` | `Network.radio` |
+| `link_action` | `action link` | `up` / `down` / `reconfigure` / `renew`; для NetworkManager `renew` возвращает `renew_unsupported` | `Network.link_action` |
+| `service_action` | `start\|stop\|...` | `systemctl`/`networkctl reload` для `systemd-networkd` | `service_action` |
 | `vpn_status` | — | `vpn_status` (profiles/sas/service) | `vpn_status` |
 | `vpn_save` | stdin JSON | `run_helper("vpn","save")` | `vpn_save` |
 | `vpn_delete` | `profile_id` | удаление профиля | `vpn_delete` |
@@ -69,26 +56,23 @@
 
 - **Однократность.** Один вызов — одна команда — один JSON-ответ. Нет
   сессии, подписки, потока событий. Реактивность UI на стороне клиента.
-- **Секреты — два разных уровня, не путать.**
-  (1) *Фронтенд→backend* (`backend.py` как per-user процесс): секрет приходит
-  в env `NITI_SECRET_B64` текущего процесса `backend.py` (в transient shell /
-  argv вызова CLI его быть не должно — QML дополнительно оставляет секрет в
-  transient argv `/bin/sh -c` до `exec`, что является переходным риском);
-  stdin JSON используется для `vpn_save` и `cert_import`, но не `wifi_connect`;
-  `backend.py` не помещает секрет в собственные argv.
-  (2) *Backend→helper*: единственный путь — stdin payload JSON запроса
-  (`run_helper`), при порождении процесса env фильтруется от `NITI_SECRET_B64`
-  (`backend.py`); helper не печатает секрет в stdout/stderr/argv. Одно и то же
-  правило — журналирование: секрет не в stdout/stderr/журнале
-  (`helper/PROTOCOL.md`, то же свойство текущей реализации).
+- **Секреты.** Сетевые клиенты запускают Python напрямую через `QProcess`
+  и удаляют `NITI_SECRET_B64` из окружения. При `wifi_connect --stdin`
+  пароль передаётся отдельным потоком stdin. Пароль VPN отклоняется до
+  отправки. В Certificates & Trust KCM для импорта остаётся переходный
+  env-канал — известное исключение A-1, не устранённое в M2. `run_helper`
+  фильтрует окружение перед вызовом helper,
+  который получает тело запроса как JSON через stdin.
+- **`service_action`.** Команда остаётся в диспетчере для
+  `systemctl`/`networkctl reload` переходного маршрута; клиенты M2 её не
+  вызывают, поэтому действий в UI для неё нет.
 - **Идентификаторы.** Текущие правила валидации кода — `valid_profile_id`
   (`valid_profile_id` → `paths.check_id`) и `_CERT_ID_RE`; контрактные имена (`profile_id`,
   `credential_id`, `link_name`, `operation_id`) и их определения — один раз
-  в [PUBLIC_API.md](PUBLIC_API.md) §3, на них ссылка из §5.3, не повторяются.
-- **Бэкенд-детекция.** `detect_backend()`: `systemctl is-active
-  NetworkManager` → `systemd-networkd` → наличие `nmcli`. Выбирается один
-  бэкенд на вызов; код не хранит владение интерфейсом и не исключает запись
-  того же интерфейса двумя системными службами (целевое — ADR 0008).
+  в [PUBLIC_API.md](PUBLIC_API.md) §3, на них ссылка из §5 (п.3), не повторяются.
+- **Владение интерфейсом.** `Snapshot.owner` в `niti/network.py` проверяет
+  ответы служб перед вызовом провайдера. Правила приведены в
+  [текущей архитектуре](../architecture/CURRENT.md) §4 (ADR 0008).
 - **Авторизация — вне процесса.** helper вызывается только через `pkexec`;
   действие выбирается по `argv1` из шести действующих polkit-действий
   (`org.kde.niti.{vpn,vpn-read,cert,cert-read,trust,trust-read}`), каждое с
@@ -103,7 +87,7 @@
   операции, ADR 0004; явное per-operation решение для чтений — ADR 0002 §5,
   переходное исключение A-3 в `security/AUTHORIZATION.md`).
 - **Кэш отказа.** `not_installed` от helper кэшируется в `_helper_state`
-  и дальше отвечается из кэша без порождения `pkexec` на каждый poll —
+  и дальше отвечается из кэша без порождения `pkexec` на каждое чтение в рамках процесса —
   деталь текущей реализации, не обещание поведения.
 
 ### 1.3. Форма ответа (текущая)
@@ -163,10 +147,10 @@ polkit на каждой чувствительной операции гран�
 |:--|:--|:--|
 | команды `vpn_*`/`cert_*`/`trust_*` | методы версионированных D-Bus-интерфейсов | [PUBLIC_API.md](PUBLIC_API.md) |
 | `status`/`wifi_scan`/`link_action` | методы + query-состояние State Manager | [PUBLIC_API.md](PUBLIC_API.md) |
-| отсутствие событий | сигналы `org.niti.v1.Connection`, replay/reconciliation | [EVENTS.md](EVENTS.md) |
+| сигналы M1 и повторное чтение | сигналы `org.niti.v1.Connection`, replay/reconciliation | [EVENTS.md](EVENTS.md) |
 | действующие коды `helper` (каталог — только [`helper/PROTOCOL.md`](../../helper/PROTOCOL.md)) | стабильное пространство `org.niti.error.*`, маппинг — правило §3, не копия каталога | [ERRORS.md](ERRORS.md) §3 |
 | секрет в `NITI_SECRET_B64`+stdin | контролируемый канал, не в ответах/событиях/журналах | [PUBLIC_API.md](PUBLIC_API.md), ADR 0005 |
-| `detect_backend()` (один бэкенд) | Provider Registry + capabilities, «объявлено vs реализовано» | ADR 0003 |
+| `Snapshot.owner` (выбор на интерфейс) | Provider Registry + capabilities, «объявлено vs реализовано» | ADR 0003 |
 
 Переходное устройство (CLI + helper до переноса на Rust) — не предмет этого
 раздела; условия замены/вывода фиксирует `architecture/TRANSITION.md`.

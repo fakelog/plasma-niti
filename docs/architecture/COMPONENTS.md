@@ -71,10 +71,9 @@ flowchart TD
 
 Правило (ADR 0001): клиенты не содержат логики управления; UI не знает, какой
 движок обслуживает запрос (провайдеры раскрывают capabilities, Niti формирует
-UI на их основе — [TARGET.md](TARGET.md) §5). Текущий Plasmoid и KCM — переходные клиенты
-`backend.py` (TRANSITION.md, звенья 1–3), не целевые D-Bus-клиенты; версионированный
-D-Bus API `org.niti.v1` (M1) публикует поверхность, которую M2-клиенты будут
-потреблять (сейчас UI на неё не переходил — `CURRENT.md` §7.2).
+UI на их основе — [TARGET.md](TARGET.md) §5). Сетевые клиенты используют
+общий модуль `org.niti.qml`, API M1 и переходные операции из
+[CURRENT.md](CURRENT.md) §3–4.
 
 ## 3. Niti Public API
 
@@ -99,7 +98,7 @@ D-Bus API `org.niti.v1` (M1) публикует поверхность, кото
 | Policy Engine | политики и автоматизация (M7) | `/etc/niti/policies.d` | декларативный: желаемое vs фактическое; **целевой** (`Policy.*` → `NotInstalled`) |
 | Provider Registry | регистрация провайдеров, capabilities | `/usr/share/niti/provider-manifests` + runtime | реестр, не сами движки; **целевой** (M5/M9; `GetCapabilities` различает declared/implemented из State Manager) |
 | Lifecycle Manager | управление движками (автозапуск, остановка) | `/run/niti/providers` | процессуальная изоляция сторонних провайдеров; **целевой** (M5) |
-| Event Dispatcher | реактивные события | подписки клиентов | вместо постоянного polling; **текущий (M1)** в объёме журнала `CommittedEvent` + `EventPublisher` (сигналы `org.niti.v1.Connection`); полные подписки/тело `CapabilitiesChanged` — целевые |
+| Event Dispatcher | реактивные события | подписки клиентов | вместо постоянного polling; **текущий (M1)** в объёме журнала `CommittedEvent` + `EventPublisher` (сигналы `org.niti.v1.Connection`); полные подписки/публикация `CapabilitiesChanged` — целевые |
 | Diagnostics | диагностика, журналы | `/var/lib/niti/state`, journald | аудит операций с сертификатами; **целевой** (`Diagnostics.GetEntries` → `NotInstalled`, M10) |
 
 Daemon **не** является одним root-процессом (ADR 0004): координация, состояние,
@@ -185,8 +184,8 @@ TPM/Smart Card/Security Token; systemd, systemd-resolved, Polkit, Netlink как
 `vpn`/`vpn-read`/`cert-read`/`trust-read`) и `helper` (lib `niti_helper` + bin).
 Пакет ставит `systemd/` (юниты `niti-daemon.service`, `niti-system-agent.service`,
 sysusers `niti.conf`), `dbus/` (conf + system-services), `polkit/org.niti.v1.policy`.
-Переходное: `kcm/`, `kcm_certificates/`, `package/`, `helper/` как одноразовый
-pkexec-путь (`helper/PROTOCOL.md`), `backend.py`, poll из QTimer (TRANSITION.md).
+Переходными остаются `backend.py` и одноразовый вызов `niti-helper`
+для операций по [плану перехода](TRANSITION.md).
 
 ```mermaid
 flowchart LR
@@ -212,7 +211,7 @@ flowchart LR
 State Manager (SQLite, ограниченный контур), Connection/Profile Manager
 (CRUD/connect/disconnect/lifecycle/cancel/компенсация/восстановление),
 Event Publisher (журнал `CommittedEvent` → сигналы `org.niti.v1.Connection`;
-`CapabilitiesChanged` без тела), `niti-daemon` (`org.niti.v1` на `/org/niti/v1`,
+`CapabilitiesChanged` объявлен, не публикуется), `niti-daemon` (`org.niti.v1` на `/org/niti/v1`,
 непривилегированный, polkit по операции), `niti-system-agent` (UID-авторизация,
 только read-группы + `vpn`), systemd/dbus/polkit-юниты M1, workspace
 (`cargo test --workspace --locked` — 188 passed / 0 failed включая live-polkit sandbox,
@@ -222,8 +221,6 @@ Event Publisher (журнал `CommittedEvent` → сигналы `org.niti.v1.C
 провайдеров, автозапуск движков), Policy Engine, Diagnostics как сервис
 (постранично, аудит), Credential/Secret/Routing/DNS Frameworks, Versioned
 Provider API с реестром манифестов, полные подписки Event Dispatcher
-(подписки клиентов, replay/reconciliation — M2-контракт UI), `/var/lib/niti/{profiles,
-credentials,migrations}`, `/etc/niti`, `/run/niti/providers`, `/usr/share/niti`.
-Текущие компоненты M0-пути (`backend.py`, pkexec helper, poll из QTimer,
-`org.kde.plasma.networkmanagement` как единственный интерфейс) и их переходная
-роль — в [TRANSITION.md](TRANSITION.md).
+(воспроизведение событий), `/var/lib/niti/{profiles,credentials,migrations}`,
+`/etc/niti`, `/run/niti/providers`, `/usr/share/niti`.
+Состав переходных компонентов описан в [TRANSITION.md](TRANSITION.md).

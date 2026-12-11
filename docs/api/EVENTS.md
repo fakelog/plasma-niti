@@ -6,12 +6,17 @@
 > (SQLite, `crates/niti-core/src/state.rs`; монотонный `id`, `event_type`,
 > `payload` без секретов, `operation_id`, `created_at`) и публикует сигналы
 > `org.niti.v1.Connection` на `/org/niti/v1` — ровно один сигнал на переход
-> (ConnectionStateChanged/ProfileChanged/CredentialChanged/PolicyChanged/
-> CapabilitiesChanged; `CapabilitiesChanged` объявлен без тела — TODO до
-> реестра провайдеров). Реализация и локальные проверки завершены; независимое
-> ревью M1 закрыто (финальный approve, open findings нет), `[stable]` не ставится. Вне объёма M1 (клиентские
-> подписки, replay/reconciliation — поведение UI, тело `CapabilitiesChanged`,
-> события как сервис раздела 1 TARGET) — целевое (M2/M3+/M10).
+> (ConnectionStateChanged/ProfileChanged/CredentialChanged/PolicyChanged;
+> `CapabilitiesChanged` объявлен на интерфейсе с сигнатурой `a{sv}`
+> (`crates/niti-daemon/src/connection.rs`), но `EventPublisher::emit_event`
+> его не публикует — ветка TODO до реестра провайдеров). Реализация и локальные
+> проверки M1 завершены; независимое ревью M1 закрыто (финальный approve, open
+> findings нет), `[stable]` не ставится. Клиенты M2
+> подписываются на публикуемые сигналы; изолированные сценарии проходят,
+> реальная активация службы не проверялась, приёмка M2 открыта. Вне объёма M1
+> (replay/reconciliation —
+> поведение UI, публикация `CapabilitiesChanged`, события как сервис раздела 1
+> TARGET) — целевое (M2/M3+/M10).
 
 ## 0. Ссылки (не дублируются)
 
@@ -41,9 +46,11 @@ credential_id — определены в PUBLIC_API.md §3), **не** секр�
 ADR 0001). Опрос — только запасной вариант для клиентов без D-Bus-событий и
 только по явной причине (ADR 0002, «Рассмотренные альтернативы»); в целевом
 контракте он не является основным путём. M1 (текущее): `EventPublisher`
-реактивно публикует сигналы подписчикам (тестовый подписчик существует);
-действующий UI (Plasmoid/KCM) остаётся на опросе `m_pollTimer` M0-пути — звено
-10 TRANSITION.md снимается M2 (когда UI подписан).
+публикует сигналы. Апплет и сетевой KCM подписываются на события
+через `kcm/nitidbus.cpp` и запрашивают соответствующие снимки. Поведение проверено
+на заглушках; приёмка M2 открыта ([CURRENT.md](../architecture/CURRENT.md) §3.2).
+Переходный `vpn_status` клиент опрашивает
+по таймеру 30 с только пока апплет раскрыт или страница KCM видима.
 
 ## 2. Жизненный цикл соединения (состояния и порядок)
 
@@ -98,7 +105,7 @@ error=<имя из ERRORS.md §2>)` без секретов (§6). Никако�
 | `ProfileChanged` | `{profile_id, change, operation_id}` | да (save/delete применено) |
 | `CredentialChanged` | `{credential_id, change, operation_id}` | да (import/delete/trust применено) |
 | `PolicyChanged` | `{scope, operation_id}` | да (policy применено) |
-| `CapabilitiesChanged` | `{provider_id, declared, implemented}` | да (изменились capabilities, PUBLIC_API §5) |
+| `CapabilitiesChanged` | `{provider_id, declared, implemented}` | **нет** в M1: сигнал объявлен с сигнатурой `a{sv}`, но `EventPublisher::emit_event` его не публикует (ветка TODO до реестра провайдеров); публикация — целевое (PUBLIC_API §5) |
 | `Validating` / `PreparingCredentials` / `StartingProvider` / `Connecting` / `ApplyingNetworkPolicy` / `Connected` / `Disconnected` | — | **нет** — не сигналы. `Disconnected` — значение `state`; `cancelled`/`failed` — значения `reason` у `ConnectionStateChanged`. Именованные **фильтры подписки** клиента на `ConnectionStateChanged` (значение `state`/`reason`), публикуются как события никогда (§3.1/§7.3). |
 
 3.1. `state` в `ConnectionStateChanged` — одно из значений §2.1. `reason` —
@@ -244,16 +251,16 @@ stateDiagram-v2
     [*] --> Disconnected
     Disconnected --> Validating : ConnectProfile/ConnectLink (operation_id)
     Validating --> PreparingCredentials : профиль и политики приняты
-    Validating --> Disconnected : reason=cancelled|failed (одно событие §3)
+    Validating --> Disconnected : reason=cancelled или failed (одно событие §3)
     PreparingCredentials --> StartingProvider : ключи через Secret.AuthorizeSecret
-    PreparingCredentials --> Disconnected : reason=cancelled|failed (rollback; одно событие)
+    PreparingCredentials --> Disconnected : reason=cancelled или failed (rollback; одно событие)
     StartingProvider --> Connecting : движок по capabilities
-    StartingProvider --> Disconnected : reason=cancelled|failed (rollback; одно событие)
+    StartingProvider --> Disconnected : reason=cancelled или failed (rollback; одно событие)
     Connecting --> ApplyingNetworkPolicy : туннель/линк поднят
-    Connecting --> Disconnected : reason=cancelled|failed (rollback; одно событие)
+    Connecting --> Disconnected : reason=cancelled или failed (rollback; одно событие)
     ApplyingNetworkPolicy --> Connected : маршруты, DNS, проверка
-    ApplyingNetworkPolicy --> Disconnected : reason=cancelled|failed (rollback; одно событие)
-    Connected --> Disconnected : "DisconnectProfile/DisconnectLink (reason=requested|lost; одно событие)"
+    ApplyingNetworkPolicy --> Disconnected : reason=cancelled или failed (rollback; одно событие)
+    Connected --> Disconnected : DisconnectProfile/DisconnectLink (reason=requested или lost; одно событие)
     Disconnected --> Disconnected : "CancelOperation на завершённой операции — accepted=false, события нет"
 
     note right of Disconnected : Каждый переход → ровно один ConnectionStateChanged (§3). Disconnected / Cancelled / Failed — значения `state`/`reason`, не сигналы.
@@ -278,8 +285,10 @@ stateDiagram-v2
 3. [целевое, M2] Reconnect: клиент после потери сервиса получает состояние
    запросом, не из replay (§5.1/§5.2) — тест: демон перезапущен между событиями,
    клиент восстанавливает состояние через `GetConnectionState`. M1: журнал
-   `CommittedEvent` + `latest_event_id` существуют (reconciliation после
-   перезаписи — поведение подписки клиента, не реализовано: подписчиков-UI нет).
+   `CommittedEvent` + `latest_event_id` существуют. Клиент M2 сбрасывает снимки
+   при смене владельца имени и перечитывает их; сценарий
+   `absentServiceRecovery` проходит на приватной шине с заглушкой, реальная
+   активация службы не проверялась (приёмка M2 открыта).
 4. Один факт — одно событие (§3.2): переход порождает ровно один
    `ConnectionStateChanged`; `reason` ∈ `requested`/`cancelled`/`failed`/`lost`;
    `error` — имя ERRORS.md §2.

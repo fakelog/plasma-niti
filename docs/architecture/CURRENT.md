@@ -12,17 +12,21 @@ SQLite-состояние, версионированные события, polk
 GitHub Actions и `makepkg` не запускались. Ворота выхода и снятие переходных
 звеньев остаются в [`../roadmap/MILESTONES.md`](../roadmap/MILESTONES.md) §2.
 
-Слой M0 (Plasmoid + два KCM + `backend.py` + одноразовый `niti-helper`,
-`NITI_SECRET_B64`, poll из QTimer) остаётся действующим: UI по-прежнему идёт
-через него. Слой M1 добавляется как второй, уже не переходный путь (без
-снятия переходных звеньев: снятие — ворота этапов, не это изменение).
+**M2 (приёмка открыта).** Апплет и Network & VPN KCM используют
+общий клиент M1 (§3): при запуске и после возврата владельца имени —
+`GetVersion`/`GetCapabilities`, затем `ListProfiles`, `ListLinks`,
+`ListCredentials(personal|ca)`. Временный маршрут остаётся у операций §4.
+Изолированные сценарии
+[проверок](../development/TESTING.md#28-plasma-совместимость) проходят с
+заглушками и инъецированными ответами. Реальная совместимость с провайдерами
+и активация служб не проверялись. Наблюдение готовности IP не закрывает
+часть [ворот M2](../roadmap/MILESTONES.md#m2--reactive-plasma) про результат DHCP.
 
 ## 1. Что это сегодня
 
-`plasma-niti` — лёгкая drop-in замена `plasma-nm` для KDE Plasma 6: сетевое,
-VPN- и сертификатовое управление поверх `systemd-networkd`/`iwd`/`wpa_supplicant`
-с сохранением полной совместимости с `NetworkManager`, если он присутствует.
-Распространяется под GPL-3.0-or-later; форк `plasma-nm-networkd` (lumexren).
+`plasma-niti` заменяет `plasma-nm` в KDE Plasma 6 и объединяет управление
+сетью, VPN и сертификатами. Сетевые адаптеры описаны в §4.
+Лицензия GPL-3.0-or-later. Проект основан на plasma-nm-networkd (lumexren).
 
 Подтверждено: `README.md`, `package/metadata.json`, `kcm/kcm_networkmanagement.desktop`,
 `kcm_certificates/kcm_certificates.desktop`, `polkit/org.kde.niti.helper.policy`,
@@ -32,30 +36,15 @@ VPN- и сертификатовое управление поверх `systemd-
 
 ```mermaid
 flowchart TD
-  subgraph U["Пользовательский уровень (непривилегированный)"]
-    A["Plasmoid org.kde.plasma.networkmanagement<br/>package/contents/ui/*.qml"]
-    B["System Settings KCM<br/>kcm/kcm.cpp · kcm_networkmanagement.so"]
-    C["Certificates & Trust KCM<br/>kcm_certificates/kcm_certificates.cpp"]
-  end
-  subgraph P["Один процесс на запрос (pkexec, без демона)"]
-    D["backend.py<br/>package/contents/scripts/backend.py"]
-    E["niti-helper (Rust)<br/>helper/src/*.rs → /usr/lib/niti/niti-helper"]
-  end
-  subgraph S["Системный уровень"]
-    F["systemd-networkd / NetworkManager<br/>networkctl · nmcli · resolvectl · ip"]
-    G["iwd / wpa_supplicant<br/>iwctl · wpa_cli · iw"]
-    H["strongSwan (swanctl/vici)<br/>/etc/swanctl/{x509,private}"]
-    I["p11-kit trust / etc/ca-certificates"]
-  end
-
-  A -->|"QML: CompactRepresentation/FullRepresentation, статус, скан, Wi-Fi, VPN"| D
-  B -->|"KQuickConfigModule: backendData, vpn*, wifi*, certs Q_PROPERTIES"| D
-  C -->|"KQuickConfigModule: personal/ca/trust Q_PROPERTIES"| D
-  D -->|"pkexec /usr/lib/niti/niti-helper <group> · stdin JSON · stdout JSON"| E
-  D -->|"сеть: nmcli/networkctl/resolvectl/ip/iwctl/wpa_cli"| F
-  D -->|"Wi-Fi: iwctl/wpa_cli, чтение /sys/class/net"| G
-  E -->|"swanctl --initiate/--terminate/--load-conns/--list-sas"| H
-  E -->|"p11-kit / update-ca-trust extract"| I
+  A["Plasmoid"] --> Q["org.niti.qml"]
+  B["Network & VPN KCM"] --> Q
+  Q -->|"Запросы и операции профилей"| N["org.niti.v1"]
+  N -->|"События"| Q
+  N --> G["niti-system-agent"]
+  Q -->|"Переходные операции"| D["backend.py"]
+  C["Certificates & Trust KCM"] --> D
+  D -->|"Сетевые операции"| F["NetworkManager или networkd с iwd / wpa_supplicant"]
+  D -->|"pkexec и JSON через stdin"| E["niti-helper"]
 ```
 
 Никакого долгоживущего процесса Niti в слое M0 нет: `backend.py` и
@@ -132,9 +121,9 @@ flowchart TD
   (идентификаторы, без секретов), `operation_id`, `created_at`; демон
   drains `drain_events(since_id)` и публикует ровно один сигнал на переход
   на интерфейсе `org.niti.v1.Connection` (`ConnectionStateChanged`/
-  `ProfileChanged`/`CredentialChanged`/`PolicyChanged`/
-  `CapabilitiesChanged`); `CapabilitiesChanged` пока без тела (TODO до
-  реестра провайдеров). Событие — факт изменения; авторитетное состояние —
+  `ProfileChanged`/`CredentialChanged`/`PolicyChanged`); `CapabilitiesChanged`
+  объявлен с сигнатурой `a{sv}`, но `EventPublisher::emit_event` его не
+  публикует (ветка TODO до реестра провайдеров). Событие — факт изменения; авторитетное состояние —
   запрос к State Manager (ADR 0002). Версия события — версия интерфейса
   `org.niti.v1` (имя/мажор, ADR 0002 §2); добавление поля совместимо только
   в `a{sv}`-хвосте. Диаграмма состояний и переходов — в
@@ -248,29 +237,30 @@ flowchart TD
   **идентификатор совместимости** (drop-in замена `plasma-nm`), а не
   доказательство публичного Niti API. Подтверждено `package/metadata.json`
   (`"Id": "org.kde.plasma.networkmanagement"`) и `README.md`.
-- QML: `package/contents/ui/main.qml`, `CompactRepresentation.qml`,
-  `FullRepresentation.qml`, `ConnectionItem.qml`, `Toolbar.qml`.
-- Вызывает `backend.py` через `Qt.resolvedUrl("../scripts/backend.py")`
-  (`main.qml:180`); секрет передаётся только через переменную окружения
-  `NITI_SECRET_B64` (`main.qml:290`, base64 от UTF-8 секрета).
+- В `package/contents/ui/main.qml` тип `NitiClient` из `org.niti.qml`
+  загружает данные при запуске. При раскрытии апплета он обновляет
+  переходные данные и при включённом радио запрашивает сканирование.
+  Пока панель раскрыта, `setMeterVisible(true)` включает два таймера:
+  счётчики байтов (`m_meter`, 1500 мс) и переходный `vpn_status`
+  (`m_legacyRefresh`, 30 000 мс). Данные M1 по таймеру не читаются.
 
-### 3.2. Network & VPN KCM (C++ Qt6/KF6)
+### 3.2. Network & VPN KCM и общий клиент M2
 
-- `kcm/kcm.h` / `kcm/kcm.cpp`, класс `KCMNetworkmanagement : public KQuickConfigModule`.
-- Q_PROPERTY: `backendData`, `wifiNetworks`, `isScanning`, `bannerMessage`,
-  `vpnSummary`, `vpnService`, `vpnProfiles`, `vpnSas`, `vpnDiagnostics`,
-  `personalCerts`, `caCerts`, `vpnError`, `vpnBusy`, `certificatesLoaded` и др.
-- Инвокации: `refreshStatus`, `scanWifi`, `connectWifi`, `disconnectWifi`,
-  `executeLinkAction`, `flushDns`, `refreshVpn`, `refreshCertificates`,
-  `saveVpnProfile`, `deleteVpnProfile`, `connectVpn`, `disconnectVpn`,
-  `loadVpnDiagnostics`, `clearVpnError`.
-- Ищет скрипт по трём путям: XDG `plasma/plasmoids/org.kde.plasma.networkmanagement/contents/scripts/backend.py`,
-  dev-путь `~/Projects/plasma-niti/package/contents/scripts/backend.py`
-  (только для разработки), системный `/usr/share/plasma/plasmoids/.../backend.py`.
-- Секрет попадает в `backend.py` **только через окружение** QProcess
-  (`kcm.cpp:111` комментарий: «argv is world readable»); тело запроса — через
-  stdin, `backend.py` блокирует чтение до закрытия stdin.
-- KCM зарегистрирован как `kcm_networkmanagement` (`X-KDE-AliasFor=systemsettings`).
+`kcm/kcm.cpp` загружает страницу `kcm/ui/main.qml`. Оба интерфейса используют
+`package/plugin/niticlient.cpp` и `kcm/nitidbus.cpp`. Подписка на сигналы
+`org.niti.v1.Connection` устанавливается до первого запроса; при запуске и после
+возврата владельца имени выполняются `GetVersion`/`GetCapabilities`, затем
+`ListProfiles`, `ListLinks`, `ListCredentials(personal|ca)`. `CapabilitiesChanged`
+клиент подписывает, но M1 его не публикует (§2.1.3). При изменении профилей,
+состояний или метаданных сертификатов клиент заново запрашивает
+соответствующие списки. После смены владельца имени сбрасывает снимки,
+игнорирует запоздалые ответы и при появлении сервиса перечитывает данные.
+Периодического опроса данных M1 нет.
+
+Для профилей из каталога демона авторитетны данные M1, включая состояние
+`vpn-profile`. Служба strongSwan, диагностика и профили вне каталога
+по-прежнему используют переходный маршрут. Ошибка D-Bus не вызывает
+повторную запись через helper. Подробности в [текущих интерфейсах](../api/CURRENT.md).
 
 ### 3.3. Certificates & Trust KCM (C++ Qt6/KF6)
 
@@ -284,53 +274,38 @@ flowchart TD
 
 ## 4. Backend: `package/contents/scripts/backend.py`
 
-Один скрипт, `#!/usr/bin/env python3`, **одна команда на процесс** (argv[1]),
-ответ — JSON в stdout. Никакого демона: `main()` завершается после ответа.
+Один запрос выполняется одним процессом. [Команды и формат данных](../api/CURRENT.md)
+включают отдельный `network_status` без VPN. В Qt-клиенте сигналы свойств и
+изменений объектов провайдеров объединяются перед повторным чтением состояния
+сети. В Python-адаптере сигналы нужны только для ожидания завершения скана:
+`ScanWatch` в `niti/network.py` подписывается на `PropertiesChanged` станции iwd
+и на `NameOwnerChanged` её владельца, а главный цикл GLib из `python-gobject`
+ограничен дедлайном. Данные M1 по таймеру не читаются; Python запускается
+периодически только для переходного `vpn_status` (30 с), пока панель апплета
+или страница KCM видимы.
 
-Подтверждённые команды (ветви `main()`):
+В `niti/network.py` проверка владельца выполняется отдельно для каждого
+интерфейса по `Device.Managed` NetworkManager и `Link.AdministrativeState`
+networkd. Перед записью адаптер сверяет решение и уникальные имена владельцев
+D-Bus по новому снимку. При конфликте или неясном владельце запись блокируется.
+Это не атомарная передача владения: адаптер его не меняет.
+Для пары iwd и networkd требуется подтверждение
+`NetworkConfigurationEnabled=false` от `Daemon.GetInfo`. При отсутствии
+этого свойства управление через эту пару блокируется.
 
-| Команда | Поведение |
-|:--|:--|
-| `status` / `get_status` (или без argv) | `nm_get_status()` или `netd_get_status()` по `detect_backend()`; добавляет `vpn_summary()` |
-| `wifi_scan [iface]` | `nm_wifi_scan` / `netd_wifi_scan` |
-| `wifi_connect ssid` | секрет из `NITI_SECRET_B64`/`niti_secrets`, не из argv; `nmcli ... passwd-file` или `iwctl station connect` (stdin, не `-P`) |
-| `wifi_disconnect [iface]` | `nmcli device disconnect` / `iwctl station disconnect` |
-| `wifi_radio on\|off` | только NetworkManager (`nmcli radio wifi`); для networkd — отказ |
-| `link_action <up\|down\|reconfigure\|renew> <link>` | `nmcli device` / `networkctl up\|down\|reconfigure\|renew` + `ip link` |
-| `service_action <start\|stop\|restart\|reload\|enable\|disable>` | `systemctl systemd-networkd` / `networkctl reload` |
-| `vpn_status` | `run_helper("vpn-read","status")` → service/profiles/sas |
-| `vpn_save` (stdin JSON) | секрет из `NITI_SECRET_B64` → `eap_secret` в payload helper |
-| `vpn_delete\|vpn_connect\|vpn_disconnect\|vpn_diagnostics <id>` | валидация id через `paths.check_id`, затем helper группа `vpn` |
-| `certs_list` | helper группа `cert-read` action `list` |
-| `cert_import` (stdin: filename/content_b64/kind) | `NITI_SECRET_B64` → `password` helper; PKCS#12/PEM; DER-ветка существует, но типичный DER ошибочно классифицируется как PKCS#12 |
-| `cert_delete <sha256:...>` | regex `^sha256:[0-9a-fA-F]{64}$`, helper группа `cert` |
-| `trust_list` / `trust_add` / `trust_remove` | helper группы `trust-read`/`trust` |
-| `open_settings [kcm_id]` | `systemsettings kcm_networkmanagement` или `kcmshell6` |
-| `flush_dns` | `resolvectl flush-caches` / `systemd-resolve --flush-caches` |
-
-Сетевой драйвер выбирается `detect_backend()`: `systemctl is-active
-NetworkManager` → `systemctl is-active systemd-networkd` → наличие `nmcli` →
-fallback `systemd-networkd`. Выбор выполняется заново для каждого вызова: per-call selection only, no
-ownership state. Код не хранит владение интерфейсом и не запрещает
-NetworkManager и systemd-networkd одновременно изменять один интерфейс;
-исключительное владение интерфейсом — целевое требование ADR 0008
-(per-interface ownership state, не текущий per-call выбор). Это M0-путь,
-по-прежнему единственный путь UI (Plasmoid/KCM); после M1 он **не** является
-единственным путём запроса в репозитории: `niti-daemon` обслуживает
-профильные/connection-методы `org.niti.v1` в объёме M1 (§2.1), а клиенты
-Plasma на D-Bus — это M2 (звено 4 `TRANSITION.md` снимается частично M1,
-полностью M6).
-
-Правила секретов в `backend.py` (подтверждено кодом):
-- `NITI_SECRET_B64` удаляется из окружения дочернего `pkexec`-процесса
-  (`run_helper`: `env = {k:v for ... if k != "NITI_SECRET_B64"}`).
-- Пароль Wi-Fi не попадает в argv: `nmcli connection up ... passwd-file <temp>`
-  с `0600` temp-файлом (`_nm_wifi_connect_with_secret`); `iwctl ... connect`
-  читает passphrase из stdin (`input_data`), не `-P`.
-- `redact()` заменяет известные секреты на `***` в сообщениях об ошибках.
-
-Состояние между вызовами минимально и в памяти процесса: `_helper_state["skip"]`
-кэширует «helper не установлен», чтобы не порождать `pkexec` на каждый poll.
+iwd сканирует и ассоциирует станцию. networkd настраивает IP. Успех
+подключения требует ассоциации с выбранной сетью и наблюдаемой готовности линка
+по документированным свойствам networkd: `AdministrativeState=configured`,
+`OperationalState=routable`, `AddressState=routable`. Если до подключения
+`AddressState` уже был `routable` или отсутствовал, адаптер ждёт
+подтверждённого состояния, отличного от `routable`, перед тем как принять
+готовность линка. Это не подтверждение аренды DHCP: статический адрес и
+аренда не различаются. При потере ассоциации оставшийся адрес не
+удерживает статус Connected.
+Пути NetworkManager и wpa_supplicant сохраняют переходные обвязки.
+Поведение проверено на заглушках; реальная совместимость с провайдерами
+не проверялась. Условия удаления обвязок приведены
+в [TRANSITION.md](TRANSITION.md) и ADR 0008.
 
 ## 5. Привилегированный helper: `helper/` (Rust)
 
@@ -425,8 +400,8 @@ UID демона, а не pkexec-группой (§2.1.5). `helper/PROTOCOL.md` 
   (Connection/Profile методы + события + версионирование) — это реализация
   (ревью M1 закрыто; M1 принят по локальным проверкам; «не приёмка» ниже относится к документации, не к этапу).
 - **События есть**: `EventPublisher` сливает журнал `CommittedEvent`
-  (SQLite) в сигналы `org.niti.v1.Connection` (§2.1.3); полнота реестра
-  провайдеров (CapabilitiesChanged тело) — нет.
+  (SQLite) в сигналы `org.niti.v1.Connection` (§2.1.3); публикация
+  `CapabilitiesChanged` (сигнал объявлен, ветка TODO) — нет.
 - **SQLite-состояние есть**: `StateManager` в `niti-core`
   (`/var/lib/niti/state/state.sqlite3`, `schema_migrations` v1, WAL) —
   профили/линки/состояния/журнал/реестр операций. Миграций с версионированным
@@ -453,12 +428,12 @@ UID демона, а не pkexec-группой (§2.1.5). `helper/PROTOCOL.md` 
 
 ### 7.2. Остаётся отсутствующим (целевое: M2+/M3+/M4/M5/M6/M7/M9/M10)
 
-- **Нет M2 (Reactive Plasma)**: Plasmoid и оба KCM по-прежнему вызывают
-  `backend.py` через QProcess и poll `m_pollTimer`; D-Bus-клиентов UI нет.
-  События демона подписчикам публикуются (§2.1.3), но ни один UI не подписан.
+- **Нет полного переноса в демон**. Физические интерфейсы остаются за
+  адаптером §4. Certificates & Trust KCM по-прежнему использует M0.
+  У клиента M2 нет канала для сохранения пароля VPN.
 - **Нет Provider Registry / Lifecycle Manager / Policy Engine / Diagnostics
   как компонентов**: `GetCapabilities` объявляет vs реализует из State Manager
-  (тело `CapabilitiesChanged` — TODO), `Policy.*`/`Diagnostics.GetEntries`
+  (публикация `CapabilitiesChanged` — TODO), `Policy.*`/`Diagnostics.GetEntries`
   возвращают `NotInstalled`; реестр провайдеров, автозапуск движков,
   декларативная политика, постраничная диагностика — целевые (M5/M7/M10).
 - **Нет Secret Framework**: есть `NITI_SECRET_B64` (M0 env-канал) и
@@ -489,7 +464,7 @@ UID демона, а не pkexec-группой (§2.1.5). `helper/PROTOCOL.md` 
 - **Rust runtime-демон в M0-пути отсутствует** — верно только для M0-слоя:
   Rust в одноразовом `niti-helper` (M0) плюс долгоживущий `niti-daemon` (M1).
 
-## 8. Диаграмма: один запрос от начала до конца (типичный VPN connect)
+## 8. Подключение профиля вне каталога демона
 
 ```mermaid
 sequenceDiagram
@@ -501,7 +476,7 @@ sequenceDiagram
   participant S as strongSwan (swanctl/vici)
 
   U->>Q: connectVpn("corp-vpn")
-  Q->>B: QProcess exec backend.py vpn_connect corp-vpn (секрет в env NITI_SECRET_B64)
+  Q->>B: QProcess backend.py vpn_connect corp-vpn
   B->>B: valid_profile_id (paths.check_id, regex)
   B->>H: pkexec /usr/lib/niti/niti-helper vpn · stdin {"action":"connect","payload":{"id":"corp-vpn"}}
   Note over H: polkit: auth_admin_keep (argv1=vpn, запись)
@@ -509,29 +484,22 @@ sequenceDiagram
   S-->>H: результат инициации
   H-->>B: stdout {"ok":true,"data":{"id":"corp-vpn","initiated":true}}
   B-->>Q: stdout JSON
-  Q-->>U: обновление vpnSas / vpnSummary (poll по QTimer)
+  Q-->>U: обновление VPN после ответа
 ```
 
-Тот же паттерн для `cert_import` (секрет из `NITI_SECRET_B64` → `password`
-payload), `trust_add` (без секрета), `wifi_connect` (секрет через passwd-file
-или stdin `iwctl`, helper не участвует).
-
-Диаграмма — M0-путь (UI → `backend.py` → `pkexec niti-helper`), он остаётся
-действующим для Plasmoid/KCM. M1-путь (D-Bus: клиент → `org.niti.v1` на
-`/org/niti/v1` → polkit по операции → `StateManager` (SQLite) →
-`niti-system-agent` `vpn connect/disconnect` → strongSwan) реализован в демоне
-в объёме M1 (§2.1), но ни один Plasma-клиент на него не перешёл (M2);
-звено 4 `TRANSITION.md` снимается частично (M1), полностью — M6.
+Для профилей из каталога M1 оба сетевых клиента вызывают
+`org.niti.v1.Profile.ConnectProfile`. Демон авторизует операцию и
+публикует события состояния (§2.1). Результат запроса и состояние
+соединения отображаются раздельно.
 
 ## 9. Источники (файлы, подтверждающие этот документ)
 
 - `README.md` — назначение, drop-in, dual backend, polkit-правила.
 - `package/metadata.json` — Plasma id `org.kde.plasma.networkmanagement`.
-- `package/contents/ui/*.qml`, `kcm/kcm.h|cpp`, `kcm_certificates/*.h|cpp` —
-  M0-клиенты и их Q_PROPERTY/инвокации.
-- `package/contents/scripts/backend.py` (1524 строки) — M0-команды, драйверы,
-  мост к helper, правила секретов; остаётся единственным UI-путём (не
-  единственным путём запроса после M1).
+- `package/contents/ui/*.qml`, `kcm/ui/*.qml`, `package/plugin/niticlient.cpp`,
+  `kcm/nitidbus.cpp` — клиенты M2 и адаптер D-Bus.
+- `package/contents/scripts/backend.py`, `niti/network.py`, `kcm_certificates/` —
+  оставшиеся переходные операции.
 - `package/contents/scripts/niti/{paths,secrets}.py` — id-валидация, Secret
   Service для Wi-Fi PSK (M0, переходный контур звена 9).
 - `helper/{Cargo.toml,src/*.rs}` — одноразовый helper (M0) **и библиотека
