@@ -1,0 +1,672 @@
+#include "niticlient.h"
+
+#include <QFile>
+#include <QJsonDocument>
+#include <utility>
+#include <QProcess>
+#include <QRegularExpression>
+#include <QStandardPaths>
+#include <algorithm>
+#include <memory>
+
+namespace {
+const QString unavailable = QStringLiteral("org.niti.error.ServiceUnavailable");
+const QString notFound = QStringLiteral("org.niti.error.NotFound");
+}
+
+NitiClient::NitiClient(QObject *parent)
+    : NitiClient(new NitiDbus(QDBusConnection::systemBus()),
+                 QStandardPaths::locate(QStandardPaths::GenericDataLocation,
+                     "plasma/plasmoids/org.kde.plasma.networkmanagement/contents/scripts/backend.py"), parent)
+{
+}
+
+NitiClient::NitiClient(NitiApi *api, const QString &script, QObject *parent)
+    : QObject(parent), m_script(script), m_api(api)
+{
+    m_api->setParent(this);
+    m_clock.start();
+    m_meter.setInterval(1500);
+    connect(&m_meter, &QTimer::timeout, this, &NitiClient::sampleTraffic);
+    m_legacyRefresh.setInterval(30000);
+    connect(&m_legacyRefresh, &QTimer::timeout, this, [this] {
+        if (m_legacyRefresh.isActive())
+            reloadLegacy();
+    });
+    m_refresh.setSingleShot(true);
+    m_refresh.setInterval(120);
+    connect(&m_refresh, &QTimer::timeout, this, &NitiClient::refreshStatus);
+    connect(m_api, &NitiApi::networkChanged, this, &NitiClient::invalidateStatus);
+    connect(m_api, &NitiApi::networkTopologyChanged, this, [this] {
+        ++m_actionRev;
+        ++m_radioRev;
+        m_wifiReady = m_radioChanging = false;
+        invalidateStatus();
+        invalidateScan();
+        if (std::exchange(m_actionPending, false))
+            clearBanner();
+    });
+    connect(m_api, &NitiApi::profilesChanged, this, [this](const QString &id, bool deleted) {
+        if (!m_ownerAvailable)
+            return;
+        if (!id.isEmpty()) {
+            if (deleted)
+                forgetProfile(id);
+            else
+                m_nonLegacyIds.insert(id);
+        }
+        reloadProfiles();
+        reloadLinks();
+    });
+    connect(m_api, &NitiApi::linksChanged, this, [this](const QString &failure) {
+        if (!m_ownerAvailable)
+            return;
+        reloadLinks();
+        if (!failure.isEmpty())
+            vpnFailure(failure);
+    });
+    connect(m_api, &NitiApi::credentialsChanged, this, &NitiClient::reloadCertificates);
+    connect(m_api, &NitiApi::ownerChanged, this, [this](bool available) {
+        ++m_ownerRev;
+        ++m_profileRev;
+        ++m_linkRev;
+        ++m_certRev;
+        ++m_legacyRev;
+        m_ownerAvailable = available;
+        m_discovered = m_discovering = m_profilesPending = m_readingLegacy = m_legacyLoaded = false;
+        m_profilesLoaded = m_linksLoaded = m_certsLoaded = false;
+        m_profileMethods.clear();
+        m_managed.clear();
+        m_links.clear();
+        m_ca.clear();
+        m_personal.clear();
+        m_service.clear();
+        m_legacyProfiles.clear();
+        m_legacySas.clear();
+        mergeVpn();
+        Q_EMIT certificatesChanged();
+        loadVpnDiagnostics({});
+        if (vpnBusy())
+            finishProfileWrite(unavailable);
+        else if (!available)
+            vpnFailure(unavailable);
+        else
+            clearVpnError();
+        reconcile();
+    });
+}
+
+void NitiClient::start()
+{
+    if (m_started)
+        return;
+    m_started = true;
+    refreshStatus();
+    reconcile();
+}
+
+void NitiClient::reconcile()
+{
+    if (!m_started || !m_ownerAvailable || m_discovered || m_discovering)
+        return;
+    m_discovering = true;
+    m_api->discover([this, rev = m_ownerRev](QStringList methods, QString error) {
+        if (rev != m_ownerRev)
+            return;
+        m_discovering = false;
+        if (!error.isEmpty()) {
+            vpnFailure(error);
+            return;
+        }
+        m_profileMethods = std::move(methods);
+        m_discovered = true;
+        if (!m_vpnError.isEmpty())
+            clearVpnError();
+        if (!m_profileMethods.contains("list"))
+            vpnFailure("org.niti.error.NotInstalled");
+        refreshVpn();
+        reloadCertificates();
+    });
+}
+
+// No shell, no string commands. Ignore process stderr and never reflect user
+// input on a failed call. Only the transitional operations go through here.
+void NitiClient::run(const QStringList &args, Reply done, QByteArray input)
+{
+    if (m_adapter) {
+        m_adapter(args, std::move(done), input);
+        return;
+    }
+    if (m_script.isEmpty()) {
+        done({}, tr("Network adapter unavailable"));
+        return;
+    }
+    auto *proc = new QProcess(this);
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.remove("NITI_SECRET_B64");
+    proc->setProcessEnvironment(env);
+    proc->setStandardErrorFile(QProcess::nullDevice());
+    connect(proc, &QProcess::errorOccurred, this, [proc, done](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) {
+            proc->deleteLater();
+            done({}, tr("Cannot start network adapter"));
+        }
+    });
+    connect(proc, &QProcess::finished, this, [proc, done](int code, QProcess::ExitStatus status) {
+        proc->deleteLater();
+        const auto doc = QJsonDocument::fromJson(proc->readAllStandardOutput());
+        if (code != 0 || status != QProcess::NormalExit || !doc.isObject()) {
+            done({}, tr("Network adapter failed"));
+            return;
+        }
+        auto result = doc.toVariant().toMap();
+        QString error = result.value("error").toString();
+        if (!result.value("success", true).toBool() || !result.value("ok", true).toBool() || !error.isEmpty()) {
+            if (error == "owner_conflict" || error == "iwd_ip_conflict")
+                error = tr("Multiple providers manage the interface. No change was made.");
+            else if (error == "ip_configuration_timeout" || error == "ip_configuration_failed")
+                error = tr("Wi-Fi associated, but IP configuration failed.");
+            else if (error == "iwd_ip_unknown")
+                error = tr("Cannot confirm that iwd IP configuration is disabled.");
+            else if (!QRegularExpression("^[a-z_]{1,64}$").match(error).hasMatch())
+                error = tr("Operation failed");
+            done({}, error);
+            return;
+        }
+        done(result, {});
+    });
+    proc->start("python3", QStringList{m_script} + args);
+    if (!input.isEmpty()) {
+        proc->write(input);
+        input.fill(0);
+    }
+    proc->closeWriteChannel();
+    QTimer::singleShot(125000, proc, [proc] {
+        if (proc->state() != QProcess::NotRunning)
+            proc->kill();
+    });
+}
+
+void NitiClient::banner(const QString &text, bool failed)
+{
+    m_banner = text;
+    m_failed = failed;
+    Q_EMIT bannerChanged();
+}
+
+void NitiClient::clearBanner()
+{
+    banner({}, false);
+}
+
+QString NitiClient::wifiInterface() const
+{
+    return m_status.value("wifi").toMap().value("interface").toString();
+}
+
+void NitiClient::setMeterVisible(bool visible)
+{
+    if (visible == m_legacyRefresh.isActive())
+        return;
+    if (visible) {
+        m_meter.start();
+        m_legacyRefresh.start();
+    } else {
+        m_meter.stop();
+        m_legacyRefresh.stop();
+        m_previous.clear();
+    }
+}
+
+void NitiClient::sampleTraffic()
+{
+    auto links = m_status.value("links").toList();
+    const qint64 now = m_clock.elapsed();
+    QHash<QString, Sample> next;
+    static const QRegularExpression namePattern("^[a-zA-Z0-9_.-]{1,15}$");
+    for (QVariant &item : links) {
+        auto link = item.toMap();
+        const auto name = link.value("name").toString();
+        if (!link.value("connected").toBool() || !namePattern.match(name).hasMatch()
+                || name == "." || name == "..")
+            continue;
+        const auto counter = [&name](const QString &suffix) {
+            QFile f("/sys/class/net/" + name + "/statistics/" + suffix);
+            if (!f.open(QIODevice::ReadOnly))
+                return qint64(-1);
+            bool ok;
+            const auto value = f.readLine().trimmed().toLongLong(&ok);
+            return ok ? value : qint64(-1);
+        };
+        const Sample current{now, counter("rx_bytes"), counter("tx_bytes")};
+        if (current.rx < 0 || current.tx < 0)
+            continue;
+        next.insert(name, current);
+        const auto previous = m_previous.constFind(name);
+        if (previous == m_previous.cend() || previous->time >= now)
+            continue;
+        const double seconds = (now - previous->time) / 1000.0;
+        link["rx_speed"] = qMax(0.0, (current.rx - previous->rx) / seconds);
+        link["tx_speed"] = qMax(0.0, (current.tx - previous->tx) / seconds);
+        item = link;
+    }
+    m_previous = next;
+    if (links != m_status.value("links").toList()) {
+        m_status["links"] = links;
+        Q_EMIT backendDataChanged();
+    }
+}
+
+void NitiClient::invalidateStatus()
+{
+    ++m_statusRev;
+    if (m_started && !m_refresh.isActive())
+        m_refresh.start();
+}
+
+void NitiClient::invalidateScan()
+{
+    ++m_scanRev;
+    const bool wasScanning = std::exchange(m_scanning, false);
+    const bool hadNetworks = !m_networks.isEmpty();
+    m_networks.clear();
+    if (wasScanning)
+        Q_EMIT isScanningChanged();
+    if (hadNetworks)
+        Q_EMIT wifiNetworksChanged();
+}
+
+void NitiClient::refreshStatus()
+{
+    if (m_reading) {
+        m_reread = true;
+        return;
+    }
+    m_reading = true;
+    run({"network_status"}, [this, rev = m_statusRev](QVariantMap result, QString error) {
+        m_reading = false;
+        if (std::exchange(m_reread, false) && !m_refresh.isActive())
+            m_refresh.start();
+        if (rev != m_statusRev || m_radioChanging)
+            return;
+        const auto old = wifiInterface();
+        m_status = result;
+        m_statusError = error;
+        for (const auto &item : result.value("links").toList()) {
+            const auto link = item.toMap();
+            const auto reason = link.value("error").toString();
+            if (reason == "owner_conflict" || reason.startsWith("iwd_ip_")) {
+                m_statusError = tr("Cannot confirm exclusive IP management for %1.").arg(link.value("name").toString());
+                break;
+            }
+        }
+        m_wifiReady = result.value("wifi").toMap().value("available").toBool();
+        if (old != wifiInterface() || !m_wifiReady)
+            invalidateScan();
+        Q_EMIT backendDataChanged();
+    });
+}
+
+void NitiClient::scanWifi()
+{
+    if (m_scanning || !m_wifiReady)
+        return;
+    const auto rev = ++m_scanRev;
+    m_scanning = true;
+    Q_EMIT isScanningChanged();
+    run({"wifi_scan", wifiInterface()}, [this, rev](QVariantMap result, QString error) {
+        if (rev != m_scanRev)
+            return;
+        m_scanning = false;
+        m_networks = result.value("networks").toList();
+        Q_EMIT isScanningChanged();
+        Q_EMIT wifiNetworksChanged();
+        if (!error.isEmpty())
+            banner(error, true);
+    });
+}
+
+void NitiClient::action(const QStringList &args, const QByteArray &input, bool radio)
+{
+    ++m_statusRev;
+    const auto rev = ++m_actionRev;
+    const auto radioRev = radio ? ++m_radioRev : 0;
+    m_actionPending = true;
+    if (radio) {
+        m_radioChanging = true;
+        m_wifiReady = false;
+        invalidateScan();
+    }
+    banner(tr("Applying changes…"), false);
+    run(args, [this, rev, radioRev](QVariantMap, QString error) {
+        const bool radioFinished = radioRev && radioRev == m_radioRev;
+        if (radioFinished)
+            m_radioChanging = false;
+        if (rev == m_actionRev) {
+            m_actionPending = false;
+            banner(error.isEmpty() ? tr("Operation completed") : error, !error.isEmpty());
+        } else if (!radioFinished) {
+            return;
+        }
+        ++m_statusRev;
+        refreshStatus();
+    }, input);
+}
+
+void NitiClient::connectWifi(const QString &ssid, const QString &password, const QString &iface)
+{
+    action({"wifi_connect", ssid, iface, "--stdin"}, password.toUtf8());
+}
+
+void NitiClient::disconnectWifi(const QString &iface)
+{
+    action({"wifi_disconnect", iface});
+}
+
+void NitiClient::setRadio(bool on)
+{
+    action({"wifi_radio", on ? "on" : "off", wifiInterface()}, {}, true);
+}
+
+void NitiClient::executeLinkAction(const QString &verb, const QString &name)
+{
+    if (QStringList{"connect", "disconnect", "renew", "reconfigure"}.contains(verb))
+        action({"link_action", verb, name});
+}
+
+void NitiClient::flushDns()
+{
+    action({"flush_dns"});
+}
+
+void NitiClient::vpnFailure(const QString &error)
+{
+    m_vpnError = error;
+    Q_EMIT vpnErrorChanged();
+}
+
+void NitiClient::clearVpnError()
+{
+    vpnFailure({});
+}
+
+void NitiClient::reloadProfiles()
+{
+    if (!m_discovered || !m_profileMethods.contains("list"))
+        return;
+    m_profilesPending = true;
+    m_api->listProfiles([this, rev = ++m_profileRev](QVariantList rows, QString error) {
+        if (rev != m_profileRev)
+            return;
+        m_profilesPending = false;
+        m_managed = rows;
+        m_profilesLoaded = error.isEmpty();
+        if (!m_profilesLoaded)
+            vpnFailure(error);
+        mergeVpn();
+    });
+}
+
+void NitiClient::reloadLinks()
+{
+    if (!m_discovered)
+        return;
+    m_api->listLinks([this, rev = ++m_linkRev](QVariantList rows, QString error) {
+        if (rev != m_linkRev)
+            return;
+        m_linksLoaded = error.isEmpty();
+        m_links = m_linksLoaded ? rows : QVariantList{};
+        if (!m_linksLoaded)
+            vpnFailure(error);
+        mergeVpn();
+    });
+}
+
+void NitiClient::refreshVpn()
+{
+    if (!m_discovered) {
+        reconcile();
+        return;
+    }
+    reloadProfiles();
+    reloadLinks();
+    reloadLegacy();
+}
+
+void NitiClient::reloadLegacy()
+{
+    if (!m_discovered || m_readingLegacy)
+        return;
+    m_readingLegacy = true;
+    run({"vpn_status"}, [this, rev = ++m_legacyRev](QVariantMap result, QString error) {
+        if (rev != m_legacyRev)
+            return;
+        m_readingLegacy = false;
+        m_legacyLoaded = error.isEmpty();
+        m_service = m_legacyLoaded ? result.value("service").toMap() : QVariantMap{{"error", error}};
+        m_legacyProfiles = m_legacyLoaded ? result.value("profiles").toList() : QVariantList{};
+        m_legacySas = m_legacyLoaded ? result.value("sas").toList() : QVariantList{};
+        mergeVpn();
+    });
+}
+
+void NitiClient::mergeVpn()
+{
+    m_managedIds.clear();
+    m_profiles = m_managed;
+    m_sas.clear();
+    for (const auto &profile : m_managed)
+        m_managedIds.insert(profile.toMap().value("id").toString());
+    // The helper may still report these IDs after deletion or owner replacement.
+    m_nonLegacyIds.unite(m_managedIds);
+    for (const auto &item : m_links) {
+        const auto link = item.toMap();
+        const auto id = link.value("profile_id").toString();
+        if (link.value("type") != "vpn-profile" || !m_managedIds.contains(id))
+            continue;
+        const auto state = link.value("state").toString();
+        m_sas.append(QVariantMap{{"id", id}, {"state", state == "Connected" ? "ESTABLISHED" : state}});
+    }
+    const auto notLegacy = [this](const QVariant &item) {
+        return m_nonLegacyIds.contains(item.toMap().value("id").toString());
+    };
+    m_legacyProfiles.removeIf(notLegacy);
+    m_legacySas.removeIf(notLegacy);
+    if (m_profilesLoaded) {
+        for (const auto &item : m_legacyProfiles) {
+            auto profile = item.toMap();
+            profile["legacy"] = true;
+            m_profiles.append(profile);
+        }
+        m_sas += m_legacySas;
+    }
+    Q_EMIT vpnChanged();
+}
+
+void NitiClient::forgetProfile(const QString &id)
+{
+    m_nonLegacyIds.insert(id);
+    m_managed.removeIf([&id](const QVariant &row) { return row.toMap().value("id") == id; });
+    if (m_diagnosticsProfile == id)
+        loadVpnDiagnostics({});
+    if (m_pending == id && m_pendingMethod != "DeleteProfile")
+        finishProfileWrite(notFound);
+    mergeVpn();
+}
+
+void NitiClient::refreshCertificates()
+{
+    if (m_discovered)
+        reloadCertificates();
+    else
+        reconcile();
+}
+
+void NitiClient::reloadCertificates()
+{
+    if (!m_discovered)
+        return;
+    struct Batch { QVariantList personal, ca; QString error; int left = 2; };
+    const auto batch = std::make_shared<Batch>();
+    const auto rev = ++m_certRev;
+    for (const QString &kind : {QStringLiteral("personal"), QStringLiteral("ca")}) {
+        m_api->listCredentials(kind, [this, rev, batch, kind](QVariantList rows, QString error) {
+            if (rev != m_certRev)
+                return;
+            if (!error.isEmpty())
+                batch->error = error;
+            (kind == "ca" ? batch->ca : batch->personal) = rows;
+            if (--batch->left)
+                return;
+            m_certsLoaded = batch->error.isEmpty();
+            m_ca = m_certsLoaded ? batch->ca : QVariantList{};
+            m_personal = m_certsLoaded ? batch->personal : QVariantList{};
+            if (!m_certsLoaded)
+                vpnFailure(batch->error);
+            Q_EMIT certificatesChanged();
+        });
+    }
+}
+
+void NitiClient::saveVpnProfile(QVariantMap profile, const QString &secret)
+{
+    if (!secret.isEmpty() || profile.contains("eap_secret")) {
+        vpnFailure(tr("This version cannot save a VPN password securely."));
+        Q_EMIT vpnSaveFinished(false, {});
+        return;
+    }
+    QString id = profile.value("id").toString();
+    if (id.isEmpty())
+        id = profile.value("profile_id").toString();
+    const bool creating = id.isEmpty();
+    if (creating) {
+        id = profile.value("name").toString().toLower().replace(QRegularExpression("[^a-z0-9]+"), "-")
+                 .remove(QRegularExpression("^-|-$")).left(64);
+        if (id.isEmpty())
+            id = "vpn";
+        for (const auto &row : m_profiles) {
+            if (row.toMap().value("id") == id) {
+                vpnFailure(tr("A profile with this identifier already exists."));
+                Q_EMIT vpnSaveFinished(false, id);
+                return;
+            }
+        }
+    }
+    QVariantMap payload{{"profile_id", id}};
+    for (const auto &key : {"name", "gateway", "server_id", "auth", "local_id", "cert_id", "ca_id",
+                            "eap_id", "proposals_ike", "proposals_esp", "mode", "dpd_delay"}) {
+        if (!profile.value(key).toString().isEmpty())
+            payload[key] = profile.value(key).toString();
+    }
+    for (const auto &key : {"enabled", "always_on"})
+        if (profile.contains(key))
+            payload[key] = profile.value(key).toBool();
+    for (const auto &key : {"dns", "remote_ts"})
+        payload[key] = profile.value(key).toStringList();
+    writeProfile("SaveProfile", id, payload, creating);
+}
+
+void NitiClient::finishProfileWrite(const QString &error)
+{
+    ++m_writeRev;
+    const auto id = std::exchange(m_pending, {});
+    const bool save = std::exchange(m_pendingMethod, {}) == "SaveProfile";
+    Q_EMIT vpnBusyChanged();
+    if (!error.isEmpty())
+        vpnFailure(error);
+    if (save)
+        Q_EMIT vpnSaveFinished(error.isEmpty(), id);
+}
+
+void NitiClient::writeProfile(const QString &method, const QString &id, const QVariantMap &profile, bool creating)
+{
+    const bool save = method == "SaveProfile";
+    const bool managed = m_managedIds.contains(id);
+    const bool toggle = method == "ConnectProfile" || method == "DisconnectProfile";
+    if (vpnBusy() || !m_profilesLoaded || m_profilesPending || id.isEmpty()
+            || (!managed && (!m_legacyLoaded || (m_readingLegacy && !toggle)))) {
+        vpnFailure(tr("Profile data is unavailable or a request is pending."));
+        if (save)
+            Q_EMIT vpnSaveFinished(false, id);
+        return;
+    }
+    const bool legacy = !m_nonLegacyIds.contains(id) && std::any_of(m_legacyProfiles.cbegin(),
+        m_legacyProfiles.cend(), [&id](const QVariant &row) { return row.toMap().value("id") == id; });
+    if (!creating && !managed && !legacy) {
+        vpnFailure(notFound);
+        if (save)
+            Q_EMIT vpnSaveFinished(false, id);
+        return;
+    }
+    const auto verb = method.chopped(7).toLower();
+    if (!legacy && !m_profileMethods.contains(verb)) {
+        vpnFailure("org.niti.error.NotInstalled");
+        if (save)
+            Q_EMIT vpnSaveFinished(false, id);
+        return;
+    }
+    clearVpnError();
+    m_pending = id;
+    m_pendingMethod = method;
+    const auto rev = ++m_writeRev;
+    Q_EMIT vpnBusyChanged();
+    if (rev != m_writeRev)
+        return;
+    auto done = [this, id, method, legacy, rev](const QString &error) {
+        if (rev != m_writeRev)
+            return;
+        if (error.isEmpty()) {
+            if (method == "DeleteProfile" && (legacy || m_managedIds.contains(id))) {
+                forgetProfile(id);
+                if (!legacy) {
+                    reloadProfiles();
+                    reloadLinks();
+                }
+            }
+            if (legacy) {
+                ++m_legacyRev;
+                m_readingLegacy = false;
+                reloadLegacy();
+            }
+        }
+        if (rev == m_writeRev)
+            finishProfileWrite(error);
+    };
+    if (legacy) {
+        QVariantMap body = profile;
+        body.remove("profile_id");
+        body["id"] = id;
+        run(save ? QStringList{"vpn_" + verb} : QStringList{"vpn_" + verb, id},
+            [done](QVariantMap, QString error) { done(error); },
+            save ? QJsonDocument::fromVariant(body).toJson(QJsonDocument::Compact) : QByteArray{});
+        return;
+    }
+    // SaveProfile can reach the helper before the daemon commits its catalog.
+    if (creating)
+        m_nonLegacyIds.insert(id);
+    m_api->writeProfile(method, save ? QVariant(profile) : QVariant(id), done);
+}
+
+void NitiClient::deleteVpnProfile(const QString &id) { writeProfile("DeleteProfile", id); }
+void NitiClient::connectVpn(const QString &id) { writeProfile("ConnectProfile", id); }
+void NitiClient::disconnectVpn(const QString &id) { writeProfile("DisconnectProfile", id); }
+
+void NitiClient::loadVpnDiagnostics(const QString &id)
+{
+    const auto rev = ++m_diagRev;
+    m_diagnostics.clear();
+    m_diagnosticsProfile = id;
+    m_diagnosticsLoading = m_discovered && !id.isEmpty();
+    Q_EMIT diagnosticsChanged();
+    if (!m_diagnosticsLoading)
+        return;
+    run({"vpn_diagnostics", id}, [this, rev](QVariantMap result, QString error) {
+        if (rev != m_diagRev)
+            return;
+        m_diagnosticsLoading = false;
+        if (!error.isEmpty())
+            vpnFailure(error);
+        m_diagnostics = result.value("entries").toList();
+        Q_EMIT diagnosticsChanged();
+    });
+}

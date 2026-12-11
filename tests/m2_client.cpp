@@ -1,0 +1,636 @@
+#include "niticlient.h"
+#include <QDBusArgument>
+#include <QDBusMetaType>
+#include <QDBusObjectPath>
+#include <QDBusVirtualObject>
+#include <QDir>
+#include <QFileInfo>
+#include <QMap>
+#include <QRegularExpression>
+#include <QSignalSpy>
+#include <QTest>
+#include <utility>
+
+const QString service = "org.niti.v1";
+const QString path = "/org/niti/v1";
+const QStringList profileMethods{"list", "get", "save", "delete", "connect", "disconnect"};
+const QVariantMap vpnSnapshot{{"service", QVariantMap{{"installed", true}}},
+    {"profiles", QVariantList{QVariantMap{{"id", "office"}}, QVariantMap{{"id", "legacy"}}}},
+    {"sas", QVariantList{QVariantMap{{"id", "office"}, {"state", "ESTABLISHED"}}}}};
+const QVariantMap networkSnapshot{{"links", QVariantList{}},
+    {"wifi", QVariantMap{{"interface", "test-wlan"}, {"available", true}}}};
+
+class Daemon final : public QDBusVirtualObject
+{
+public:
+    int versions = 0, capabilities = 0, profiles = 0, links = 0, writes = 0;
+    bool deny = false, connected = false;
+    QString profileId = "office";
+    QString credentialPrefix = "id-";
+    QVariantMap lastWrite;
+    QString introspect(const QString &) const override { return {}; }
+    bool handleMessage(const QDBusMessage &msg, const QDBusConnection &bus) override
+    {
+        QList<QVariantMap> rows;
+        if (msg.interface() == service + ".Connection" && msg.member() == "GetVersion") {
+            ++versions;
+            return bus.send(msg.createReply(QVariant::fromValue(QVariantMap{{"api", service}})));
+        } else if (msg.interface() == service + ".Connection" && msg.member() == "GetCapabilities") {
+            ++capabilities;
+            return bus.send(msg.createReply(QVariant::fromValue(QVariantMap{
+                {"declared", QVariantMap{{"profiles", QStringList{"list"}}}},
+                {"implemented", QVariantMap{{"profiles", profileMethods}, {"links", QStringList{}}}}})));
+        } else if (msg.interface() == service + ".Profile" && msg.member() == "ListProfiles") {
+            ++profiles;
+            if (!profileId.isEmpty())
+                rows.append(QVariantMap{{"profile_id", profileId}, {"name", "Office"}, {"enabled", true}});
+        } else if (msg.interface() == service + ".Connection" && msg.member() == "ListLinks") {
+            ++links;
+            if (!profileId.isEmpty())
+                rows.append(QVariantMap{{"link_name", profileId}, {"type", "vpn-profile"},
+                            {"profile_id", profileId}, {"state", connected ? "Connected" : "Disconnected"}});
+        } else if (msg.interface() == service + ".Credential" && msg.member() == "ListCredentials") {
+            auto kind = msg.arguments().first().toString();
+            rows.append(QVariantMap{{"credential_id", credentialPrefix + kind}, {"kind", kind}});
+        } else if (msg.interface() == service + ".Profile" &&
+                   (msg.signature() == "a{sv}s" || msg.signature() == "ss")) {
+            ++writes;
+            if (msg.member() == "SaveProfile")
+                lastWrite = qdbus_cast<QVariantMap>(msg.arguments().first());
+            if (deny)
+                return bus.send(msg.createErrorReply("org.niti.error.AuthRequired", "refused"));
+            return bus.send(msg.createReply(QVariant::fromValue(
+                QVariantMap{{"operation_id", msg.arguments().last()}})));
+        } else {
+            return false;
+        }
+        return bus.send(msg.createReply(QVariant::fromValue(rows)));
+    }
+};
+
+class Stub final : public NitiApi
+{
+public:
+    int discoveries = 0, profiles = 0, links = 0, credentials = 0, writes = 0;
+    bool connected = false, hasProfile = true, delayProfiles = false, delayWrites = false, delayReads = false;
+    bool delayDiscovery = false;
+    Discovery completeDiscovery;
+    Rows completeRead, completeLinks, completePersonal, completeCa;
+    Result completeWrite;
+    QVariantMap saved;
+
+    void discover(Discovery done) override
+    {
+        ++discoveries;
+        if (delayDiscovery)
+            completeDiscovery = std::move(done);
+        else
+            done(profileMethods, {});
+    }
+    void listProfiles(Rows done) override
+    {
+        ++profiles;
+        if (delayProfiles)
+            completeRead = done;
+        else {
+            QVariantList rows;
+            if (hasProfile)
+                rows.append(QVariantMap{{"id", "office"}});
+            done(rows, {});
+        }
+    }
+    void listLinks(Rows done) override
+    {
+        ++links;
+        if (delayReads) {
+            completeLinks = done;
+            return;
+        }
+        done({QVariantMap{{"type", "vpn-profile"}, {"profile_id", "office"},
+                          {"state", connected ? "Connected" : "Disconnected"}}}, {});
+    }
+    void listCredentials(const QString &kind, Rows done) override
+    {
+        ++credentials;
+        if (delayReads) {
+            (kind == "ca" ? completeCa : completePersonal) = done;
+            return;
+        }
+        done({QVariantMap{{"id", "id-" + kind}}}, {});
+    }
+    void writeProfile(const QString &method, const QVariant &payload, Result done) override
+    {
+        ++writes;
+        saved = payload.toMap();
+        if (delayWrites)
+            completeWrite = done;
+        else
+            done(method == "DeleteProfile" ? "org.niti.error.AuthRequired" : QString{});
+    }
+};
+
+class ClientTest : public QObject
+{
+    Q_OBJECT
+    static QByteArray privateBusAddress()
+    {
+        const auto address = qgetenv("DBUS_SESSION_BUS_ADDRESS");
+        const auto dir = qEnvironmentVariable("M2_TEST_DIR");
+        if (!dir.startsWith("/tmp/") || QDir::cleanPath(dir) != dir
+                || !QRegularExpression("\\A/tmp/[A-Za-z0-9._/-]+\\z").match(dir).hasMatch())
+            return {};
+        const auto expected = "unix:path=" + dir.toUtf8() + "/bus";
+        const auto suffix = address.mid(expected.size());
+        if (!address.startsWith(expected)
+                || (!suffix.isEmpty() && !QRegularExpression("\\A,guid=[0-9a-fA-F]{32}\\z")
+                        .match(QString::fromLatin1(suffix)).hasMatch()))
+            return {};
+        QString prefix;
+        for (const auto &part : dir.split('/', Qt::SkipEmptyParts)) {
+            prefix += "/" + part;
+            const QFileInfo entry(prefix);
+            if (entry.isSymLink() || !entry.isDir())
+                return {};
+        }
+        return QFileInfo(dir + "/bus").isSymLink() ? QByteArray{} : address;
+    }
+
+private Q_SLOTS:
+    void injectedContract()
+    {
+        auto *api = new Stub;
+        NitiClient client(api, {});
+        QStringList adapterCalls;
+        QHash<QString, QList<NitiClient::Reply>> replies;
+        client.m_adapter = [&](const QStringList &args, NitiClient::Reply done, const QByteArray &) {
+            adapterCalls.append(args.first());
+            replies[args.first()].append(std::move(done));
+        };
+        api->delayDiscovery = true;
+        client.start();
+        client.refreshVpn();
+        client.refreshCertificates();
+        QCOMPARE(api->discoveries, 1);
+        QVERIFY(api->completeDiscovery);
+        std::exchange(api->completeDiscovery, {})({}, "org.niti.error.Failed");
+        QCOMPARE(client.vpnError(), "org.niti.error.Failed");
+        QVERIFY(!client.vpnStatusLoaded() && !client.certificatesLoaded());
+        Q_EMIT api->credentialsChanged();
+        QCOMPARE(api->discoveries, 1);
+        client.refreshCertificates();
+        client.refreshVpn();
+        QCOMPARE(api->discoveries, 2);
+        QVERIFY(api->completeDiscovery);
+        api->delayDiscovery = false;
+        std::exchange(api->completeDiscovery, {})(profileMethods, {});
+        QVERIFY(client.vpnError().isEmpty());
+        QVERIFY(client.vpnStatusLoaded() && client.certificatesLoaded());
+        QCOMPARE(replies["network_status"].size(), 1);
+        replies["network_status"].takeFirst()(networkSnapshot, {});
+        QCOMPARE(replies["vpn_status"].size(), 1);
+        replies["vpn_status"].takeFirst()(vpnSnapshot, {});
+        QCOMPARE(client.vpnProfiles().size(), 2);
+        QCOMPARE(client.vpnSas().size(), 1);
+        QCOMPARE(client.vpnSas().value(0).toMap()["state"].toString(), "Disconnected");
+        api->connected = true;
+        Q_EMIT api->linksChanged();
+        QCOMPARE(client.vpnSas().value(0).toMap()["state"].toString(), "ESTABLISHED");
+        QCOMPARE(api->links, 2);
+        QCOMPARE(api->profiles, 1);
+        QCOMPARE(client.caCerts().first().toMap()["id"].toString(), "id-ca");
+        QCOMPARE(client.personalCerts().first().toMap()["id"].toString(), "id-personal");
+        const auto callsBeforeDenial = adapterCalls;
+        client.deleteVpnProfile("office");
+        QCOMPARE(client.vpnError(), "org.niti.error.AuthRequired");
+        QCOMPARE(api->writes, 1);
+        QVERIFY(!client.vpnBusy());
+        QCOMPARE(adapterCalls, callsBeforeDenial);
+        QSignalSpy saved(&client, &NitiClient::vpnSaveFinished);
+        client.saveVpnProfile({{"name", "Home"}, {"eap_secret", ""}}, {});
+        QCOMPARE(api->writes, 1);
+        QVERIFY(!saved.first().first().toBool());
+        client.saveVpnProfile({{"id", ""}, {"name", "Home"}, {"other", "ignored"}}, {});
+        QCOMPARE(api->writes, 2);
+        QVERIFY(saved.last().first().toBool());
+        QCOMPARE(api->saved["profile_id"].toString(), "home");
+        QVERIFY(!api->saved.contains("other"));
+        api->delayProfiles = true;
+        client.refreshVpn();
+        const auto staleProfileRead = api->completeRead;
+        api->hasProfile = api->delayProfiles = false;
+        QVERIFY(staleProfileRead);
+        Q_EMIT api->profilesChanged("office", true);
+        staleProfileRead({QVariantMap{{"id", "office"}}}, {});
+        QCOMPARE(replies["vpn_status"].size(), 1);
+        replies["vpn_status"].takeFirst()(vpnSnapshot, {});
+        QCOMPARE(client.vpnProfiles().size(), 1);
+        QCOMPARE(client.vpnProfiles().first().toMap()["id"].toString(), "legacy");
+        QVERIFY(client.vpnSas().isEmpty());
+        client.saveVpnProfile({{"id", "office"}, {"name", "Office"}}, {});
+        QVERIFY(!saved.last().first().toBool());
+        QCOMPARE(client.vpnError(), "org.niti.error.NotFound");
+        QCOMPARE(api->writes, 2);
+
+        api->delayWrites = true;
+        client.saveVpnProfile({{"id", ""}, {"name", "Branch"}}, {});
+        QCOMPARE(api->writes, 3);
+        QVERIFY(client.vpnBusy());
+        const auto staleWrite = api->completeWrite;
+        QVERIFY(staleWrite);
+        api->delayProfiles = api->delayReads = true;
+        client.refreshVpn();
+        client.refreshCertificates();
+        client.loadVpnDiagnostics("legacy");
+        QCOMPARE(replies["vpn_status"].size(), 1);
+        QCOMPARE(replies["vpn_diagnostics"].size(), 1);
+        const auto staleLegacy = replies["vpn_status"].takeFirst();
+        const auto staleDiagnostics = replies["vpn_diagnostics"].takeFirst();
+        const auto pendingRead = api->completeRead;
+        QVERIFY(pendingRead && api->completeLinks && api->completePersonal && api->completeCa);
+        Q_EMIT api->profilesChanged();
+        Q_EMIT api->ownerChanged(false);
+        QVERIFY(!client.vpnBusy());
+        QVERIFY(!saved.last().first().toBool());
+        QCOMPARE(client.vpnError(), "org.niti.error.ServiceUnavailable");
+        QVERIFY(client.vpnService().isEmpty());
+        QVERIFY(client.vpnSas().isEmpty());
+        QVERIFY(client.vpnProfiles().isEmpty());
+        QVERIFY(client.caCerts().isEmpty());
+        QVERIFY(!client.vpnDiagnosticsLoading());
+        api->delayProfiles = api->delayReads = false;
+        Q_EMIT api->ownerChanged(true);
+        QCOMPARE(api->discoveries, 3);
+        QCOMPARE(replies["vpn_status"].size(), 1);
+        auto orphanSnapshot = vpnSnapshot;
+        auto orphanProfiles = orphanSnapshot.value("profiles").toList();
+        orphanProfiles.append(QVariantMap{{"id", "branch"}});
+        orphanSnapshot["profiles"] = orphanProfiles;
+        orphanSnapshot["sas"] = QVariantList{QVariantMap{{"id", "branch"}, {"state", "ESTABLISHED"}}};
+        replies["vpn_status"].takeFirst()(orphanSnapshot, {});
+        QCOMPARE(client.vpnProfiles().size(), 1);
+        QCOMPARE(client.vpnProfiles().value(0).toMap().value("id").toString(), "legacy");
+        QVERIFY(client.vpnSas().isEmpty());
+        const auto requestsBeforeOrphanEdit = adapterCalls;
+        const auto savesBeforeOrphanEdit = saved.count();
+        client.saveVpnProfile({{"id", "branch"}, {"name", "Orphan"}}, {});
+        QCOMPARE(saved.count(), savesBeforeOrphanEdit + 1);
+        QVERIFY(!saved.last().first().toBool());
+        QCOMPARE(client.vpnError(), "org.niti.error.NotFound");
+        QCOMPARE(api->writes, 3);
+        QCOMPARE(adapterCalls, requestsBeforeOrphanEdit);
+        const auto savedBeforeStale = saved.count();
+        client.saveVpnProfile({{"id", ""}, {"name", "Current"}}, {});
+        staleWrite({});
+        pendingRead({QVariantMap{{"id", "stale"}}}, {});
+        api->completeLinks({}, "org.niti.error.Failed");
+        api->completePersonal({}, "org.niti.error.Failed");
+        api->completeCa({}, "org.niti.error.Failed");
+        staleLegacy({{"profiles", QVariantList{QVariantMap{{"id", "stale"}}}}}, {});
+        staleDiagnostics({{"entries", QVariantList{"stale"}}}, {});
+        QVERIFY(client.vpnDiagnostics().isEmpty());
+        QVERIFY(client.vpnError().isEmpty());
+        QCOMPARE(saved.count(), savedBeforeStale);
+        QCOMPARE(client.pendingProfile(), "current");
+        QCOMPARE(client.vpnProfiles().size(), 1);
+        QCOMPARE(client.vpnProfiles().first().toMap()["id"].toString(), "legacy");
+        QVERIFY(client.vpnSas().isEmpty());
+        QVERIFY(client.vpnStatesKnown() && client.certificatesLoaded());
+        QVERIFY(api->completeWrite);
+        api->completeWrite({});
+        QVERIFY(saved.last().first().toBool());
+
+        client.scanWifi();
+        QCOMPARE(replies["wifi_scan"].size(), 1);
+        QVERIFY(client.isScanning());
+        client.refreshStatus();
+        QCOMPARE(replies["network_status"].size(), 1);
+        client.setRadio(false);
+        QVERIFY(!client.isScanning());
+        client.scanWifi();
+        QCOMPARE(replies["wifi_scan"].size(), 1);
+        replies["wifi_scan"].takeFirst()({{"networks", QVariantList{"stale"}}}, "stale_scan_error");
+        QVERIFY(client.wifiNetworks().isEmpty());
+        QVERIFY(!client.bannerIsError());
+        QSignalSpy status(&client, &NitiClient::backendDataChanged);
+        replies["network_status"].takeFirst()(networkSnapshot, "stale_status_error");
+        QCOMPARE(status.count(), 0);
+        QCOMPARE(replies["wifi_radio"].size(), 1);
+        replies["wifi_radio"].takeFirst()({}, {});
+        QCOMPARE(replies["network_status"].size(), 1);
+        replies["network_status"].takeFirst()({{"wifi", QVariantMap{{"available", false}}}}, {});
+        QCOMPARE(status.count(), 1);
+        client.scanWifi();
+        QVERIFY(replies["wifi_scan"].isEmpty());
+
+        client.disconnectWifi("test-wlan");
+        Q_EMIT api->networkTopologyChanged();
+        QCOMPARE(replies["wifi_disconnect"].size(), 1);
+        replies["wifi_disconnect"].takeFirst()({}, "stale_write_error");
+        QVERIFY(client.bannerMessage().isEmpty());
+        QVERIFY(!client.bannerIsError());
+        status.clear();
+        for (int i = 0; i < 5; ++i)
+            Q_EMIT api->networkChanged();
+        QTRY_COMPARE(replies["network_status"].size(), 1);
+        replies["network_status"].takeFirst()(networkSnapshot, {});
+        QCOMPARE(status.count(), 1);
+
+        api->hasProfile = true;
+        api->delayReads = true;
+        Q_EMIT api->profilesChanged();
+        QVERIFY(api->completeLinks);
+        api->completeLinks({}, "org.niti.error.Failed");
+        QVERIFY(client.vpnStatusLoaded());
+        QVERIFY(!client.vpnStatesKnown());
+        const auto tick = [&] {
+            return QMetaObject::invokeMethod(&client.m_legacyRefresh, "timeout", Qt::DirectConnection);
+        };
+        const auto discoveryCount = api->discoveries;
+        const auto profileReads = api->profiles;
+        const auto linkReads = api->links;
+        const auto credentialReads = api->credentials;
+        QVERIFY(tick());
+        QVERIFY(replies["vpn_status"].isEmpty());
+        client.setMeterVisible(true);
+        QVERIFY(tick());
+        QCOMPARE(replies["vpn_status"].size(), 1);
+        auto legacySnapshot = vpnSnapshot;
+        legacySnapshot["sas"] = QVariantList{QVariantMap{{"id", "legacy"}, {"state", "ESTABLISHED"}}};
+        replies["vpn_status"].takeFirst()(legacySnapshot, {});
+        QCOMPARE(client.vpnProfiles().size(), 2);
+        QVERIFY(!client.vpnProfiles().value(0).toMap().contains("legacy"));
+        QCOMPARE(client.vpnProfiles().value(1).toMap().value("legacy"), QVariant(true));
+        QCOMPARE(client.vpnSas().size(), 1);
+        QCOMPARE(client.vpnSas().value(0).toMap().value("id").toString(), "legacy");
+        QCOMPARE(client.vpnSas().value(0).toMap().value("state").toString(), "ESTABLISHED");
+
+        const auto writes = api->writes;
+        QVERIFY(tick());
+        QCOMPARE(replies["vpn_status"].size(), 1);
+        client.saveVpnProfile({{"id", ""}, {"name", "Unconfirmed"}}, {});
+        QVERIFY(!saved.last().first().toBool());
+        QCOMPARE(api->writes, writes);
+        replies["vpn_status"].takeFirst()({}, "temporary_status_failure");
+        client.saveVpnProfile({{"id", ""}, {"name", "Legacy"}}, {});
+        QVERIFY(!saved.last().first().toBool());
+        QCOMPARE(api->writes, writes);
+        QVERIFY(replies["vpn_save"].isEmpty());
+
+        api->delayWrites = false;
+        client.saveVpnProfile({{"id", "office"}, {"legacy", true}}, {});
+        QVERIFY(saved.last().first().toBool());
+        QCOMPARE(api->writes, writes + 1);
+        QVERIFY(replies["vpn_save"].isEmpty());
+        QVERIFY(tick());
+        QCOMPARE(replies["vpn_status"].size(), 1);
+        replies["vpn_status"].takeFirst()(legacySnapshot, {});
+        QVERIFY(tick());
+        QCOMPARE(replies["vpn_status"].size(), 1);
+        const auto staleLegacyTick = replies["vpn_status"].takeFirst();
+        client.connectVpn("legacy");
+        QCOMPARE(replies["vpn_connect"].size(), 1);
+        QVERIFY(client.vpnBusy());
+        QCOMPARE(api->writes, writes + 1);
+        replies["vpn_connect"].takeFirst()({}, {});
+        QVERIFY(!client.vpnBusy());
+        QCOMPARE(replies["vpn_status"].size(), 1);
+        replies["vpn_status"].takeFirst()(legacySnapshot, {});
+        auto staleSnapshot = legacySnapshot;
+        staleSnapshot["sas"] = QVariantList{};
+        staleLegacyTick(staleSnapshot, {});
+        QCOMPARE(client.vpnSas().value(0).toMap().value("state").toString(), "ESTABLISHED");
+        client.setMeterVisible(false);
+        QVERIFY(tick());
+        QVERIFY(replies["vpn_status"].isEmpty());
+        QCOMPARE(api->discoveries, discoveryCount);
+        QCOMPARE(api->profiles, profileReads);
+        QCOMPARE(api->links, linkReads);
+        QCOMPARE(api->credentials, credentialReads);
+        api->delayProfiles = true;
+        Q_EMIT api->profilesChanged();
+        client.disconnectVpn("legacy");
+        QVERIFY(replies["vpn_disconnect"].isEmpty());
+        QCOMPARE(api->writes, writes + 1);
+        QVERIFY(api->completeRead);
+        api->completeRead({QVariantMap{{"id", "office"}}}, {});
+        client.saveVpnProfile({{"id", "legacy"}, {"legacy", false}}, {});
+        QCOMPARE(api->writes, writes + 1);
+        QCOMPARE(replies["vpn_save"].size(), 1);
+        replies["vpn_save"].takeFirst()({}, {});
+        QVERIFY(saved.last().first().toBool());
+    }
+
+    void absentServiceRecovery()
+    {
+        const auto address = privateBusAddress();
+        QVERIFY(!address.isEmpty());
+        auto bus = QDBusConnection::connectToBus(QString::fromUtf8(address), "absent-client");
+        auto server = QDBusConnection::connectToBus(QString::fromUtf8(address), "late-double");
+        QVERIFY(bus.isConnected() && server.isConnected());
+        Daemon daemon;
+        QVERIFY(server.registerVirtualObject(path, &daemon));
+        NitiClient client(new NitiDbus(bus), {});
+        QStringList adapterCalls;
+        client.m_adapter = [&](const QStringList &args, NitiClient::Reply done, const QByteArray &) {
+            adapterCalls.append(args.first());
+            if (args.first() == "network_status")
+                done(networkSnapshot, {});
+            else if (args.first() == "vpn_status")
+                done(vpnSnapshot, {});
+            else
+                QFAIL("Unexpected transitional adapter request");
+        };
+        client.start();
+        QTRY_VERIFY(!client.vpnError().isEmpty());
+        QCOMPARE(client.vpnError(), "org.niti.error.NotInstalled");
+        QVERIFY(!client.vpnStatusLoaded() && client.vpnProfiles().isEmpty());
+        client.deleteVpnProfile("office");
+        QCOMPARE(adapterCalls, QStringList{"network_status"});
+
+        QVERIFY(server.registerService(service));
+        QTRY_VERIFY(client.vpnStatusLoaded() && client.vpnStatesKnown() && client.certificatesLoaded());
+        QVERIFY(client.vpnError().isEmpty());
+        QCOMPARE(client.vpnProfiles().value(0).toMap().value("id").toString(), "office");
+        QCOMPARE(daemon.versions, 1);
+        QCOMPARE(daemon.capabilities, 1);
+        QCOMPARE(daemon.writes, 0);
+    }
+
+    void subscriptions()
+    {
+        const auto address = privateBusAddress();
+        QVERIFY(!address.isEmpty());
+        auto bus = QDBusConnection::connectToBus(QString::fromUtf8(address), "m2-client");
+        auto server = QDBusConnection::connectToBus(QString::fromUtf8(address), "double");
+        QVERIFY(bus.isConnected() && server.isConnected());
+        Daemon daemon;
+        QVERIFY(server.registerVirtualObject(path, &daemon));
+        QVERIFY(server.registerService(service));
+        auto *api = new NitiDbus(bus);
+        NitiClient::Reply scanReply;
+        NitiClient client(api, {});
+        client.m_adapter = [&](const QStringList &args, NitiClient::Reply done, const QByteArray &) {
+            if (args.first() == "network_status")
+                done(networkSnapshot, {});
+            else if (args.first() == "vpn_status")
+                done(vpnSnapshot, {});
+            else if (args.first() == "wifi_scan")
+                scanReply = std::move(done);
+            else
+                QFAIL("Unexpected transitional adapter request");
+        };
+        client.start();
+        const auto ready = [&] { return client.vpnStatesKnown() && client.vpnStatusLoaded(); };
+        const auto startup = [&] {
+            return QStringLiteral("error=%1; GetVersion=%2 GetCapabilities=%3 ListProfiles=%4 ListLinks=%5; "
+                                  "profilesLoaded=%6 statesKnown=%7")
+                .arg(client.vpnError()).arg(daemon.versions).arg(daemon.capabilities).arg(daemon.profiles)
+                .arg(daemon.links).arg(client.vpnStatusLoaded()).arg(client.vpnStatesKnown());
+        };
+        QTRY_VERIFY2(ready() || !client.vpnError().isEmpty(), qPrintable(startup()));
+        QVERIFY2(ready(), qPrintable(startup()));
+        QTRY_VERIFY(client.certificatesLoaded());
+        QCOMPARE(daemon.versions, 1);
+        QCOMPARE(daemon.capabilities, 1);
+        QTRY_COMPARE(client.vpnProfiles().size(), 2);
+        QCOMPARE(client.vpnProfiles().first().toMap()["id"].toString(), "office");
+        QCOMPARE(client.vpnSas().first().toMap()["state"].toString(), "Disconnected");
+        QTRY_VERIFY(client.backendData().contains("links"));
+        const auto notify = [server](const QString &event, const QVariantMap &payload) {
+            auto msg = QDBusMessage::createSignal(path, service + ".Connection", event);
+            msg << payload;
+            return server.send(msg);
+        };
+        daemon.connected = true;
+        QVERIFY(notify("ConnectionStateChanged", {{"profile_id", "office"}, {"state", "Connected"}}));
+        QTRY_COMPARE(client.vpnSas().value(0).toMap()["state"].toString(), "ESTABLISHED");
+        QCOMPARE(daemon.links, 2);
+        QCOMPARE(daemon.profiles, 1);
+        QVERIFY(notify("ConnectionStateChanged", {{"profile_id", "office"}, {"state", "Disconnected"},
+            {"reason", "failed"}, {"error", "org.niti.error.Failed"}}));
+        QTRY_COMPARE(client.vpnError(), "org.niti.error.Failed");
+        client.clearVpnError();
+        QVERIFY(notify("ConnectionStateChanged", {{"profile_id", "office"}, {"state", "Disconnected"},
+            {"reason", "failed"}, {"error", "not a public error"}}));
+        QTRY_COMPARE(client.vpnError(), "org.niti.error.Failed");
+        QTRY_COMPARE(daemon.links, 4);
+        QCOMPARE(client.vpnSas().value(0).toMap()["state"].toString(), "ESTABLISHED");
+        QCOMPARE(client.caCerts().first().toMap()["id"].toString(), "id-ca");
+        QCOMPARE(client.personalCerts().first().toMap()["id"].toString(), "id-personal");
+        daemon.credentialPrefix = "updated-";
+        QVERIFY(notify("CredentialChanged", {{"credential_id", "updated-ca"}, {"change", "imported"}}));
+        QTRY_COMPARE(client.caCerts().value(0).toMap()["id"].toString(), "updated-ca");
+        QCOMPARE(client.personalCerts().value(0).toMap()["id"].toString(), "updated-personal");
+        daemon.deny = true;
+        client.deleteVpnProfile("office");
+        QTRY_COMPARE(client.vpnError(), "org.niti.error.AuthRequired");
+        QCOMPARE(daemon.writes, 1);
+        QVERIFY(!client.vpnBusy());
+
+        daemon.deny = false;
+        QSignalSpy saved(&client, &NitiClient::vpnSaveFinished);
+        client.saveVpnProfile({{"name", "Home"}, {"eap_secret", ""}}, {});
+        QCOMPARE(saved.count(), 1);
+        QVERIFY(!saved.first().first().toBool());
+        QCOMPARE(daemon.writes, 1);
+        client.saveVpnProfile({{"name", "Home"}, {"remote_ts", QVariantList{"192.0.2.0/24"}},
+                               {"unrecognized", "ignored"}}, {});
+        QTRY_COMPARE(saved.count(), 2);
+        QVERIFY(saved.last().first().toBool());
+        QCOMPARE(daemon.lastWrite["profile_id"].toString(), "home");
+        QVERIFY(!daemon.lastWrite.contains("unrecognized"));
+        QCOMPARE(daemon.lastWrite["remote_ts"].toStringList(), QStringList{"192.0.2.0/24"});
+        daemon.profileId.clear();
+        QVERIFY(notify("ProfileChanged", {{"profile_id", "office"}, {"change", "deleted"}}));
+        QTRY_COMPARE(daemon.profiles, 2);
+        QTRY_COMPARE(daemon.links, 5);
+        client.refreshVpn();
+        QTRY_COMPARE(client.vpnProfiles().size(), 1);
+        QCOMPARE(client.vpnProfiles().first().toMap()["id"].toString(), "legacy");
+        QVERIFY(client.vpnSas().isEmpty());
+        QVERIFY(server.unregisterService(service));
+        QTRY_VERIFY(!client.vpnStatusLoaded());
+        QVERIFY(client.vpnSas().isEmpty());
+        QVERIFY(client.vpnProfiles().isEmpty());
+        QVERIFY(client.personalCerts().isEmpty());
+        daemon.profileId = "new";
+        QVERIFY(server.registerService(service));
+        QTRY_VERIFY(client.vpnStatusLoaded());
+        QTRY_VERIFY(client.vpnStatesKnown() && client.certificatesLoaded());
+        QCOMPARE(daemon.versions, 2);
+        QCOMPARE(daemon.capabilities, 2);
+        QCOMPARE(client.vpnProfiles().size(), 2);
+        QCOMPARE(client.vpnProfiles().first().toMap()["id"].toString(), "new");
+
+        auto replacementServer = QDBusConnection::connectToBus(QString::fromUtf8(address), "replacement-double");
+        QVERIFY(replacementServer.isConnected() && replacementServer.baseService() != server.baseService());
+        Daemon replacement;
+        replacement.profileId = "replacement";
+        QVERIFY(replacementServer.registerVirtualObject(path, &replacement));
+        const auto oldWrites = daemon.writes;
+        QVERIFY(server.unregisterService(service));
+        QVERIFY(replacementServer.registerService(service));
+        QVERIFY(client.vpnStatusLoaded());
+        client.saveVpnProfile({{"id", "new"}, {"name", "Before owner notification"}}, {});
+        QTRY_COMPARE(daemon.writes, oldWrites + 1);
+        QCOMPARE(replacement.writes, 0);
+        QTRY_COMPARE(client.vpnProfiles().value(0).toMap()["id"].toString(), "replacement");
+        client.saveVpnProfile({{"id", "replacement"}, {"name", "After owner notification"}}, {});
+        QTRY_COMPARE(replacement.writes, 1);
+
+        auto iwdServer = QDBusConnection::connectToBus(QString::fromUtf8(address), "iwd-double");
+        QVERIFY(iwdServer.isConnected());
+        QSignalSpy refreshed(&client, &NitiClient::backendDataChanged);
+        QVERIFY(iwdServer.registerService("net.connman.iwd"));
+        QTRY_VERIFY(refreshed.count() > 0);
+        refreshed.clear();
+        for (int i = 0; i < 3; i++) {
+            auto msg = QDBusMessage::createSignal("/sta", "org.freedesktop.DBus.Properties", "PropertiesChanged");
+            msg << "net.connman.iwd.Station" << QVariantMap{{"State", "disconnected"}} << QStringList{};
+            QVERIFY(iwdServer.send(msg));
+        }
+        QTRY_COMPARE(refreshed.count(), 1);
+        refreshed.clear();
+        QVERIFY(server.registerService("org.freedesktop.NetworkManager"));
+        QTRY_COMPARE(refreshed.count(), 1);
+        for (const auto &member : {"DeviceAdded", "DeviceRemoved"}) {
+            refreshed.clear();
+            auto msg = QDBusMessage::createSignal("/org/freedesktop/NetworkManager",
+                                                  "org.freedesktop.NetworkManager", member);
+            msg << QVariant::fromValue(QDBusObjectPath("/org/freedesktop/NetworkManager/Devices/1"));
+            QVERIFY(server.send(msg));
+            QTRY_COMPARE(refreshed.count(), 1);
+        }
+
+        using IwdInterfaces = QMap<QString, QVariantMap>;
+        qDBusRegisterMetaType<IwdInterfaces>();
+        const auto iwdObjectsChanged = [iwdServer](const QString &event, const QString &object, const QVariant &data) {
+            auto msg = QDBusMessage::createSignal("/", "org.freedesktop.DBus.ObjectManager", event);
+            msg << QVariant::fromValue(QDBusObjectPath(object)) << data;
+            return iwdServer.send(msg);
+        };
+        QSignalSpy networkEvents(api, &NitiApi::networkChanged);
+        client.scanWifi();
+        QVERIFY(client.isScanning() && scanReply);
+        QVERIFY(iwdObjectsChanged("InterfacesAdded", "/sta/network",
+            QVariant::fromValue(IwdInterfaces{{"net.connman.iwd.Network", {}}})));
+        QTRY_COMPARE(networkEvents.count(), 1);
+        QVERIFY(client.isScanning());
+        QVERIFY(iwdObjectsChanged("InterfacesRemoved", "/sta", QStringList{"net.connman.iwd.Device"}));
+        QTRY_VERIFY(!client.isScanning());
+        std::exchange(scanReply, {})({{"networks", QVariantList{"removed"}}}, {});
+        QVERIFY(client.wifiNetworks().isEmpty());
+
+        client.refreshStatus();
+        client.scanWifi();
+        QVERIFY(client.isScanning() && scanReply);
+        QVERIFY(iwdObjectsChanged("InterfacesAdded", "/sta",
+            QVariant::fromValue(IwdInterfaces{{"net.connman.iwd.Station", {}}})));
+        QTRY_VERIFY(!client.isScanning());
+        std::exchange(scanReply, {})({{"networks", QVariantList{"replaced"}}}, {});
+        QVERIFY(client.wifiNetworks().isEmpty());
+    }
+};
+
+QTEST_GUILESS_MAIN(ClientTest)
+#include "m2_client.moc"
