@@ -12,7 +12,11 @@ depends=(
     'kcmutils'
     'kirigami'
     'kirigami-addons'
+    'qt6-declarative'
+    'kdeclarative'
     'python'
+    'python-dbus'
+    'python-gobject'
     'p11-kit'
     'openssl'
     'polkit'
@@ -20,7 +24,9 @@ depends=(
 makedepends=(
     'git'
     'cargo'
+    'gcc'
     'qt6-base'
+    'qt6-declarative'
     'kcmutils'
     'kcoreaddons'
     'ki18n'
@@ -55,30 +61,45 @@ build() {
     # Build KCMs
     (cd kcm && ./build-kcm.sh)
     (cd kcm_certificates && ./build-kcm.sh)
+
+    # Built outside package/ so the module is not shipped inside the plasmoid
+    (cd package/plugin && BUILD_DIR="${srcdir}/org.niti.qml" ./build-plugin.sh)
 }
 
 package() {
     cd "${pkgname}"
 
+    local qml_module_dir="${srcdir}/org.niti.qml/qml/org/niti/qml"
+
     # 1. Install Plasmoid
     local plasmoid_dir="${pkgdir}/usr/share/plasma/plasmoids/org.kde.plasma.networkmanagement"
     install -dm755 "${plasmoid_dir}"
     cp -r package/* "${plasmoid_dir}/"
+    rm -rf "${plasmoid_dir}/plugin"
     find "${plasmoid_dir}" -name '__pycache__' -type d -prune -exec rm -rf {} +
     chmod +x "${plasmoid_dir}/contents/scripts/backend.py"
 
-    # 2. Install KCM plugins and desktop entries for System Settings
+    # 2. Install the org.niti.qml module (org.niti.v1 D-Bus client for QML)
+    install -Dm755 "${qml_module_dir}/libnitiqmlplugin.so" \
+        "${pkgdir}/usr/lib/qt6/qml/org/niti/qml/libnitiqmlplugin.so"
+    install -Dm644 "${qml_module_dir}/qmldir" "${pkgdir}/usr/lib/qt6/qml/org/niti/qml/qmldir"
+    if [ -f "${qml_module_dir}/plugins.qmltypes" ]; then
+        install -Dm644 "${qml_module_dir}/plugins.qmltypes" \
+            "${pkgdir}/usr/lib/qt6/qml/org/niti/qml/plugins.qmltypes"
+    fi
+
+    # 3. Install KCM plugins and desktop entries for System Settings
     install -Dm755 kcm/kcm_networkmanagement.so "${pkgdir}/usr/lib/qt6/plugins/plasma/kcms/systemsettings/kcm_networkmanagement.so"
     install -Dm644 kcm/kcm_networkmanagement.desktop "${pkgdir}/usr/share/applications/kcm_networkmanagement.desktop"
     install -Dm755 kcm_certificates/kcm_certificates.so "${pkgdir}/usr/lib/qt6/plugins/plasma/kcms/systemsettings/kcm_certificates.so"
     install -Dm644 kcm_certificates/kcm_certificates.desktop "${pkgdir}/usr/share/applications/kcm_certificates.desktop"
 
-    # 3. Install the privileged helper, the unprivileged daemon and the system agent
+    # 4. Install the privileged helper, the unprivileged daemon and the system agent
     install -Dm755 "${srcdir}/target/release/niti-helper" "${pkgdir}/usr/lib/niti/niti-helper"
     install -Dm755 "${srcdir}/target/release/niti-daemon" "${pkgdir}/usr/lib/niti/niti-daemon"
     install -Dm755 "${srcdir}/target/release/niti-system-agent" "${pkgdir}/usr/lib/niti/niti-system-agent"
 
-    # 4. Install translations to system locale
+    # 5. Install translations to system locale
     local locale_dir="${pkgdir}/usr/share/locale/tr/LC_MESSAGES"
     install -dm755 "${locale_dir}"
     if [ -f "package/contents/locale/tr/LC_MESSAGES/plasma_applet_org.kde.plasma.networkmanagement.mo" ]; then
@@ -86,12 +107,12 @@ package() {
             "${locale_dir}/plasma_applet_org.kde.plasma.networkmanagement.mo"
     fi
 
-    # 5. Install polkit policy and the passwordless read rule
+    # 6. Install polkit policy and the passwordless read rule
     install -Dm644 polkit/org.kde.niti.helper.policy "${pkgdir}/usr/share/polkit-1/actions/org.kde.niti.helper.policy"
     install -Dm644 polkit/org.niti.v1.policy "${pkgdir}/usr/share/polkit-1/actions/org.niti.v1.policy"
     install -Dm644 10-plasma-niti.rules "${pkgdir}/usr/share/polkit-1/rules.d/10-plasma-niti.rules"
 
-    # 6. Install the daemon/agent units, the niti service user and D-Bus policy
+    # 7. Install the daemon/agent units, the niti service user and D-Bus policy
     install -Dm644 systemd/niti.conf "${pkgdir}/usr/lib/sysusers.d/niti.conf"
     install -Dm644 systemd/niti-daemon.service "${pkgdir}/usr/lib/systemd/system/niti-daemon.service"
     install -Dm644 systemd/niti-system-agent.service "${pkgdir}/usr/lib/systemd/system/niti-system-agent.service"
@@ -100,6 +121,6 @@ package() {
     install -Dm644 dbus/org.niti.v1.service "${pkgdir}/usr/share/dbus-1/system-services/org.niti.v1.service"
     install -Dm644 dbus/org.niti.SystemAgent.service "${pkgdir}/usr/share/dbus-1/system-services/org.niti.SystemAgent.service"
 
-    # 7. Install license
+    # 8. Install license
     install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }

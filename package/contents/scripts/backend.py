@@ -2,7 +2,7 @@
 """
 Universal Plasma Niti backend helper
 Supports both systemd-networkd and NetworkManager as drop-in backends.
-Auto-detects running network manager daemon and provides unified JSON API.
+Uses the managing provider of each interface.
 """
 
 import sys
@@ -169,29 +169,6 @@ def get_iw_wifi_info(iface):
             ssid = out_ig.strip()
 
     return ssid, signal
-
-def detect_backend():
-    # 1. Check NetworkManager
-    code_nm, out_nm, _ = run_cmd(["systemctl", "is-active", "NetworkManager"])
-    if code_nm == 0 and out_nm.strip() == "active":
-        return "NetworkManager"
-
-    # 2. Check systemd-networkd
-    code_netd, out_netd, _ = run_cmd(["systemctl", "is-active", "systemd-networkd"])
-    if code_netd == 0 and out_netd.strip() == "active":
-        return "systemd-networkd"
-
-    # 3. Fallback checks via CLI tools
-    if shutil.which("nmcli"):
-        code_nmcli, _, _ = run_cmd(["nmcli", "general", "status"])
-        if code_nmcli == 0:
-            return "NetworkManager"
-
-    return "systemd-networkd"
-
-# ==========================================
-# NetworkManager Driver
-# ==========================================
 
 def nm_get_status():
     code_gen, out_gen, _ = run_cmd(["nmcli", "-t", "-f", "STATE,CONNECTIVITY,WIFI", "general"])
@@ -428,27 +405,31 @@ def nm_wifi_scan(iface=None):
     networks.sort(key=lambda x: (not x["connected"], -x["signal"]))
     return {"success": True, "networks": networks}
 
-def nm_wifi_connect(ssid, passphrase=None):
+def nm_wifi_connect(ssid, passphrase, iface, check_owner):
     if passphrase:
-        return _nm_wifi_connect_with_secret(ssid, passphrase)
-    code, out, err = run_cmd(["nmcli", "device", "wifi", "connect", ssid], timeout=20)
+        return _nm_wifi_connect_with_secret(ssid, passphrase, iface, check_owner)
+    check_owner()
+    code, out, err = run_cmd(["nmcli", "device", "wifi", "connect", ssid, "ifname", iface], timeout=20)
     return {
         "success": (code == 0),
         "message": out if code == 0 else err,
         "error": err if code != 0 else None
     }
 
-def _nm_wifi_connect_with_secret(ssid, passphrase):
+def _nm_wifi_connect_with_secret(ssid, passphrase, iface, check_owner):
     """`nmcli device wifi connect` has no passwd-file in 1.58, but
-    `nmcli connection up ... passwd-file` does, so the PSK stays out of argv."""
+    `nmcli connection up ... passwd-file` does, so the PSK stays out of argv.
+    The profile is named for the SSID and stays unbound, so the adapter named
+    at activation decides where it connects."""
     conn_name = f"niti-{ssid}"
     code_exists, out_exists, _ = run_cmd(["nmcli", "-g", "NAME", "connection", "show", conn_name])
     created = not (code_exists == 0 and out_exists.strip())
 
     if created:
+        check_owner()
         code_add, out_add, err_add = run_cmd([
             "nmcli", "connection", "add", "type", "wifi",
-            "con-name", conn_name, "ssid", ssid,
+            "con-name", conn_name, "ssid", ssid, "autoconnect", "no",
             "wifi-sec.key-mgmt", "wpa-psk",
         ])
         if code_add != 0:
@@ -458,8 +439,9 @@ def _nm_wifi_connect_with_secret(ssid, passphrase):
     path = None
     try:
         path = write_secret_file(f"802-11-wireless-security.psk:{passphrase}\n")
+        check_owner()
         code, out, err = run_cmd([
-            "nmcli", "connection", "up", "id", conn_name, "passwd-file", path,
+            "nmcli", "connection", "up", "id", conn_name, "ifname", iface, "passwd-file", path,
         ], timeout=20)
     finally:
         if path:
@@ -471,6 +453,7 @@ def _nm_wifi_connect_with_secret(ssid, passphrase):
     if code == 0:
         return {"success": True, "message": out}
     if created:
+        check_owner()
         run_cmd(["nmcli", "connection", "delete", conn_name])
     message = redact(err or out, passphrase)
     return {"success": False, "message": message, "error": message}
@@ -492,142 +475,20 @@ def nm_link_action(action, link_name):
     elif action in ("disconnect", "down"):
         code, out, err = run_cmd(["nmcli", "device", "disconnect", link_name])
         return {"success": (code == 0), "action": action, "link": link_name, "message": out if code == 0 else err}
-    elif action in ("reconfigure", "renew"):
+    elif action == "reconfigure":
         code, out, err = run_cmd(["nmcli", "device", "reapply", link_name])
         return {"success": (code == 0), "action": action, "link": link_name, "output": out if code == 0 else err}
+    elif action == "renew":
+        return {"success": False, "action": action, "link": link_name,
+                "error": "renew_unsupported"}
     return {"success": False, "error": f"Unknown action {action}"}
 
 # ==========================================
 # systemd-networkd Driver
 # ==========================================
 
-def get_netd_wifi_iface_info(iface, nc_info=None, is_up=True):
-    blocked = is_wifi_rfkill_blocked(iface)
-    usable = False
-    backend_w = "none"
-    ssid = None
-    signal = None
-    security = ""
-
-    if not blocked:
-        if shutil.which("iwctl"):
-            code_iwd, out_iwd, _ = run_cmd(["iwctl", "station", iface, "show"])
-            if code_iwd == 0:
-                backend_w = "iwd"
-                usable = True
-                avg_signal = None
-                inst_signal = None
-                for raw_line in out_iwd.splitlines():
-                    line = strip_ansi(raw_line).strip()
-                    if not line:
-                        continue
-                    m_ssid = re.match(r'^Connected network\s+(.+)$', line)
-                    if m_ssid:
-                        cand = m_ssid.group(1).strip()
-                        if cand:
-                            ssid = cand
-                        continue
-                    m_avg = re.match(r'^AverageRSSI\s+(-?\d+(?:\.\d+)?)\s*dBm$', line)
-                    if m_avg:
-                        try:
-                            avg_signal = rssi_to_signal(m_avg.group(1))
-                        except Exception:
-                            pass
-                        continue
-                    m_rssi = re.match(r'^RSSI\s+(-?\d+(?:\.\d+)?)\s*dBm$', line)
-                    if m_rssi:
-                        try:
-                            inst_signal = rssi_to_signal(m_rssi.group(1))
-                        except Exception:
-                            pass
-                        continue
-                    m_sec = re.match(r'^Security\s+(.+)$', line)
-                    if m_sec:
-                        security = m_sec.group(1).strip()
-                signal = avg_signal if avg_signal is not None else inst_signal
-
-        if not usable and shutil.which("wpa_cli"):
-            code_wpa, out_wpa, _ = run_cmd(["wpa_cli", "-i", iface, "ping"])
-            if code_wpa == 0 and "PONG" in out_wpa:
-                backend_w = "wpa_supplicant"
-                usable = True
-                code_st, out_st, _ = run_cmd(["wpa_cli", "-i", iface, "status"])
-                if code_st == 0 and out_st:
-                    wpa_state = ""
-                    raw_ssid = ""
-                    key_mgmt = ""
-                    for line in out_st.splitlines():
-                        if line.startswith("wpa_state="):
-                            wpa_state = line.split("=", 1)[1].strip()
-                        elif line.startswith("ssid="):
-                            raw_ssid = line.split("=", 1)[1].strip()
-                        elif line.startswith("key_mgmt="):
-                            key_mgmt = line.split("=", 1)[1].strip()
-                    if raw_ssid and wpa_state not in ("DISCONNECTED", "INACTIVE", "INTERFACE_DISABLED", "SCANNING"):
-                        ssid = unescape_hex_ssid(raw_ssid)
-                    if key_mgmt:
-                        security = "open" if key_mgmt.upper() == "NONE" else key_mgmt
-
-                if ssid:
-                    code_sig, out_sig, _ = run_cmd(["wpa_cli", "-i", iface, "signal_poll"])
-                    if code_sig == 0 and out_sig:
-                        for line in out_sig.splitlines():
-                            m_sig = re.match(r'^RSSI=(-?\d+)$', line.strip())
-                            if m_sig:
-                                rssi_val = int(m_sig.group(1))
-                                if -9999 < rssi_val <= 0:
-                                    signal = rssi_to_signal(rssi_val)
-                                break
-
-    if is_up and (ssid is None or signal is None):
-        iw_ssid, iw_sig = get_iw_wifi_info(iface)
-        if ssid is None and iw_ssid:
-            ssid = iw_ssid
-        if signal is None and iw_sig is not None:
-            signal = iw_sig
-        if ssid is None and isinstance(nc_info, dict) and isinstance(nc_info.get("SSID"), str) and nc_info.get("SSID").strip():
-            ssid = nc_info["SSID"].strip()
-
-    if ssid and signal is None:
-        signal = 75
-    elif signal is None:
-        signal = 0
-
-    return {
-        "usable": usable,
-        "backend": backend_w,
-        "ssid": ssid,
-        "signal": signal,
-        "security": security,
-    }
-
 def netd_get_status():
-    code_active, out_active, _ = run_cmd(["systemctl", "is-active", "systemd-networkd"])
-    is_active = (code_active == 0 and out_active.strip() == "active")
-
-    overall_state = "unknown"
-    if is_active:
-        code_nc, out_nc, _ = run_cmd(["networkctl", "--json=short"])
-        if code_nc == 0:
-            try:
-                data = json.loads(out_nc)
-                if isinstance(data, dict):
-                    overall_state = data.get("OperationalState", "routable")
-            except Exception:
-                pass
-
-    networkd_links = {}
-    code_nc, out_nc, _ = run_cmd(["networkctl", "status", "--json=short"])
-    if code_nc == 0:
-        try:
-            nc_data = json.loads(out_nc)
-            entries = nc_data if isinstance(nc_data, list) else nc_data.get("Interfaces", [])
-            for item in entries:
-                ifname = item.get("Name")
-                if ifname: networkd_links[ifname] = item
-        except Exception:
-            pass
-
+    """Read ancillary details. The provider snapshot determines lifecycle and ownership."""
     code_ip, out_ip, _ = run_cmd(["ip", "-j", "addr"])
     ip_links = []
     if code_ip == 0:
@@ -683,15 +544,7 @@ def netd_get_status():
         ipv4_addrs = [a["local"] + "/" + str(a["prefixlen"]) for a in iface.get("addr_info", []) if a.get("family") == "inet" and a.get("local")]
         ipv6_addrs = [a["local"] + "/" + str(a["prefixlen"]) for a in iface.get("addr_info", []) if a.get("family") == "inet6" and a.get("local") and not a["local"].startswith("fe80")]
 
-        nc_info = networkd_links.get(name, {})
-        net_op_state = nc_info.get("OperationalState", operstate)
-
-        status_label = net_op_state
-        if not is_up: status_label = "down"
-        elif not is_carrier: status_label = "no-carrier"
-        elif net_op_state in ("routable", "configured") or (is_up and is_carrier and ipv4_addrs):
-            status_label = "routable"
-
+        status_label = "down" if not is_up else ("no-carrier" if not is_carrier else operstate)
         rx_b, tx_b = get_link_traffic(name)
 
         links.append({
@@ -710,117 +563,20 @@ def netd_get_status():
             "dns": link_dns.get(name, [])
         })
 
-    # Wi-Fi usability and per-interface metadata check
-    link_up_map = {l["name"]: l["up"] for l in links}
-    wifi_iface_set = {l["name"] for l in links if l["type"] == "wlan"}
-    try:
-        for entry in os.listdir("/sys/class/net"):
-            if os.path.exists(f"/sys/class/net/{entry}/wireless") or os.path.exists(f"/sys/class/net/{entry}/phy80211"):
-                wifi_iface_set.add(entry)
-    except Exception:
-        pass
-    wifi_ifaces = sorted(wifi_iface_set)
+    return {"links": links}
 
-    wifi_iface_info = {}
-    for iface in wifi_ifaces:
-        wifi_iface_info[iface] = get_netd_wifi_iface_info(
-            iface,
-            networkd_links.get(iface, {}),
-            is_up=link_up_map.get(iface, False),
-        )
 
-    for link in links:
-        if link["type"] == "wlan":
-            w_info = wifi_iface_info.get(link["name"], {})
-            w_ssid = w_info.get("ssid") if link["up"] else None
-            link["ssid"] = w_ssid or ""
-            link["signal"] = w_info.get("signal", 0) if (link["up"] and w_ssid) else 0
-            link["security"] = (w_info.get("security") or "").lower() if (link["up"] and w_ssid) else ""
-
-    is_online = any(l["state"] in ("routable", "connected") and l["ipv4"] for l in links)
-    active_l = next((l["name"] for l in links if l["state"] in ("routable", "connected") and l["ipv4"]), None)
-
-    primary_wlan = None
-    if active_l and active_l in wifi_iface_info:
-        primary_wlan = active_l
-    elif wifi_ifaces:
-        primary_wlan = next((i for i in wifi_ifaces if wifi_iface_info[i]["ssid"]), None)
-        if not primary_wlan:
-            primary_wlan = next((i for i in wifi_ifaces if wifi_iface_info[i]["usable"]), None)
-        if not primary_wlan:
-            primary_wlan = wifi_ifaces[0]
-
-    wifi_usable = any(info["usable"] for info in wifi_iface_info.values())
-    if primary_wlan and wifi_iface_info[primary_wlan]["backend"] != "none":
-        backend_w = wifi_iface_info[primary_wlan]["backend"]
-    else:
-        backend_w = next(
-            (wifi_iface_info[i]["backend"] for i in wifi_ifaces if wifi_iface_info[i]["backend"] != "none"),
-            "none",
-        )
-
-    connected_obj = None
-    if primary_wlan and wifi_iface_info[primary_wlan]["ssid"]:
-        p_info = wifi_iface_info[primary_wlan]
-        connected_obj = {
-            "interface": primary_wlan,
-            "ssid": p_info["ssid"],
-            "signal": p_info["signal"],
-        }
-    else:
-        for i in wifi_ifaces:
-            if wifi_iface_info[i]["ssid"]:
-                connected_obj = {
-                    "interface": i,
-                    "ssid": wifi_iface_info[i]["ssid"],
-                    "signal": wifi_iface_info[i]["signal"],
-                }
-                break
-
-    return {
-        "backend": "systemd-networkd",
-        "online": is_online,
-        "active_link": active_l,
-        "systemd_networkd": { "active": is_active, "operational_state": overall_state },
-        "links": links,
-        "wifi": {
-            "available": wifi_usable,
-            "interfaces": wifi_ifaces,
-            "primary_interface": primary_wlan,
-            "backend": backend_w,
-            "connected": connected_obj
-        }
-    }
-
-IWSCAN_TIMEOUT = 12.0
-IWSCAN_POLL = 0.25
 WPASCAN_TIMEOUT = 12.0
 WPASCAN_POLL = 0.25
 
 
-def iwd_scan_and_wait(target):
-    """iwd scans asynchronously: poll the station state until scanning ends."""
-    code, out, err = run_cmd(["iwctl", "station", target, "scan"], timeout=8)
-    if code != 0:
-        return False, err or out or "iwctl scan failed"
-
-    deadline = time.monotonic() + IWSCAN_TIMEOUT
-    while True:
-        time.sleep(IWSCAN_POLL)
-        code, out, _ = run_cmd(["iwctl", "station", target, "show"], timeout=6)
-        scanning = None
-        if code == 0:
-            m = re.search(r'^\s*Scanning\s+(yes|no)\s*$', strip_ansi(out), re.MULTILINE)
-            if m:
-                scanning = (m.group(1) == "yes")
-        if scanning is False:
-            return True, None
-        if scanning is None and code == 0:
-            # iwd builds without the Settable "Scanning" property cannot be
-            # polled; one settle interval is all the scan needs there.
-            return True, None
-        if time.monotonic() >= deadline:
-            return False, "iwctl scan did not finish in time"
+def wpa_status(iface):
+    if not shutil.which("wpa_cli"):
+        return {}
+    code, out, _ = run_cmd(["wpa_cli", "-i", iface, "status"])
+    if code:
+        return {}
+    return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
 
 
 def wpa_scan_results(target):
@@ -854,153 +610,62 @@ def wpa_security_from_flags(flags):
     return "open"
 
 
-def netd_wifi_scan(iface=None):
-    wifi_info = netd_get_status()["wifi"]
-    if not wifi_info["available"]:
-        return {"success": False, "error": "Wireless is disabled or unavailable", "networks": []}
-
-    target = iface or wifi_info["primary_interface"]
-    if not target:
-        return {"success": False, "error": "No wireless device to scan", "networks": []}
-    run_cmd(["ip", "link", "set", target, "up"])
-
-    backend_w = wifi_info.get("backend")
+def wpa_scan(target):
     networks = []
-
-    if shutil.which("iwctl") and backend_w in ("iwd", "none"):
-        ok, err = iwd_scan_and_wait(target)
-        if not ok:
-            return {"success": False, "error": err, "networks": []}
-        code, out, err = run_cmd(["iwctl", "station", target, "get-networks"], timeout=6)
-        if code != 0:
-            return {"success": False, "error": err or out or "iwctl get-networks failed",
-                    "networks": []}
-        for line in out.splitlines():
-            clean = strip_ansi(line).strip()
-            if not clean or "Network name" in clean or "---" in clean:
-                continue
-            is_conn = clean.startswith(">") or clean.startswith("*")
-            if is_conn:
-                clean = clean[1:].strip()
-            parts = re.split(r'\s{2,}', clean)
-            if not parts or not parts[0].strip():
-                continue
-            name = parts[0].strip()
-            sec = parts[1].strip() if len(parts) > 1 else "open"
-            stars = parts[2].count("*") if len(parts) > 2 else 3
-            networks.append({
-                "ssid": name,
-                "security": sec.lower(),
-                "signal": int((stars / 5.0) * 100),
-                "connected": is_conn,
-            })
-    elif shutil.which("wpa_cli") and backend_w in ("wpa_supplicant", "none"):
-        ok, err, rows = wpa_scan_results(target)
-        if not ok:
-            return {"success": False, "error": err, "networks": []}
-        for row in rows:
-            parts = row.split("\t")
-            if len(parts) < 5:
-                continue
-            flags = parts[3]
-            ssid = parts[4]
-            if not ssid:
-                continue
-            try:
-                signal = rssi_to_signal(int(parts[2]))
-            except Exception:
-                signal = 0
-            networks.append({
-                "ssid": ssid,
-                "security": wpa_security_from_flags(flags),
-                "signal": signal,
-                "connected": False,
-            })
-    else:
-        return {"success": False, "error": "No wireless tool available", "networks": []}
-
+    ok, err, rows = wpa_scan_results(target)
+    if not ok:
+        return {"success": False, "error": err, "networks": []}
+    for row in rows:
+        parts = row.split("\t")
+        if len(parts) < 5:
+            continue
+        flags = parts[3]
+        ssid = parts[4]
+        if not ssid:
+            continue
+        try:
+            signal = rssi_to_signal(int(parts[2]))
+        except Exception:
+            signal = 0
+        networks.append({
+            "ssid": ssid,
+            "security": wpa_security_from_flags(flags),
+            "signal": signal,
+            "connected": False,
+        })
     networks.sort(key=lambda x: (not x["connected"], -x["signal"]))
     return {"success": True, "networks": networks}
 
-def netd_wifi_connect(ssid, passphrase=None, iface=None):
-    wifi_info = netd_get_status()["wifi"]
-    target = iface or wifi_info.get("primary_interface")
-    if not target: return {"success": False, "error": "No wireless device"}
+def netd_link_action(action, link_name, check_owner):
+    def change(verb):
+        check_owner()
+        return run_cmd(["networkctl", verb, link_name])
 
-    run_cmd(["ip", "link", "set", target, "up"])
-    time.sleep(0.3)
-
-    backend_w = wifi_info.get("backend")
-    if shutil.which("iwctl") and backend_w in ("iwd", "none"):
-        # iwctl's built-in agent reads the passphrase from stdin; -P would put
-        # it in /proc/<pid>/cmdline.
-        code, out, err = run_cmd(
-            ["iwctl", "station", target, "connect", ssid],
-            timeout=30,
-            input_data=(passphrase + "\n") if passphrase else None,
-        )
-        if code == 0:
-            run_cmd(["networkctl", "reconfigure", target])
-            run_cmd(["networkctl", "renew", target])
-            return {"success": True, "message": f"Connected to {ssid}"}
-        message = redact(err or out, passphrase) or "Wi-Fi connection failed"
-        return {"success": False, "error": message, "message": message}
-    if shutil.which("wpa_cli") and backend_w in ("wpa_supplicant", "none"):
-        return {
-            "success": False,
-            "error": "Connecting with wpa_supplicant is not supported by this backend",
-        }
-
-    return {"success": False, "error": "No wireless tool available"}
-
-def netd_wifi_disconnect(iface=None):
-    wifi_info = netd_get_status()["wifi"]
-    target = iface or wifi_info.get("primary_interface")
-    if not target:
-        return {"success": False, "error": "No wireless device to disconnect"}
-    backend_w = wifi_info.get("backend")
-    if shutil.which("iwctl") and backend_w in ("iwd", "none"):
-        code, out, err = run_cmd(["iwctl", "station", target, "disconnect"])
-        if code == 0:
-            return {"success": True, "message": "Disconnected"}
-        if backend_w == "iwd":
-            return {"success": False, "message": err}
-    if shutil.which("wpa_cli") and backend_w in ("wpa_supplicant", "none"):
-        code, out, err = run_cmd(["wpa_cli", "-i", target, "disconnect"])
-        return {"success": (code == 0), "message": "Disconnected" if code == 0 else (err or out)}
-    return {"success": False, "error": "No wireless tool available"}
-
-def netd_link_action(action, link_name):
     if action in ("connect", "up"):
-        run_cmd(["ip", "link", "set", link_name, "up"])
-        code, out, err = run_cmd(["networkctl", "up", link_name])
+        code, out, err = change("up")
         if code != 0:
             return {"success": False, "action": action, "link": link_name,
                     "message": err or out}
-        code, out, err = run_cmd(["networkctl", "reconfigure", link_name])
+        code, out, err = change("reconfigure")
         if code != 0:
-            code, out, err = run_cmd(["networkctl", "renew", link_name])
+            code, out, err = change("renew")
         if code != 0:
             return {"success": False, "action": action, "link": link_name,
                     "message": err or out}
         return {"success": True, "action": action, "link": link_name,
                 "message": f"{link_name} connected"}
     elif action in ("disconnect", "down"):
-        code, out, err = run_cmd(["networkctl", "down", link_name])
+        code, out, err = change("down")
         if code != 0:
             return {"success": False, "action": action, "link": link_name,
                     "message": err or out}
-        code_link, out_link, err_link = run_cmd(["ip", "link", "set", link_name, "down"])
-        if code_link != 0:
-            return {"success": False, "action": action, "link": link_name,
-                    "message": err_link or out_link}
         return {"success": True, "action": action, "link": link_name,
                 "message": f"{link_name} disconnected"}
     elif action == "reconfigure":
-        code, out, err = run_cmd(["networkctl", "reconfigure", link_name])
+        code, out, err = change("reconfigure")
         return {"success": (code == 0), "action": action, "link": link_name, "output": out if code == 0 else err}
     elif action == "renew":
-        code, out, err = run_cmd(["networkctl", "renew", link_name])
+        code, out, err = change("renew")
         return {"success": (code == 0), "action": action, "link": link_name, "output": out if code == 0 else err}
     return {"success": False, "error": f"Unknown action {action}"}
 
@@ -1356,8 +1021,7 @@ def service_action(action):
 
 
 def wifi_radio(state, backend_name):
-    """NetworkManager only: `nmcli radio` needs no root, and the networkd/iwd
-    path has no equivalent toggle, so it is refused instead of guessed."""
+    """Global NM toggle. The caller verifies ownership of all Wi-Fi devices."""
     if state not in ("on", "off"):
         return {"success": False, "error": "Аргумент wifi_radio должен быть on или off"}
     if backend_name != "NetworkManager":
@@ -1399,61 +1063,59 @@ def open_settings(kcm_id=None):
         return {"success": True}
     return {"success": False, "error": "Settings app not found"}
 
+def network_request(cmd, arg):
+    from niti.network import Network, Providers, NetworkError
+    network = Network(Providers(), sys.modules[__name__])
+    if cmd in ("status", "get_status", "network_status"):
+        data = network.status()
+        if cmd != "network_status":
+            data["vpn"] = vpn_summary()
+        return data
+    if cmd == "wifi_scan":
+        return network.scan(arg(0))
+    if cmd == "wifi_disconnect":
+        return network.disconnect(arg(0))
+    if cmd == "wifi_radio":
+        return network.radio(arg(0), arg(1))
+    if cmd == "link_action":
+        return network.link_action(arg(0), arg(1))
+    ssid = arg(0)
+    if not ssid:
+        raise NetworkError("invalid_arg")
+    if arg(2) == "--stdin":
+        raw = sys.stdin.buffer.read(4097)
+        if len(raw) > 4096:
+            raise NetworkError("invalid_arg")
+        passphrase = raw.decode("utf-8")
+    else:
+        passphrase, error = load_secret()
+        if error:
+            raise NetworkError("invalid_arg")
+    if not passphrase and niti_secrets.available():
+        passphrase = niti_secrets.get(f"wifi:{ssid}", "psk")
+    result = network.connect(arg(1), ssid, passphrase)
+    if result.get("success") and passphrase and niti_secrets.available():
+        niti_secrets.store(f"wifi:{ssid}", "psk", passphrase, label=f"Wi-Fi: {ssid}")
+    return result
+
+
 def main():
-    backend = detect_backend()
-
-    if len(sys.argv) < 2 or sys.argv[1] in ("status", "get_status"):
-        data = nm_get_status() if backend == "NetworkManager" else netd_get_status()
-        data["vpn"] = vpn_summary()
-        print(json.dumps(data, indent=2))
-        return
-
-    cmd = sys.argv[1]
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
     args = sys.argv[2:]
 
     def arg(index):
-        value = args[index] if len(args) > index else ""
-        return value if value != "" else None
+        return (args[index] or None) if index < len(args) else None
 
-    if cmd == "wifi_scan":
-        iface = arg(0)
-        res = nm_wifi_scan(iface) if backend == "NetworkManager" else netd_wifi_scan(iface)
-        print(json.dumps(res))
-    elif cmd == "wifi_connect":
-        if len(sys.argv) < 3:
-            print(json.dumps({"success": False, "error": "SSID required"}))
-            return
-        ssid = sys.argv[2]
-        passphrase, secret_err = load_secret()
-        if secret_err:
-            print(json.dumps({"success": False, "error": secret_err}))
-            return
-        if not passphrase and niti_secrets.available():
-            stored = niti_secrets.get(f"wifi:{ssid}", "psk")
-            if stored:
-                passphrase = stored
-        if backend == "NetworkManager":
-            res = nm_wifi_connect(ssid, passphrase)
-        else:
-            res = netd_wifi_connect(ssid, passphrase)
-        if res.get("success") and passphrase and niti_secrets.available():
-            niti_secrets.store(f"wifi:{ssid}", "psk", passphrase,
-                               label=f"Wi-Fi: {ssid}")
-        print(json.dumps(res))
-    elif cmd == "wifi_disconnect":
-        iface = arg(0)
-        res = nm_wifi_disconnect(iface) if backend == "NetworkManager" else netd_wifi_disconnect(iface)
-        print(json.dumps(res))
-    elif cmd == "wifi_radio":
-        print(json.dumps(wifi_radio(arg(0), backend)))
-    elif cmd == "link_action":
-        if len(sys.argv) < 4:
-            print(json.dumps({"success": False, "error": "Action and link required"}))
-            return
-        action = sys.argv[2]
-        link_name = sys.argv[3]
-        res = nm_link_action(action, link_name) if backend == "NetworkManager" else netd_link_action(action, link_name)
-        print(json.dumps(res))
+    if cmd in ("status", "get_status", "network_status", "wifi_scan", "wifi_connect",
+               "wifi_disconnect", "wifi_radio", "link_action"):
+        from niti.network import NetworkError, dbus
+        try:
+            result = network_request(cmd, arg)
+        except NetworkError as exc:
+            result = {"success": False, "error": str(exc)}
+        except (dbus.DBusException, ValueError, TypeError, KeyError, OSError):
+            result = {"success": False, "error": "provider_unavailable"}
+        print(json.dumps(result))
     elif cmd == "service_action":
         if len(sys.argv) < 3:
             print(json.dumps({"success": False, "error": "Service action required"}))
