@@ -30,3 +30,23 @@ jobs:
 
       - name: Run workspace test suite
         run: cargo test --locked --workspace
+
+  sfera:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install build and test dependencies
+        run: pacman -Syu --noconfirm --needed git qt6-base openssl libsecret glib2-devel dbus python-dbus python-gobject
+
+      - name: Checkout
+        env:
+          CHECKOUT_SHA: ${{ github.sha }}
+        run: |
+          source_dir=$(mktemp -d /tmp/sfera-source.XXXXXXXX)
+          git init --object-format=sha256 "$source_dir"
+          git -C "$source_dir" fetch --no-tags --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$CHECKOUT_SHA"
+          git -C "$source_dir" checkout --detach "$CHECKOUT_SHA"
+          printf 'SFERA_SOURCE=%s\n' "$source_dir" >> "$GITHUB_ENV"
+
+      - name: Run Sfera contract tests
+        run: "$SFERA_SOURCE/sfera/tests/e2e/run-e2e.sh"

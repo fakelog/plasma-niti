@@ -1,0 +1,36 @@
+#pragma once
+
+#include <QByteArray>
+#include <QDBusConnection>
+#include <QDBusContext>
+#include <QDBusUnixFileDescriptor>
+#include <QObject>
+
+#include <functional>
+#include <memory>
+
+struct _GCancellable;
+
+class Broker final : public QObject, protected QDBusContext {
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "ru.medusa.sfera.Credentials1")
+
+public:
+    enum class Action { Import, Sign };
+    using Authorize = std::function<bool(const QString &sender, Action action, bool interactive, _GCancellable *)>;
+
+    Broker(QDBusConnection bus, Authorize authorize);
+    ~Broker() override;
+
+public slots:
+    QString BeginImport(const QDBusUnixFileDescriptor &container);
+    QDBusUnixFileDescriptor AuthorizeSecret(const QString &operation, const QString &purpose);
+    QString FinishImport(const QString &operation);
+    void Cancel(const QString &operation);
+    QList<QByteArray> List();
+    QByteArray Sign(const QString &credential, const QByteArray &data);
+
+private:
+    class State;
+    std::unique_ptr<State> d;
+};
