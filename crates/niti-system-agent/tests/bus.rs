@@ -1,7 +1,5 @@
-//! End-to-end tests over a private bus: real `dbus-daemon`, real agent process,
-//! real `GetConnectionUnixUser`. No root, no system bus, no `/etc` or
-//! `/var/lib` writes — the helper paths are only read (they do not exist here,
-//! which the handlers already treat as "nothing there").
+//! End-to-end tests over a private bus. Cases that use host files or run
+//! the host trust provider are outside the standard test run.
 
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -127,6 +125,7 @@ async fn mismatched_uid_is_denied_on_a_read_only_request() {
 }
 
 #[tokio::test]
+#[ignore = "reads the host swanctl profile directory"]
 async fn matching_uid_can_run_a_read_only_request() {
     let bus = PrivateBus::start("match");
     let server = connect(&bus.address).await;
@@ -193,6 +192,7 @@ async fn secret_fields_are_refused_before_any_handler_runs() {
 }
 
 #[tokio::test]
+#[ignore = "reads the host certificate directories and runs the host trust provider"]
 async fn matching_uid_can_read_certificates_and_trust() {
     let bus = PrivateBus::start("reads");
     let server = connect(&bus.address).await;
@@ -253,6 +253,7 @@ async fn client_maps_a_denied_agent_reply_to_an_api_error() {
 }
 
 #[tokio::test]
+#[ignore = "reads the host swanctl profile directory"]
 async fn client_returns_helper_data_from_a_live_agent() {
     let bus = PrivateBus::start("client-ok");
     let server = connect(&bus.address).await;
@@ -330,6 +331,7 @@ fn binary_refuses_to_start_without_a_daemon_identity() {
 }
 
 #[test]
+#[ignore = "queries the host user database"]
 fn binary_refuses_to_start_for_an_unknown_daemon_user() {
     let output = Command::new(env!("CARGO_BIN_EXE_niti-system-agent"))
         .env("NITI_DAEMON_USER", "niti-user-that-does-not-exist")
@@ -348,6 +350,7 @@ fn binary_refuses_to_start_for_an_unknown_daemon_user() {
 }
 
 #[test]
+#[ignore = "queries the host user database and reads the host swanctl profile directory"]
 fn binary_accepts_the_daemon_by_user_name() {
     let bus = PrivateBus::start("user-name");
     let name = nix::unistd::User::from_uid(nix::unistd::getuid())
@@ -387,6 +390,7 @@ fn binary_accepts_the_daemon_by_user_name() {
 }
 
 #[test]
+#[ignore = "queries the host user database"]
 fn binary_denies_a_caller_that_is_not_the_configured_user() {
     let Some((name, uid)) = other_user() else {
         eprintln!("no second user on this host; mismatch is covered by the UID test");
@@ -442,6 +446,7 @@ fn other_user() -> Option<(String, u32)> {
 }
 
 #[test]
+#[ignore = "reads the host swanctl profile directory"]
 fn binary_serves_on_a_private_session_bus() {
     let bus = PrivateBus::start("spawn");
     let mut child = Command::new(env!("CARGO_BIN_EXE_niti-system-agent"))

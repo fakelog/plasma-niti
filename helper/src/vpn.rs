@@ -321,6 +321,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "queries the host strongSwan installation and VICI socket"]
     fn service_block_reports_absence_cleanly() {
         let block = service_block();
         assert!(block.get("installed").is_some());

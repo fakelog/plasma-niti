@@ -89,6 +89,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "queries the host user database"]
     fn daemon_user_is_resolved_through_the_user_database() {
         let config = config_from(&[("NITI_DAEMON_USER", "root")]).expect("root resolves");
         let user = User::from_name("root").expect("lookup").expect("root user");
@@ -97,6 +98,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "queries the host user database"]
     fn daemon_user_wins_over_a_numeric_uid() {
         let config = config_from(&[("NITI_DAEMON_USER", "root"), ("NITI_DAEMON_UID", "4242")])
             .expect("root resolves");
@@ -104,6 +106,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "queries the host user database"]
     fn unknown_daemon_user_fails_closed() {
         let error = config_from(&[("NITI_DAEMON_USER", "niti-user-that-does-not-exist")])
             .err()

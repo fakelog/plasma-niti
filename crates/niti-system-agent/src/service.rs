@@ -164,6 +164,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "reads the host certificate directories and runs the host trust provider"]
     fn allowed_read_groups_reach_the_helper_handler() {
         let cert = read_reply("cert-read");
         assert_eq!(cert["ok"], true, "cert-read list reply: {cert}");

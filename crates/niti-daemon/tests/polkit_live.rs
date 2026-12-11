@@ -16,6 +16,7 @@ const ACTIONS: &[&str] = &[
 ];
 
 #[test]
+#[ignore = "starts real polkitd; live-service runs are outside project verification"]
 fn real_polkit_registers_actions_and_fails_closed() {
     for command in ["bwrap", "dbus-daemon", "busctl"] {
         if Command::new(command).arg("--version").output().is_err() {

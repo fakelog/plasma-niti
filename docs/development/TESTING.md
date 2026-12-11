@@ -6,6 +6,12 @@
 требует реализации по roadmap. Целевые уровни не объявляются существующими. Словарь статусов —
 в [DEVELOPMENT.md](DEVELOPMENT.md#0-статусы-этого-документа).
 
+Для Niti и Sfera действуют [границы работы в AGENTS.md](../../AGENTS.md):
+интеграция сверяется с документированными API библиотек и публичными
+контрактами. Разрешены статические и изолированные контрактные проверки;
+установка проекта, реальные службы, пользовательские сессии и сеть не
+используются даже на выделенном стенде.
+
 ## 1. Текущее состояние (подтверждено кодом; прогон — только локальный)
 
 Статусы: M0 — переходный UI-контур; M1 — текущий, принятый по локальным проверкам (ревью M1 закрыто — финальный approve, open findings нет; GitHub Actions/`makepkg` не запускались):
@@ -31,7 +37,7 @@
 `helper/tests/fixtures/niti-sample.conf` (§1.2.1). M1: `helper` дополнительно
 lib `niti_helper` (база `niti-system-agent`); 39 lib + 39 bin тестов.
 
-**M1-контур** (`cargo test --workspace --locked` — 188 passed / 0 failed локально,
+**Исторический прогон M1** (`cargo test --workspace --locked` — 188 passed / 0 failed локально,
 включая live-polkit sandbox; тот же результат на чистом добавляемом снапшоте рабочего
 дерева; live-polkit 1 — отдельно, пропуск без
 `bwrap`/`dbus-daemon`/`busctl`/`polkitd`):
@@ -98,52 +104,53 @@ lib `niti_helper` (база `niti-system-agent`); 39 lib + 39 bin тестов.
    `niti-core/src/state.rs`); версионированные миграции с откатом (M10) —
    §2.7 цель, тестов миграций нет.
 
-### 1.3 Что можно проверить сегодня вручную (не «прошло в CI», а «как»)
+### 1.3 Что можно проверить локально без установки
 
 - helper M0-базис: `cargo test --locked --manifest-path helper/Cargo.toml` —
   37 passed / 0 failed локально; фикстуры восстановлены (§1.2.1).
-- M1: `cargo test --workspace --locked` — 188 passed / 0 failed локально
-  (live-polkit 12 отдельно, `polkit_live.rs`, пропуск без песочницы); тот же
-  результат на чистом добавляемом снапшоте; GitHub Actions (jobs `helper`,
-  `workspace` в `.github/workflows/test.yml`) и `makepkg` не запускались.
+- M1: `cargo test --workspace --locked`. Результат 188 passed / 0 failed
+  относится к историческому прогону. Тесты с настоящим `polkitd`, данными
+  хоста (`swanctl`, сертификаты, NSS) и командами провайдеров исключены из
+  стандартного прогона и не запускаются вручную.
+  GitHub Actions и `makepkg` не запускались.
 - KCM: `kcm/build-kcm.sh` + `kcm_certificates/build-kcm.sh` (артефакты `.so`
   уже лежат в дереве, но это сборка, не тест).
-- Plasmoid: `./install.sh`, перезапуск `plasmashell --replace`.
-- Пакет: `./install-system.sh` → `makepkg -f --nodeps` → `pacman -U`.
 
-Кроме команды helper (локально пройдена), это процедуры воспроизведения, а не
-зафиксированные успешные прогоны.
+### 1.4 Первый срез Sfera
+
+`sfera/tests/e2e/run-e2e.sh` собирает брокер и запускает
+[контрактные проверки](../../sfera/tests/e2e/README.md) на отдельной D-Bus-шине с
+зашифрованной заглушкой Secret Service и заглушкой polkit. Проверяются импорт
+PKCS#12, подпись RSA и ECDSA, чтение и подпись после перезапуска брокера, отказ
+без авторизации и отмена. Перезапуск брокера не перезапускает хранилище.
+Для Sfera источником требований к интеграции служат документированные API
+библиотек и публичные D-Bus-контракты. Проверки с реальными Secret Service,
+polkit, установленным клиентом или личными ключами не проводятся.
+Прогон с заглушками не подтверждает совместимость с конкретным хранилищем
+или сохранность ключей после выхода из пользовательской сессии.
 
 ## 2. Целевая стратегия тестирования (требует реализации; не существует)
 
 [Целевая архитектура](../architecture/TARGET.md) (`Cargo test / QEMU /
-изолированные сетевые стенды`) и целевая карта репозитория
-(`tests/{unit,integration,compatibility,e2e}/`) определяют направление. Ничто
-ниже не утверждает наличия.
+изолированные сетевые стенды`) описывает цели. В рамках действующих
+ограничений проверки в `tests/{unit,integration,compatibility,e2e}/` не
+запускают реальные провайдеры. Ничто ниже не утверждает наличия.
 
 ### 2.1 Уровни
 
 | Уровень | Что проверяет | Статус |
 |---|---|---|
 | Unit (`tests/unit/`) | чистые функции helper (`cert`, `profile`, `swanctl`, `trust`, `vpn`, `paths`, `errors`), парсинг `swanctl.conf`, валидация профилей, `check_id`/`check_cert_id` | M0 частично существует в `helper/src/*` (37), не вынесено в `tests/unit/`; M1-unit: `crates/niti-core/src/*` (49) + `niti-system-agent/src/lib.rs` (14), `helper` lib (39)/bin (39) — `cargo test --workspace --locked` 188/0 локально (§1.1) |
-| Integration (`tests/integration/`) | связки `cert`↔`paths`↔`swanctl`, рендер+`swanctl --load-conn`, сохранение→чтение профиля, импорт PKCS#12→появление в `cert list` | M1 интеграционные тесты есть в `crates/niti-daemon/tests/*` (integration/dbus/connect-regression/polkit-live = 31), не в `tests/integration/` (целевой каталог отсутствует); связки `swanctl`/файловые — нет |
-| Compatibility (`tests/compatibility/`) | поведение на разных версиях strongSwan/VICI, `systemd-networkd` vs `NetworkManager` backend в Plasmoid, версии p11-kit; **не** требует сети хоста | нет |
-| E2E (`tests/e2e/`) | полный цикл «импорт сертификата → создать профиль → connect → статус → disconnect → delete» через публичный D-Bus API целевого демона | нет (демон `org.niti.v1` существует M1 — цикл через strongSwan/e2e-стенд не автоматизирован; `NotInstalled` для import) |
+| Integration (`tests/integration/`) | проверка рендера конфигурации и контракта VICI на заглушке, сохранение→чтение профиля, импорт PKCS#12→появление в списке на фикстурах | M1 интеграционные тесты есть в `crates/niti-daemon/tests/*`, не в целевом каталоге; заглушки VICI пока нет |
+| Compatibility (`tests/compatibility/`) | обработка документированных версий контрактов strongSwan/VICI, systemd-networkd, NetworkManager и p11-kit на фикстурах | нет |
+| E2E (`tests/e2e/`) | полный цикл «импорт сертификата → создать профиль → connect → статус → disconnect → delete» через публичный D-Bus API целевого демона с заглушками провайдеров | нет (в M1 импорт возвращает `NotInstalled`) |
 
-### 2.2 Изоляция: сетевые namespace'ы и QEMU
+### 2.2 Изоляция сетевых сценариев
 
-- **Изолированные network namespace'ы** (целевое, не реализовано): каждый e2e- и
-  compatibility-прогон создаёт собственный `ip netns` с собственными veth/TUN,
-  чтобы connect/disconnect и маршрутизация не трогали сеть хоста и другие
-  прогоны. Провайдеры (`networkmanager`, `networkd`, `iwd`) поднимаются только
-  внутри namespace; никакой прогон не должен менять состояние реального
-  интерфейса.
-- **QEMU-стенды** (целевое, не реализовано): образ Arch с `niti-daemon`
-  (M1 бинарник существует; стенда нет), `strongswan`, `systemd-resolved`, одним
-  veth; прогон установки пакета,
-  включения юнитов, connect/disconnect и rollback внутри гостя, без доступа к
-  хосту. `PKGBUILD` не должен собирать тесты в QEMU — только поставлять их в
-  `tests/`.
+Целевые проверки connect/disconnect, маршрутизации и rollback используют
+тестовые ответы API провайдеров и фикстуры, а не запускают
+NetworkManager, systemd-networkd, iwd или strongSwan. Для пакетирования
+проверяется содержимое артефакта без установки и включения юнитов.
 
 ### 2.3 D-Bus контрактные тесты
 
@@ -206,7 +213,7 @@ UID-авторизация (только UID демона), не polkit; read-г
 `cert`/`trust`-записи — unit + `bus.rs` (§1.1).
 
 Целевые тесты (не существуют как слой): полная матрица «без авторизации метод
-возвращает отказ, а не пустой успех» для всех 12 действий на живой шине,
+возвращает отказ, а не пустой успех» для всех 12 действий на приватной шине с заглушкой authority,
 `10-plasma-niti.rules` (только сетевые префиксы и 5 юнитов — не общий
 `manage-units`; не-сетевой юнит не получает `YES`), снятие M0-политики
 `org.kde.niti.helper.policy` (ворота M5), автоматическое сканирование утечки
@@ -249,12 +256,11 @@ v1), профили (ссылки `cert_id`/`ca_id`), журнал `CommittedEve
 
 ### 2.8 Plasma-совместимость
 
-Целевое (не существует): Plasmoid и KCM работают на заявленной версии Plasma 6
-(`README.md`: «KDE Plasma 6», Breeze 1:1), показываются в System Tray
-(`shownItems`/`extraItems`/`knownItems` правит `install.sh`) и в System Settings
-через `kcmdesktopfilegenerator`. Совместимость не должна ломаться при смене
-`systemd-networkd`↔`NetworkManager` (`README.md`: «Dual Backend Engine»),
-провайдер не должен выбираться одновременно для одного интерфейса (§6 цели).
+Целевое (не существует): проверка метаданных Plasmoid и KCM для Plasma 6,
+фикстур `shownItems`/`extraItems`/`knownItems` и выбора единственного провайдера
+при смене ответов заглушек systemd-networkd и NetworkManager. Появление в
+System Tray и System Settings, переключение реального провайдера и откат
+установленного пакета не проверяются.
 
 ## 3. Известные пробелы реализации / блокеры выпуска (не в этом документе)
 
