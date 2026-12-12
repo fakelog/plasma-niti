@@ -36,7 +36,7 @@ jobs:
     container: archlinux:base-devel
     steps:
       - name: Install build and test dependencies
-        run: pacman -Syu --noconfirm --needed git qt6-base openssl libsecret glib2-devel dbus python-dbus python-gobject
+        run: pacman -Syu --noconfirm --needed git qt6-base openssl sqlite libsecret glib2-devel dbus python-dbus python-gobject
 
       - name: Checkout
         env:
@@ -48,12 +48,13 @@ jobs:
           git -C "$source_dir" checkout --detach "$CHECKOUT_SHA"
           printf 'SFERA_SOURCE=%s\n' "$source_dir" >> "$GITHUB_ENV"
 
-      - name: Test Sfera public certificate formats
+      - name: Test Sfera public certificate formats and catalog
         run: |
           build_dir=$(mktemp -d /tmp/sfera-certificate-test.XXXXXXXX)
           cd "$SFERA_SOURCE"
-          make -C sfera OUT="$build_dir" "$build_dir/public-certificate-test"
+          make -C sfera OUT="$build_dir" "$build_dir/public-certificate-test" "$build_dir/machine-catalog-test"
           "$build_dir/public-certificate-test"
+          "$build_dir/machine-catalog-test"
 
       - name: Run Sfera contract tests
         run: "$SFERA_SOURCE/sfera/tests/e2e/run-e2e.sh"

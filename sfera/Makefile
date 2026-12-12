@@ -7,6 +7,8 @@ KCM_LIBS := -lKF6KCMUtils -lKF6KCMUtilsCore -lKF6CoreAddons
 BROKER := Qt6DBus openssl libsecret-1 gio-2.0
 TRUST_TEST := Qt6DBus Qt6Test
 CERT_TEST := Qt6Test openssl
+CATALOG_TEST := $(CERT_TEST) sqlite3
+TEST_FIXTURES := $(abspath tests/fixtures)
 FLAGS := -std=c++17 -fPIC -I. $(CPPFLAGS) $(CXXFLAGS)
 
 .PHONY: all install
@@ -37,8 +39,16 @@ $(OUT)/public_certificate_test.moc: tests/public_certificate_test.cpp | $(OUT)
 
 $(OUT)/public-certificate-test: tests/public_certificate_test.cpp certificate.cpp certificate.h $(OUT)/public_certificate_test.moc
 	$(CXX) $(FLAGS) -I"$(OUT)" $(shell pkg-config --cflags $(CERT_TEST)) \
-	    -DSFERA_TEST_CA_PEM='"$(abspath ../helper/tests/fixtures/ca.pem)"' \
+	    -DSFERA_TEST_CA_PEM='"$(TEST_FIXTURES)/ca.pem"' \
 	    $(filter %.cpp,$^) $(LDFLAGS) $(shell pkg-config --libs $(CERT_TEST)) -o "$@"
+
+$(OUT)/machine_catalog_test.moc: tests/machine_catalog_test.cpp | $(OUT)
+	$(MOC) $(shell pkg-config --cflags $(CATALOG_TEST)) "$<" -o "$@"
+
+$(OUT)/machine-catalog-test: tests/machine_catalog_test.cpp machine_catalog.cpp machine_catalog.h certificate.cpp certificate.h $(OUT)/machine_catalog_test.moc
+	$(CXX) $(FLAGS) -I"$(OUT)" $(shell pkg-config --cflags $(CATALOG_TEST)) \
+	    -DSFERA_TEST_FIXTURES='"$(TEST_FIXTURES)"' \
+	    $(filter %.cpp,$^) $(LDFLAGS) $(shell pkg-config --libs $(CATALOG_TEST)) -o "$@"
 
 $(OUT)/sfera-broker: broker_main.cpp broker.cpp auth.cpp store.cpp certificate.cpp broker.h auth.h store.h certificate.h $(OUT)/moc_broker.cpp | $(OUT)
 	$(CXX) $(FLAGS) $(shell pkg-config --cflags $(BROKER)) $(filter %.cpp,$^) $(LDFLAGS) $(shell pkg-config --libs $(BROKER)) -o "$@"
