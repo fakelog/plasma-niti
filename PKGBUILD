@@ -20,6 +20,10 @@ depends=(
     'p11-kit'
     'openssl'
     'polkit'
+    'dbus'
+    'glib2'
+    'libsecret'
+    'sqlite'
 )
 makedepends=(
     'git'
@@ -31,11 +35,12 @@ makedepends=(
     'kcoreaddons'
     'ki18n'
     'gettext'
+    'glib2-devel'
 )
 optdepends=(
     'strongswan: IKEv2/IPsec VPN profiles via swanctl'
     'networkmanager: For NetworkManager backend support'
-    'systemd: For systemd-networkd backend support'
+    'systemd: For systemd-networkd and the Sfera machine certificate service'
     'iwd: Intel wireless daemon for Wi-Fi'
     'wpa_supplicant: Alternative Wi-Fi management'
 )
@@ -62,6 +67,7 @@ build() {
     # Build KCMs
     (cd kcm && ./build-kcm.sh)
     (cd kcm_certificates && ./build-kcm.sh)
+    make -C sfera OUT="${srcdir}/sfera-build"
 
     # Built outside package/ so the module is not shipped inside the plasmoid
     (cd package/plugin && BUILD_DIR="${srcdir}/org.niti.qml" ./build-plugin.sh)
@@ -94,6 +100,7 @@ package() {
     install -Dm644 kcm/kcm_networkmanagement.desktop "${pkgdir}/usr/share/applications/kcm_networkmanagement.desktop"
     install -Dm755 kcm_certificates/kcm_certificates.so "${pkgdir}/usr/lib/qt6/plugins/plasma/kcms/systemsettings/kcm_certificates.so"
     install -Dm644 kcm_certificates/kcm_certificates.desktop "${pkgdir}/usr/share/applications/kcm_certificates.desktop"
+    make -C sfera OUT="${srcdir}/sfera-build" DESTDIR="${pkgdir}" install
 
     # 4. Install the privileged helper, the unprivileged daemon, the system agent
     #    and the read-only trust store executor

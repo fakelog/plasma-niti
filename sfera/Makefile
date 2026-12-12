@@ -75,5 +75,12 @@ $(OUT)/sfera-broker: broker_main.cpp broker.cpp auth.cpp store.cpp certificate.c
 install: all
 	install -Dm755 "$(OUT)/kcm_sfera.so" "$(DESTDIR)/usr/lib/qt6/plugins/plasma/kcms/systemsettings/kcm_sfera.so"
 	install -Dm755 "$(OUT)/sfera-broker" "$(DESTDIR)/usr/libexec/sfera-broker"
+	install -Dm755 "$(OUT)/sfera-machine-certificates" "$(DESTDIR)/usr/libexec/sfera-machine-certificates"
 	install -Dm644 ru.medusa.sfera.Credentials1.service "$(DESTDIR)/usr/share/dbus-1/services/ru.medusa.sfera.Credentials1.service"
 	install -Dm644 ru.medusa.sfera.policy "$(DESTDIR)/usr/share/polkit-1/actions/ru.medusa.sfera.policy"
+	install -Dm644 ru.medusa.sfera.MachineCertificates1.conf "$(DESTDIR)/usr/share/dbus-1/system.d/ru.medusa.sfera.MachineCertificates1.conf"
+	install -Dm644 ru.medusa.sfera.MachineCertificates1.service "$(DESTDIR)/usr/share/dbus-1/system-services/ru.medusa.sfera.MachineCertificates1.service"
+	install -Dm644 ru.medusa.sfera.machine.policy "$(DESTDIR)/usr/share/polkit-1/actions/ru.medusa.sfera.machine.policy"
+	install -Dm644 systemd/sfera-machine-certificates.service "$(DESTDIR)/usr/lib/systemd/system/sfera-machine-certificates.service"
+	install -Dm644 systemd/sfera-sysusers.conf "$(DESTDIR)/usr/lib/sysusers.d/sfera-machine.conf"
+	install -Dm644 systemd/sfera-tmpfiles.conf "$(DESTDIR)/usr/lib/tmpfiles.d/sfera-machine.conf"

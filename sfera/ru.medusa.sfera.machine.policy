@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+
+  <vendor>Sfera</vendor>
+
+  <!-- One action per authorized operation of the machine catalog. Reads are
+       authorized per call too: the catalog is not public data, and the machine
+       slice grants no standing read to Niti or to any local account. Every
+       action requires an active administrator to authenticate per operation
+       (auth_admin, not auth_admin_keep); inactive and remote callers never
+       succeed. The owner annotation lets the unprivileged sfera-machine
+       service ask polkit about its callers — it changes no decision. -->
+
+  <action id="ru.medusa.sfera.machine.read">
+    <description>Read the system certificate catalog of Sfera</description>
+    <description xml:lang="ru">Чтение системного каталога сертификатов Sfera</description>
+    <message>Authentication is required to read the system certificate catalog</message>
+    <message xml:lang="ru">Для чтения системного каталога сертификатов требуется авторизация</message>
+    <icon_name>application-x-certificate</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:sfera-machine</annotate>
+  </action>
+
+  <action id="ru.medusa.sfera.machine.import">
+    <description>Import a certificate into the system catalog of Sfera</description>
+    <description xml:lang="ru">Импорт сертификата в системный каталог Sfera</description>
+    <message>Authentication is required to import a certificate into the system catalog</message>
+    <message xml:lang="ru">Для импорта сертификата в системный каталог требуется авторизация</message>
+    <icon_name>document-save</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:sfera-machine</annotate>
+  </action>
+
+  <action id="ru.medusa.sfera.machine.delete">
+    <description>Delete a certificate from the system catalog of Sfera</description>
+    <description xml:lang="ru">Удаление сертификата из системного каталога Sfera</description>
+    <message>Authentication is required to delete a certificate from the system catalog</message>
+    <message xml:lang="ru">Для удаления сертификата из системного каталога требуется авторизация</message>
+    <icon_name>edit-delete</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:sfera-machine</annotate>
+  </action>
+
+</policyconfig>

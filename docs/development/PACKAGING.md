@@ -15,6 +15,14 @@ systemd/dbus/провайдеров** из согласованной цели, 
 проводятся (см. [границы проверок](TESTING.md)); будущие изолированные проверки
 на подготовленном дереве — §9.
 
+Рецепт `PKGBUILD` собирает Sfera через `sfera/Makefile` и размещает KCM
+в Параметрах системы, без входа в меню приложений. Он включает личный
+D-Bus-брокер и [машинный каталог](../api/SFERA_MACHINE_CERTIFICATES.md):
+systemd запускает `sfera-machine-certificates` от `sfera-machine` без root,
+а tmpfiles описывает два приватных каталога `0700`. Для контура Sfera
+рецепт добавляет `dbus`, `glib2`, `libsecret`, `sqlite` и сборочную
+зависимость `glib2-devel`; активация машинного сервиса требует systemd.
+
 ## 1. Текущий пакет `plasma-niti` (подтверждено `PKGBUILD`, `install.sh`, `install-system.sh`)
 
 ### 1.1 Идентификация и метаданные
