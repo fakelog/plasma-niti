@@ -103,6 +103,12 @@ fn add(request: &Request) -> Reply {
 }
 
 fn prepare_anchor(id: &str, content: &[u8]) -> Result<Vec<u8>, Error> {
+    let der = decode_anchor_pem(content)?;
+    validate_anchor_der(id, &der)?;
+    Ok(cert::certificate_pem(&der).into_bytes())
+}
+
+pub(crate) fn decode_anchor_pem(content: &[u8]) -> Result<Vec<u8>, Error> {
     let text = std::str::from_utf8(content).map_err(|_| Error::InvalidArg)?;
     let mut lines = text.trim().lines();
     if lines.next() != Some("-----BEGIN CERTIFICATE-----")
@@ -110,17 +116,23 @@ fn prepare_anchor(id: &str, content: &[u8]) -> Result<Vec<u8>, Error> {
     {
         return Err(Error::InvalidArg);
     }
-    let der = cert::base64_decode(&lines.collect::<String>()).ok_or(Error::InvalidArg)?;
+    cert::base64_decode(&lines.collect::<String>()).ok_or(Error::InvalidArg)
+}
+
+pub(crate) fn validate_anchor_der<'a>(
+    id: &str,
+    der: &'a [u8],
+) -> Result<x509_parser::certificate::X509Certificate<'a>, Error> {
     let (remainder, certificate) =
-        x509_parser::parse_x509_certificate(&der).map_err(|_| Error::InvalidArg)?;
+        x509_parser::parse_x509_certificate(der).map_err(|_| Error::InvalidArg)?;
     let is_ca = certificate
         .basic_constraints()
         .map_err(|_| Error::InvalidArg)?
         .is_some_and(|extension| extension.value.ca);
-    if !remainder.is_empty() || !is_ca || cert::certificate_id(&der) != id {
+    if !remainder.is_empty() || !is_ca || cert::certificate_id(der) != id {
         return Err(Error::InvalidArg);
     }
-    Ok(cert::certificate_pem(&der).into_bytes())
+    Ok(certificate)
 }
 
 fn remove(request: &Request) -> Reply {
