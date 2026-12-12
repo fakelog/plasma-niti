@@ -13,6 +13,10 @@ path = "src/lib.rs"
 name = "niti-system-agent"
 path = "src/main.rs"
 
+[[bin]]
+name = "niti-trust-store"
+path = "src/trust_store_main.rs"
+
 [dependencies]
 niti-core = { path = "../niti-core" }
 niti-helper = { path = "../../helper" }

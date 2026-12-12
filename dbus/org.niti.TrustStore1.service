@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=org.niti.TrustStore1
+Exec=/bin/false
+User=niti-trust
+SystemdService=niti-trust-store.service

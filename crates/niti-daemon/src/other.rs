@@ -1,11 +1,14 @@
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
-use niti_core::{AgentClient, ApiError};
+use niti_core::{
+    trust_store::{TrustCandidateRow, TrustStoreProxy},
+    AgentClient, ApiError, CredentialId,
+};
 use zbus::{interface, message::Header, zvariant::OwnedVariant, OwnedFd};
 
 use crate::{
-    api::Dictionary,
-    authorization::{error, Authorizer, NitiResult as Result},
+    api::{boolean, dictionary, text, Dictionary},
+    authorization::{error, Authorizer, NitiError, NitiResult as Result},
 };
 
 #[derive(Clone)]
@@ -28,6 +31,66 @@ fn trust_anchor_labels(data: &serde_json::Value) -> Result<Vec<String>> {
         .collect()
 }
 
+/// Canonical form per PUBLIC_API §3.2 and §4.3: `sha256:` and 64 lowercase hex digits.
+fn is_canonical_credential_id(raw_id: &str) -> bool {
+    CredentialId::is_valid(raw_id) && !raw_id.bytes().any(|byte| byte.is_ascii_uppercase())
+}
+
+fn managed_trust_candidates(rows: Vec<TrustCandidateRow>) -> Result<Vec<Dictionary>> {
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::with_capacity(rows.len());
+    for (credential_id, subject, issuer, source_available, managed_anchor) in rows {
+        if !is_canonical_credential_id(&credential_id)
+            || !(source_available || managed_anchor)
+            || !seen.insert(credential_id.clone())
+        {
+            return Err(error(ApiError::Failed));
+        }
+        candidates.push(dictionary([
+            ("credential_id", text(credential_id)),
+            ("subject", text(subject)),
+            ("issuer", text(issuer)),
+            ("source_available", boolean(source_available)),
+            ("managed_anchor", boolean(managed_anchor)),
+        ]));
+    }
+    Ok(candidates)
+}
+
+fn trust_store_error(failure: zbus::Error) -> NitiError {
+    error(if backend_unavailable(&failure) {
+        ApiError::ServiceUnavailable
+    } else {
+        ApiError::Failed
+    })
+}
+
+fn backend_unavailable(failure: &zbus::Error) -> bool {
+    match failure {
+        zbus::Error::InputOutput(_) | zbus::Error::Connection(..) => true,
+        zbus::Error::MethodError(name, ..) => {
+            name.as_str() == "org.niti.error.ServiceUnavailable"
+        }
+        zbus::Error::FDO(inner) => match &**inner {
+            zbus::fdo::Error::ServiceUnknown(_)
+            | zbus::fdo::Error::NameHasNoOwner(_)
+            | zbus::fdo::Error::NoServer(_)
+            | zbus::fdo::Error::NoNetwork(_)
+            | zbus::fdo::Error::NoReply(_)
+            | zbus::fdo::Error::IOError(_)
+            | zbus::fdo::Error::AccessDenied(_)
+            | zbus::fdo::Error::Timeout(_)
+            | zbus::fdo::Error::TimedOut(_)
+            | zbus::fdo::Error::Disconnected(_) => true,
+            zbus::fdo::Error::ZBus(inner) => backend_unavailable(inner),
+            inner => zbus::DBusError::name(inner)
+                .as_str()
+                .starts_with("org.freedesktop.DBus.Error.Spawn."),
+        },
+        _ => false,
+    }
+}
+
 #[interface(name = "org.niti.v1.Credential")]
 impl CredentialApi {
     async fn list_trust_anchors(&self) -> Result<Vec<String>> {
@@ -37,6 +100,20 @@ impl CredentialApi {
             .await
             .map_err(error)?;
         trust_anchor_labels(&data)
+    }
+
+    async fn list_managed_trust_candidates(
+        &self,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> Result<Vec<Dictionary>> {
+        let store = TrustStoreProxy::new(connection)
+            .await
+            .map_err(trust_store_error)?;
+        let rows = store
+            .list_managed_trust_candidates()
+            .await
+            .map_err(trust_store_error)?;
+        managed_trust_candidates(rows)
     }
 
     async fn list_credentials(&self, kind: &str) -> Result<Vec<Dictionary>> {
@@ -245,8 +322,24 @@ impl DiagnosticsApi {
 
 #[cfg(test)]
 mod tests {
-    use super::trust_anchor_labels;
+    use super::{managed_trust_candidates, trust_anchor_labels, trust_store_error};
+    use crate::authorization::NitiError;
+    use niti_core::{trust_store::TrustCandidateRow, ApiError};
     use serde_json::json;
+
+    const ID: &str = "sha256:1fdc8ae486e5de0d35de46ef47d4c3490b4b593c2bc44907fc9d03afb248870a";
+    const OTHER_ID: &str =
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+
+    fn row(source_available: bool, managed_anchor: bool) -> TrustCandidateRow {
+        (
+            ID.to_string(),
+            "Fixture CA".to_string(),
+            "Fixture Issuer".to_string(),
+            source_available,
+            managed_anchor,
+        )
+    }
 
     #[test]
     fn trust_anchors_expose_only_labels() {
@@ -264,5 +357,175 @@ mod tests {
         assert!(trust_anchor_labels(&json!({"anchors": []})).unwrap().is_empty());
         assert!(trust_anchor_labels(&json!({})).is_err());
         assert!(trust_anchor_labels(&json!({"anchors": [{"label": false}]})).is_err());
+    }
+
+    #[test]
+    fn candidates_expose_the_five_typed_fields() {
+        let candidates = managed_trust_candidates(vec![row(true, false)]).unwrap();
+        assert_eq!(candidates.len(), 1);
+        let candidate = &candidates[0];
+        assert_eq!(candidate.len(), 5);
+        assert_eq!(
+            candidate["credential_id"].downcast_ref::<&str>().unwrap(),
+            ID
+        );
+        assert_eq!(
+            candidate["subject"].downcast_ref::<&str>().unwrap(),
+            "Fixture CA"
+        );
+        assert_eq!(
+            candidate["issuer"].downcast_ref::<&str>().unwrap(),
+            "Fixture Issuer"
+        );
+        assert!(candidate["source_available"].downcast_ref::<bool>().unwrap());
+        assert!(!candidate["managed_anchor"].downcast_ref::<bool>().unwrap());
+    }
+
+    #[test]
+    fn candidates_keep_source_only_anchor_only_and_both() {
+        let mut anchor = row(false, true);
+        anchor.0 = OTHER_ID.to_string();
+        let mut both = row(true, true);
+        both.0 = format!("sha256:{}", "b".repeat(64));
+        let candidates = managed_trust_candidates(vec![row(true, false), anchor, both]).unwrap();
+        assert_eq!(candidates.len(), 3);
+        let flags: Vec<(bool, bool)> = candidates
+            .iter()
+            .map(|candidate| {
+                (
+                    candidate["source_available"].downcast_ref::<bool>().unwrap(),
+                    candidate["managed_anchor"].downcast_ref::<bool>().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(flags, vec![(true, false), (false, true), (true, true)]);
+    }
+
+    #[test]
+    fn successful_empty_read_is_an_empty_snapshot() {
+        assert!(managed_trust_candidates(Vec::new()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn invalid_rows_fail_without_leaking_values() {
+        for rows in [
+            vec![row(false, false)],
+            vec![
+                (
+                    ID.to_string(),
+                    "First".to_string(),
+                    "Issuer".to_string(),
+                    true,
+                    true,
+                ),
+                (
+                    ID.to_string(),
+                    "Second".to_string(),
+                    "Issuer".to_string(),
+                    false,
+                    true,
+                ),
+            ],
+            vec![(
+                "not-a-credential-id".to_string(),
+                "CA".to_string(),
+                "Issuer".to_string(),
+                true,
+                true,
+            )],
+            vec![(
+                format!("{}A", &ID[..ID.len() - 1]),
+                "CA".to_string(),
+                "Issuer".to_string(),
+                true,
+                true,
+            )],
+            vec![(
+                ID[7..].to_string(),
+                "CA".to_string(),
+                "Issuer".to_string(),
+                true,
+                true,
+            )],
+            vec![(
+                format!("sha256:{}", "g".repeat(64)),
+                "CA".to_string(),
+                "Issuer".to_string(),
+                true,
+                true,
+            )],
+            vec![(
+                format!("sha256:{}", "A".repeat(64)),
+                "CA".to_string(),
+                "Issuer".to_string(),
+                true,
+                true,
+            )],
+        ] {
+            match managed_trust_candidates(rows) {
+                Err(NitiError::Failed(_)) => {}
+                Err(other) => panic!("expected Failed, got {other:?}"),
+                Ok(candidates) => panic!("invalid rows became {candidates:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_canonical_ids_are_preserved_in_order() {
+        let candidates = managed_trust_candidates(vec![
+            (OTHER_ID.to_string(), "Zero".to_string(), "I".to_string(), true, false),
+            row(false, true),
+        ])
+        .unwrap();
+        assert_eq!(
+            candidates[0]["credential_id"].downcast_ref::<&str>().unwrap(),
+            OTHER_ID
+        );
+        assert_eq!(
+            candidates[1]["credential_id"].downcast_ref::<&str>().unwrap(),
+            ID
+        );
+    }
+
+    #[test]
+    fn unavailable_backend_maps_to_service_unavailable() {
+        for failure in [
+            zbus::Error::FDO(Box::new(zbus::fdo::Error::ServiceUnknown(String::new()))),
+            zbus::Error::FDO(Box::new(zbus::fdo::Error::NameHasNoOwner(String::new()))),
+        ] {
+            assert!(matches!(
+                trust_store_error(failure),
+                NitiError::ServiceUnavailable(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn provider_errors_map_to_failed() {
+        for failure in [
+            zbus::Error::Failure("decoder exploded".to_string()),
+            zbus::Error::FDO(Box::new(zbus::fdo::Error::UnknownMethod(
+                "secret detail".to_string(),
+            ))),
+        ] {
+            match trust_store_error(failure) {
+                NitiError::Failed(detail) => {
+                    assert!(!detail.contains("decoder exploded"));
+                    assert!(!detail.contains("secret detail"));
+                }
+                other => panic!("expected Failed, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn error_mapping_never_leaks_backend_text() {
+        let mapped = trust_store_error(zbus::Error::Failure(
+            "org.freedesktop.DBus.Error.UnknownMethod: /etc/niti/secret.pem".to_string(),
+        ));
+        assert_eq!(
+            crate::authorization::error(ApiError::Failed).to_string(),
+            mapped.to_string()
+        );
     }
 }

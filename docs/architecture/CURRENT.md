@@ -449,6 +449,11 @@ UID демона, а не pkexec-группой (§2.1.5). `helper/PROTOCOL.md` 
   [Sfera](../api/SFERA.md) в `sfera/` содержит отдельный KCM и пользовательский
   брокер для личных сертификатов и подписи. Вкладка системного доверия KCM
   читает метки через системный API Niti, не обращаясь к брокеру Sfera.
+- **Чтение управляемого доверия:** `Credential.ListManagedTrustCandidates`
+  читает метаданные переходных источников CA и управляемых якорей через
+  отдельный непривилегированный `org.niti.TrustStore1` по
+  [ADR 0009](../adr/0009-system-trust-store-provider.md) (M3). Этот снимок не
+  подтверждает эффективное доверие приложений и не включает `SetTrust`.
 - **Нет Routing/DNS Framework** как отдельных компонентов: DNS — только
   `resolvectl flush-caches` и чтение `resolvectl status --json=short` в M0-пути.
 - **Нет Versioned Provider API / контрактов провайдеров**: `GetVersion`

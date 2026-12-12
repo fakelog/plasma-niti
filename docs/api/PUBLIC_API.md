@@ -159,7 +159,7 @@ ADR 0008). Дополнительные объекты не вводятся б�
 | `Profile` | `DisconnectProfile(profile_id, operation_id?)` | запись | disconnect | `{operation_id}` |
 | `Credential` | `ListCredentials(kind)` | чтение | нет | `[{credential_id, kind, subject, issuer, not_after, ...}]` |
 | `Credential` | `ListTrustAnchors()` | чтение | нет | `as`: отображаемые метки системных якорей доверия (M3) |
-| `Credential` | `ListManagedTrustCandidates()` | чтение | нет | `aa{sv}`: управляемые кандидаты и якоря (целевое, M3) |
+| `Credential` | `ListManagedTrustCandidates()` | чтение | нет | `aa{sv}`: управляемые кандидаты и якоря (M3) |
 | `Credential` | `ImportCredential(payload, operation_id?)` | запись | import | `{operation_id}` (payload — §9) |
 | `Credential` | `DeleteCredential(credential_id, operation_id?)` | запись | delete | `{operation_id}` |
 | `Credential` | `SetTrust(credential_id, trusted, operation_id?)` | запись | trust add/remove | `{operation_id}` |
@@ -188,7 +188,7 @@ M1: агент отклоняет секретные поля до обрабо�
 и не требует нового действия polkit. Более ранний демон может вернуть
 `org.freedesktop.DBus.Error.UnknownMethod`.
 
-**Управление якорями Niti (целевое, M3).** Граница провайдера определена в
+**Управляемые якоря Niti (M3; запись целевая).** Граница провайдера определена в
 [ADR 0009](../adr/0009-system-trust-store-provider.md). `ListManagedTrustCandidates()`
 возвращает отдельный от `ListTrustAnchors()` снимок. У каждой строки есть
 `credential_id: s` (§3.2, строчные hex), `subject: s`, `issuer: s`,
@@ -201,6 +201,17 @@ M1: агент отклоняет секретные поля до обрабо�
 имени демона или ошибке обновления (включая `UnknownMethod`) клиент
 отбрасывает снимок и отключает запись до успешного чтения от текущего
 владельца. Метки и переходный helper не заменяют этот снимок.
+
+Для чтения используется внутренний версионированный интерфейс
+`org.niti.TrustStore1` с одноимённым именем сервиса на системной D-Bus и
+объектом `/org/niti/TrustStore1`. Его `ListManagedTrustCandidates()` возвращает
+`a(sssbb)` в порядке полей `credential_id`, `subject`, `issuer`,
+`source_available`, `managed_anchor`. Сервис принимает вызов только от
+проверенного UID демона Niti. Первый срез читает переходные каталоги
+сертификатов и якорей и не проверяет эффективное доверие приложений.
+Если сервис или каталог недоступен, публичный метод возвращает
+`ServiceUnavailable`; неверный ответ сервиса даёт `Failed`. Наличие метода
+чтения не объявляет возможность записи.
 
 `SetTrust` принимает `sbs` (`credential_id`, `trusted`, `operation_id`);
 допустимые hex-цифры ID нормализуются к нижнему регистру. Пустой токен

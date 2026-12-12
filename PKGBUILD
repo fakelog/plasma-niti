@@ -55,7 +55,8 @@ build() {
     cp package/contents/locale/tr/LC_MESSAGES/plasma_applet_org.kde.plasma.networkmanagement.mo \
        package/contents/locale/tr/LC_MESSAGES/plasma_applet_org.kde.plasma.networkd.mo
 
-    # Build the privileged helper, the unprivileged daemon and the system agent
+    # Build the privileged helper, the unprivileged daemon, the system agent and
+    # the read-only trust store executor
     cargo build --release --locked --workspace --target-dir "${srcdir}/target"
 
     # Build KCMs
@@ -94,10 +95,12 @@ package() {
     install -Dm755 kcm_certificates/kcm_certificates.so "${pkgdir}/usr/lib/qt6/plugins/plasma/kcms/systemsettings/kcm_certificates.so"
     install -Dm644 kcm_certificates/kcm_certificates.desktop "${pkgdir}/usr/share/applications/kcm_certificates.desktop"
 
-    # 4. Install the privileged helper, the unprivileged daemon and the system agent
+    # 4. Install the privileged helper, the unprivileged daemon, the system agent
+    #    and the read-only trust store executor
     install -Dm755 "${srcdir}/target/release/niti-helper" "${pkgdir}/usr/lib/niti/niti-helper"
     install -Dm755 "${srcdir}/target/release/niti-daemon" "${pkgdir}/usr/lib/niti/niti-daemon"
     install -Dm755 "${srcdir}/target/release/niti-system-agent" "${pkgdir}/usr/lib/niti/niti-system-agent"
+    install -Dm755 "${srcdir}/target/release/niti-trust-store" "${pkgdir}/usr/lib/niti/niti-trust-store"
 
     # 5. Install translations to system locale
     local locale_dir="${pkgdir}/usr/share/locale/tr/LC_MESSAGES"
@@ -112,14 +115,17 @@ package() {
     install -Dm644 polkit/org.niti.v1.policy "${pkgdir}/usr/share/polkit-1/actions/org.niti.v1.policy"
     install -Dm644 10-plasma-niti.rules "${pkgdir}/usr/share/polkit-1/rules.d/10-plasma-niti.rules"
 
-    # 7. Install the daemon/agent units, the niti service user and D-Bus policy
+    # 7. Install the daemon/agent/trust-store units, the service users and D-Bus policy
     install -Dm644 systemd/niti.conf "${pkgdir}/usr/lib/sysusers.d/niti.conf"
     install -Dm644 systemd/niti-daemon.service "${pkgdir}/usr/lib/systemd/system/niti-daemon.service"
     install -Dm644 systemd/niti-system-agent.service "${pkgdir}/usr/lib/systemd/system/niti-system-agent.service"
+    install -Dm644 systemd/niti-trust-store.service "${pkgdir}/usr/lib/systemd/system/niti-trust-store.service"
     install -Dm644 dbus/org.niti.v1.conf "${pkgdir}/usr/share/dbus-1/system.d/org.niti.v1.conf"
     install -Dm644 dbus/org.niti.SystemAgent.conf "${pkgdir}/usr/share/dbus-1/system.d/org.niti.SystemAgent.conf"
+    install -Dm644 dbus/org.niti.TrustStore1.conf "${pkgdir}/usr/share/dbus-1/system.d/org.niti.TrustStore1.conf"
     install -Dm644 dbus/org.niti.v1.service "${pkgdir}/usr/share/dbus-1/system-services/org.niti.v1.service"
     install -Dm644 dbus/org.niti.SystemAgent.service "${pkgdir}/usr/share/dbus-1/system-services/org.niti.SystemAgent.service"
+    install -Dm644 dbus/org.niti.TrustStore1.service "${pkgdir}/usr/share/dbus-1/system-services/org.niti.TrustStore1.service"
 
     # 8. Install license
     install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"

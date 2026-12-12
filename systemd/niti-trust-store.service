@@ -1,0 +1,17 @@
+[Unit]
+Description=Niti read-only Trust Store executor
+After=dbus.service
+
+[Service]
+Type=dbus
+BusName=org.niti.TrustStore1
+User=niti-trust
+Group=niti-trust
+ExecStart=/usr/lib/niti/niti-trust-store
+Restart=on-failure
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX
