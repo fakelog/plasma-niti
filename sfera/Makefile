@@ -5,6 +5,7 @@ GUI := Qt6Widgets Qt6Network Qt6DBus
 KCM_INCLUDES := -I/usr/include/KF6/KCMUtils -I/usr/include/KF6/KCMUtilsCore -I/usr/include/KF6/KCoreAddons
 KCM_LIBS := -lKF6KCMUtils -lKF6KCMUtilsCore -lKF6CoreAddons
 BROKER := Qt6DBus openssl libsecret-1 gio-2.0
+TRUST_TEST := Qt6DBus Qt6Test
 FLAGS := -std=c++17 -fPIC -I. $(CPPFLAGS) $(CXXFLAGS)
 
 .PHONY: all install
@@ -19,9 +20,16 @@ $(OUT)/moc_broker.cpp: broker.h | $(OUT)
 $(OUT)/client.moc: client.cpp kcm_sfera.json | $(OUT)
 	$(MOC) $(KCM_INCLUDES) $(shell pkg-config --cflags $(GUI)) "$<" -o "$@"
 
-$(OUT)/kcm_sfera.so: client.cpp $(OUT)/client.moc
+$(OUT)/kcm_sfera.so: client.cpp trust_client.h $(OUT)/client.moc
 	$(CXX) $(FLAGS) -shared -pthread -I"$(OUT)" $(KCM_INCLUDES) $(shell pkg-config --cflags $(GUI)) \
 	    "$<" $(LDFLAGS) $(KCM_LIBS) $(shell pkg-config --libs $(GUI)) -o "$@"
+
+$(OUT)/trust_client_test.moc: tests/trust_client_test.cpp | $(OUT)
+	$(MOC) $(shell pkg-config --cflags $(TRUST_TEST)) "$<" -o "$@"
+
+$(OUT)/trust-client-test: tests/trust_client_test.cpp trust_client.h $(OUT)/trust_client_test.moc
+	$(CXX) $(FLAGS) -I"$(OUT)" $(shell pkg-config --cflags $(TRUST_TEST)) \
+	    "$<" $(LDFLAGS) $(shell pkg-config --libs $(TRUST_TEST)) -o "$@"
 
 $(OUT)/sfera-broker: broker_main.cpp broker.cpp auth.cpp store.cpp broker.h auth.h store.h $(OUT)/moc_broker.cpp | $(OUT)
 	$(CXX) $(FLAGS) $(shell pkg-config --cflags $(BROKER)) $(filter %.cpp,$^) $(LDFLAGS) $(shell pkg-config --libs $(BROKER)) -o "$@"

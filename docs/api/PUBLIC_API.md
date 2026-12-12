@@ -5,8 +5,7 @@
 > polkit по операции. Полный workspace проходит **188/0** локально, включая
 > D-Bus contract tests и live-polkit sandbox; независимое ревью закрыто —
 > финальный approve без открытых findings. GitHub Actions и `makepkg` не
-> запускались. Вне объёма M1 (M2 UI на D-Bus, M3+ credential/secret/policy/
-> diagnostics и контракты провайдеров) — целевое; соответствующие методы
+> запускались. Запись сертификатов, секреты, политика и диагностика через API демона
 > возвращают `org.niti.error.NotInstalled`. Отдельная разметка `[stable]` в
 > этом документе не применяется.
 
@@ -159,6 +158,7 @@ ADR 0008). Дополнительные объекты не вводятся б�
 | `Profile` | `ConnectProfile(profile_id, operation_id?)` | запись | connect | `{operation_id}` |
 | `Profile` | `DisconnectProfile(profile_id, operation_id?)` | запись | disconnect | `{operation_id}` |
 | `Credential` | `ListCredentials(kind)` | чтение | нет | `[{credential_id, kind, subject, issuer, not_after, ...}]` |
+| `Credential` | `ListTrustAnchors()` | чтение | нет | `as`: отображаемые метки системных якорей доверия (M3) |
 | `Credential` | `ImportCredential(payload, operation_id?)` | запись | import | `{operation_id}` (payload — §9) |
 | `Credential` | `DeleteCredential(credential_id, operation_id?)` | запись | delete | `{operation_id}` |
 | `Credential` | `SetTrust(credential_id, trusted, operation_id?)` | запись | trust add/remove | `{operation_id}` |
@@ -177,11 +177,21 @@ ADR 0008). Дополнительные объекты не вводятся б�
 M1: агент отклоняет секретные поля до обработчика — демон не переносит
 секрет; события не несут секретов.
 
+**Чтение системного доверия (M3).** `Credential.ListTrustAnchors()` на
+`/org/niti/v1` возвращает по одной строке на якорь из `trust-read/list`.
+Метки могут повторяться или быть пустыми; они не являются идентификаторами
+и не используются для записи. Ответ не содержит PKCS#11 URI, ключей или
+личных сертификатов Sfera. Пустой массив означает успешное чтение без
+якорей. Недоступность агента или провайдера передаётся ошибкой, а
+некорректный ответ агента — `org.niti.error.Failed`. Метод не меняет доверие
+и не требует нового действия polkit. Более ранний демон может вернуть
+`org.freedesktop.DBus.Error.UnknownMethod`.
+
 4.4. **Легенда объёма M1.** Методы без пометки в §4.2 реализованы демоном
 (`crates/niti-daemon/src/{connection,profile,other}.rs`). Строки `Credential`
 import/delete/trust, `Secret.AuthorizeSecret`, `Policy.*`,
 `Diagnostics.GetEntries` объявлены на шине, но возвращают
-`org.niti.error.NotInstalled`: M3/M4/M7/M10 не реализованы, это целевой объём.
+`org.niti.error.NotInstalled`: эти операции остаются целевыми.
 
 4.5. **Разметка стабильности.** Отдельная пометка `[stable]` в этом документе
 не применяется. Опубликованный `milestone: "M1"` обозначает реализацию и

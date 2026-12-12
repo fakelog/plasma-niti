@@ -1,5 +1,8 @@
+#include "trust_client.h"
+
 #include <KCModule>
 #include <KPluginFactory>
+#include <QAccessible>
 #include <QByteArray>
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -24,12 +27,15 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSslCertificate>
 #include <QSslKey>
 #include <QStringEncoder>
+#include <QStringList>
+#include <QTabWidget>
 #include <QTableWidget>
 #include <QTemporaryFile>
 #include <QTimer>
@@ -1150,6 +1156,80 @@ private:
     QString m_cancelStatus;
 };
 
+class TrustPanel : public QWidget {
+public:
+    explicit TrustPanel(QWidget *parent) : QWidget(parent)
+    {
+        auto *layout = new QVBoxLayout(this);
+        auto *description = new QLabel(text("View system trust anchors. This list is read-only."), this);
+        description->setWordWrap(true);
+        layout->addWidget(description);
+
+        auto *actions = new QHBoxLayout;
+        m_refresh = new QPushButton(text("&Refresh"), this);
+        m_refresh->setEnabled(false);
+        actions->addWidget(m_refresh);
+        m_status = new QLabel(this);
+        m_status->setTextFormat(Qt::PlainText);
+        m_status->setWordWrap(true);
+        actions->addWidget(m_status, 1);
+        layout->addLayout(actions);
+
+        m_anchors = new QListWidget(this);
+        m_anchors->setAccessibleName(text("System trust anchors"));
+        m_anchors->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        layout->addWidget(m_anchors, 1);
+
+        connect(m_refresh, &QPushButton::clicked, this, [this] { refresh(); });
+    }
+
+    void activate()
+    {
+        if (m_client)
+            return;
+        m_client = new TrustClient(QDBusConnection::systemBus(), this);
+        refresh();
+    }
+
+private:
+    void refresh()
+    {
+        m_refresh->setEnabled(false);
+        m_anchors->clear();
+        m_status->setText(text("Loading system trust…"));
+        m_client->refresh([this](const QStringList &labels, bool available) {
+            if (!available) {
+                showStatus(text("System trust is unavailable."));
+            } else if (labels.isEmpty()) {
+                showStatus(text("No system trust anchors found."));
+            } else {
+                for (const auto &label : labels)
+                    m_anchors->addItem(label.isEmpty() ? text("(Unnamed trust anchor)") : label);
+                m_status->clear();
+            }
+            m_refresh->setEnabled(true);
+        });
+    }
+
+    void showStatus(const QString &status)
+    {
+        m_status->setText(status);
+        if (!isVisible())
+            return;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+        QAccessibleAnnouncementEvent event(m_status, status);
+#else
+        QAccessibleEvent event(m_status, QAccessible::Alert);
+#endif
+        QAccessible::updateAccessibility(&event);
+    }
+
+    TrustClient *m_client = nullptr;
+    QPushButton *m_refresh;
+    QLabel *m_status;
+    QListWidget *m_anchors;
+};
+
 } // namespace
 
 class SferaKCM : public KCModule {
@@ -1163,7 +1243,15 @@ public:
         auto *container = widget();
         auto *layout = new QVBoxLayout(container);
         layout->setContentsMargins(0, 0, 0, 0);
-        layout->addWidget(new Panel(container));
+        auto *tabs = new QTabWidget(container);
+        tabs->addTab(new Panel(tabs), text("Personal Certificates"));
+        auto *trust = new TrustPanel(tabs);
+        tabs->addTab(trust, text("System Trust"));
+        connect(tabs, &QTabWidget::currentChanged, trust, [tabs, trust](int) {
+            if (tabs->currentWidget() == trust)
+                trust->activate();
+        });
+        layout->addWidget(tabs);
     }
 };
 

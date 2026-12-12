@@ -14,8 +14,31 @@ pub struct CredentialApi {
     pub authorizer: Authorizer,
 }
 
+fn trust_anchor_labels(data: &serde_json::Value) -> Result<Vec<String>> {
+    data.get("anchors")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| error(ApiError::Failed))?
+        .iter()
+        .map(|anchor| {
+            anchor.get("label")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| error(ApiError::Failed))
+        })
+        .collect()
+}
+
 #[interface(name = "org.niti.v1.Credential")]
 impl CredentialApi {
+    async fn list_trust_anchors(&self) -> Result<Vec<String>> {
+        let data = self
+            .agent
+            .execute("trust-read", "list", serde_json::json!({}))
+            .await
+            .map_err(error)?;
+        trust_anchor_labels(&data)
+    }
+
     async fn list_credentials(&self, kind: &str) -> Result<Vec<Dictionary>> {
         if !matches!(kind, "personal" | "ca") {
             return Err(error(ApiError::InvalidArg));
@@ -217,5 +240,29 @@ impl DiagnosticsApi {
     async fn get_entries(&self, operation_id: &str, lines: u32) -> Result<Vec<Dictionary>> {
         let _ = (operation_id, lines);
         Err(error(ApiError::NotInstalled))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trust_anchor_labels;
+    use serde_json::json;
+
+    #[test]
+    fn trust_anchors_expose_only_labels() {
+        let labels = trust_anchor_labels(&json!({"anchors": [
+            {"label": "Example CA", "uri": "pkcs11:id=fixture"},
+            {"label": ""},
+            {"label": "Example CA"}
+        ]}))
+        .unwrap();
+        assert_eq!(labels, vec!["Example CA", "", "Example CA"]);
+    }
+
+    #[test]
+    fn malformed_trust_anchors_do_not_look_empty() {
+        assert!(trust_anchor_labels(&json!({"anchors": []})).unwrap().is_empty());
+        assert!(trust_anchor_labels(&json!({})).is_err());
+        assert!(trust_anchor_labels(&json!({"anchors": [{"label": false}]})).is_err());
     }
 }

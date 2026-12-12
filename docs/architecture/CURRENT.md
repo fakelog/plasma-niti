@@ -442,11 +442,13 @@ UID демона, а не pkexec-группой (§2.1.5). `helper/PROTOCOL.md` 
   объявлен и авторизуется polkit-действием, но возвращает `NotInstalled`
   (M4). Системного контура секретов (systemd credentials/TPM) нет.
 - **Нет полного системного Credential Framework**: `ListCredentials` читает метаданные через
-  агента `cert-read`; импорт/доверие (`ImportCredential`/`DeleteCredential`/
+  агента `cert-read`, а `ListTrustAnchors` — метки системных якорей через
+  `trust-read`; импорт/изменение доверия (`ImportCredential`/`DeleteCredential`/
   `SetTrust`) — `NotInstalled` (M3); нет System/User/Trust/Hardware Stores,
   Certificate Discovery/Enrollment/Renewal/Revocation как сервиса. Отдельный
-  [первый срез Sfera](../api/SFERA.md) в `sfera/` содержит клиент и брокер для
-  личного импорта PKCS#12 и подписи, не подключённые к системному API Niti или KCM.
+  [Sfera](../api/SFERA.md) в `sfera/` содержит отдельный KCM и пользовательский
+  брокер для личных сертификатов и подписи. Вкладка системного доверия KCM
+  читает метки через системный API Niti, не обращаясь к брокеру Sfera.
 - **Нет Routing/DNS Framework** как отдельных компонентов: DNS — только
   `resolvectl flush-caches` и чтение `resolvectl status --json=short` в M0-пути.
 - **Нет Versioned Provider API / контрактов провайдеров**: `GetVersion`
