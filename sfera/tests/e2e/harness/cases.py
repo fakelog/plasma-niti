@@ -323,6 +323,33 @@ def credential_id(der):
     return "sha256:" + hashlib.sha256(der).hexdigest()
 
 
+def case_capabilities_describe_implementation_without_store_access(h, result, work, identity):
+    h.auth.call("SetDefaultDecision", "deny")
+    h.store.call("SetMode", "unavailable")
+    client = h.client()
+    try:
+        capabilities = client.capabilities()
+        require(isinstance(capabilities, dbus.Dictionary) and capabilities.signature == "sv",
+                "GetCapabilities did not return a{sv}")
+        require(capabilities.get("provider_id") == "secret-service"
+                and capabilities.get("store_scope") == "user",
+                "capabilities do not identify the personal provider")
+        operations = capabilities.get("implemented")
+        require(isinstance(operations, dbus.Array) and operations.signature == "s"
+                and set(operations) == {"list", "import-pkcs12", "sign", "delete"},
+                "capabilities do not describe the implemented operations")
+        for key in ("broker_exports_private_keys", "non_extractable_guaranteed"):
+            value = capabilities.get(key)
+            require(isinstance(value, dbus.Boolean) and not value,
+                    f"{key} is not a false boolean")
+        require(not h.calls() and not h.auth_calls(), "discovery contacted the store or authority")
+        result.passed("GetCapabilities describes the personal provider without accessing it",
+                      LANES_IMPORT, "returns a{sv} even with unavailable storage and denied authorization")
+    finally:
+        client.close()
+        h.store.call("SetMode", "ok")
+
+
 # ---------------------------------------------------------------------------
 # Audit. The broker writes one structured `SferaAudit` record per import, sign
 # and Delete attempt into its own log file under the suite work directory; the
@@ -1025,6 +1052,7 @@ def case_authorization_subject_carries_pidfd(h, result, work, identity):
 
 
 CASES = [
+    case_capabilities_describe_implementation_without_store_access,
     case_import_roundtrip,
     case_audit_records_successful_import,
     case_audit_records_denied_delete,

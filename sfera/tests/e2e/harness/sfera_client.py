@@ -144,6 +144,12 @@ class Sfera:
         except dbus.exceptions.DBusException as error:
             raise _wrap(error)
 
+    def capabilities(self):
+        try:
+            return self.iface.GetCapabilities()
+        except dbus.exceptions.DBusException as error:
+            raise _wrap(error)
+
     def sign(self, credential, data):
         try:
             return bytes(self.iface.Sign(credential, dbus.ByteArray(data)))

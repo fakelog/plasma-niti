@@ -7,6 +7,7 @@
 #include <QDBusContext>
 #include <QDBusUnixFileDescriptor>
 #include <QObject>
+#include <QVariantMap>
 
 #include <functional>
 #include <memory>
@@ -26,6 +27,7 @@ public:
     ~Broker() override;
 
 public slots:
+    QVariantMap GetCapabilities() const;
     QString BeginImport(const QDBusUnixFileDescriptor &container);
     QDBusUnixFileDescriptor AuthorizeSecret(const QString &operation, const QString &purpose);
     QString FinishImport(const QString &operation);

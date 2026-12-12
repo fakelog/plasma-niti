@@ -102,6 +102,7 @@ ambiguous metadata and for a broken collection boundary stay unverified here.
 
 | Case | Asserts |
 |:--|:--|
+| GetCapabilities describes the personal provider without accessing it | `a{sv}` identifies the user Secret Service provider, implemented operations and no guarantee of non-extractability; unavailable storage and denied authorization do not prevent discovery |
 | import publishes exactly the imported certificate | `FinishImport` returns `sha256:`+SHA-256 of the DER; `List()` returns that DER |
 | a successful import leaves one audit record with its operation | the broker's own `SferaAudit` record under the work directory: `action` is the full polkit id, `result` is `Success`, `operation_id` is the id `BeginImport` returned, `credential_id` is the new id, `sender` is the importing connection's unique name, `uid` the caller's; no other fields |
 | a denied Delete is audited without an unverified credential id | denial is `Denied` under `ru.medusa.sfera.delete` with the caller UID and unique bus name; a syntactically valid caller-supplied ID is not logged |

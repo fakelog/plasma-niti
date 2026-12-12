@@ -11,6 +11,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QStringList>
 #include <QThread>
 #include <QTimer>
 #include <QUuid>
@@ -462,6 +463,19 @@ void Broker::Cancel(const QString &id)
     d->remove(id);
     audit({SferaAction::Import, uid, call.service(), id, {}}, "Cancelled");
     d->reply(call);
+}
+
+QVariantMap Broker::GetCapabilities() const
+{
+    return {
+        {QStringLiteral("provider_id"), QStringLiteral("secret-service")},
+        {QStringLiteral("store_scope"), QStringLiteral("user")},
+        {QStringLiteral("implemented"), QStringList{
+            QStringLiteral("list"), QStringLiteral("import-pkcs12"),
+            QStringLiteral("sign"), QStringLiteral("delete")}},
+        {QStringLiteral("broker_exports_private_keys"), false},
+        {QStringLiteral("non_extractable_guaranteed"), false},
+    };
 }
 
 QList<QByteArray> Broker::List()
