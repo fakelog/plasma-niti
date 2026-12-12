@@ -1,8 +1,7 @@
 #include <libsecret/secret.h>
 
+#include "certificate.h"
 #include "store.h"
-
-#include <QCryptographicHash>
 
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -16,6 +15,8 @@
 
 namespace {
 using Error = Store::Error;
+using SferaCertificate::credentialId;
+using SferaCertificate::decodeCertificate;
 
 template<typename T, auto Free>
 using Ptr = std::unique_ptr<T, std::integral_constant<decltype(Free), Free>>;
@@ -86,21 +87,6 @@ Ptr<GHashTable, g_hash_table_unref> attributes(const QByteArray &id = {})
     if (!id.isEmpty())
         g_hash_table_insert(values.get(), g_strdup("credential_id"), g_strdup(id.constData()));
     return values;
-}
-
-QByteArray credentialId(QByteArrayView der)
-{
-    return QByteArrayLiteral("sha256:") + QCryptographicHash::hash(der, QCryptographicHash::Sha256).toHex();
-}
-
-Ptr<X509, X509_free> decodeCertificate(QByteArrayView der)
-{
-    auto cursor = reinterpret_cast<const unsigned char *>(der.data());
-    const auto end = cursor + der.size();
-    Ptr<X509, X509_free> certificate(d2i_X509(nullptr, &cursor, der.size()));
-    if (cursor != end)
-        return {};
-    return certificate;
 }
 
 QByteArray itemCertificate(SecretItem *item)

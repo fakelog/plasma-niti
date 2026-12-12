@@ -6,6 +6,7 @@ KCM_INCLUDES := -I/usr/include/KF6/KCMUtils -I/usr/include/KF6/KCMUtilsCore -I/u
 KCM_LIBS := -lKF6KCMUtils -lKF6KCMUtilsCore -lKF6CoreAddons
 BROKER := Qt6DBus openssl libsecret-1 gio-2.0
 TRUST_TEST := Qt6DBus Qt6Test
+CERT_TEST := Qt6Test openssl
 FLAGS := -std=c++17 -fPIC -I. $(CPPFLAGS) $(CXXFLAGS)
 
 .PHONY: all install
@@ -31,7 +32,15 @@ $(OUT)/trust-client-test: tests/trust_client_test.cpp trust_client.h $(OUT)/trus
 	$(CXX) $(FLAGS) -I"$(OUT)" $(shell pkg-config --cflags $(TRUST_TEST)) \
 	    "$<" $(LDFLAGS) $(shell pkg-config --libs $(TRUST_TEST)) -o "$@"
 
-$(OUT)/sfera-broker: broker_main.cpp broker.cpp auth.cpp store.cpp broker.h auth.h store.h $(OUT)/moc_broker.cpp | $(OUT)
+$(OUT)/public_certificate_test.moc: tests/public_certificate_test.cpp | $(OUT)
+	$(MOC) $(shell pkg-config --cflags $(CERT_TEST)) "$<" -o "$@"
+
+$(OUT)/public-certificate-test: tests/public_certificate_test.cpp certificate.cpp certificate.h $(OUT)/public_certificate_test.moc
+	$(CXX) $(FLAGS) -I"$(OUT)" $(shell pkg-config --cflags $(CERT_TEST)) \
+	    -DSFERA_TEST_CA_PEM='"$(abspath ../helper/tests/fixtures/ca.pem)"' \
+	    $(filter %.cpp,$^) $(LDFLAGS) $(shell pkg-config --libs $(CERT_TEST)) -o "$@"
+
+$(OUT)/sfera-broker: broker_main.cpp broker.cpp auth.cpp store.cpp certificate.cpp broker.h auth.h store.h certificate.h $(OUT)/moc_broker.cpp | $(OUT)
 	$(CXX) $(FLAGS) $(shell pkg-config --cflags $(BROKER)) $(filter %.cpp,$^) $(LDFLAGS) $(shell pkg-config --libs $(BROKER)) -o "$@"
 
 install: all
