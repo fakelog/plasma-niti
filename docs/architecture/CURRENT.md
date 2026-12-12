@@ -102,7 +102,7 @@ flowchart TD
   `org.niti.v1.Credential` (`ListCredentials` работает через агента
   `cert-read list` — метаданные без секретов; `ImportCredential`/
   `DeleteCredential`/`SetTrust` объявлены, но возвращают
-  `org.niti.error.NotInstalled` — M3 не реализован), `org.niti.v1.Secret`
+  `org.niti.error.NotInstalled` — эти операции записи не подключены), `org.niti.v1.Secret`
   (`AuthorizeSecret` — polkit-действие есть, реализация `NotInstalled`,
   M4), `org.niti.v1.Policy` (`GetPolicy`/`SetPolicy` — `NotInstalled`, M7),
   `org.niti.v1.Diagnostics` (`GetEntries` — `NotInstalled`; минимум для VPN — M5).
@@ -450,9 +450,10 @@ UID демона, а не pkexec-группой (§2.1.5). `helper/PROTOCOL.md` 
   читает метки через системный API Niti, не обращаясь к брокеру Sfera.
 - **Хранилище открытых машинных сертификатов Sfera:** `sfera/machine_catalog.cpp`
   хранит индекс в SQLite, а DER — отдельными файлами в приватных каталогах
-  ([ADR 0011](../adr/0011-sfera-credential-metadata.md)). Хранилище
-  проверяется на фикстурах; [машинный D-Bus API](../api/SFERA_MACHINE_CERTIFICATES.md)
-  и пакетное выделение каталогов ещё не подключены.
+  ([ADR 0011](../adr/0011-sfera-credential-metadata.md)).
+  [Машинный D-Bus API](../api/SFERA_MACHINE_CERTIFICATES.md) реализован
+  отдельным бинарником `sfera-machine-certificates`. Пакетная активация,
+  выделение каталогов и клиент машинного каталога в KCM ещё не подключены.
 - **Чтение управляемого доверия:** `Credential.ListManagedTrustCandidates`
   читает метаданные переходных источников CA и управляемых якорей через
   отдельный непривилегированный `org.niti.TrustStore1` по

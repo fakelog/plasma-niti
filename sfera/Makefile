@@ -8,11 +8,15 @@ BROKER := Qt6DBus openssl libsecret-1 gio-2.0
 TRUST_TEST := Qt6DBus Qt6Test
 CERT_TEST := Qt6Test openssl
 CATALOG_TEST := $(CERT_TEST) sqlite3
+MACHINE := Qt6DBus openssl sqlite3
+MACHINE_TEST := $(MACHINE) Qt6Test
+MACHINE_SOURCES := machine_service.cpp machine_authorization.cpp machine_catalog.cpp certificate.cpp
+MACHINE_HEADERS := machine_service.h machine_authorization.h auth.h machine_catalog.h certificate.h
 TEST_FIXTURES := $(abspath tests/fixtures)
 FLAGS := -std=c++17 -fPIC -I. $(CPPFLAGS) $(CXXFLAGS)
 
 .PHONY: all install
-all: $(OUT)/kcm_sfera.so $(OUT)/sfera-broker
+all: $(OUT)/kcm_sfera.so $(OUT)/sfera-broker $(OUT)/sfera-machine-certificates
 
 $(OUT):
 	mkdir -p "$@"
@@ -49,6 +53,21 @@ $(OUT)/machine-catalog-test: tests/machine_catalog_test.cpp machine_catalog.cpp 
 	$(CXX) $(FLAGS) -I"$(OUT)" $(shell pkg-config --cflags $(CATALOG_TEST)) \
 	    -DSFERA_TEST_FIXTURES='"$(TEST_FIXTURES)"' \
 	    $(filter %.cpp,$^) $(LDFLAGS) $(shell pkg-config --libs $(CATALOG_TEST)) -o "$@"
+
+$(OUT)/moc_machine_service.cpp: machine_service.h | $(OUT)
+	$(MOC) $(shell pkg-config --cflags $(MACHINE)) "$<" -o "$@"
+
+$(OUT)/machine_service_test.moc: tests/machine_service_test.cpp | $(OUT)
+	$(MOC) $(shell pkg-config --cflags $(MACHINE_TEST)) "$<" -o "$@"
+
+$(OUT)/machine-service-test: tests/machine_service_test.cpp $(MACHINE_SOURCES) $(MACHINE_HEADERS) $(OUT)/moc_machine_service.cpp $(OUT)/machine_service_test.moc
+	$(CXX) $(FLAGS) -I"$(OUT)" $(shell pkg-config --cflags $(MACHINE_TEST)) \
+	    -DSFERA_TEST_FIXTURES='"$(TEST_FIXTURES)"' \
+	    $(filter %.cpp,$^) $(LDFLAGS) $(shell pkg-config --libs $(MACHINE_TEST)) -o "$@"
+
+$(OUT)/sfera-machine-certificates: machine_main.cpp $(MACHINE_SOURCES) $(MACHINE_HEADERS) $(OUT)/moc_machine_service.cpp
+	$(CXX) $(FLAGS) $(shell pkg-config --cflags $(MACHINE)) \
+	    $(filter %.cpp,$^) $(LDFLAGS) $(shell pkg-config --libs $(MACHINE)) -o "$@"
 
 $(OUT)/sfera-broker: broker_main.cpp broker.cpp auth.cpp store.cpp certificate.cpp broker.h auth.h store.h certificate.h $(OUT)/moc_broker.cpp | $(OUT)
 	$(CXX) $(FLAGS) $(shell pkg-config --cflags $(BROKER)) $(filter %.cpp,$^) $(LDFLAGS) $(shell pkg-config --libs $(BROKER)) -o "$@"

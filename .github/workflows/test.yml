@@ -56,5 +56,12 @@ jobs:
           "$build_dir/public-certificate-test"
           "$build_dir/machine-catalog-test"
 
+      - name: Test Sfera machine certificate D-Bus contract
+        run: |
+          build_dir=$(mktemp -d /tmp/sfera-machine-service-test.XXXXXXXX)
+          cd "$SFERA_SOURCE"
+          make -C sfera OUT="$build_dir" "$build_dir/sfera-machine-certificates" "$build_dir/machine-service-test"
+          python3 -B sfera/tests/run-machine-service-test.py "$build_dir/machine-service-test"
+
       - name: Run Sfera contract tests
         run: "$SFERA_SOURCE/sfera/tests/e2e/run-e2e.sh"
