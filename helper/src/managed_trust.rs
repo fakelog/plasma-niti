@@ -5,6 +5,8 @@ use crate::{
     trust::{decode_anchor_pem, validate_anchor_der},
 };
 
+pub mod transaction;
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct ManagedCandidate {
     pub credential_id: String,
@@ -39,14 +41,7 @@ pub fn inventory<'a>(
 
 fn describe(id: &str, pem: &[u8], source: bool) -> Result<ManagedCandidate, Error> {
     let der = decode_anchor_pem(pem)?;
-    let cert = validate_anchor_der(id, &der)?;
-    if cert
-        .key_usage()
-        .map_err(|_| Error::InvalidArg)?
-        .is_some_and(|usage| !usage.value.key_cert_sign())
-    {
-        return Err(Error::InvalidArg);
-    }
+    let cert = validate_signing_ca(id, &der)?;
     Ok(ManagedCandidate {
         credential_id: id.to_owned(),
         subject: cert.subject().to_string(),
@@ -54,6 +49,21 @@ fn describe(id: &str, pem: &[u8], source: bool) -> Result<ManagedCandidate, Erro
         source_available: source,
         managed_anchor: !source,
     })
+}
+
+fn validate_signing_ca<'a>(
+    id: &str,
+    der: &'a [u8],
+) -> Result<x509_parser::certificate::X509Certificate<'a>, Error> {
+    let cert = validate_anchor_der(id, der)?;
+    if cert
+        .key_usage()
+        .map_err(|_| Error::InvalidArg)?
+        .is_some_and(|usage| !usage.value.key_cert_sign())
+    {
+        return Err(Error::InvalidArg);
+    }
+    Ok(cert)
 }
 
 #[cfg(test)]
