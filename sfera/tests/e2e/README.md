@@ -103,11 +103,14 @@ ambiguous metadata and for a broken collection boundary stay unverified here.
 | Case | Asserts |
 |:--|:--|
 | import publishes exactly the imported certificate | `FinishImport` returns `sha256:`+SHA-256 of the DER; `List()` returns that DER |
+| a successful import leaves one audit record with its operation | the broker's own `SferaAudit` record under the work directory: `action` is the full polkit id, `result` is `Success`, `operation_id` is the id `BeginImport` returned, `credential_id` is the new id, `sender` is the importing connection's unique name, `uid` the caller's; no other fields |
+| a denied Delete is audited without an unverified credential id | denial is `Denied` under `ru.medusa.sfera.delete` with the caller UID and unique bus name; a syntactically valid caller-supplied ID is not logged |
+| a permitted Sign is audited without the key or the signed data | one `Success` record for `ru.medusa.sfera.sign` with the fixture `credential_id`; no record value carries the password, container or key path, or the signed payload |
 | List opens no secret session | `List()` reads metadata only: no `GetSecret`, no session negotiated |
 | Sign produces a verifiable RSA SHA-256 signature | detached signature verifies as RSA PKCS#1 v1.5, 256 bytes |
 | Sign produces a verifiable ECDSA SHA-256 signature | DER signature verifies |
 | wrong password fails with InvalidInput and stores no key | wrong MAC is `InvalidInput`, store stays empty |
-| cancelled import stores no key and releases the operation | `Cancel` then `AuthorizeSecret`/`FinishImport` are `NotFound` |
+| cancelled import stores no key and releases the operation | `Cancel` then `AuthorizeSecret`/`FinishImport` are `NotFound`; audit records an unknown UID before authorization, and an already-open password channel is closed before the cancel reply |
 | Cancel settles a pending AuthorizeSecret with Error.Cancelled | with the authority holding its reply, `Cancel` settles the pending call as `Cancelled` |
 | cancelling an authorization notifies the authority | `CancelCheckAuthorization` reaches the authority |
 | another sender cannot authorize, finish or cancel the operation | operation is bound to its sender; others get `NotFound` |

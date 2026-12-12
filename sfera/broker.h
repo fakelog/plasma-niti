@@ -1,5 +1,7 @@
 #pragma once
 
+#include "auth.h"
+
 #include <QByteArray>
 #include <QDBusConnection>
 #include <QDBusContext>
@@ -17,7 +19,8 @@ class Broker final : public QObject, protected QDBusContext {
 
 public:
     enum class Action { Import, Sign, Delete };
-    using Authorize = std::function<bool(const QString &sender, Action action, bool interactive, _GCancellable *)>;
+    using Authorize = std::function<Authorization(const QString &sender, Action action, bool interactive,
+                                                  _GCancellable *)>;
 
     Broker(QDBusConnection bus, Authorize authorize);
     ~Broker() override;

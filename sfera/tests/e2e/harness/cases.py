@@ -324,6 +324,76 @@ def credential_id(der):
 
 
 # ---------------------------------------------------------------------------
+# Audit. The broker writes one structured `SferaAudit` record per import, sign
+# and Delete attempt into its own log file under the suite work directory; the
+# cases read that file and never a journal or keyring.
+# ---------------------------------------------------------------------------
+
+AUDIT_TOKEN = "SferaAudit "
+AUDIT_FIELDS = {"action", "uid", "sender", "operation_id", "credential_id", "result"}
+AUDIT_PAYLOAD = b"sfera e2e audit payload\n"
+
+
+def audit_offset(h):
+    return os.path.getsize(os.path.join(h.workdir, "broker.log"))
+
+
+def audit_entries(h, offset):
+    """Every structured audit record the broker wrote, as compact-JSON objects."""
+    path = os.path.join(h.workdir, "broker.log")
+    entries = []
+    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+        handle.seek(offset)
+        for line in handle:
+            index = line.find(AUDIT_TOKEN)
+            if index < 0:
+                continue
+            payload = line[index + len(AUDIT_TOKEN):].strip()
+            require(payload.startswith("{"),
+                    f"the record after {AUDIT_TOKEN} carries no JSON object")
+            try:
+                entry = json.loads(payload)
+            except ValueError:
+                raise AssertionError(
+                    f"the record after {AUDIT_TOKEN} is not one JSON object") from None
+            require(isinstance(entry, dict), "an audit record is not a JSON object")
+            entries.append(entry)
+    return entries
+
+
+def require_audit_shape(entry):
+    """One record on the settled wire/log shape: known fields, verified types."""
+    unknown = set(entry) - AUDIT_FIELDS
+    require(not unknown, "an audit record carries undocumented fields")
+    missing = {"action", "uid", "sender", "result"} - set(entry)
+    require(not missing, f"an audit record lacks {sorted(missing)}")
+    require(isinstance(entry["action"], str) and entry["action"],
+            "an audit record has no action")
+    require(entry["uid"] is None or type(entry["uid"]) is int,
+            "an audit record's uid is neither an integer nor null")
+    require(isinstance(entry["sender"], str) and entry["sender"].startswith(":"),
+            "an audit record's sender is not a unique bus name")
+    require(isinstance(entry["result"], str) and entry["result"],
+            "an audit record has no result")
+    for field in ("operation_id", "credential_id"):
+        if field in entry:
+            require(isinstance(entry[field], str) and entry[field],
+                    f"an audit record's {field} is not a string")
+
+
+def require_no_secret_material(entries, identity, payload):
+    """No password, path, container or signed data appears in any audit value."""
+    forbidden = [identity["password"], identity["container"], identity["key"],
+                 payload.decode("utf-8")]
+    for entry in entries:
+        for value in entry.values():
+            text = "" if value is None else str(value)
+            for secret in forbidden:
+                require(not secret or secret not in text,
+                        "an audit record carries material the contract excludes")
+
+
+# ---------------------------------------------------------------------------
 # Cases. Each function receives the harness, a Result and a per-case scratch
 # directory holding fixture material, and asserts one contract point.
 # ---------------------------------------------------------------------------
@@ -345,6 +415,109 @@ def case_import_roundtrip(h, result, work, identity):
                 f"List returned {len(published)} certificates, not the imported DER")
         result.passed("import publishes exactly the imported certificate", LANES_IMPORT,
                       "credential id is sha256 of the DER; List returns that DER")
+    finally:
+        client.close()
+
+
+def case_audit_records_successful_import(h, result, work, identity):
+    """A finished import leaves one SferaAudit record with the operation and new id."""
+    h.allow_actions(IMPORT_ACTION, SIGN_ACTION)
+    client = h.client()
+    try:
+        offset = audit_offset(h)
+        operation = client.begin_import(identity["container"])
+        channel = client.authorize_secret(operation)
+        write_password(channel, identity["password"])
+        credential = client.finish_import(operation)
+        require(credential == credential_id(identity["der"]),
+                "the broker returned another credential id than the DER hashes to")
+
+        entries = audit_entries(h, offset)
+        require(len(entries) == 1, "FinishImport did not produce exactly one audit record")
+        entry = entries[0]
+        require_audit_shape(entry)
+        require(entry["action"] == IMPORT_ACTION and entry["result"] == "Success",
+                "the import record has the wrong action or result")
+        require(entry["sender"] == client.name,
+                "the record does not name the importing connection")
+        require(entry["uid"] == os.geteuid(),
+                "the record's uid is not the verified uid of the caller")
+        require(entry.get("credential_id") == credential,
+                "a successful FinishImport record does not carry the new credential id")
+        require(entry.get("operation_id") == operation,
+                "the record does not carry the importing operation id")
+        require_no_secret_material(entries, identity, AUDIT_PAYLOAD)
+        result.passed("a successful import leaves one audit record with its operation",
+                      LANES_IMPORT,
+                      "SferaAudit action=sfera import, result=Success, the fixture operation "
+                      "id and new credential id, the sender's unique name and the caller uid")
+    finally:
+        client.close()
+
+
+def case_audit_records_denied_delete(h, result, work, identity):
+    """A denied Delete must not echo a syntactically valid, unverified ID."""
+    h.auth.call("Reset")
+    h.auth.call("SetDecision", DELETE_ACTION, "deny")
+    client = h.client()
+    try:
+        unverified = "sha256:" + "a5" * 32
+        offset = audit_offset(h)
+        expect_code("Denied", lambda: client.delete(unverified))
+
+        matches = audit_entries(h, offset)
+        require(len(matches) == 1, "denied Delete did not produce exactly one audit record")
+        entry = matches[0]
+        require_audit_shape(entry)
+        require(entry["action"] == DELETE_ACTION,
+                "the denied Delete record has the wrong action")
+        require(entry["result"] == "Denied",
+                "the denied Delete record has the wrong result")
+        require("credential_id" not in entry and unverified not in entry.values(),
+                "the denied Delete record includes unverified caller input")
+        require(entry["sender"] == client.name,
+                "the denied Delete record names another sender")
+        require(entry["uid"] == os.geteuid(),
+                "the denied Delete record's uid is not the caller uid")
+        require("operation_id" not in entry,
+                "a Delete record carries an operation id")
+        result.passed("a denied Delete is audited without an unverified credential id",
+                      LANES_IMPORT,
+                      "SferaAudit action=sfera delete, result=Denied, verified UID and unique sender")
+    finally:
+        client.close()
+
+
+def case_audit_records_permitted_sign_without_secrets(h, result, work, identity):
+    """A permitted Sign is audited with the credential id and no secret or payload."""
+    h.allow_actions(IMPORT_ACTION, SIGN_ACTION)
+    client = h.client()
+    try:
+        credential = import_identity(client, identity["container"], identity["password"])
+        offset = audit_offset(h)
+        signature = client.sign(credential, AUDIT_PAYLOAD)
+        ok, detail = fixtures.verify_signature(work, identity, AUDIT_PAYLOAD, signature)
+        require(ok, f"the audited signature does not verify: {detail}")
+
+        matches = audit_entries(h, offset)
+        require(len(matches) == 1,
+                f"{len(matches)} sign records, expected one for the permitted call")
+        entry = matches[0]
+        require_audit_shape(entry)
+        require(entry["action"] == SIGN_ACTION, "the Sign record has the wrong action")
+        require(entry["result"] == "Success",
+                "the permitted Sign record has the wrong result")
+        require(entry.get("credential_id") == credential,
+                "the Sign record does not carry the signed credential id")
+        require(entry["sender"] == client.name,
+                "the Sign record names another sender")
+        require(entry["uid"] == os.geteuid(), "the Sign record has the wrong UID")
+        require("operation_id" not in entry, "a Sign record carries an operation id")
+        require_no_secret_material(matches, identity, AUDIT_PAYLOAD)
+        result.passed("a permitted Sign is audited without the key or the signed data",
+                      LANES_IMPORT,
+                      "SferaAudit action=sfera sign, result=Success, the fixture credential id; "
+                      "no record carries the password, container path, key path or payload")
     finally:
         client.close()
 
@@ -430,12 +603,33 @@ def case_cancelled_import_leaves_no_key(h, result, work, identity):
     client = h.client()
     try:
         operation = client.begin_import(identity["container"])
+        offset = audit_offset(h)
         client.cancel(operation)
+        records = audit_entries(h, offset)
+        require(len(records) == 1, "Cancel did not produce exactly one audit record")
+        cancellation = records[0]
+        require_audit_shape(cancellation)
+        require(cancellation.get("operation_id") == operation
+                and cancellation["sender"] == client.name
+                and cancellation["action"] == IMPORT_ACTION
+                and cancellation["result"] == "Cancelled"
+                and cancellation["uid"] is None,
+                "Cancel before authorization did not record an unknown UID")
         require(h.item_count() == 0, f"a cancelled import stored {h.item_count()} items")
         require(client.list() == [], "a cancelled import published a certificate")
         # The operation must be gone: any later step reports NotFound.
         expect_code("NotFound", lambda: client.authorize_secret(operation))
         expect_code("NotFound", lambda: client.finish_import(operation))
+
+        operation = client.begin_import(identity["container"])
+        with os.fdopen(client.authorize_secret(operation), "wb", buffering=0) as channel:
+            client.cancel(operation)
+            try:
+                channel.write(b"synthetic data")
+            except BrokenPipeError:
+                pass
+            else:
+                raise AssertionError("Cancel replied before closing the password channel")
         result.passed("cancelled import stores no key and releases the operation",
                       LANES_IMPORT, "Cancel then AuthorizeSecret/FinishImport -> NotFound, store count 0")
     finally:
@@ -832,6 +1026,9 @@ def case_authorization_subject_carries_pidfd(h, result, work, identity):
 
 CASES = [
     case_import_roundtrip,
+    case_audit_records_successful_import,
+    case_audit_records_denied_delete,
+    case_audit_records_permitted_sign_without_secrets,
     case_list_does_not_open_secret_session,
     case_sign_rsa_verifies,
     case_sign_ec_verifies,

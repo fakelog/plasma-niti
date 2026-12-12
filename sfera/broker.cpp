@@ -7,8 +7,10 @@
 #include <QDBusMessage>
 #include <QDBusServiceWatcher>
 #include <QDeadlineTimer>
-#include <QDebug>
 #include <QHash>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonValue>
 #include <QThread>
 #include <QTimer>
 #include <QUuid>
@@ -18,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdio>
 #include <fcntl.h>
 #include <optional>
 #include <sys/stat.h>
@@ -128,9 +131,29 @@ bool readContainer(int fd, QByteArray &container)
     }
 }
 
-void audit(const char *action, const char *outcome)
+struct Audit {
+    const char *action;
+    std::optional<unsigned int> uid;
+    QString sender;
+    QString operationId;
+    QString credentialId;
+};
+
+void audit(const Audit &record, const char *result)
 {
-    qInfo().noquote() << "Sfera" << action << (outcome ? outcome : "Success");
+    QJsonObject fields;
+    fields.insert(QStringLiteral("action"), QString::fromLatin1(record.action));
+    fields.insert(QStringLiteral("uid"), record.uid ? QJsonValue(static_cast<qint64>(*record.uid))
+                                                    : QJsonValue(QJsonValue::Null));
+    fields.insert(QStringLiteral("sender"), record.sender);
+    if (!record.operationId.isEmpty())
+        fields.insert(QStringLiteral("operation_id"), record.operationId);
+    if (!record.credentialId.isEmpty())
+        fields.insert(QStringLiteral("credential_id"), record.credentialId);
+    fields.insert(QStringLiteral("result"), QString::fromLatin1(result ? result : "Success"));
+    const auto line = "SferaAudit " + QJsonDocument(fields).toJson(QJsonDocument::Compact) + '\n';
+    std::fputs(line.constData(), stderr);
+    std::fflush(stderr);
 }
 
 class Lane {
@@ -181,6 +204,7 @@ public:
         QTimer timer;
         std::optional<QDBusMessage> authCall;
         std::shared_ptr<GCancellable> authCancel;
+        std::optional<unsigned int> uid;
     };
 
     Broker *broker;
@@ -201,8 +225,9 @@ public:
             for (auto it = pending.cbegin(); it != pending.cend(); ++it) {
                 if (it.value()->owner == owner) {
                     const QString id = it.key();
+                    const auto uid = it.value()->uid;
                     remove(id);
-                    audit("import", "Disconnected");
+                    audit({SferaAction::Import, uid, owner, id, {}}, "Disconnected");
                     return;
                 }
             }
@@ -243,8 +268,9 @@ public:
         if (!operation || operation->owner != call.service())
             return {};
         if (operation->phase != Phase::Authorizing && operation->deadline.hasExpired()) {
+            const auto uid = operation->uid;
             remove(id);
-            audit("import", "Expired");
+            audit({SferaAction::Import, uid, call.service(), id, {}}, "Expired");
             return {};
         }
         return operation;
@@ -263,8 +289,9 @@ public:
                                interactive = call.isInteractiveAuthorizationAllowed(),
                                cancellable = std::move(cancellable)] {
             return authorize(owner, action, interactive, cancellable.get());
-        }, [this, owner = call.service(), done = std::move(done)](bool allowed) {
-            done(allowed && live(owner));
+        }, [this, owner = call.service(), done = std::move(done)](Authorization authorization) {
+            authorization.allowed = authorization.allowed && live(owner);
+            done(authorization);
         });
     }
 };
@@ -303,11 +330,12 @@ QString Broker::BeginImport(const QDBusUnixFileDescriptor &container)
     const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     operation->timer.setSingleShot(true);
     operation->timer.setTimerType(Qt::PreciseTimer);
-    connect(&operation->timer, &QTimer::timeout, this, [this, id] {
+    connect(&operation->timer, &QTimer::timeout, this, [this, id, owner = operation->owner] {
         const auto current = d->pending.value(id);
         if (current && current->phase != State::Phase::Authorizing && current->deadline.hasExpired()) {
+            const auto uid = current->uid;
             d->remove(id);
-            audit("import", "Expired");
+            audit({SferaAction::Import, uid, owner, id, {}}, "Expired");
         }
     }, Qt::QueuedConnection);
     d->pending.insert(id, operation);
@@ -342,22 +370,24 @@ QDBusUnixFileDescriptor Broker::AuthorizeSecret(const QString &id, const QString
     operation->timer.stop();
     operation->authCall = call;
     operation->authCancel = std::shared_ptr<GCancellable>(g_cancellable_new(), g_object_unref);
-    d->check(call, Action::Import, operation->authCancel, [this, call, id](bool allowed) {
+    d->check(call, Action::Import, operation->authCancel, [this, call, id](Authorization authorization) {
         const auto current = d->lookup(id, call);
         if (!current)
             return;
+        current->uid = authorization.uid;
         current->authCall.reset();
         current->authCancel.reset();
-        if (!allowed) {
+        const auto uid = current->uid;
+        if (!authorization.allowed) {
             d->remove(id);
-            audit("import", "Denied");
+            audit({SferaAction::Import, uid, call.service(), id, {}}, "Denied");
             d->fail(call, "Denied");
             return;
         }
         int pipe[2];
         if (::pipe2(pipe, O_CLOEXEC | O_NONBLOCK) < 0) {
             d->remove(id);
-            audit("import", "Failed");
+            audit({SferaAction::Import, uid, call.service(), id, {}}, "Failed");
             d->fail(call, "Failed");
             return;
         }
@@ -390,9 +420,10 @@ QString Broker::FinishImport(const QString &id)
     }
 
     auto password = std::make_shared<Password>();
+    const auto uid = operation->uid;
     d->remove(id);
     if (!password->read(operation->channel.get())) {
-        audit("import", "InvalidInput");
+        audit({SferaAction::Import, uid, call.service(), id, {}}, "InvalidInput");
         d->fail(call, "InvalidInput");
         return {};
     }
@@ -406,9 +437,9 @@ QString Broker::FinishImport(const QString &id)
             ? Store{}.import(file, password->view(), credential) : Error::InvalidContainer;
         password.reset();
         return std::make_pair(error, std::move(credential));
-    }, [this, call](auto result) {
+    }, [this, call, id, uid](auto result) {
         const auto code = errorCode(result.first);
-        audit("import", code);
+        audit({SferaAction::Import, uid, call.service(), id, code ? QString() : result.second}, code);
         if (code)
             d->fail(call, code);
         else
@@ -421,12 +452,15 @@ void Broker::Cancel(const QString &id)
 {
     const auto call = message();
     setDelayedReply(true);
-    if (!d->lookup(id, call)) {
+    auto operation = d->lookup(id, call);
+    if (!operation) {
         d->fail(call, "NotFound");
         return;
     }
+    const auto uid = operation->uid;
+    operation.reset();
     d->remove(id);
-    audit("import", "Cancelled");
+    audit({SferaAction::Import, uid, call.service(), id, {}}, "Cancelled");
     d->reply(call);
 }
 
@@ -463,14 +497,16 @@ QByteArray Broker::Sign(const QString &credential, const QByteArray &data)
         d->fail(call, "Busy");
         return {};
     }
-    d->check(call, Action::Sign, {}, [this, call, credential, data](bool allowed) {
-        if (!allowed) {
-            audit("sign", "Denied");
+    d->check(call, Action::Sign, {}, [this, call, credential, data](Authorization authorization) {
+        const auto uid = authorization.uid;
+        const auto sender = call.service();
+        if (!authorization.allowed) {
+            audit({SferaAction::Sign, uid, sender, {}, {}}, "Denied");
             d->fail(call, "Denied");
             return;
         }
         if (!d->storeLane.canStart()) {
-            audit("sign", "Busy");
+            audit({SferaAction::Sign, uid, sender, {}, {}}, "Busy");
             d->fail(call, "Busy");
             return;
         }
@@ -478,9 +514,9 @@ QByteArray Broker::Sign(const QString &credential, const QByteArray &data)
             QByteArray signature;
             const auto error = Store{}.sign(credential, data, signature);
             return std::make_pair(error, std::move(signature));
-        }, [this, call](auto result) {
+        }, [this, call, uid, sender, credential](auto result) {
             const auto code = errorCode(result.first);
-            audit("sign", code);
+            audit({SferaAction::Sign, uid, sender, {}, code ? QString() : credential}, code);
             if (code)
                 d->fail(call, code);
             else
@@ -502,22 +538,24 @@ void Broker::Delete(const QString &credential)
         d->fail(call, "Busy");
         return;
     }
-    d->check(call, Action::Delete, {}, [this, call, credential](bool allowed) {
-        if (!allowed) {
-            audit("delete", "Denied");
+    d->check(call, Action::Delete, {}, [this, call, credential](Authorization authorization) {
+        const auto uid = authorization.uid;
+        const auto sender = call.service();
+        if (!authorization.allowed) {
+            audit({SferaAction::Delete, uid, sender, {}, {}}, "Denied");
             d->fail(call, "Denied");
             return;
         }
         if (!d->storeLane.canStart()) {
-            audit("delete", "Busy");
+            audit({SferaAction::Delete, uid, sender, {}, {}}, "Busy");
             d->fail(call, "Busy");
             return;
         }
         d->storeLane.start(this, [credential] {
             return Store{}.remove(credential);
-        }, [this, call](auto error) {
+        }, [this, call, uid, sender, credential](auto error) {
             const auto code = errorCode(error);
-            audit("delete", code);
+            audit({SferaAction::Delete, uid, sender, {}, code ? QString() : credential}, code);
             if (code)
                 d->fail(call, code);
             else

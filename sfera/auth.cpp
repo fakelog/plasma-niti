@@ -24,35 +24,39 @@ constexpr guint32 allowUserInteraction = 1;
 constexpr int authorizationTimeoutMs = 120'000;
 }
 
-bool authorizeSfera(const QDBusConnection &bus, const QString &sender,
-                    const char *action, bool interactive, GCancellable *cancellable)
+Authorization authorizeSfera(const QDBusConnection &bus, const QString &sender,
+                             const char *action, bool interactive, GCancellable *cancellable)
 {
     if (!sender.startsWith(u':') || !bus.interface()
-        || (std::strcmp(action, "ru.medusa.sfera.import") != 0
-            && std::strcmp(action, "ru.medusa.sfera.sign") != 0
-            && std::strcmp(action, "ru.medusa.sfera.delete") != 0))
-        return false;
+        || (std::strcmp(action, SferaAction::Import) != 0
+            && std::strcmp(action, SferaAction::Sign) != 0
+            && std::strcmp(action, SferaAction::Delete) != 0))
+        return {};
     const QDBusReply<QVariantMap> reply = bus.interface()->call(QStringLiteral("GetConnectionCredentials"), sender);
     if (!reply.isValid())
-        return false;
+        return {};
     const auto credentials = reply.value();
     const auto uid = credentials.value(QStringLiteral("UnixUserID"));
+    if (uid.metaType() != QMetaType::fromType<quint32>())
+        return {};
+    Authorization authorization;
+    authorization.uid = static_cast<unsigned int>(uid.toUInt());
     const auto process = credentials.value(QStringLiteral("ProcessFD"));
-    if (uid.metaType() != QMetaType::fromType<quint32>() || uid.toUInt() != ::geteuid()
+    if (uid.toUInt() != ::geteuid()
         || uid.toUInt() > static_cast<quint32>(std::numeric_limits<gint>::max())
         || process.metaType() != QMetaType::fromType<QDBusUnixFileDescriptor>())
-        return false;
+        return authorization;
     const auto fd = process.value<QDBusUnixFileDescriptor>();
     if (!fd.isValid())
-        return false;
+        return authorization;
 
     const GObjectPtr<GDBusConnection> system(g_bus_get_sync(G_BUS_TYPE_SYSTEM, cancellable, nullptr), g_object_unref);
     if (!system)
-        return false;
+        return authorization;
     const GObjectPtr<GUnixFDList> fds(g_unix_fd_list_new(), g_object_unref);
     const auto index = g_unix_fd_list_append(fds.get(), fd.fileDescriptor(), nullptr);
     if (index < 0)
-        return false;
+        return authorization;
 
     GVariantBuilder processDetails;
     g_variant_builder_init(&processDetails, G_VARIANT_TYPE_VARDICT);
@@ -80,8 +84,9 @@ bool authorizeSfera(const QDBusConnection &bus, const QString &sender,
     }
     g_clear_error(&error);
     if (!result)
-        return false;
+        return authorization;
     gboolean allowed = FALSE;
     g_variant_get(result.get(), "((bb@a{ss}))", &allowed, nullptr, nullptr);
-    return allowed;
+    authorization.allowed = allowed;
+    return authorization;
 }

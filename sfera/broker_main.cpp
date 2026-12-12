@@ -24,9 +24,9 @@ int main(int argc, char **argv)
 
     Broker broker(bus, [bus](const QString &sender, Broker::Action action, bool interactive,
                              _GCancellable *cancellable) {
-        const char *name = action == Broker::Action::Import ? "ru.medusa.sfera.import"
-            : action == Broker::Action::Sign              ? "ru.medusa.sfera.sign"
-                                                          : "ru.medusa.sfera.delete";
+        const char *name = action == Broker::Action::Import ? SferaAction::Import
+            : action == Broker::Action::Sign              ? SferaAction::Sign
+                                                          : SferaAction::Delete;
         return authorizeSfera(bus, sender, name, interactive, cancellable);
     });
     if (!bus.registerObject(QStringLiteral("/ru/medusa/sfera/Credentials1"), &broker, QDBusConnection::ExportAllSlots)
