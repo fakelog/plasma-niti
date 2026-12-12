@@ -2,11 +2,13 @@ CXX ?= g++
 OUT ?= build
 MOC := $(shell pkg-config --variable=libexecdir Qt6Core)/moc
 GUI := Qt6Widgets Qt6Network Qt6DBus
+KCM_INCLUDES := -I/usr/include/KF6/KCMUtils -I/usr/include/KF6/KCMUtilsCore -I/usr/include/KF6/KCoreAddons
+KCM_LIBS := -lKF6KCMUtils -lKF6KCMUtilsCore -lKF6CoreAddons
 BROKER := Qt6DBus openssl libsecret-1 gio-2.0
 FLAGS := -std=c++17 -fPIC -I. $(CPPFLAGS) $(CXXFLAGS)
 
 .PHONY: all install
-all: $(OUT)/sfera $(OUT)/sfera-broker
+all: $(OUT)/kcm_sfera.so $(OUT)/sfera-broker
 
 $(OUT):
 	mkdir -p "$@"
@@ -14,15 +16,18 @@ $(OUT):
 $(OUT)/moc_broker.cpp: broker.h | $(OUT)
 	$(MOC) $(shell pkg-config --cflags Qt6DBus) "$<" -o "$@"
 
-$(OUT)/sfera: client.cpp | $(OUT)
-	$(CXX) $(FLAGS) $(shell pkg-config --cflags $(GUI)) client.cpp $(LDFLAGS) $(shell pkg-config --libs $(GUI)) -o "$@"
+$(OUT)/client.moc: client.cpp kcm_sfera.json | $(OUT)
+	$(MOC) $(KCM_INCLUDES) $(shell pkg-config --cflags $(GUI)) "$<" -o "$@"
+
+$(OUT)/kcm_sfera.so: client.cpp $(OUT)/client.moc
+	$(CXX) $(FLAGS) -shared -pthread -I"$(OUT)" $(KCM_INCLUDES) $(shell pkg-config --cflags $(GUI)) \
+	    "$<" $(LDFLAGS) $(KCM_LIBS) $(shell pkg-config --libs $(GUI)) -o "$@"
 
 $(OUT)/sfera-broker: broker_main.cpp broker.cpp auth.cpp store.cpp broker.h auth.h store.h $(OUT)/moc_broker.cpp | $(OUT)
 	$(CXX) $(FLAGS) $(shell pkg-config --cflags $(BROKER)) $(filter %.cpp,$^) $(LDFLAGS) $(shell pkg-config --libs $(BROKER)) -o "$@"
 
 install: all
-	install -Dm755 "$(OUT)/sfera" "$(DESTDIR)/usr/bin/sfera"
+	install -Dm755 "$(OUT)/kcm_sfera.so" "$(DESTDIR)/usr/lib/qt6/plugins/plasma/kcms/systemsettings/kcm_sfera.so"
 	install -Dm755 "$(OUT)/sfera-broker" "$(DESTDIR)/usr/libexec/sfera-broker"
 	install -Dm644 ru.medusa.sfera.Credentials1.service "$(DESTDIR)/usr/share/dbus-1/services/ru.medusa.sfera.Credentials1.service"
-	install -Dm644 ru.medusa.sfera.desktop "$(DESTDIR)/usr/share/applications/ru.medusa.sfera.desktop"
 	install -Dm644 ru.medusa.sfera.policy "$(DESTDIR)/usr/share/polkit-1/actions/ru.medusa.sfera.policy"

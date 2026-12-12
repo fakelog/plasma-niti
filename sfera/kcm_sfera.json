@@ -1,0 +1,11 @@
+{
+    "KPlugin": {
+        "Description": "Manage personal certificates and sign files",
+        "Description[ru]": "Управление личными сертификатами и подпись файлов",
+        "Icon": "preferences-desktop-cryptography",
+        "Name": "Sfera",
+        "Name[ru]": "Сфера"
+    },
+    "X-KDE-ParentApp": "kcontrol",
+    "X-KDE-System-Settings-Parent-Category": "security-privacy"
+}

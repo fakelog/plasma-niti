@@ -21,8 +21,13 @@
 
 ## Сборка
 
-`make -C sfera` собирает `sfera/build/sfera` и `sfera/build/sfera-broker`.
-Нужны компилятор C++17, `make`, `pkg-config`, Qt 6 с `moc`, OpenSSL, libsecret
-и GIO. Цель `install` в `sfera/Makefile` предназначена
+`make -C sfera` собирает модуль KDE `sfera/build/kcm_sfera.so` и брокер
+`sfera/build/sfera-broker`. Пользовательский интерфейс — **Параметры системы
+→ Безопасность и конфиденциальность → Сфера**. Отдельный ярлык в меню
+приложений не устанавливается. Модуль Niti «Сертификаты и доверие» остаётся
+отдельным переходным интерфейсом для системного доверия.
+
+Нужны компилятор C++17, `make`, `pkg-config`, Qt 6 с `moc`, KF6 KCMUtils
+и KCoreAddons, OpenSSL, libsecret и GIO. Цель `install` в `sfera/Makefile` предназначена
 для сборки отдельного пакета через `DESTDIR`; основной `PKGBUILD` её не
 вызывает. Границы проверки описаны в [документации тестирования](../development/TESTING.md#14-первый-срез-sfera).

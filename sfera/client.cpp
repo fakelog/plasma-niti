@@ -1,12 +1,13 @@
-#include <QApplication>
+#include <KCModule>
+#include <KPluginFactory>
 #include <QByteArray>
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDateTime>
+#include <QDBusArgument>
 #include <QDBusConnection>
 #include <QDBusError>
 #include <QDBusMessage>
-#include <QDBusMetaType>
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
 #include <QDBusUnixFileDescriptor>
@@ -31,15 +32,17 @@
 #include <QTableWidget>
 #include <QTemporaryFile>
 #include <QTimer>
+#include <QUuid>
 #include <QVBoxLayout>
 #include <algorithm>
 #include <array>
 #include <cerrno>
-#include <csignal>
 #include <cstdio>
 #include <fcntl.h>
 #include <limits>
 #include <optional>
+#include <pthread.h>
+#include <signal.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -49,7 +52,6 @@ namespace {
 
 constexpr auto Service = "ru.medusa.sfera.Credentials1";
 constexpr auto ObjectPath = "/ru/medusa/sfera/Credentials1";
-constexpr auto ImportConnection = "sfera-import";
 constexpr qint64 MaxInput = 16 * 1024 * 1024;
 constexpr qsizetype MaxPassword = 4096;
 
@@ -273,15 +275,38 @@ bool writePassword(int fd, QByteArrayView password)
     const int flags = ::fcntl(fd, F_GETFL);
     if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
         return false;
-    qsizetype offset = 0;
-    while (offset < password.size()) {
-        const ssize_t count = ::write(fd, password.constData() + offset, password.size() - offset);
-        if (count > 0)
-            offset += count;
-        else if (count == 0 || errno != EINTR)
-            return false;
+    if (password.isEmpty())
+        return true;
+
+    sigset_t sigpipe, previousMask;
+    ::sigemptyset(&sigpipe);
+    ::sigaddset(&sigpipe, SIGPIPE);
+    if (::pthread_sigmask(SIG_BLOCK, &sigpipe, &previousMask) != 0)
+        return false;
+
+    bool complete = false;
+    sigset_t pending;
+    if (::sigpending(&pending) == 0) {
+        qsizetype offset = 0;
+        while (offset < password.size()) {
+            const ssize_t count = ::write(fd, password.constData() + offset, password.size() - offset);
+            if (count > 0) {
+                offset += count;
+            } else if (count == 0) {
+                break;
+            } else if (errno != EINTR) {
+                // A broken pipe queues SIGPIPE on this thread; leave any host-pending signal alone.
+                if (errno == EPIPE && ::sigismember(&pending, SIGPIPE) == 0) {
+                    const timespec noWait{};
+                    while (::sigtimedwait(&sigpipe, nullptr, &noWait) < 0 && errno == EINTR) {
+                    }
+                }
+                break;
+            }
+        }
+        complete = offset == password.size();
     }
-    return true;
+    return ::pthread_sigmask(SIG_SETMASK, &previousMask, nullptr) == 0 && complete;
 }
 
 bool nameHasNoOwner(const QDBusError &error)
@@ -358,14 +383,12 @@ QString signatureFormat(QSsl::KeyAlgorithm key)
     return {};
 }
 
-class Window : public QWidget {
+class Panel : public QWidget {
 public:
-    Window()
-        : m_bus(QDBusConnection::sessionBus())
+    explicit Panel(QWidget *parent)
+        : QWidget(parent)
+        , m_bus(QDBusConnection::sessionBus())
     {
-        setWindowTitle(text("Sfera — Personal Certificates"));
-        resize(780, 520);
-
         auto *layout = new QVBoxLayout(this);
         auto *heading = new QLabel(text("Personal certificates"), this);
         auto headingFont = heading->font();
@@ -439,10 +462,14 @@ public:
         QTimer::singleShot(0, this, [this] { refresh(); });
     }
 
-    ~Window() override
+    ~Panel() override
     {
         for (auto *watcher : findChildren<QDBusPendingCallWatcher *>(Qt::FindDirectChildrenOnly))
             watcher->disconnect(this);
+        for (auto *dialog : findChildren<QDialog *>(Qt::FindDirectChildrenOnly)) {
+            dialog->disconnect(this);
+            delete dialog;
+        }
         closeImport();
     }
 
@@ -564,15 +591,25 @@ private:
             return;
         }
         status(text("Loading personal certificates…"), true);
-        call<QList<QByteArray>>(m_bus, Service, QStringLiteral("List"), {},
-            [this, preferredId, status](const auto &reply) {
-                if (reply.isError()) {
-                    m_serviceAbsent = serviceAbsent(reply.error());
-                    status(brokerError(reply.error()));
+        auto *watcher = request(m_bus, Service, QStringLiteral("List"), {}, ReplyMode::Default);
+        connect(watcher, &QDBusPendingCallWatcher::finished, this,
+            [this, watcher, preferredId, status] {
+                const auto reply = watcher->reply();
+                watcher->deleteLater();
+                if (reply.type() == QDBusMessage::ErrorMessage) {
+                    const QDBusError error(reply);
+                    m_serviceAbsent = serviceAbsent(error);
+                    status(brokerError(error));
                     return;
                 }
                 m_serviceAbsent = false;
-                const auto certificates = reply.value();
+                const auto args = reply.arguments();
+                if (reply.type() != QDBusMessage::ReplyMessage || reply.signature() != QStringLiteral("aay") ||
+                    args.size() != 1 || args.constFirst().metaType() != QMetaType::fromType<QDBusArgument>()) {
+                    status(brokerError(QDBusError(QDBusError::InvalidSignature, {})));
+                    return;
+                }
+                const auto certificates = qdbus_cast<QList<QByteArray>>(args.constFirst().value<QDBusArgument>());
                 int unreadable = 0;
                 for (const auto &der : certificates) {
                     const QSslCertificate cert(der, QSsl::Der);
@@ -599,40 +636,80 @@ private:
             });
     }
 
-    bool promptPassword()
+    template<typename Done>
+    void openDialog(QDialog *dialog, Done done)
     {
-        QDialog dialog(this);
-        dialog.setWindowTitle(text("PKCS#12 Password"));
-        QVBoxLayout layout(&dialog);
-        QLabel label(text("Type the container password, or leave it blank if there is no password. "
-                          "Only committed input is entered; paste is disabled."), &dialog);
-        label.setWordWrap(true);
-        layout.addWidget(&label);
-        QLabel error(&dialog);
-        PasswordEntry entry(m_password, error, &dialog);
-        label.setBuddy(&entry);
-        layout.addWidget(&entry);
-        error.setWordWrap(true);
-        layout.addWidget(&error);
-        QDialogButtonBox buttons(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
-        buttons.button(QDialogButtonBox::Ok)->setText(text("Continue"));
-        layout.addWidget(&buttons);
-        connect(&buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-        connect(&buttons, &QDialogButtonBox::accepted, &dialog, [&] {
-            if (!error.text().isEmpty())
-                entry.setFocus();
-            else
-                dialog.accept();
+        connect(dialog, &QDialog::finished, this, [dialog, done = std::move(done)](int result) {
+            dialog->deleteLater();
+            done(result);
         });
-        entry.setFocus();
-        return dialog.exec() == QDialog::Accepted;
+        dialog->open();
+    }
+
+    template<typename Done>
+    void chooseFile(QFileDialog::AcceptMode mode, const QString &title, const QString &path,
+                    const QString &filter, Done done)
+    {
+        auto *dialog = new QFileDialog(this);
+        dialog->setOption(QFileDialog::DontUseNativeDialog);
+        dialog->setAcceptMode(mode);
+        if (mode == QFileDialog::AcceptSave)
+            dialog->setOption(QFileDialog::DontConfirmOverwrite);
+        dialog->setFileMode(mode == QFileDialog::AcceptSave ? QFileDialog::AnyFile : QFileDialog::ExistingFile);
+        dialog->setWindowTitle(title);
+        if (!filter.isEmpty())
+            dialog->setNameFilter(filter);
+        if (!path.isEmpty())
+            dialog->selectFile(path);
+        openDialog(dialog, [dialog, done = std::move(done)](int result) {
+            done(result == QDialog::Accepted ? dialog->selectedFiles().value(0) : QString{});
+        });
+    }
+
+    void promptPassword(const QDBusUnixFileDescriptor &container)
+    {
+        m_phase = Phase::AwaitingPassword;
+        setStatus(text("Waiting for the container password…"), true);
+        auto *dialog = new QDialog(this);
+        dialog->setWindowTitle(text("PKCS#12 Password"));
+        auto *layout = new QVBoxLayout(dialog);
+        auto *label = new QLabel(text("Type the container password, or leave it blank if there is no password. "
+                                     "Only committed input is entered; paste is disabled."), dialog);
+        label->setWordWrap(true);
+        layout->addWidget(label);
+        auto *error = new QLabel(dialog);
+        auto *entry = new PasswordEntry(m_password, *error, dialog);
+        label->setBuddy(entry);
+        layout->addWidget(entry);
+        error->setWordWrap(true);
+        layout->addWidget(error);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dialog);
+        buttons->button(QDialogButtonBox::Ok)->setText(text("Continue"));
+        layout->addWidget(buttons);
+        connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+        connect(buttons, &QDialogButtonBox::accepted, dialog, [dialog, entry, error] {
+            if (!error->text().isEmpty())
+                entry->setFocus();
+            else
+                dialog->accept();
+        });
+        entry->setFocus();
+        openDialog(dialog, [this, container](int result) {
+            if (result == QDialog::Accepted)
+                beginImport(container);
+            else
+                endImport(text("Import cancelled."));
+        });
     }
 
     void startImport()
     {
-        const auto path = QFileDialog::getOpenFileName(
-            this, text("Import PKCS#12"), {}, text("PKCS#12 files (*.p12 *.pfx)"),
-            nullptr, QFileDialog::DontUseNativeDialog);
+        chooseFile(QFileDialog::AcceptOpen, text("Import PKCS#12"), {}, text("PKCS#12 files (*.p12 *.pfx)"),
+                   [this](const QString &path) { importFile(path); });
+    }
+
+    void importFile(const QString &path)
+    {
         if (path.isEmpty())
             return;
         QString error;
@@ -650,7 +727,7 @@ private:
             return;
         }
         // A distinct sender lets the broker discard this import even if its operation ID never arrives.
-        m_importBus.emplace(QDBusConnection::connectToBus(QDBusConnection::SessionBus, ImportConnection));
+        m_importBus.emplace(QDBusConnection::connectToBus(QDBusConnection::SessionBus, m_importConnectionName));
         if (!m_importBus->isConnected() ||
             !m_importBus->connectionCapabilities().testFlag(QDBusConnection::UnixFileDescriptorPassing)) {
             endImport(text("A session bus connection with file descriptor passing is required to import."));
@@ -697,18 +774,12 @@ private:
                     endImport(text("Could not identify the import service."));
                     return;
                 }
-                beginImport(container);
+                promptPassword(container);
             });
     }
 
     void beginImport(const QDBusUnixFileDescriptor &container)
     {
-        m_phase = Phase::AwaitingPassword;
-        setStatus(text("Waiting for the container password…"), true);
-        if (!promptPassword()) {
-            endImport(text("Import cancelled."));
-            return;
-        }
         m_phase = Phase::Beginning;
         setStatus(text("Starting import…"), true);
         call<QString>(*m_importBus, m_importOwner, QStringLiteral("BeginImport"),
@@ -812,7 +883,7 @@ private:
         m_operation.clear();
         m_importOwner.clear();
         if (m_importBus) {
-            QDBusConnection::disconnectFromBus(ImportConnection);
+            QDBusConnection::disconnectFromBus(m_importConnectionName);
             m_importBus.reset();
         }
     }
@@ -832,8 +903,12 @@ private:
         const auto format = signatureFormat(selected->certificate.publicKey().algorithm());
         if (format.isEmpty())
             return;
-        const auto path = QFileDialog::getOpenFileName(this, text("Choose a File to Sign"), {}, {},
-                                                       nullptr, QFileDialog::DontUseNativeDialog);
+        chooseFile(QFileDialog::AcceptOpen, text("Choose a File to Sign"), {}, {},
+                   [this, id, format](const QString &path) { signFile(path, id, format); });
+    }
+
+    void signFile(const QString &path, const QString &id, const QString &format)
+    {
         if (path.isEmpty())
             return;
         QString error;
@@ -873,12 +948,12 @@ private:
                 setStatus(text("The service returned no signature."));
                 return;
             }
-            const auto saved = saveOutput(text("Save Raw Detached Signature"),
-                                          path + QStringLiteral(".sig"),
-                                          text("Signature files (*.sig)"), signature);
-            setStatus(saved ? text("Raw detached signature saved (%1). Verify using the original file "
-                                   "and the exported public certificate.").arg(format)
-                            : text("No signature file was saved."));
+            saveOutput(text("Save Raw Detached Signature"), path + QStringLiteral(".sig"),
+                       text("Signature files (*.sig)"), signature, [this, format](bool saved) {
+                setStatus(saved ? text("Raw detached signature saved (%1). Verify using the original file "
+                                       "and the exported public certificate.").arg(format)
+                                : text("No signature file was saved."));
+            });
         });
     }
 
@@ -901,30 +976,43 @@ private:
             return;
         }
         const auto suggested = selected->id.mid(7) + QStringLiteral(".pem");
-        const auto saved = saveOutput(text("Export Public Certificate"), suggested,
-                                      text("PEM certificates (*.pem)"), pem);
-        setStatus(saved ? text("Public certificate saved. No private key was exported.")
-                        : text("No certificate file was saved."));
+        saveOutput(text("Export Public Certificate"), suggested,
+                   text("PEM certificates (*.pem)"), pem, [this](bool saved) {
+            setStatus(saved ? text("Public certificate saved. No private key was exported.")
+                            : text("No certificate file was saved."));
+        });
     }
 
-    bool saveOutput(const QString &title, QString path, const QString &filter, const QByteArray &bytes)
+    template<typename Done>
+    void saveOutput(const QString &title, const QString &path, const QString &filter, const QByteArray &bytes, Done done)
     {
-        for (;;) {
-            path = QFileDialog::getSaveFileName(this, title, path, filter, nullptr,
-                                               QFileDialog::DontUseNativeDialog | QFileDialog::DontConfirmOverwrite);
-            if (path.isEmpty())
-                return false;
+        chooseFile(QFileDialog::AcceptSave, title, path, filter,
+                   [this, title, filter, bytes, done = std::move(done)](const QString &path) {
+            if (path.isEmpty()) {
+                done(false);
+                return;
+            }
             const auto error = publish(path, bytes);
-            if (error.isEmpty())
-                return true;
-            if (QMessageBox::warning(this, title, error + u'\n' + text("Choose a different output path."),
-                                     QMessageBox::Retry | QMessageBox::Cancel,
-                                     QMessageBox::Retry) != QMessageBox::Retry)
-                return false;
-        }
+            if (error.isEmpty()) {
+                done(true);
+                return;
+            }
+            auto *warning = new QMessageBox(QMessageBox::Warning, title,
+                error + u'\n' + text("Choose a different output path."),
+                QMessageBox::Retry | QMessageBox::Cancel, this);
+            warning->setDefaultButton(QMessageBox::Retry);
+            openDialog(warning, [this, title, path, filter, bytes, done](int result) {
+                if (result == QMessageBox::Retry)
+                    saveOutput(title, path, filter, bytes, done);
+                else
+                    done(false);
+            });
+        });
     }
 
     QDBusConnection m_bus;
+    const QString m_importConnectionName =
+        QStringLiteral("sfera-import-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
     std::optional<QDBusConnection> m_importBus;
     QList<Certificate> m_certificates;
     QPushButton *m_import;
@@ -948,14 +1036,20 @@ private:
 
 } // namespace
 
-int main(int argc, char *argv[])
-{
-    std::signal(SIGPIPE, SIG_IGN);
-    QApplication application(argc, argv);
-    QCoreApplication::setApplicationName(QStringLiteral("Sfera"));
-    QApplication::setDesktopFileName(QStringLiteral("ru.medusa.sfera"));
-    qDBusRegisterMetaType<QList<QByteArray>>();
-    Window window;
-    window.show();
-    return application.exec();
-}
+class SferaKCM : public KCModule {
+    Q_OBJECT
+
+public:
+    explicit SferaKCM(QObject *parent, const KPluginMetaData &metaData)
+        : KCModule(parent, metaData)
+    {
+        setButtons({});
+        auto *container = widget();
+        auto *layout = new QVBoxLayout(container);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->addWidget(new Panel(container));
+    }
+};
+
+K_PLUGIN_CLASS_WITH_JSON(SferaKCM, "kcm_sfera.json")
+#include "client.moc"
