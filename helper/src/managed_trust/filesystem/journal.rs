@@ -9,10 +9,10 @@ use serde_json::{json, Value};
 use crate::{errors::Error, paths, trust::decode_anchor_pem};
 
 use super::super::{
+    directory::Directory,
     transaction::{Change, Finished, Outcome, Pending},
     validate_signing_ca,
 };
-use super::directory::Directory;
 
 const VERSION: u64 = 1;
 const IMAGE: &str = "journal.json";

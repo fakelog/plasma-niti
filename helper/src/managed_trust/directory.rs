@@ -1,19 +1,27 @@
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::fs::{self, AtFlags, FileType, FlockOperation, Mode, OFlags, RawMode, Stat};
+use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, RawMode, Stat};
+#[cfg(test)]
+use rustix::fs::FlockOperation;
 use rustix::io::Errno;
 
 use crate::errors::Error;
 
+#[cfg(test)]
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
-/// Fixture-only handle for one managed directory. Every operation is relative
-/// to the descriptor opened here, so a later rename of the path cannot redirect
-/// a write away from the directory that was validated.
+/// Operations stay relative to the validated directory descriptor.
 pub(super) struct Directory {
     dir: OwnedFd,
     owner: u32,
+}
+
+impl AsFd for Directory {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.dir.as_fd()
+    }
 }
 
 impl Directory {
@@ -21,6 +29,7 @@ impl Directory {
         Self::open_at(parent, component(name)?)
     }
 
+    #[cfg(test)]
     pub(super) fn lock_root(root: &impl AsFd) -> Result<Self, Error> {
         let dir = Self::open_at(root, ".")?;
         dir.lock_exclusive()?;
@@ -57,11 +66,13 @@ impl Directory {
         Ok(Directory { dir, owner: stat.st_uid })
     }
 
+    #[cfg(test)]
     pub(super) fn lock_exclusive(&self) -> Result<(), Error> {
         fs::flock(&self.dir, FlockOperation::NonBlockingLockExclusive)
             .map_err(|_| Error::ServiceUnavailable)
     }
 
+    #[cfg(test)]
     pub(super) fn sync(&self) -> Result<(), Error> {
         fs::fsync(&self.dir).map_err(|_| Error::Failed)
     }
@@ -93,6 +104,18 @@ impl Directory {
         read_bytes(&file).map(Some)
     }
 
+    pub(super) fn names(&self) -> Result<Vec<String>, Error> {
+        let mut names = Vec::new();
+        for entry in fs::Dir::read_from(&self.dir).map_err(|_| Error::Failed)? {
+            let entry = entry.map_err(|_| Error::Failed)?;
+            if let Ok(name) = entry.file_name().to_str() {
+                names.push(name.to_owned());
+            }
+        }
+        Ok(names)
+    }
+
+    #[cfg(test)]
     pub(super) fn replace(&self, name: &str, content: &[u8]) -> Result<(), Error> {
         let name = component(name)?;
         self.managed_target(name)?;
@@ -111,6 +134,7 @@ impl Directory {
         replaced
     }
 
+    #[cfg(test)]
     pub(super) fn remove(&self, name: &str) -> Result<(), Error> {
         let name = component(name)?;
         match fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -124,15 +148,15 @@ impl Directory {
         self.sync()
     }
 
-    pub(super) fn same_as(&self, other: &Self) -> bool {
-        match (fs::fstat(&self.dir), fs::fstat(&other.dir)) {
-            (Ok(left), Ok(right)) => same_inode(&left, &right),
-            _ => false,
-        }
+    pub(super) fn same_as(&self, other: &Self) -> Result<bool, Error> {
+        let left = fs::fstat(&self.dir).map_err(|_| Error::ServiceUnavailable)?;
+        let right = fs::fstat(&other.dir).map_err(|_| Error::ServiceUnavailable)?;
+        Ok(same_inode(&left, &right))
     }
 
     /// Writes are never opened through the managed name, so the only target
     /// that may already exist there is a complete managed file.
+    #[cfg(test)]
     fn managed_target(&self, name: &str) -> Result<(), Error> {
         match fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => self.managed(&stat),
@@ -141,6 +165,7 @@ impl Directory {
         }
     }
 
+    #[cfg(test)]
     fn commit(
         &self,
         file: &OwnedFd,
@@ -159,6 +184,7 @@ impl Directory {
         if file_type(stat) != FileType::RegularFile
             || stat.st_nlink != 1
             || stat.st_uid != self.owner
+            || Mode::from_raw_mode(stat.st_mode as RawMode).intersects(Mode::WGRP | Mode::WOTH)
         {
             return Err(Error::Conflict);
         }
@@ -185,6 +211,7 @@ fn same_inode(left: &Stat, right: &Stat) -> bool {
     left.st_dev == right.st_dev && left.st_ino == right.st_ino
 }
 
+#[cfg(test)]
 fn temp_name() -> String {
     format!(
         ".niti-temp-{}-{}",
@@ -206,6 +233,7 @@ fn read_bytes(file: &OwnedFd) -> Result<Vec<u8>, Error> {
     }
 }
 
+#[cfg(test)]
 fn write_all(file: &OwnedFd, mut content: &[u8]) -> Result<(), Error> {
     while !content.is_empty() {
         let written = rustix::io::retry_on_intr(|| rustix::io::write(file, content))
@@ -272,12 +300,12 @@ mod tests {
     #[test]
     fn shareable_namespace_is_refused() {
         let fixture = Fixture::new();
-        std_fs::set_permissions(fixture.root.path(), std_fs::Permissions::from_mode(0o777))
+        std_fs::set_permissions(fixture.root.path(), std_fs::Permissions::from_mode(0o720))
             .expect("mode");
         assert_eq!(Directory::open(&fixture.parent(), "managed").err(), Some(Error::Conflict));
         std_fs::set_permissions(fixture.root.path(), std_fs::Permissions::from_mode(0o700))
             .expect("mode");
-        std_fs::set_permissions(fixture.managed(), std_fs::Permissions::from_mode(0o777))
+        std_fs::set_permissions(fixture.managed(), std_fs::Permissions::from_mode(0o720))
             .expect("mode");
         assert_eq!(Directory::open(&fixture.parent(), "managed").err(), Some(Error::Conflict));
         std_fs::set_permissions(fixture.managed(), std_fs::Permissions::from_mode(0o700))
@@ -331,8 +359,8 @@ mod tests {
         let first = fixture.open("managed");
         let second = fixture.open("managed");
         let other = fixture.open("other");
-        assert!(first.same_as(&second));
-        assert!(!first.same_as(&other));
+        assert_eq!(first.same_as(&second), Ok(true));
+        assert_eq!(first.same_as(&other), Ok(false));
         first.lock_exclusive().expect("lock");
         assert_eq!(
             second.lock_exclusive(),

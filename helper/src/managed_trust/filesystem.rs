@@ -1,4 +1,3 @@
-mod directory;
 mod journal;
 
 use std::fs::{self, File};
@@ -8,10 +7,10 @@ use std::path::Path;
 use crate::{errors::Error, paths, trust::decode_anchor_pem};
 
 use super::{
+    directory::Directory,
     transaction::{self, Backend, Change, Finished, Outcome, Pending},
     validate_signing_ca,
 };
-use directory::Directory;
 use journal::Journal;
 
 const ID: &str = "sha256:1fdc8ae486e5de0d35de46ef47d4c3490b4b593c2bc44907fc9d03afb248870a";
@@ -37,8 +36,10 @@ impl FixtureBackend {
         let state = Directory::open(root, "state")?;
         let dirs = [&source, &anchors, &effective, &state];
         for (index, dir) in dirs.iter().enumerate() {
-            if dirs[..index].iter().any(|other| dir.same_as(other)) {
-                return Err(Error::ServiceUnavailable);
+            for other in &dirs[..index] {
+                if dir.same_as(other)? {
+                    return Err(Error::ServiceUnavailable);
+                }
             }
         }
         let journal = if initialize {

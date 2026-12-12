@@ -5,7 +5,11 @@ use crate::{
     trust::{decode_anchor_pem, validate_anchor_der},
 };
 
+mod directory;
+mod reader;
 pub mod transaction;
+
+pub use reader::read_system_inventory;
 
 #[cfg(test)]
 mod filesystem;
