@@ -7,6 +7,9 @@ use crate::{
 
 pub mod transaction;
 
+#[cfg(test)]
+mod filesystem;
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct ManagedCandidate {
     pub credential_id: String,

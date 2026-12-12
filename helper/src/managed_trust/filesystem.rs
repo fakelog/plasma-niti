@@ -1,0 +1,321 @@
+mod directory;
+mod journal;
+
+use std::fs::{self, File};
+use std::os::unix::fs::symlink;
+use std::path::Path;
+
+use crate::{errors::Error, paths, trust::decode_anchor_pem};
+
+use super::{
+    transaction::{self, Backend, Change, Finished, Outcome, Pending},
+    validate_signing_ca,
+};
+use directory::Directory;
+use journal::Journal;
+
+const ID: &str = "sha256:1fdc8ae486e5de0d35de46ef47d4c3490b4b593c2bc44907fc9d03afb248870a";
+const CA: &[u8] = include_bytes!("../../tests/fixtures/ca.pem");
+const OTHER_CERT: &[u8] = include_bytes!("../../tests/fixtures/client.pem");
+
+struct FixtureBackend {
+    source: Directory,
+    anchors: Directory,
+    effective: Directory,
+    journal: Journal,
+    refresh_target: Option<String>,
+    reject_refresh: bool,
+    _root_lock: Directory,
+}
+
+impl FixtureBackend {
+    fn open(root: &File, initialize: bool) -> Result<Self, Error> {
+        let root_lock = Directory::lock_root(root)?;
+        let source = Directory::open(root, "source")?;
+        let anchors = Directory::open(root, "anchors")?;
+        let effective = Directory::open(root, "effective")?;
+        let state = Directory::open(root, "state")?;
+        let dirs = [&source, &anchors, &effective, &state];
+        for (index, dir) in dirs.iter().enumerate() {
+            if dirs[..index].iter().any(|other| dir.same_as(other)) {
+                return Err(Error::ServiceUnavailable);
+            }
+        }
+        let journal = if initialize {
+            Journal::initialize(state)?
+        } else {
+            Journal::open(state)?
+        };
+        Ok(Self {
+            source,
+            anchors,
+            effective,
+            journal,
+            refresh_target: None,
+            reject_refresh: false,
+            _root_lock: root_lock,
+        })
+    }
+}
+
+fn managed_name(id: &str) -> Result<String, Error> {
+    let id = paths::check_cert_id(id)?;
+    let hex = id.strip_prefix("sha256:").ok_or(Error::InvalidArg)?;
+    if hex.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return Err(Error::InvalidArg);
+    }
+    Ok(format!("niti-{hex}.pem"))
+}
+
+fn check_ca(id: &str, pem: &[u8]) -> Result<(), Error> {
+    let der = decode_anchor_pem(pem)?;
+    validate_signing_ca(id, &der)?;
+    Ok(())
+}
+
+impl Backend for FixtureBackend {
+    fn pending(&mut self) -> Result<Option<Pending>, Error> {
+        self.journal.pending()
+    }
+
+    fn finished(&mut self, id: &str) -> Result<Option<Finished>, Error> {
+        self.journal.finished(id)
+    }
+
+    fn anchor(&mut self, id: &str) -> Result<Option<Vec<u8>>, Error> {
+        self.anchors.read(&managed_name(id)?)
+    }
+
+    fn source(&mut self, id: &str) -> Result<Option<Vec<u8>>, Error> {
+        self.source.read(&managed_name(id)?)
+    }
+
+    fn prepare(&mut self, pending: &Pending) -> Result<(), Error> {
+        self.journal.prepare(pending)
+    }
+
+    fn replace_anchor(&mut self, id: &str, pem: Option<&[u8]>) -> Result<(), Error> {
+        let name = managed_name(id)?;
+        let existing = self.anchors.read(&name)?;
+        for bytes in [existing.as_deref(), pem].into_iter().flatten() {
+            check_ca(id, bytes)?;
+        }
+        self.refresh_target = Some(id.to_owned());
+        match pem {
+            Some(bytes) => self.anchors.replace(&name, bytes),
+            None => self.anchors.remove(&name),
+        }
+    }
+
+    fn refresh_trust(&mut self) -> Result<(), Error> {
+        let id = self.refresh_target.as_deref().ok_or(Error::Failed)?;
+        let target = managed_name(id)?;
+        if let Some(existing) = self.effective.read(&target)? {
+            check_ca(id, &existing)?;
+        }
+        match self.anchors.read(&target)? {
+            Some(bytes) => self.effective.replace(&target, &bytes)?,
+            None => self.effective.remove(&target)?,
+        }
+        if std::mem::take(&mut self.reject_refresh) {
+            return Err(Error::Failed);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, finished: &Finished) -> Result<(), Error> {
+        self.journal.finish(finished)
+    }
+}
+
+fn fixture() -> (tempfile::TempDir, File) {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    for name in ["source", "anchors", "effective", "state"] {
+        fs::create_dir(dir.path().join(name)).unwrap();
+    }
+    let root = File::open(dir.path()).unwrap();
+    (dir, root)
+}
+
+fn anchor_file(root: &Path, directory: &str) -> std::path::PathBuf {
+    root.join(directory).join(managed_name(ID).unwrap())
+}
+
+fn change(token: &str, trusted: bool) -> Change {
+    Change {
+        operation_id: token.to_owned(),
+        credential_id: ID.to_owned(),
+        trusted,
+    }
+}
+
+#[test]
+fn published_but_uncommitted_anchor_is_not_trusted_after_reopen() {
+    // Closing handles models restart, not loss of the freshly created namespace.
+    for completed_steps in 0..=3 {
+        let (dir, root) = fixture();
+        fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
+        let mut backend = FixtureBackend::open(&root, true).unwrap();
+        let add = change("interrupted", true);
+        if completed_steps >= 1 {
+            backend
+                .prepare(&Pending {
+                    change: add.clone(),
+                    previous_anchor: None,
+                })
+                .unwrap();
+        }
+        if completed_steps >= 2 {
+            backend.replace_anchor(ID, Some(CA)).unwrap();
+        }
+        if completed_steps >= 3 {
+            backend.refresh_trust().unwrap();
+            assert_eq!(fs::read(anchor_file(dir.path(), "effective")).unwrap(), CA);
+        }
+        drop(backend);
+        let mut reopened = FixtureBackend::open(&root, false).unwrap();
+        transaction::recover(&mut reopened).unwrap();
+        for path in ["anchors", "effective"] {
+            assert_eq!(
+                fs::read(anchor_file(dir.path(), path)).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
+        if completed_steps == 0 {
+            assert_eq!(transaction::set_trust(&mut reopened, &add), Ok(Outcome::Applied));
+        } else {
+            assert_eq!(transaction::set_trust(&mut reopened, &add), Err(Error::Failed));
+        }
+    }
+}
+
+#[test]
+fn finished_write_replays_after_reopen_without_reapplying() {
+    let (dir, root) = fixture();
+    let source = anchor_file(dir.path(), "source");
+    fs::write(&source, CA).unwrap();
+    let add = change("../opaque-token", true);
+    let mut backend = FixtureBackend::open(&root, true).unwrap();
+    assert_eq!(transaction::set_trust(&mut backend, &add), Ok(Outcome::Applied));
+    assert_eq!(
+        transaction::set_trust(&mut backend, &change("already", true)),
+        Ok(Outcome::Unchanged)
+    );
+    assert!(FixtureBackend::open(&root, false).is_err());
+    drop(backend);
+    fs::remove_file(source).unwrap();
+
+    let mut reopened = FixtureBackend::open(&root, false).unwrap();
+    assert_eq!(transaction::set_trust(&mut reopened, &add), Ok(Outcome::Applied));
+    assert_eq!(
+        transaction::set_trust(&mut reopened, &change("../opaque-token", false)),
+        Err(Error::Conflict)
+    );
+    assert_eq!(fs::read(anchor_file(dir.path(), "effective")).unwrap(), CA);
+    assert_eq!(
+        transaction::set_trust(&mut reopened, &change("remove-orphan", false)),
+        Ok(Outcome::Applied)
+    );
+    assert_eq!(
+        transaction::set_trust(&mut reopened, &change("already", true)),
+        Ok(Outcome::Unchanged)
+    );
+    assert_eq!(
+        transaction::set_trust(&mut reopened, &change("missing", true)),
+        Err(Error::NotFound)
+    );
+    drop(reopened);
+    fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
+    let mut reopened = FixtureBackend::open(&root, false).unwrap();
+    assert_eq!(
+        transaction::set_trust(&mut reopened, &change("missing", true)),
+        Err(Error::NotFound)
+    );
+    assert!(!anchor_file(dir.path(), "effective").exists());
+}
+
+#[test]
+fn failed_orphan_removal_restores_exact_bytes_and_persists_failure() {
+    let (dir, root) = fixture();
+    let previous = [CA, b"\n"].concat();
+    let anchor = anchor_file(dir.path(), "anchors");
+    let effective = anchor_file(dir.path(), "effective");
+    fs::write(&anchor, &previous).unwrap();
+    fs::write(&effective, &previous).unwrap();
+    let mut backend = FixtureBackend::open(&root, true).unwrap();
+    backend.reject_refresh = true;
+    let remove = change("remove", false);
+    assert_eq!(transaction::set_trust(&mut backend, &remove), Err(Error::Failed));
+    drop(backend);
+    let mut reopened = FixtureBackend::open(&root, false).unwrap();
+    assert_eq!(transaction::set_trust(&mut reopened, &remove), Err(Error::Failed));
+    assert_eq!(fs::read(anchor).unwrap(), previous);
+    assert_eq!(fs::read(effective).unwrap(), previous);
+}
+
+#[test]
+fn interrupted_rollback_refuses_unsafe_output_until_repaired() {
+    let (dir, root) = fixture();
+    let anchor = anchor_file(dir.path(), "anchors");
+    let effective = anchor_file(dir.path(), "effective");
+    let sentinel = dir.path().join("sentinel");
+    fs::write(&anchor, CA).unwrap();
+    fs::write(&sentinel, b"unrelated").unwrap();
+    symlink(&sentinel, &effective).unwrap();
+    let remove = change("remove", false);
+    let mut backend = FixtureBackend::open(&root, true).unwrap();
+    assert_eq!(
+        transaction::set_trust(&mut backend, &remove),
+        Err(Error::ServiceUnavailable)
+    );
+    drop(backend);
+
+    let mut reopened = FixtureBackend::open(&root, false).unwrap();
+    assert_eq!(
+        transaction::set_trust(&mut reopened, &change("new", false)),
+        Err(Error::ServiceUnavailable)
+    );
+    assert_eq!(fs::read(&anchor).unwrap(), CA);
+    assert_eq!(fs::read(&sentinel).unwrap(), b"unrelated");
+    fs::remove_file(&effective).unwrap();
+    transaction::recover(&mut reopened).unwrap();
+    assert_eq!(fs::read(effective).unwrap(), CA);
+    assert_eq!(transaction::set_trust(&mut reopened, &remove), Err(Error::Failed));
+}
+
+#[test]
+fn refresh_does_not_replace_or_remove_a_different_certificate() {
+    for trusted in [false, true] {
+        let (dir, root) = fixture();
+        let anchor = anchor_file(dir.path(), "anchors");
+        let effective = anchor_file(dir.path(), "effective");
+        fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
+        if !trusted {
+            fs::write(&anchor, CA).unwrap();
+        }
+        fs::write(&effective, OTHER_CERT).unwrap();
+        let mut backend = FixtureBackend::open(&root, true).unwrap();
+        assert_eq!(
+            transaction::set_trust(&mut backend, &change("change", trusted)),
+            Err(Error::ServiceUnavailable)
+        );
+        assert_eq!(fs::read(effective).unwrap(), OTHER_CERT);
+        assert_eq!(anchor.exists(), !trusted);
+    }
+}
+
+#[test]
+fn replacing_state_directory_does_not_allow_another_writer() {
+    let (dir, root) = fixture();
+    let backend = FixtureBackend::open(&root, true).unwrap();
+    let state = dir.path().join("state");
+    fs::rename(&state, dir.path().join("old-state")).unwrap();
+    fs::create_dir(&state).unwrap();
+    assert_eq!(
+        FixtureBackend::open(&root, true).err(),
+        Some(Error::ServiceUnavailable)
+    );
+    assert!(fs::read_dir(&state).unwrap().next().is_none());
+    drop(backend);
+    assert!(FixtureBackend::open(&root, true).is_ok());
+}
