@@ -3,8 +3,9 @@
 Drives the production `sfera-broker` binary over a private session bus and
 asserts the contract in [docs/api/SFERA.md](../../../docs/api/SFERA.md): the real
 wire signatures, the file-descriptor import channel, real cryptographic
-signatures, restart persistence, and the negative paths (wrong password,
-cancelled import, cross-sender isolation, denied authorization).
+signatures, restart persistence, deletion (`Delete`) of one credential with its
+key, and the negative paths (wrong password, cancelled import, cross-sender
+isolation, denied import/sign/delete authorization).
 
 Nothing is installed. No host bus, user session, keyring or polkit is touched:
 the suite starts its own `dbus-daemon` over a socket in a temporary directory,
@@ -84,6 +85,19 @@ list and verify that the broker transports a real pidfd, not just a handle.
 verified with `openssl dgst -sha256 -verify` against the public key of the
 fixture certificate, independently of the broker.
 
+Three `Delete` outcomes cannot be produced by these doubles, and no case claims
+them. Items exist only through `Collection.CreateItem`, which stores the
+`credential_id` the broker derives from the DER in the same request and refuses
+a second item with the same attributes, so neither an item whose `credential_id`
+is the matching SHA-256 of bytes that are not a certificate nor one
+`credential_id` addressing two items can be created. `ReadAlias` answers
+`default` with the collection and every other alias with `/`, and `SetAlias`
+only logs, so the collection boundary (`default` resolving to the `session`
+collection) cannot be simulated either. All three would need a new control or
+an `Attributes` write on the fake item - new test infrastructure, not an
+existing fixture - and the broker's `Failed` results for inconsistent or
+ambiguous metadata and for a broken collection boundary stay unverified here.
+
 ## Cases
 
 | Case | Asserts |
@@ -106,3 +120,6 @@ fixture certificate, independently of the broker.
 | import persists across a broker restart and signs again | `List` and `Sign` work on a restarted broker |
 | Busy for a concurrent import; NotFound and InvalidInput for bad input | one operation per sender; purpose is checked |
 | authorization subject is unix-process with a usable pidfd | subject kind, uid, and the pidfd resolved from the message fd list |
+| Delete removes exactly one certificate with its key | two credentials imported; `Delete` removes the target item only, opens no secret read, leaves the other listed and signing, and the deleted id is `NotFound` |
+| a denied Delete leaves the credential visible and signable | `Delete` consults its own action `ru.medusa.sfera.delete` with a pidfd; denial is `Denied`, the store is never touched, `List` and `Sign` still work |
+| malformed id is InvalidInput, absent id is NotFound | a malformed id fails before authorization and the store; a well-formed absent id is `NotFound` and removes nothing |

@@ -489,3 +489,39 @@ QByteArray Broker::Sign(const QString &credential, const QByteArray &data)
     });
     return {};
 }
+
+void Broker::Delete(const QString &credential)
+{
+    const auto call = message();
+    setDelayedReply(true);
+    if (!validCredential(credential)) {
+        d->fail(call, "InvalidInput");
+        return;
+    }
+    if (!d->authLane.canStart() || !d->storeLane.canStart()) {
+        d->fail(call, "Busy");
+        return;
+    }
+    d->check(call, Action::Delete, {}, [this, call, credential](bool allowed) {
+        if (!allowed) {
+            audit("delete", "Denied");
+            d->fail(call, "Denied");
+            return;
+        }
+        if (!d->storeLane.canStart()) {
+            audit("delete", "Busy");
+            d->fail(call, "Busy");
+            return;
+        }
+        d->storeLane.start(this, [credential] {
+            return Store{}.remove(credential);
+        }, [this, call](auto error) {
+            const auto code = errorCode(error);
+            audit("delete", code);
+            if (code)
+                d->fail(call, code);
+            else
+                d->reply(call);
+        });
+    });
+}

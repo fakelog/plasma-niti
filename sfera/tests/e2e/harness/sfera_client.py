@@ -4,7 +4,7 @@
 It speaks the production wire contract (docs/api/SFERA.md) as a real client
 does: a separately-named connection for import, a PKCS#12 file descriptor for
 BeginImport, a one-time write channel returned by AuthorizeSecret, and plain
-method calls for List/Sign. It never imports from the broker's sources.
+method calls for List/Sign/Delete. It never imports from the broker's sources.
 """
 
 import os
@@ -147,6 +147,13 @@ class Sfera:
     def sign(self, credential, data):
         try:
             return bytes(self.iface.Sign(credential, dbus.ByteArray(data)))
+        except dbus.exceptions.DBusException as error:
+            raise _wrap(error)
+
+    def delete(self, credential):
+        """Delete one personal certificate and its key; the method returns no data."""
+        try:
+            self.iface.Delete(credential)
         except dbus.exceptions.DBusException as error:
             raise _wrap(error)
 

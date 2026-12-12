@@ -29,7 +29,8 @@ bool authorizeSfera(const QDBusConnection &bus, const QString &sender,
 {
     if (!sender.startsWith(u':') || !bus.interface()
         || (std::strcmp(action, "ru.medusa.sfera.import") != 0
-            && std::strcmp(action, "ru.medusa.sfera.sign") != 0))
+            && std::strcmp(action, "ru.medusa.sfera.sign") != 0
+            && std::strcmp(action, "ru.medusa.sfera.delete") != 0))
         return false;
     const QDBusReply<QVariantMap> reply = bus.interface()->call(QStringLiteral("GetConnectionCredentials"), sender);
     if (!reply.isValid())

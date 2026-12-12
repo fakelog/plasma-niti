@@ -12,6 +12,7 @@
 
 #include <cstring>
 #include <memory>
+#include <optional>
 
 namespace {
 using Error = Store::Error;
@@ -47,15 +48,18 @@ struct Collection {
     Ptr<SecretCollection, g_object_unref> collection;
 };
 
-Collection openCollection(bool withSecret)
+enum class Access { Metadata, Mutation, Secret };
+
+Collection openCollection(Access access)
 {
     GErrorOwner error;
     Collection result;
-    result.service.reset(secret_service_get_sync(withSecret ? SECRET_SERVICE_OPEN_SESSION : SECRET_SERVICE_NONE,
+    result.service.reset(secret_service_get_sync(access == Access::Secret ? SECRET_SERVICE_OPEN_SESSION
+                                                                         : SECRET_SERVICE_NONE,
                                                  nullptr, &error.value));
     if (!result.service)
         return {};
-    if (withSecret) {
+    if (access == Access::Secret) {
         const char *algorithm = secret_service_get_session_algorithms(result.service.get());
         if (!algorithm || std::strcmp(algorithm, encryptedAlgorithm) != 0)
             return {};
@@ -64,14 +68,14 @@ Collection openCollection(bool withSecret)
                                                              SECRET_COLLECTION_NONE, nullptr, &error.value));
     if (!result.collection)
         return {};
-    if (withSecret) {
-        const Ptr<SecretCollection, g_object_unref> session(secret_collection_for_alias_sync(
-            result.service.get(), "session", SECRET_COLLECTION_NONE, nullptr, &error.value));
-        if (error.value || secret_collection_get_locked(result.collection.get())
-            || (session && std::strcmp(g_dbus_proxy_get_object_path(G_DBUS_PROXY(session.get())),
-                                      g_dbus_proxy_get_object_path(G_DBUS_PROXY(result.collection.get()))) == 0))
-            return {};
-    }
+    if (access == Access::Metadata)
+        return result;
+    const Ptr<SecretCollection, g_object_unref> session(secret_collection_for_alias_sync(
+        result.service.get(), "session", SECRET_COLLECTION_NONE, nullptr, &error.value));
+    if (error.value || secret_collection_get_locked(result.collection.get())
+        || (session && std::strcmp(g_dbus_proxy_get_object_path(G_DBUS_PROXY(session.get())),
+                                  g_dbus_proxy_get_object_path(G_DBUS_PROXY(result.collection.get()))) == 0))
+        return {};
     return result;
 }
 
@@ -154,7 +158,7 @@ Store::Error Store::import(QByteArrayView container, QByteArrayView password, QS
         return Error::InvalidContainer;
     const auto candidateId = credentialId(der);
 
-    const auto storage = openCollection(true);
+    const auto storage = openCollection(Access::Secret);
     if (!storage.collection)
         return Error::Unavailable;
     const auto values = attributes(candidateId);
@@ -190,7 +194,7 @@ Store::Error Store::import(QByteArrayView container, QByteArrayView password, QS
 Store::Error Store::list(QList<QByteArray> &certificates) const
 {
     const ClearCryptoErrors clearErrors;
-    const auto storage = openCollection(false);
+    const auto storage = openCollection(Access::Metadata);
     if (!storage.collection)
         return Error::Unavailable;
     const auto values = attributes();
@@ -213,7 +217,7 @@ Store::Error Store::list(QList<QByteArray> &certificates) const
 Store::Error Store::sign(const QString &id, QByteArrayView data, QByteArray &signature) const
 {
     const ClearCryptoErrors clearErrors;
-    const auto storage = openCollection(true);
+    const auto storage = openCollection(Access::Secret);
     if (!storage.collection)
         return Error::Unavailable;
     const auto values = attributes(id.toLatin1());
@@ -264,5 +268,53 @@ Store::Error Store::sign(const QString &id, QByteArrayView data, QByteArray &sig
         return Error::Failed;
     result.resize(static_cast<qsizetype>(size));
     signature = std::move(result);
+    return Error::None;
+}
+
+Store::Error Store::remove(const QString &id) const
+{
+    const ClearCryptoErrors clearErrors;
+    const auto storage = openCollection(Access::Mutation);
+    if (!storage.collection)
+        return Error::Unavailable;
+    auto collection = storage.collection.get();
+    const auto collectionPath = g_dbus_proxy_get_object_path(G_DBUS_PROXY(collection));
+    const auto values = attributes(id.toLatin1());
+    GErrorOwner error;
+    const ItemList found{secret_collection_search_sync(collection, nullptr, values.get(),
+                                                      SECRET_SEARCH_ALL, nullptr, &error.value)};
+    if (error.value)
+        return Error::Unavailable;
+    if (!found.items)
+        return Error::NotFound;
+    if (found.items->next)
+        return Error::Failed;
+    auto item = SECRET_ITEM(found.items->data);
+    const auto der = itemCertificate(item);
+    if (der.isEmpty() || credentialId(der) != id.toLatin1() || !decodeCertificate(der))
+        return Error::Failed;
+
+    // Deleting through the pinned item is not conditional on the aliases the
+    // collection was resolved through, so re-read them and refuse on change.
+    const auto alias = [&](const char *name) -> std::optional<bool> {
+        GErrorOwner probe;
+        const Ptr<SecretCollection, g_object_unref> resolved(secret_collection_for_alias_sync(
+            storage.service.get(), name, SECRET_COLLECTION_NONE, nullptr, &probe.value));
+        if (probe.value)
+            return std::nullopt;
+        return resolved
+            && std::strcmp(g_dbus_proxy_get_object_path(G_DBUS_PROXY(resolved.get())), collectionPath) == 0;
+    };
+    const auto isDefault = alias("default");
+    const auto isSession = alias("session");
+    if (!isDefault || !isSession)
+        return Error::Unavailable;
+    if (!*isDefault || *isSession)
+        return Error::Failed;
+    if (secret_item_get_locked(item) || secret_collection_get_locked(collection))
+        return Error::Unavailable;
+    if (!secret_item_delete_sync(item, nullptr, &error.value))
+        return g_error_matches(error.value, SECRET_ERROR, SECRET_ERROR_NO_SUCH_OBJECT) ? Error::NotFound
+                                                                                     : Error::Unavailable;
     return Error::None;
 }

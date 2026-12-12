@@ -42,6 +42,7 @@ from sfera_client import Sfera, SferaError, import_identity, write_password  # n
 
 IMPORT_ACTION = "ru.medusa.sfera.import"
 SIGN_ACTION = "ru.medusa.sfera.sign"
+DELETE_ACTION = "ru.medusa.sfera.delete"
 STORE_SERVICE = "org.freedesktop.secrets"
 AUTH_SERVICE = "org.freedesktop.PolicyKit1"
 CONTROL_PATH = "/org/niti/sfera/test"
@@ -672,6 +673,119 @@ def case_persistence_across_restart(h, result, work, identity):
         after.close()
 
 
+def case_delete_removes_pair_and_keeps_other_credentials(h, result, work, identity):
+    """Delete removes exactly one credential with its key and leaves the rest usable."""
+    h.allow_actions(IMPORT_ACTION, SIGN_ACTION, DELETE_ACTION)
+    client = h.client()
+    try:
+        other = fixtures.make_keypair(work, "untouched", "rsa")
+        doomed = import_identity(client, identity["container"], identity["password"])
+        survivor = import_identity(client, other["container"], other["password"])
+        require(len(client.list()) == 2, "two imports did not publish two certificates")
+        doomed_paths = [path for path, item in h.dump()["items"].items()
+                        if item["attributes"].get("credential_id") == doomed]
+        require(len(doomed_paths) == 1,
+                f"the store holds {len(doomed_paths)} items for {doomed}, expected 1")
+
+        # The removal must not load the key: neither read path of the store may
+        # appear, and no session may be negotiated for it.
+        h.store.call("ClearCalls")
+        client.delete(doomed)
+        calls = h.calls()
+        removals = [call["delete"] for call in calls if "delete" in call]
+        require(removals == doomed_paths,
+                f"the store removed {removals}, expected {doomed_paths}")
+        secret_reads = [call for call in calls
+                        if "get_secret" in call or "get_secrets" in call
+                        or "secret_read_session" in call or "open_session" in call]
+        require(not secret_reads, f"Delete loaded a secret or opened a session: {secret_reads}")
+
+        require(client.list() == [other["der"]],
+                "List does not return exactly the credential that was not deleted")
+        remaining = [item["attributes"].get("credential_id")
+                     for item in h.dump()["items"].values()]
+        require(remaining == [survivor],
+                f"the store holds {remaining} after the delete, expected [{survivor}]")
+        expect_code("NotFound", lambda: client.sign(doomed, b"after delete"))
+        payload = b"survivor still signs"
+        signature = client.sign(survivor, payload)
+        ok, detail = fixtures.verify_signature(work, other, payload, signature)
+        require(ok, f"the untouched credential no longer signs correctly: {detail}")
+        result.passed("Delete removes exactly one certificate with its key",
+                      LANES_IMPORT,
+                      "Item.Delete for that path and no secret read; the other credential "
+                      "stays listed and still signs, the deleted id is NotFound")
+    finally:
+        client.close()
+
+
+def case_denied_delete_keeps_certificate_visible_and_signable(h, result, work, identity):
+    """A denied delete authorization changes nothing and uses its own action."""
+    h.allow_actions(IMPORT_ACTION, SIGN_ACTION)
+    h.auth.call("SetDecision", DELETE_ACTION, "deny")
+    client = h.client()
+    try:
+        credential = import_identity(client, identity["container"], identity["password"])
+        h.store.call("ClearCalls")
+        expect_code("Denied", lambda: client.delete(credential))
+        calls = h.calls()
+        require(not calls,
+                f"a denied Delete reached the store, which the contract forbids: {calls}")
+        checks = [call for call in h.auth_calls() if call.get("method") == "Describe"]
+        require(checks, "the broker did not consult the authority for Delete")
+        require(checks[-1]["action_id"] == DELETE_ACTION,
+                f"Delete consulted {checks[-1]['action_id']}, not {DELETE_ACTION}")
+        require(checks[-1]["subject"]["kind"] == "unix-process"
+                and checks[-1]["subject"].get("pidfd_resolved") is True,
+                f"the delete subject is not a resolved unix-process: {checks[-1]['subject']}")
+        require(h.item_count() == 1, f"a denied Delete left {h.item_count()} items")
+        require(client.list() == [identity["der"]],
+                "a denied Delete changed what List returns")
+        payload = b"content after a denied delete"
+        signature = client.sign(credential, payload)
+        ok, detail = fixtures.verify_signature(work, identity, payload, signature)
+        require(ok, f"the key no longer signs after a denied delete: {detail}")
+        result.passed("a denied Delete leaves the credential visible and signable",
+                      LANES_IMPORT,
+                      f"Denied after a CheckAuthorization for {DELETE_ACTION} with a pidfd; "
+                      "store unchanged, List intact, Sign verifies")
+    finally:
+        client.close()
+
+
+def case_delete_bad_ids_touch_nothing_and_the_credential_still_signs(h, result, work, identity):
+    """A malformed id is InvalidInput before any authorization; an absent id is NotFound."""
+    h.allow_actions(IMPORT_ACTION, SIGN_ACTION, DELETE_ACTION)
+    client = h.client()
+    try:
+        credential = import_identity(client, identity["container"], identity["password"])
+        # The documented order: format first, then the authority, then the store.
+        auth_before = len(h.auth_calls())
+        h.store.call("ClearCalls")
+        expect_code("InvalidInput", lambda: client.delete("not-a-credential"))
+        require(len(h.auth_calls()) == auth_before,
+                "a malformed id was sent to the authority")
+        require(h.calls() == [],
+                f"a malformed id reached the store: {h.calls()}")
+
+        # A well-formed id that matches nothing is NotFound, after authorization.
+        absent = "sha256:" + "0" * 64
+        expect_code("NotFound", lambda: client.delete(absent))
+        require(client.list() == [identity["der"]],
+                "the NotFound delete removed the imported certificate")
+        require(h.item_count() == 1, f"the store holds {h.item_count()} items, expected 1")
+        payload = b"content after a not found delete"
+        signature = client.sign(credential, payload)
+        ok, detail = fixtures.verify_signature(work, identity, payload, signature)
+        require(ok, f"the credential no longer signs after a NotFound delete: {detail}")
+        result.passed("malformed id is InvalidInput, absent id is NotFound",
+                      LANES_IMPORT,
+                      "the malformed id never reaches the store; the authorized absent id "
+                      "removes nothing and the credential still signs")
+    finally:
+        client.close()
+
+
 def case_busy_and_unknown_operation_codes(h, result, work, identity):
     """A second concurrent import from one client is Busy; unknown ids are NotFound."""
     h.allow_actions(IMPORT_ACTION)
@@ -735,6 +849,9 @@ CASES = [
     case_persistence_across_restart,
     case_busy_and_unknown_operation_codes,
     case_authorization_subject_carries_pidfd,
+    case_delete_removes_pair_and_keeps_other_credentials,
+    case_denied_delete_keeps_certificate_visible_and_signable,
+    case_delete_bad_ids_touch_nothing_and_the_credential_still_signs,
 ]
 
 # The authorization-double cases need the polkit lane; every case needs the

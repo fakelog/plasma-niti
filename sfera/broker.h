@@ -16,7 +16,7 @@ class Broker final : public QObject, protected QDBusContext {
     Q_CLASSINFO("D-Bus Interface", "ru.medusa.sfera.Credentials1")
 
 public:
-    enum class Action { Import, Sign };
+    enum class Action { Import, Sign, Delete };
     using Authorize = std::function<bool(const QString &sender, Action action, bool interactive, _GCancellable *)>;
 
     Broker(QDBusConnection bus, Authorize authorize);
@@ -29,6 +29,7 @@ public slots:
     void Cancel(const QString &operation);
     QList<QByteArray> List();
     QByteArray Sign(const QString &credential, const QByteArray &data);
+    void Delete(const QString &credential);
 
 private:
     class State;

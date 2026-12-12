@@ -10,6 +10,7 @@
 #include <QDBusMessage>
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
+#include <QDBusServiceWatcher>
 #include <QDBusUnixFileDescriptor>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -319,6 +320,11 @@ bool serviceAbsent(const QDBusError &error)
     return error.type() == QDBusError::ServiceUnknown || nameHasNoOwner(error);
 }
 
+QString deleteUnsupportedMessage()
+{
+    return text("This version of the Sfera certificate service does not support deletion.");
+}
+
 QString brokerError(const QDBusError &error)
 {
     const auto name = error.name();
@@ -407,11 +413,13 @@ public:
         m_refresh = new QPushButton(text("&Refresh"), this);
         m_sign = new QPushButton(text("&Sign File…"), this);
         m_export = new QPushButton(text("&Export Certificate…"), this);
+        m_delete = new QPushButton(text("&Delete Certificate…"), this);
         actions->addWidget(m_import);
         actions->addWidget(m_refresh);
         actions->addStretch();
         actions->addWidget(m_sign);
         actions->addWidget(m_export);
+        actions->addWidget(m_delete);
         layout->addLayout(actions);
 
         m_table = new QTableWidget(0, 3, this);
@@ -444,8 +452,11 @@ public:
         connect(m_refresh, &QPushButton::clicked, this, [this] { refresh(); });
         connect(m_sign, &QPushButton::clicked, this, [this] { signFile(); });
         connect(m_export, &QPushButton::clicked, this, [this] { exportCertificate(); });
+        connect(m_delete, &QPushButton::clicked, this, [this] { confirmDelete(); });
         connect(m_cancel, &QPushButton::clicked, this, [this] {
-            if (m_pendingSign)
+            if (m_pendingDelete)
+                stopWaitingForDelete();
+            else if (m_pendingSign)
                 stopWaitingForSign();
             else
                 cancelImport(text("Import cancelled."));
@@ -454,6 +465,18 @@ public:
             showDetails();
             updateActions();
         });
+
+        auto *ownerWatcher = new QDBusServiceWatcher(QString::fromLatin1(Service), m_bus,
+            QDBusServiceWatcher::WatchForOwnerChange, this);
+        connect(ownerWatcher, &QDBusServiceWatcher::serviceOwnerChanged, this,
+            [this](const QString &, const QString &, const QString &newOwner) {
+                ++m_serviceOwnerGeneration;
+                m_serviceAbsent = newOwner.isEmpty();
+                m_deleteUnsupported = false;
+                if (m_status->text() == deleteUnsupportedMessage())
+                    m_status->clear();
+                updateActions();
+            });
 
         const bool canPassFd = m_bus.connectionCapabilities().testFlag(QDBusConnection::UnixFileDescriptorPassing);
         if (!canPassFd)
@@ -480,15 +503,17 @@ private:
     };
 
     enum class Phase { Idle, ResolvingOwner, AwaitingPassword, Beginning, Authorizing, PasswordSent, Cancelling, Finishing };
-    enum class ReplyMode { Default, Interactive };
+    enum class ReplyMode { Default, Interactive, InteractiveExistingOwner };
 
     QDBusPendingCallWatcher *request(const QDBusConnection &bus, const QString &destination,
                                      const QString &method, const QVariantList &args, ReplyMode mode)
     {
         auto message = QDBusMessage::createMethodCall(destination, ObjectPath, Service, method);
         message.setArguments(args);
-        const bool interactive = mode == ReplyMode::Interactive;
+        const bool interactive = mode != ReplyMode::Default;
         message.setInteractiveAuthorizationAllowed(interactive);
+        if (mode == ReplyMode::InteractiveExistingOwner)
+            message.setAutoStartService(false);
         // The broker bounds interactive authorization separately from the 60s password window.
         return new QDBusPendingCallWatcher(
             bus.asyncCall(message, interactive ? std::numeric_limits<int>::max() : -1), this);
@@ -539,9 +564,11 @@ private:
         m_sign->setEnabled(!m_busy && connected && selected &&
                            !signatureFormat(selected->certificate.publicKey().algorithm()).isEmpty());
         m_export->setEnabled(!m_busy && selected);
+        m_delete->setEnabled(!m_busy && connected && !m_serviceAbsent && !m_deleteUnsupported && selected);
         m_table->setEnabled(!m_busy);
-        m_cancel->setText(m_pendingSign ? text("Stop &Waiting") : text("&Cancel Import"));
-        m_cancel->setVisible(m_pendingSign || m_phase == Phase::ResolvingOwner || m_phase == Phase::Beginning ||
+        const bool waiting = m_pendingSign || m_pendingDelete;
+        m_cancel->setText(waiting ? text("Stop &Waiting") : text("&Cancel Import"));
+        m_cancel->setVisible(waiting || m_phase == Phase::ResolvingOwner || m_phase == Phase::Beginning ||
                              m_phase == Phase::Authorizing || m_phase == Phase::PasswordSent);
     }
 
@@ -575,7 +602,7 @@ private:
                      format.isEmpty() ? text("Unsupported public key type") : format));
     }
 
-    void refresh(QString preferredId = {}, bool imported = false)
+    void refresh(QString preferredId = {}, const QString &statusFormat = {})
     {
         if (preferredId.isEmpty()) {
             if (const auto *selected = selection())
@@ -583,8 +610,8 @@ private:
         }
         m_table->setRowCount(0);
         m_certificates.clear();
-        const auto status = [this, imported](const QString &message, bool busy = false) {
-            setStatus(imported ? text("Import succeeded. %1").arg(message) : message, busy);
+        const auto status = [this, statusFormat](const QString &message, bool busy = false) {
+            setStatus(statusFormat.isEmpty() ? message : statusFormat.arg(message), busy);
         };
         if (!m_bus.isConnected()) {
             status(text("The desktop session bus is unavailable."));
@@ -632,7 +659,7 @@ private:
                 else if (certificates.isEmpty())
                     status(text("No personal certificates. Import a .p12 or .pfx file to get started."));
                 else
-                    status(text("Select a certificate to sign a file or export its public certificate."));
+                    status(text("Select a certificate to sign a file, export the public certificate, or delete it."));
             });
     }
 
@@ -852,7 +879,7 @@ private:
                     return;
                 }
                 closeImport();
-                refresh(reply.value(), true);
+                refresh(reply.value(), text("Import succeeded. %1"));
             });
     }
 
@@ -983,6 +1010,91 @@ private:
         });
     }
 
+    void confirmDelete()
+    {
+        const auto *selected = selection();
+        if (!selected)
+            return;
+        const auto id = selected->id;
+        const auto ownerGeneration = m_serviceOwnerGeneration;
+        auto *confirmation = new QMessageBox(QMessageBox::Warning, text("Delete Personal Certificate"),
+            text("Permanently delete this personal certificate and its private key from Sfera?\n\n%1\n%2")
+                .arg(name(selected->certificate.subjectDisplayName()), id),
+            QMessageBox::Cancel, this);
+        confirmation->setTextFormat(Qt::PlainText);
+        auto *remove = confirmation->addButton(text("&Delete"), QMessageBox::DestructiveRole);
+        confirmation->setDefaultButton(QMessageBox::Cancel);
+        confirmation->setEscapeButton(QMessageBox::Cancel);
+        m_busy = true;
+        updateActions();
+        openDialog(confirmation, [this, confirmation, remove, id, ownerGeneration](int) {
+            if (confirmation->clickedButton() != remove) {
+                m_busy = false;
+                updateActions();
+            } else if (m_serviceAbsent || ownerGeneration != m_serviceOwnerGeneration) {
+                refresh(id, text("The Sfera service changed. No deletion request was sent. %1"));
+            } else {
+                deleteCertificate(id);
+            }
+        });
+    }
+
+    void deleteCertificate(const QString &id)
+    {
+        const auto ownerGeneration = m_serviceOwnerGeneration;
+        auto *watcher = request(m_bus, Service, QStringLiteral("Delete"), {id}, ReplyMode::InteractiveExistingOwner);
+        m_pendingDelete = watcher;
+        setStatus(text("Waiting for deletion authorization and result…"), true);
+        await<void>(watcher, [this, watcher, id, ownerGeneration](const auto &reply) {
+            if (m_pendingDelete != watcher)
+                return;
+            m_pendingDelete = nullptr;
+            const auto message = reply.reply();
+            if (message.type() == QDBusMessage::ReplyMessage && message.signature().isEmpty()) {
+                refresh({}, text("Personal certificate and private key deleted. %1"));
+                return;
+            }
+            const auto error = reply.isError() ? reply.error() : QDBusError(QDBusError::InvalidSignature, {});
+            if (serviceAbsent(error))
+                m_serviceAbsent = true;
+            switch (error.type()) {
+            case QDBusError::NoReply:
+            case QDBusError::Timeout:
+            case QDBusError::TimedOut:
+            case QDBusError::Disconnected:
+            case QDBusError::NoServer:
+            case QDBusError::InvalidSignature:
+                refresh(id, text("Deletion outcome could not be confirmed. %1"));
+                return;
+            case QDBusError::UnknownMethod:
+                if (ownerGeneration != m_serviceOwnerGeneration) {
+                    setStatus({});
+                    return;
+                }
+                m_deleteUnsupported = true;
+                setStatus(deleteUnsupportedMessage());
+                return;
+            default:
+                break;
+            }
+            if (error.name() == QStringLiteral("ru.medusa.sfera.Error.NotFound")) {
+                refresh(id, text("The selected personal certificate was not found. %1"));
+            } else if (error.name() == QStringLiteral("ru.medusa.sfera.Error.InvalidInput")) {
+                setStatus(text("Sfera rejected the certificate ID."));
+            } else {
+                setStatus(brokerError(error));
+            }
+        });
+    }
+
+    void stopWaitingForDelete()
+    {
+        auto *watcher = std::exchange(m_pendingDelete, nullptr);
+        watcher->disconnect(this);
+        watcher->deleteLater();
+        refresh({}, text("Stopped waiting. Deletion outcome could not be confirmed. %1"));
+    }
+
     template<typename Done>
     void saveOutput(const QString &title, const QString &path, const QString &filter, const QByteArray &bytes, Done done)
     {
@@ -1019,14 +1131,18 @@ private:
     QPushButton *m_refresh;
     QPushButton *m_sign;
     QPushButton *m_export;
+    QPushButton *m_delete;
     QPushButton *m_cancel;
     QTableWidget *m_table;
     QPlainTextEdit *m_details;
     QLabel *m_status;
     QDBusPendingCallWatcher *m_pendingSign = nullptr;
+    QDBusPendingCallWatcher *m_pendingDelete = nullptr;
     Phase m_phase = Phase::Idle;
     bool m_busy = false;
     bool m_serviceAbsent = false;
+    bool m_deleteUnsupported = false;
+    quint64 m_serviceOwnerGeneration = 0;
     unsigned int m_importSerial = 0;
     PasswordBuffer m_password;
     QString m_operation;

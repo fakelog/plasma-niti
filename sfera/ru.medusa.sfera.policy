@@ -25,4 +25,15 @@
       <allow_active>auth_self</allow_active>
     </defaults>
   </action>
+  <action id="ru.medusa.sfera.delete">
+    <description>Delete a personal certificate and private key</description>
+    <description xml:lang="ru">Удаление личного сертификата и закрытого ключа</description>
+    <message>Authentication is required to delete a personal certificate and private key.</message>
+    <message xml:lang="ru">Для удаления личного сертификата и закрытого ключа требуется аутентификация.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
 </policyconfig>

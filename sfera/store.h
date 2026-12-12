@@ -21,4 +21,5 @@ public:
     Error import(QByteArrayView container, QByteArrayView password, QString &id) const;
     Error list(QList<QByteArray> &certificates) const;
     Error sign(const QString &id, QByteArrayView data, QByteArray &signature) const;
+    Error remove(const QString &id) const;
 };
