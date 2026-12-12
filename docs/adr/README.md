@@ -35,6 +35,7 @@
 | [0006](0006-rust-first-incremental-migration.md) | Rust-first инкрементальная миграция | Accepted |
 | [0007](0007-metadata-storage-and-filesystem-layout.md) | Хранилище метаданных и файловая система | Accepted |
 | [0008](0008-exclusive-interface-ownership.md) | Исключительное владение интерфейсом | Accepted |
+| [0009](0009-system-trust-store-provider.md) | Провайдер системного хранилища доверия | Accepted |
 
 ## Сопутствующие документы
 

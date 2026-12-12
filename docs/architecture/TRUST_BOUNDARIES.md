@@ -15,7 +15,8 @@ UID-авторизация). Диаграммы валидны для Mermaid (f
 [0001](../adr/0001-independent-framework-and-clients.md) (клиенты вне ядра),
 [0002](../adr/0002-dbus-versioned-api-and-events.md) (публичный API — граница),
 [0005](../adr/0005-credential-and-secret-separation.md) (секреты/ключи),
-[0008](../adr/0008-exclusive-interface-ownership.md) (владение интерфейсом).
+[0008](../adr/0008-exclusive-interface-ownership.md) (владение интерфейсом),
+[0009](../adr/0009-system-trust-store-provider.md) (запись системного доверия).
 
 ## 1. Целевая карта границ (диаграмма)
 
@@ -77,6 +78,8 @@ flowchart TD
    `org.niti.SystemAgent1`, авторизация UID демона, группы `vpn`/`vpn-read`/
    `cert-read`/`trust-read`; отклонение `cert`/`trust`-записи и секретных полей
    до обработчика). Credential Broker — целевой (M3/M5).
+   Целевая запись системного доверия (M3) идёт через выделенный Trust Store
+   по ADR 0009, а не через сетевой агент или брокер ключей.
 4. **User/System secret contours**: изолированы друг от друга (TARGET.md §4).
    M0/M1: только User-контур (`niti_secrets`/`NITI_SECRET_B64`); `Secret.AuthorizeSecret`
    объявлен → `NotInstalled` (M4).

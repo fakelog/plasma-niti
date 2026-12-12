@@ -121,6 +121,11 @@ p11-kit (system trust), SoftHSM2 (software keys), TPM (hardware keys), NSS
 (application store), OpenSC (smart cards), File provider (PEM / PKCS#12), PKCS#11
 (cryptoki interface for keys and certificates).
 
+Запись системного доверия выполняет выделенный провайдер Trust Store по
+[ADR 0009](../adr/0009-system-trust-store-provider.md), не сетевой агент и не
+брокер ключей. [M3](../roadmap/MILESTONES.md#m3--credential-framework)
+определяет приёмку этого контура.
+
 ### 3.4. Consumers
 
 VPN, Wi-Fi, Ethernet, Apps / SDK.
@@ -395,6 +400,7 @@ security by design вместо избыточных root privileges; desktop-in
 - [`0006-rust-first-incremental-migration.md`](../adr/0006-rust-first-incremental-migration.md) — Rust-first инкрементальная миграция.
 - [`0007-metadata-storage-and-filesystem-layout.md`](../adr/0007-metadata-storage-and-filesystem-layout.md) — метаданные, файловая система, границы репозитория.
 - [`0008-exclusive-interface-ownership.md`](../adr/0008-exclusive-interface-ownership.md) — исключительное владение интерфейсом (один управляющий провайдер на интерфейс).
+- [`0009-system-trust-store-provider.md`](../adr/0009-system-trust-store-provider.md) — отдельная граница записи системного доверия.
 
 Эти ADR — основание целевых границ этого документа. Любое изменение решения —
 новый ADR, не переписывание существующего (правило согласованности docs/README).

@@ -44,7 +44,7 @@
 | `org.niti.error.AuthRequired` | polkit отказал на чувствительной операции (PUBLIC_API §8) | нет — «операция требует авторизации», без почему/какой путь |
 | `org.niti.error.InvalidRequest` | тело/вызов не является корректным запросом (не JSON / не метод) | нет |
 | `org.niti.error.InvalidArg` | аргумент не прошёл контрактную валидацию (id, enum, обязательное поле) | нет — имя поля, не значение секрета |
-| `org.niti.error.NotFound` | `profile_id`/`credential_id`/`link_name` не существует | нет |
+| `org.niti.error.NotFound` | `profile_id`/`credential_id`/`link_name` не существует; для `SetTrust` нет ни проверенного источника, ни управляемого якоря (PUBLIC_API §4.3) | нет |
 | `org.niti.error.Conflict` | (а) конкурентная операция с **новым** `operation_id` на том же объекте в переходном состоянии (PUBLIC_API §7.3); (б) тот же `operation_id` с другим запросом (другой метод или другой целевой объект/состояние) — токен принадлежит живой первой операции (PUBLIC_API §7.2) | нет — возвращает существующий `operation_id` (токен), не состояние и не содержимое профиля |
 | `org.niti.error.NotInstalled` | компонент/провайдер не установлен: M1 (текущее) — `Credential.ImportCredential`/`DeleteCredential`/`SetTrust` (M3), `Secret.AuthorizeSecret` (M4), `Policy.GetPolicy`/`SetPolicy` (M7), `Diagnostics.GetEntries` (M10) объявлены на API и возвращают `NotInstalled`; M0-путь — strongSwan/helper-кэш (CURRENT.md §1.2, §7.2) | нет — факт отсутствия, без пути к бинарнику |
 | `org.niti.error.ServiceUnavailable` | служба/провайдер не запущен/недоступен | нет |
@@ -121,9 +121,10 @@ error reply вызова `Connect*`, если вызов уже принят и 
 
 5.2. `Cancelled` — не ошибка метода (§2 строка `Cancelled`): это значение
 `reason=cancelled` единственного `ConnectionStateChanged` (EVENTS §3),
-публикуемого при отмене живой операции методом `CancelOperation(operation_id)`
-(PUBLIC_API §6.2/§6.3). Неизвестный/завершённый `operation_id` →
-`{accepted:false}` без события/ошибки (нет операции). Повторная отмена того же
+публикуемого при отмене живой отменяемой операции соединения методом
+`CancelOperation(operation_id)` (PUBLIC_API §6.2/§6.3). Неизвестный или
+завершённый `operation_id`, а также токен `SetTrust` дают `{accepted:false}`
+без события или ошибки. Повторная отмена того же
 `operation_id` идемпотентна (PUBLIC_API §7.1): не создаёт второй операции, не
 возвращает ошибку, не публикует второго события. Тот же `operation_id`,
 поданный как токен новой операции (другой метод/целевой объект/состояние),
@@ -169,7 +170,10 @@ error reply вызова `Connect*`, если вызов уже принят и 
    хэш-тело (§4.1). Паттерн одного id не валидирует другой; смешивать тесты
    нельзя: тест неверного `profile_id` (PUBLIC_API §3.1) и тест неверного
    `credential_id` (§3.2) — отдельные случаи; `sha256`-regex не валидирует `profile_id`, и наоборот.
-5. Отмена не ошибка метода (§5.2): `CancelOperation(operation_id)` живой операции → `{accepted:true}` и ровно один `ConnectionStateChanged(state=Disconnected, reason=cancelled)` (EVENTS §3/§4); неизвестный/завершённый токен → `{accepted:false}` без события; тот же токен для новой операции → `Conflict` (§2).
+5. Для отменяемой операции соединения `CancelOperation` даёт `{accepted:true}`
+   и один `ConnectionStateChanged(state=Disconnected, reason=cancelled)`.
+   Неизвестный, завершённый или относящийся к `SetTrust` токен даёт
+   `{accepted:false}` без события (§5.2).
 6. `Conflict` не раскрывает содержимого (§5.3): второй connect того же профиля с
    новым `operation_id` в переходном состоянии → `Conflict` с существующим
    `operation_id` (токен, не состояние); `CancelOperation` не порождает Conflict
