@@ -21,6 +21,7 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputMethodEvent>
@@ -1161,24 +1162,40 @@ public:
     explicit TrustPanel(QWidget *parent) : QWidget(parent)
     {
         auto *layout = new QVBoxLayout(this);
-        auto *description = new QLabel(text("View system trust anchors. This list is read-only."), this);
+        auto *description = new QLabel(
+            text("This view is read-only. Managed CA metadata does not show which certificates applications trust."),
+            this);
+        description->setTextFormat(Qt::PlainText);
         description->setWordWrap(true);
         layout->addWidget(description);
 
-        auto *actions = new QHBoxLayout;
         m_refresh = new QPushButton(text("&Refresh"), this);
         m_refresh->setEnabled(false);
-        actions->addWidget(m_refresh);
-        m_status = new QLabel(this);
-        m_status->setTextFormat(Qt::PlainText);
-        m_status->setWordWrap(true);
-        actions->addWidget(m_status, 1);
-        layout->addLayout(actions);
+        layout->addWidget(m_refresh, 0, Qt::AlignLeft);
 
-        m_anchors = new QListWidget(this);
+        auto *systemSection = new QGroupBox(text("System trust anchor labels"), this);
+        auto *systemLayout = new QVBoxLayout(systemSection);
+        m_systemStatus = addStatus(systemLayout, systemSection);
+        m_anchors = new QListWidget(systemSection);
         m_anchors->setAccessibleName(text("System trust anchors"));
         m_anchors->setEditTriggers(QAbstractItemView::NoEditTriggers);
-        layout->addWidget(m_anchors, 1);
+        systemLayout->addWidget(m_anchors);
+        layout->addWidget(systemSection, 1);
+
+        auto *managedSection = new QGroupBox(text("Niti-managed CA metadata"), this);
+        auto *managedLayout = new QVBoxLayout(managedSection);
+        m_managedStatus = addStatus(managedLayout, managedSection);
+        m_candidates = new QTableWidget(0, 5, managedSection);
+        m_candidates->setAccessibleName(text("Niti-managed CA metadata"));
+        m_candidates->setHorizontalHeaderLabels({text("Subject"), text("Issuer"), text("CA source"),
+                                                 text("Niti-managed anchor"), text("Credential ID")});
+        m_candidates->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+        m_candidates->verticalHeader()->hide();
+        m_candidates->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+        m_candidates->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        m_candidates->setWordWrap(false);
+        managedLayout->addWidget(m_candidates);
+        layout->addWidget(managedSection, 1);
 
         connect(m_refresh, &QPushButton::clicked, this, [this] { refresh(); });
     }
@@ -1187,47 +1204,110 @@ public:
     {
         if (m_client)
             return;
-        m_client = new TrustClient(QDBusConnection::systemBus(), this);
+        const auto bus = QDBusConnection::systemBus();
+        m_client = new TrustClient(bus, this);
+        auto *ownerWatcher = new QDBusServiceWatcher(QStringLiteral("org.niti.v1"), bus,
+            QDBusServiceWatcher::WatchForOwnerChange, this);
+        connect(ownerWatcher, &QDBusServiceWatcher::serviceOwnerChanged, this,
+            [this](const QString &, const QString &, const QString &newOwner) {
+                refresh(!newOwner.isEmpty());
+            });
         refresh();
     }
 
 private:
-    void refresh()
+    static QLabel *addStatus(QVBoxLayout *layout, QWidget *parent)
     {
+        auto *label = new QLabel(parent);
+        label->setTextFormat(Qt::PlainText);
+        label->setWordWrap(true);
+        layout->addWidget(label);
+        return label;
+    }
+
+    void refresh(bool requestSnapshots = true)
+    {
+        const auto generation = ++m_refreshGeneration;
         m_refresh->setEnabled(false);
         m_anchors->clear();
-        m_status->setText(text("Loading system trust…"));
-        m_client->refresh([this](const QStringList &labels, bool available) {
+        m_candidates->setRowCount(0);
+        m_pendingSnapshots = requestSnapshots ? 2 : 0;
+        if (!requestSnapshots) {
+            showStatus(m_systemStatus, text("System trust is unavailable."));
+            showStatus(m_managedStatus, text("Managed CA metadata is unavailable."));
+            m_refresh->setEnabled(true);
+            return;
+        }
+
+        m_systemStatus->setText(text("Loading system trust…"));
+        m_managedStatus->setText(text("Loading managed CA metadata…"));
+        m_client->refresh([this, generation](const QStringList &labels, bool available) {
+            if (generation != m_refreshGeneration)
+                return;
             if (!available) {
-                showStatus(text("System trust is unavailable."));
+                showStatus(m_systemStatus, text("System trust is unavailable."));
             } else if (labels.isEmpty()) {
-                showStatus(text("No system trust anchors found."));
+                showStatus(m_systemStatus, text("No system trust anchors found."));
             } else {
                 for (const auto &label : labels)
                     m_anchors->addItem(label.isEmpty() ? text("(Unnamed trust anchor)") : label);
-                m_status->clear();
+                m_systemStatus->clear();
             }
-            m_refresh->setEnabled(true);
+            finishSnapshot();
+        });
+        m_client->refreshManaged([this, generation](const QList<ManagedTrustCandidate> &candidates, bool available) {
+            if (generation != m_refreshGeneration)
+                return;
+            if (!available) {
+                showStatus(m_managedStatus, text("Managed CA metadata is unavailable."));
+            } else if (candidates.isEmpty()) {
+                showStatus(m_managedStatus, text("No managed CA candidates or anchors found."));
+            } else {
+                m_candidates->setRowCount(candidates.size());
+                int row = 0;
+                for (const auto &candidate : candidates) {
+                    m_candidates->setItem(row, 0, new QTableWidgetItem(candidate.subject));
+                    m_candidates->setItem(row, 1, new QTableWidgetItem(candidate.issuer));
+                    m_candidates->setItem(row, 2, new QTableWidgetItem(
+                        candidate.sourceAvailable ? text("Verified source available") : text("Verified source unavailable")));
+                    m_candidates->setItem(row, 3, new QTableWidgetItem(
+                        candidate.managedAnchor ? text("Present") : text("Not present")));
+                    m_candidates->setItem(row, 4, new QTableWidgetItem(candidate.credentialId));
+                    ++row;
+                }
+                m_managedStatus->clear();
+            }
+            finishSnapshot();
         });
     }
 
-    void showStatus(const QString &status)
+    void finishSnapshot()
     {
-        m_status->setText(status);
-        if (!isVisible())
+        if (--m_pendingSnapshots == 0)
+            m_refresh->setEnabled(true);
+    }
+
+    static void showStatus(QLabel *label, const QString &status)
+    {
+        label->setText(status);
+        if (!label->isVisible())
             return;
 #if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
-        QAccessibleAnnouncementEvent event(m_status, status);
+        QAccessibleAnnouncementEvent event(label, status);
 #else
-        QAccessibleEvent event(m_status, QAccessible::Alert);
+        QAccessibleEvent event(label, QAccessible::Alert);
 #endif
         QAccessible::updateAccessibility(&event);
     }
 
     TrustClient *m_client = nullptr;
     QPushButton *m_refresh;
-    QLabel *m_status;
+    QLabel *m_systemStatus;
+    QLabel *m_managedStatus;
     QListWidget *m_anchors;
+    QTableWidget *m_candidates;
+    quint64 m_refreshGeneration = 0;
+    int m_pendingSnapshots = 0;
 };
 
 } // namespace
