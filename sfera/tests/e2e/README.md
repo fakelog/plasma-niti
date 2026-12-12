@@ -15,18 +15,23 @@ and every artifact and fixture lives there.
 ```sh
 sfera/tests/e2e/run-e2e.sh              # build the broker, run, print a JSON report
 sfera/tests/e2e/run-e2e.sh --no-build   # reuse sfera/build/sfera-broker
-BROKER=/path/to/sfera-broker sfera/tests/e2e/run-e2e.sh --no-build
+BROKER=/tmp/<private-build>/sfera-broker sfera/tests/e2e/run-e2e.sh --no-build
 ```
 
 Exit status: `0` every runnable case passed, `1` a case failed, `2` setup
-problem. Set `SFERA_E2E_WORKDIR` to a fresh private directory to retain fixtures
-and logs for inspection; otherwise the runner creates and removes its own directory
-under `/tmp`. Set `SFERA_BUILD_DIR` to select another absolute build directory.
+problem. To retain fixtures and logs, set `SFERA_E2E_WORKDIR` to a fresh,
+empty private directory under `/tmp`, without symlinks in the path.
+Otherwise the runner creates and removes its own directory. `SFERA_BUILD_DIR`
+selects an absolute build directory. With `--no-build`, use a broker built
+from the audited checkout, under `sfera/` or `/tmp`, not an installed binary.
+Use the shell runner rather than invoking `harness/cases.py` directly:
+the runner sets the driver's private HOME, XDG search paths and OpenSSL
+configuration before Python imports the harness dependencies.
 
-The broker can also be driven directly:
+To check interrupted startup without launching the broker or a test bus:
 
 ```sh
-python3 sfera/tests/e2e/harness/cases.py sfera/build/sfera-broker --workdir DIR
+python3 -B -m unittest discover -s sfera/tests/e2e/harness -p test_process_cleanup.py
 ```
 
 ## Dependencies
@@ -35,6 +40,7 @@ python3 sfera/tests/e2e/harness/cases.py sfera/build/sfera-broker --workdir DIR
 |:--|:--|
 | `g++`, `make`, Qt6 (`Qt6Core`/`Qt6DBus` via `pkg-config`) | building the broker |
 | `openssl` + `libssl`/`libcrypto` | broker build; PKCS#12 and EC fixtures; signature verification |
+| `libcrypto.so.3` or `libcrypto.so.1.1` visible to the Python process | in-process AES for the Secret Service double, also required with `--no-build` |
 | `libsecret-1`, `gio-2.0` | broker build and its real client code |
 | `dbus-daemon` 1.16 (provides `ProcessFD` in `GetConnectionCredentials`) | the private bus |
 | `python3` with `dbus-python` and `python-gobject` (`Gio`, `GLib`) | the doubles and the cases |
@@ -63,7 +69,9 @@ with a particular keyring or persistence across a logout.
 `harness/secret_service_double.py` implements the session libsecret actually
 negotiates: `dh-ietf1024-sha256-aes128-cbc-pkcs7`, RFC 2409 group 2, with the
 AES-128 key derived as libsecret does (HKDF-SHA256, 32-byte zero salt, empty
-info, over the 128-byte shared secret). Plain sessions are refused for private
+info, over the 128-byte shared secret). The double performs AES through
+OpenSSL EVP in its own process; the session key is not a command-line
+argument. Plain sessions are refused for private
 material, mirroring the production rule that a key never crosses the provider
 bus in cleartext. `Dump()` exposes public metadata and lengths only, never a
 secret value.

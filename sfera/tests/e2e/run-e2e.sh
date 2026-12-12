@@ -38,37 +38,63 @@ for tool in "$@"; do
 done
 [ -n "$missing" ] && { echo "missing tools:$missing" >&2; exit 2; }
 
-python3 - "$here" <<'PY' || exit 2
-import sys, importlib
-sys.path.insert(0, sys.argv[1] + "/harness")
-need = [
-    ("dbus", "dbus-python"), ("gi", "python-gobject"),
-    ("gi.repository.Gio", "python-gobject"), ("gi.repository.GLib", "python-gobject"),
-]
-bad = []
-for module, package in need:
-    try:
-        importlib.import_module(module)
-    except ImportError:
-        bad.append(package)
-if bad:
-    print("missing Python modules: " + ", ".join(sorted(set(bad))), file=sys.stderr)
-    raise SystemExit(2)
-PY
+# Every Python process of this runner gets its HOME, XDG user and system paths
+# and TMPDIR inside a private directory under /tmp; the driver's single
+# dependency check then reports a missing module or libcrypto precisely.
+control=$(mktemp -d /tmp/sfera-e2e-runner.XXXXXX) || exit 2
+workdir=
+remove_workdir=
+cleanup() {
+    if [ -n "$remove_workdir" ]; then rm -rf -- "$remove_workdir"; fi
+    rm -rf -- "$control"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+mkdir -p "$control/home/.config" "$control/home/.local/share" "$control/home/.local/state" \
+         "$control/home/.cache" "$control/tmp" "$control/xdg-config-dirs" "$control/xdg-data-dirs"
+controlled_env() {
+    env -i \
+        PATH="${PATH:-/usr/bin}" \
+        HOME="$control/home" \
+        TMPDIR="$control/tmp" \
+        XDG_CONFIG_HOME="$control/home/.config" \
+        XDG_DATA_HOME="$control/home/.local/share" \
+        XDG_STATE_HOME="$control/home/.local/state" \
+        XDG_CACHE_HOME="$control/home/.cache" \
+        XDG_CONFIG_DIRS="$control/xdg-config-dirs" \
+        XDG_DATA_DIRS="$control/xdg-data-dirs" \
+        OPENSSL_CONF="$control/openssl.cnf" \
+        LANG=C.UTF-8 \
+        LC_ALL=C.UTF-8 \
+        "$@"
+}
+printf '# Private OpenSSL configuration of the Sfera e2e runner.\n' >"$control/openssl.cnf"
+
+check() {
+    controlled_env python3 -B "$here/harness/cases.py" --check "$@" || exit 2
+}
+
+# A fresh, empty, symlink-free work directory; a caller-supplied one is never
+# reused, so an earlier run's files or config cannot leak into this one. Only a
+# directory this runner created is removed again.
+remove_workdir=
+if [ -n "${SFERA_E2E_WORKDIR:-}" ]; then
+    workdir=$SFERA_E2E_WORKDIR
+else
+    workdir=$(mktemp -d /tmp/sfera-e2e.XXXXXX)
+    remove_workdir=$workdir
+fi
+check --workdir "$workdir"
 
 if [ "$build_it" = 1 ]; then
     echo "building the broker" >&2
     make -C "$sfera" OUT="$build" "$build/sfera-broker" >&2
 fi
 
-[ -x "$broker" ] || { echo "broker binary not executable: $broker" >&2; exit 2; }
-
-if [ -n "${SFERA_E2E_WORKDIR:-}" ]; then
-    workdir=$SFERA_E2E_WORKDIR
-else
-    workdir=$(mktemp -d /tmp/sfera-e2e.XXXXXX)
-    trap 'rm -rf -- "$workdir"' EXIT
-fi
+check --broker "$broker"
 echo "work directory: $workdir" >&2
 
-python3 -B "$here/harness/cases.py" "$broker" --workdir "$workdir"
+controlled_env python3 -B "$here/harness/cases.py" "$broker" --workdir "$workdir"

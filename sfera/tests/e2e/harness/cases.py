@@ -30,6 +30,7 @@ import subprocess
 import sys
 import time
 import traceback
+from contextlib import contextmanager
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -112,10 +113,20 @@ def write_bus_config(path, socket):
 
 
 def clean_env(workdir, name):
-    """A hermetic environment: own HOME/XDG dirs, no ambient bus or keyring."""
+    """A hermetic environment: own HOME/XDG dirs, no ambient bus or keyring.
+
+    XDG_CONFIG_DIRS and XDG_DATA_DIRS are replaced as well, so a child does not
+    search /etc/xdg, /usr/local/share or /usr/share; OPENSSL_CONF names the
+    suite's private config instead of the host's openssl.cnf.
+    """
     home = os.path.join(workdir, f"home-{name}")
     runtime = os.path.join(workdir, f"runtime-{name}")
-    for directory in (home, runtime, os.path.join(home, ".local", "share"),
+    tmp = os.path.join(workdir, f"tmp-{name}")
+    config_dirs = os.path.join(workdir, f"xdg-config-dirs-{name}")
+    data_dirs = os.path.join(workdir, f"xdg-data-dirs-{name}")
+    for directory in (home, runtime, tmp, config_dirs, data_dirs,
+                      os.path.join(home, ".local", "share"),
+                      os.path.join(home, ".local", "state"),
                       os.path.join(home, ".config"), os.path.join(home, ".cache")):
         os.makedirs(directory, exist_ok=True)
     os.chmod(runtime, 0o700)
@@ -124,11 +135,15 @@ def clean_env(workdir, name):
         "HOME": home,
         "XDG_RUNTIME_DIR": runtime,
         "XDG_DATA_HOME": os.path.join(home, ".local", "share"),
+        "XDG_STATE_HOME": os.path.join(home, ".local", "state"),
         "XDG_CONFIG_HOME": os.path.join(home, ".config"),
         "XDG_CACHE_HOME": os.path.join(home, ".cache"),
+        "XDG_CONFIG_DIRS": config_dirs,
+        "XDG_DATA_DIRS": data_dirs,
+        "OPENSSL_CONF": fixtures.private_openssl_config(workdir),
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
-        "TMPDIR": workdir,
+        "TMPDIR": tmp,
     }
 
 
@@ -141,13 +156,28 @@ class Harness:
         self.python = python
         self.processes = {}
         self.address = None
+        self.stopping = False
+        self.changing_children = False
+        self.interrupted = None
+
+    @contextmanager
+    def child_change(self):
+        self.changing_children = True
+        try:
+            yield
+        finally:
+            self.changing_children = False
+            if self.interrupted is not None:
+                signum = self.interrupted
+                self.interrupted = None
+                self.on_signal(signum, None)
 
     def spawn(self, label, args, env):
         log_path = os.path.join(self.workdir, f"{label}.log")
-        handle = open(log_path, "ab")
-        process = subprocess.Popen(args, env=env, stdout=handle, stderr=subprocess.STDOUT,
-                                   start_new_session=True)
-        self.processes[label] = (process, handle)
+        with self.child_change(), open(log_path, "ab") as handle:
+            process = subprocess.Popen(args, env=env, stdout=handle, stderr=subprocess.STDOUT,
+                                       start_new_session=True)
+            self.processes[label] = process
         return process
 
     def wait_for_name(self, name, timeout=20.0):
@@ -164,6 +194,27 @@ class Harness:
             return False
         finally:
             bus.close()
+
+    def check_dependencies(self):
+        """Fail before anything is spawned when a dependency is missing."""
+        fixtures.check_dependencies(self.workdir, self.python)
+
+    def on_signal(self, signum, frame):
+        """Stop the children this harness started, including during startup.
+
+        Processes are spawned detached in their own session, so without this the
+        bus or a double outlives an interrupted runner.
+        """
+        del frame
+        if self.stopping:
+            return
+        if self.changing_children:
+            if self.interrupted is None:
+                self.interrupted = signum
+            return
+        self.stopping = True
+        self.stop()
+        raise SystemExit(128 + signum)
 
     def start(self):
         config = os.path.join(self.workdir, "session.conf")
@@ -200,34 +251,29 @@ class Harness:
             raise RuntimeError("sfera-broker did not own its service name")
 
     def stop_broker(self):
-        entry = self.processes.pop("broker", None)
-        if not entry:
-            return
-        process, handle = entry
-        process.terminate()
-        try:
-            process.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=5)
-        handle.close()
+        self.stop_process("broker", 15)
 
     def stop(self):
-        for label in list(self.processes):
-            process, handle = self.processes.pop(label)
+        for label in reversed(tuple(self.processes)):
+            self.stop_process(label, 5)
+
+    def stop_process(self, label, timeout):
+        with self.child_change():
+            process = self.processes.pop(label, None)
+            if process is None:
+                return
             try:
                 os.killpg(os.getpgid(process.pid), signal.SIGTERM)
             except ProcessLookupError:
                 pass
             try:
-                process.wait(timeout=5)
+                process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(os.getpgid(process.pid), signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 process.wait(timeout=5)
-            handle.close()
 
     # -- shorthands ---------------------------------------------------------
     def client(self):
@@ -713,31 +759,138 @@ def run_coverage_notices(result):
         "the harness never authorizes through the host authority")
 
 
+def setup_problem(message):
+    print(f"setup problem: {message}", file=sys.stderr)
+    return 2
+
+
+def real_path(path):
+    """`path` with symlinks resolved, or None when any part of it is missing."""
+    if not os.path.exists(path):
+        return None
+    return os.path.realpath(path)
+
+
+def inside(path, root):
+    root = os.path.realpath(root)
+    return path == root or path.startswith(root + os.sep)
+
+
+def checked_broker(path, sfera):
+    """The audited broker binary: a regular, non-symlink file in the checkout or /tmp."""
+    absolute = os.path.abspath(path)
+    resolved = real_path(absolute)
+    if resolved is None:
+        return None, f"broker binary not found: {absolute}"
+    if resolved != absolute:
+        return None, f"broker binary is reached through a symlink: {absolute} -> {resolved}"
+    if not inside(resolved, sfera) and not inside(resolved, "/tmp"):
+        return None, f"broker binary is outside the checkout and /tmp: {resolved}"
+    if not os.path.isfile(resolved) or not os.access(resolved, os.X_OK):
+        return None, f"broker binary is not an executable file: {resolved}"
+    return resolved, None
+
+
+def checked_workdir(path):
+    """A fresh, empty, symlink-free private directory under /tmp."""
+    absolute = os.path.abspath(path)
+    resolved = real_path(absolute)
+    if resolved is not None and resolved != absolute:
+        return None, f"work directory is reached through a symlink: {absolute} -> {resolved}"
+    if resolved is not None:
+        if not inside(resolved, "/tmp"):
+            return None, f"work directory is outside /tmp: {resolved}"
+        if not os.path.isdir(resolved):
+            return None, f"work directory is not a directory: {resolved}"
+        if os.listdir(resolved):
+            return None, f"work directory is not empty: {resolved}"
+        return resolved, None
+    parent = real_path(os.path.dirname(absolute))
+    if parent is None or parent != os.path.dirname(absolute) or not inside(parent, "/tmp"):
+        return None, f"work directory would be created outside /tmp: {absolute}"
+    return absolute, None
+
+
+def check_targets(workdir, broker, sfera):
+    """Validate the audited paths without generating a fixture or starting anything."""
+    if workdir is not None:
+        workdir, problem = checked_workdir(workdir)
+        if problem:
+            return setup_problem(problem)
+        os.makedirs(workdir, exist_ok=True)
+    if broker is not None:
+        _, problem = checked_broker(broker, sfera)
+        if problem:
+            return setup_problem(problem)
+    return 0
+
+
+def take_option(argv, name):
+    """Remove `name VALUE` from `argv` and return VALUE, or None when absent."""
+    if name not in argv:
+        return None
+    index = argv.index(name)
+    if index + 1 >= len(argv):
+        raise ValueError(f"{name} needs a value")
+    value = argv[index + 1]
+    del argv[index:index + 2]
+    return value
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv:
-        print("usage: cases.py <sfera-broker> [--workdir DIR]", file=sys.stderr)
+        print("usage: cases.py <sfera-broker> [--workdir DIR]\n"
+              "       cases.py --check [--workdir DIR] [--broker PATH]", file=sys.stderr)
         return 2
-    broker = os.path.abspath(argv[0])
-    workdir = None
-    if "--workdir" in argv:
-        workdir = argv[argv.index("--workdir") + 1]
-    if not os.path.isfile(broker):
-        print(f"broker binary not found: {broker}", file=sys.stderr)
-        return 2
+    check = "--check" in argv
+    if check:
+        argv.remove("--check")
+    sfera = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+    try:
+        workdir = take_option(argv, "--workdir")
+        audited = take_option(argv, "--broker")
+    except ValueError as error:
+        return setup_problem(str(error))
+    if check:
+        if workdir is None and audited is None:
+            return setup_problem("--check needs --workdir or --broker")
+        if argv:
+            return setup_problem(f"unexpected arguments: {' '.join(argv)}")
+        return check_targets(workdir, audited, sfera)
+    if not argv:
+        return setup_problem("usage: cases.py <sfera-broker> [--workdir DIR]")
+    if len(argv) > 1 or audited is not None:
+        return setup_problem(f"unexpected arguments: {' '.join(argv + ([audited] if audited else []))}")
+    broker, problem = checked_broker(argv[0], sfera)
+    if problem:
+        return setup_problem(problem)
     if workdir is None:
         import tempfile
-        workdir = tempfile.mkdtemp(prefix="sfera-e2e-")
+        workdir = tempfile.mkdtemp(prefix="sfera-e2e-", dir="/tmp")
     else:
+        workdir, problem = checked_workdir(workdir)
+        if problem:
+            return setup_problem(problem)
         os.makedirs(workdir, exist_ok=True)
 
     result = Result()
     run_coverage_notices(result)
     harness = Harness(workdir, broker)
-    fixtures_dir = os.path.join(workdir, "fixtures")
-    os.makedirs(fixtures_dir, exist_ok=True)
-    identity_rsa = fixtures.make_keypair(fixtures_dir, "rsa", "rsa")
-    identity_ec = fixtures.make_keypair(fixtures_dir, "ec", "ec")
+    # Installed before the first fixture or child: a signal during setup or
+    # startup must still take the detached bus and doubles down with the suite.
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, harness.on_signal)
+    try:
+        # The only dependency check: a missing module or libcrypto is named here,
+        # before a fixture, a bus, a double or the broker is started.
+        harness.check_dependencies()
+        fixtures_dir = os.path.join(workdir, "fixtures")
+        os.makedirs(fixtures_dir, exist_ok=True)
+        identity_rsa = fixtures.make_keypair(fixtures_dir, "rsa", "rsa")
+        identity_ec = fixtures.make_keypair(fixtures_dir, "ec", "ec")
+    except Exception as error:  # noqa: BLE001 - report the setup problem, never hide it
+        return setup_problem(f"{type(error).__name__}: {error}")
 
     try:
         harness.start()

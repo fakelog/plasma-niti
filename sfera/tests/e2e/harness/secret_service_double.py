@@ -11,19 +11,22 @@ provider" and keeps them apart from the real-provider lane (README.md).
 Session: libsecret always asks for dh-ietf1024-sha256-aes128-cbc-pkcs7. The
 double performs RFC 2409 group-2 Diffie-Hellman and derives the AES-128 key the
 way libsecret does: HKDF-SHA256 with a 32-byte zero salt, empty info, over the
-128-byte big-endian shared secret. Plain sessions are refused (see SetMode
-"plain-only", which exists to prove the production side fails closed).
+128-byte big-endian shared secret. The AES-128-CBC step runs in process through
+the OpenSSL EVP API of the libcrypto the broker links, so the session key never
+reaches another process's argv, environment or output. Plain sessions are
+refused (see SetMode "plain-only", which exists to prove the production side
+fails closed).
 
 Everything the harness uses to inspect or perturb the store is on a separate,
 test-only interface `org.niti.sfera.test.Store`; production code never
 references it.
 """
 
+import ctypes
 import hashlib
 import hmac
 import json
 import os
-import subprocess
 import sys
 
 import dbus
@@ -70,14 +73,77 @@ def _hkdf_sha256(ikm, length):
     return okm[:length]
 
 
+def _load_libcrypto():
+    """Load the libcrypto the broker links, by its soname; no filename probing."""
+    for soname in ("libcrypto.so.3", "libcrypto.so.1.1"):
+        try:
+            return ctypes.CDLL(soname)
+        except OSError:
+            continue
+    raise RuntimeError(
+        "libcrypto.so.3/libcrypto.so.1.1 unavailable: the Sfera e2e secret-service "
+        "double needs OpenSSL libcrypto for its AES-128-CBC session")
+
+
+LIBCRYPTO = _load_libcrypto()
+LIBCRYPTO.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+LIBCRYPTO.EVP_CIPHER_CTX_new.argtypes = []
+LIBCRYPTO.EVP_CIPHER_CTX_free.restype = None
+LIBCRYPTO.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+LIBCRYPTO.EVP_aes_128_cbc.restype = ctypes.c_void_p
+LIBCRYPTO.EVP_aes_128_cbc.argtypes = []
+LIBCRYPTO.EVP_CipherInit_ex.restype = ctypes.c_int
+LIBCRYPTO.EVP_CipherInit_ex.argtypes = [
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+LIBCRYPTO.EVP_CIPHER_CTX_set_padding.restype = ctypes.c_int
+LIBCRYPTO.EVP_CIPHER_CTX_set_padding.argtypes = [ctypes.c_void_p, ctypes.c_int]
+LIBCRYPTO.EVP_CipherUpdate.restype = ctypes.c_int
+LIBCRYPTO.EVP_CipherUpdate.argtypes = [
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
+    ctypes.c_char_p, ctypes.c_int]
+LIBCRYPTO.EVP_CipherFinal_ex.restype = ctypes.c_int
+LIBCRYPTO.EVP_CipherFinal_ex.argtypes = [
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+
+
 def _aes_cbc(key, iv, data, decrypt):
-    args = ["openssl", "enc", "-aes-128-cbc", "-nopad", "-K", key.hex(), "-iv", iv.hex()]
-    if decrypt:
-        args.insert(3, "-d")
-    out = subprocess.run(args, input=data, capture_output=True, check=False)
-    if out.returncode != 0:
-        raise RuntimeError(f"openssl failed: {out.stderr.decode(errors='replace').strip()}")
-    return out.stdout
+    """AES-128-CBC without padding, via EVP_CipherInit_ex/EVP_CipherUpdate.
+
+    EVP_CIPHER_CTX_set_padding(ctx, 0) is the -nopad of the previous invocation;
+    the PKCS#7 layer stays in _pad/_unpad.
+    """
+    key = bytes(key)
+    iv = bytes(iv)
+    data = bytes(data)
+    if len(key) != 16 or len(iv) != 16:
+        raise ValueError("AES-128-CBC needs a 16-byte key and a 16-byte IV")
+    if len(data) % 16:
+        raise ValueError("ciphertext is not a whole number of AES blocks")
+    ctx = LIBCRYPTO.EVP_CIPHER_CTX_new()
+    if not ctx:
+        raise RuntimeError("EVP_CIPHER_CTX_new failed")
+    try:
+        if LIBCRYPTO.EVP_CipherInit_ex(
+                ctx, LIBCRYPTO.EVP_aes_128_cbc(), None, key, iv,
+                0 if decrypt else 1) != 1:
+            raise RuntimeError("EVP_CipherInit_ex failed")
+        if LIBCRYPTO.EVP_CIPHER_CTX_set_padding(ctx, 0) != 1:
+            raise RuntimeError("EVP_CIPHER_CTX_set_padding failed")
+        out = ctypes.create_string_buffer(len(data) + 16)
+        written = ctypes.c_int(0)
+        total = 0
+        if LIBCRYPTO.EVP_CipherUpdate(ctx, ctypes.addressof(out),
+                                      ctypes.byref(written), data, len(data)) != 1:
+            raise RuntimeError("EVP_CipherUpdate failed")
+        total += written.value
+        if LIBCRYPTO.EVP_CipherFinal_ex(ctx, ctypes.addressof(out) + total,
+                                        ctypes.byref(written)) != 1:
+            raise RuntimeError("EVP_CipherFinal_ex failed")
+        total += written.value
+        return out.raw[:total]
+    finally:
+        LIBCRYPTO.EVP_CIPHER_CTX_free(ctx)
 
 
 def _pad(data):
