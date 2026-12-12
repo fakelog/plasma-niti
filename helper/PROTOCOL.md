@@ -187,8 +187,11 @@ PKCS#11 URI. Для `add` и `remove` используется другое пр
 якорями с именем `niti-<hex>.pem`, созданными Niti, а не произвольными
 системными якорями из `list`.
 
-`add` копирует сертификат из хранилища strongSwan в
-`/etc/ca-certificates/trust-source/anchors` и выполняет `update-ca-trust extract`.
+`add` принимает из хранилища strongSwan только одиночный PEM-сертификат
+с `Basic Constraints: CA=TRUE` и отпечатком DER, совпадающим с запрошенным ID.
+Некорректный объект даёт `invalid_arg` до записи. В
+`/etc/ca-certificates/trust-source/anchors` записывается заново сформированный
+PEM сертификата, затем выполняется `update-ca-trust extract`.
 
 ## Права
 

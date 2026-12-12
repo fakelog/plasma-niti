@@ -84,6 +84,10 @@ fn add(request: &Request) -> Reply {
         Ok(content) => content,
         Err(_) => return Reply::err(Error::Failed, "Не удалось прочитать сертификат."),
     };
+    let content = match prepare_anchor(&id, &content) {
+        Ok(content) => content,
+        Err(err) => return Reply::from_error(err),
+    };
 
     let hex = id.trim_start_matches("sha256:");
     let target = Path::new(paths::TRUST_ANCHORS).join(format!("niti-{hex}.pem"));
@@ -96,6 +100,27 @@ fn add(request: &Request) -> Reply {
         return Reply::from_error(err);
     }
     Reply::ok(json!({ "id": id, "added": true }))
+}
+
+fn prepare_anchor(id: &str, content: &[u8]) -> Result<Vec<u8>, Error> {
+    let text = std::str::from_utf8(content).map_err(|_| Error::InvalidArg)?;
+    let mut lines = text.trim().lines();
+    if lines.next() != Some("-----BEGIN CERTIFICATE-----")
+        || lines.next_back() != Some("-----END CERTIFICATE-----")
+    {
+        return Err(Error::InvalidArg);
+    }
+    let der = cert::base64_decode(&lines.collect::<String>()).ok_or(Error::InvalidArg)?;
+    let (remainder, certificate) =
+        x509_parser::parse_x509_certificate(&der).map_err(|_| Error::InvalidArg)?;
+    let is_ca = certificate
+        .basic_constraints()
+        .map_err(|_| Error::InvalidArg)?
+        .is_some_and(|extension| extension.value.ca);
+    if !remainder.is_empty() || !is_ca || cert::certificate_id(&der) != id {
+        return Err(Error::InvalidArg);
+    }
+    Ok(cert::certificate_pem(&der).into_bytes())
 }
 
 fn remove(request: &Request) -> Reply {
@@ -149,6 +174,28 @@ fn update_ca_trust() -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trust_add_accepts_only_the_selected_ca_certificate() {
+        let ca = include_bytes!("../tests/fixtures/ca.pem");
+        let client = include_bytes!("../tests/fixtures/client.pem");
+        let ca_id = "sha256:1fdc8ae486e5de0d35de46ef47d4c3490b4b593c2bc44907fc9d03afb248870a";
+        let client_id = "sha256:65bbd9869b08ea0b4d8002e161f1586b986976721045e81a91d98fbcb01ae9e8";
+        assert_eq!(prepare_anchor(ca_id, ca).unwrap().as_slice(), ca);
+        assert!(
+            matches!(prepare_anchor(client_id, client), Err(Error::InvalidArg)),
+            "an end-entity certificate was accepted as a CA"
+        );
+        assert!(
+            matches!(prepare_anchor(client_id, ca), Err(Error::InvalidArg)),
+            "the anchor did not match the selected fingerprint"
+        );
+        let bundle = [ca.as_slice(), client.as_slice()].concat();
+        assert!(
+            matches!(prepare_anchor(ca_id, &bundle), Err(Error::InvalidArg)),
+            "an extra PEM object entered the trust store"
+        );
+    }
 
     #[test]
     fn anchors_are_paired_with_their_labels() {

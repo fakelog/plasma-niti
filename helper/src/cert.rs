@@ -97,9 +97,7 @@ fn parse_pem(pem: &str, path: &Path) -> Option<CertFile> {
     let der = base64_decode(&block)?;
     let (_, cert) = x509_parser::parse_x509_certificate(&der).ok()?;
 
-    let mut hasher = Sha256::new();
-    hasher.update(&der);
-    let id = format!("sha256:{}", hex(&hasher.finalize()));
+    let id = certificate_id(&der);
 
     let mut san = Vec::new();
     let mut eku = Vec::new();
@@ -319,9 +317,7 @@ fn store_der(der: &[u8], detect_ca: bool) -> Result<Option<Value>, Error> {
             .flatten()
             .is_some_and(|ext| ext.value.ca);
 
-    let mut hasher = Sha256::new();
-    hasher.update(der);
-    let id = format!("sha256:{}", hex(&hasher.finalize()));
+    let id = certificate_id(der);
     let file = format!("niti-{}.pem", &id["sha256:".len()..]);
     let dir = match is_ca {
         true => paths::X509CA,
@@ -329,8 +325,7 @@ fn store_der(der: &[u8], detect_ca: bool) -> Result<Option<Value>, Error> {
     };
     let path = Path::new(dir).join(&file);
 
-    let encoded = base64_encode(der);
-    let pem = format!("-----BEGIN CERTIFICATE-----\n{encoded}\n-----END CERTIFICATE-----\n");
+    let pem = certificate_pem(der);
     write_file(&path, pem.as_bytes(), 0o644)?;
 
     let parsed = parse_pem(&pem, &path).ok_or(Error::Failed)?;
@@ -465,6 +460,15 @@ fn all_pem_blocks(pem: &str) -> Vec<(String, String)> {
         }
     }
     blocks
+}
+
+pub(crate) fn certificate_id(der: &[u8]) -> String {
+    format!("sha256:{}", hex(&Sha256::digest(der)))
+}
+
+pub(crate) fn certificate_pem(der: &[u8]) -> String {
+    let encoded = base64_encode(der);
+    format!("-----BEGIN CERTIFICATE-----\n{encoded}\n-----END CERTIFICATE-----\n")
 }
 
 pub fn hex(bytes: &[u8]) -> String {
