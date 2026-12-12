@@ -12,7 +12,8 @@ systemd/dbus/провайдеров** из согласованной цели, 
 
 Проверки пакетирования ограничены сборкой и проверкой содержимого артефакта
 без установки. Проверки установленного пакета, обновления и удаления не
-проводятся (см. [границы проверок](TESTING.md)).
+проводятся (см. [границы проверок](TESTING.md)); будущие изолированные проверки
+на подготовленном дереве — §9.
 
 ## 1. Текущий пакет `plasma-niti` (подтверждено `PKGBUILD`, `install.sh`, `install-system.sh`)
 
@@ -43,7 +44,7 @@ systemd/dbus/провайдеров** из согласованной цели, 
 | `niti-system-agent` (M1) | `/usr/lib/niti/niti-system-agent` | `systemd/niti-system-agent.service` → юнит; `dbus/org.niti.SystemAgent.service` + `dbus/org.niti.SystemAgent.conf` |
 | Перевод `tr` `.mo` | `/usr/share/locale/tr/LC_MESSAGES/plasma_applet_org.kde.plasma.networkmanagement.mo` | имя пакета `networkmanagement`, а не `networkd` |
 | Политика polkit M0 (переходная) | `/usr/share/polkit-1/actions/org.kde.niti.helper.policy` | actions `vpn`, `vpn.read`, `cert`, `cert.read`, `trust`, `trust.read` (argv1-группы helper) |
-| Политика polkit M1 (текущая граница API) | `/usr/share/polkit-1/actions/org.niti.v1.policy` | 12 действий `org.niti.v1.*` по операции; записи `auth_admin_keep`, чтения без polkit, `owner` `unix-user:niti`; live-проверка `crates/niti-daemon/tests/polkit_live.rs` |
+| Политика polkit M1 (текущая граница API) | `/usr/share/polkit-1/actions/org.niti.v1.policy` | 12 действий `org.niti.v1.*` по операции; записи `auth_admin_keep`, чтения без polkit, `owner` `unix-user:niti`; проверка `crates/niti-daemon/tests/polkit_live.rs` (`#[ignore]`, без песочницы пропускается) |
 | Правила polkit | `/usr/share/polkit-1/rules.d/10-plasma-niti.rules` | беспарольный доступ к сетевым действиям systemd/NetworkManager/iwd для `wheel`/`sudo` (не действия helper/демона) |
 | systemd-юниты M1 | `/usr/lib/systemd/system/niti-daemon.service`, `/usr/lib/systemd/system/niti-system-agent.service` | `Type=dbus`, `BusName=org.niti.v1` / `org.niti.SystemAgent`, `User=niti` (демон), `StateDirectory=niti/state`; `sysusers.d/niti.conf` (пользователь/группа `niti`) |
 | D-Bus M1 | `/usr/share/dbus-1/system.d/org.niti.v1.conf`, `org.niti.SystemAgent.conf`; `/usr/share/dbus-1/system-services/org.niti.v1.service`, `org.niti.SystemAgent.service` | политика: daemon владеет `org.niti.v1`, клиенты могут вызывать; агент владеет `org.niti.SystemAgent` |
@@ -65,9 +66,11 @@ systemd/dbus/провайдеров** из согласованной цели, 
   чтения без polkit, `owner` `unix-user:niti` — по адресу `systemd/niti-daemon.service`
   `User=niti`); агент — UID вызывающего. Пути/имена юнитов, сервисов и conf
   (`systemd/`, `dbus/`, `polkit/org.niti.v1.policy`) обязаны совпадать с
-  установленными файлами; расхождение — молчаливый отказ на шине. Live-проверка
-  только `crates/niti-daemon/tests/polkit_live.rs` (12 действий, fail-closed);
-  совпадение файлов пакета тестом не проверяется.
+  установленными файлами; расхождение — молчаливый отказ на шине. Авторизация на
+  приватной шине проверяется заглушкой (`Authorizer::mock`), не `polkitd`;
+  `crates/niti-daemon/tests/polkit_live.rs` (12 действий, fail-closed) помечен
+  `#[ignore]` и в обычном прогоне не выполняется. Совпадение файлов пакета
+  тестом не проверяется — целевая проверка в §9.
 
 ### 1.3 Скрипты установки
 
@@ -92,9 +95,10 @@ systemd/dbus/провайдеров** из согласованной цели, 
 (`cargo test --locked --manifest-path helper/Cargo.toml`) и `workspace`
 (`cargo test --locked --workspace`) на `push`, `pull_request` и `workflow_dispatch`;
 он **ещё ни разу не выполнялся в GitHub Actions** — выполненного run нет, «тесты
-проходят в CI» не утверждается. Локальные результаты (не CI): helper 37/0
-(M0-базис), workspace 188/0 (включая live-polkit sandbox; live-polkit 12 действий — отдельный
-тест с пропуском без песочницы; тот же 188/0 на чистом добавляемом снапшоте).
+проходят в CI» не утверждается. Локальные результаты — **историческая запись**
+(не CI, дерево ими не перепроверяется): helper 37/0 (M0-базис), workspace 188/0;
+live-polkit — отдельный `#[ignore]`-тест (12 действий, пропуск без песочницы), в
+прогон 188 не входит; тот же 188/0 на чистом добавляемом снапшоте.
 Пакет CI по-прежнему не собирает и `makepkg` не запускался: `release.yml` и
 `staging-release.yml` — только вручную (`workflow_dispatch`), тегируют версию из
 `PKGBUILD`, генерируют changelog, пакуют source tarball
@@ -128,7 +132,8 @@ Rust-first (демон/агент/SQLite) без Python в новом конту
 `dbus/org.niti.v1.conf`, `org.niti.v1.service`, `org.niti.SystemAgent.conf`/`.service`,
 `polkit/org.niti.v1.policy` (12 действий) + переходная `polkit/org.kde.niti.helper.policy`,
 `crates/*/Cargo.toml` workspace (сборка `cargo build --release --locked --workspace`,
-тесты `cargo test --workspace --locked` 188/0 локально + live-polkit 12 отдельно;
+тесты `cargo test --workspace --locked` 188/0 — исторический локальный прогон,
+live-polkit — отдельный `#[ignore]`-тест;
 GitHub Actions/makepkg не запускались — §1.4). Целевая раскладка ниже — что
 осталось реализовать (M2+/M3+/M5/M6/M9/M10), не описание существующих файлов.
 
@@ -177,7 +182,9 @@ Polkit, tracing/journald, Qt6/QML/Kirigami для Plasma.
   не D-Bus. D-Bus contract tests: M1 поверхность покрыта
   `crates/niti-daemon/tests/{dbus_integration_tests,connect_regression,polkit_live}.rs`
   (M1 принят по локальным проверкам; полная матрица приёмки M1 — `MILESTONES.md` §2);
-  целевые уровни/провайдерские контракты — M2+/M5.
+  на приватной шине авторизация подменена заглушкой `Authorizer::mock`, `polkit_live`
+  помечен `#[ignore]`; точный ответ `GetVersion` и полные имена ошибок не проверяются
+  (`TESTING.md` §2.3, §2.9); целевые уровни/провайдерские контракты — M2+/M5.
 
 ### 2.3 Провайдеры и layout
 
@@ -214,8 +221,10 @@ Polkit, tracing/journald, Qt6/QML/Kirigami для Plasma.
    и его работа на чужой машине не проверяются тестами репозитория. Тестовый
    workflow `test.yml` (jobs `helper` + `workspace`, `cargo test --locked`) и
    `makepkg` не выполнялись ни разу: «тесты проходят в CI» и «пакет
-   собирается» не утверждаются (локально helper 37/0 — M0-базис; workspace
-   188/0 + live-polkit 12 отдельно, тот же 188/0 на чистом добавляемом
+   собирается» не утверждаются. Записанные прогоны относятся только к M0/M1
+   (локально, историческая запись: helper 37/0 —
+   M0-базис; workspace 188/0, live-polkit — отдельный `#[ignore]`-тест; тот же
+   188/0 на чистом добавляемом
    снапшоте; ревью M1 закрыто (финальный approve, open findings нет) — M1 принят по локальным проверкам, §1.4).
 4. `makepkg -f --nodeps` в `install-system.sh` — локальное удобство с
    пропуском проверки зависимостей, а не воспроизводимая сборка; `makepkg`
@@ -243,7 +252,8 @@ Polkit, tracing/journald, Qt6/QML/Kirigami для Plasma.
   `org.niti.v1.*` (`polkit/org.niti.v1.policy`: записи `auth_admin_keep`,
   чтения без polkit, `owner`-аннотация `unix-user:niti` — демон авторизует
   вызовы как `User=niti` из `systemd/niti-daemon.service`); неизвестное действие
-  fail-closed (live-тест, 12 действий). `niti-system-agent` — не polkit:
+  fail-closed (live-тест 12 действий, `#[ignore]`: в обычном прогоне не
+  выполняется, на приватной шине решение выдаёт заглушка). `niti-system-agent` — не polkit:
   авторизация UID демона на шине (только `vpn`/`vpn-read`/`cert-read`/`trust-read`;
   запись `cert`/`trust` и секретные поля отвергаются до обработчика — M3 не
   реализован и не доступен через агента даже для UID демона).
@@ -338,11 +348,12 @@ GNOME Keyring) и System Secrets (systemd credentials/TPM) без извлече
    GitHub Actions его ещё ни разу не выполнял. Release notes не должны
    утверждать «test run» без прогона.
 4. **M1-проверки не выполнялись в CI/`makepkg`.** `cargo test --workspace
-   --locked` — 188/0 локально (live-polkit 12 отдельно), тот же результат на
+   --locked` — 188/0 в историческом локальном прогоне (live-polkit — отдельный
+   `#[ignore]`-тест), тот же результат на
    чистом добавляемом снапшоте; `.github/workflows/test.yml` (jobs `helper`,
    `workspace`) добавлен, но без единого run; `makepkg` не запускался — «пакет
-   собирается» не утверждается (§3.3–3.4, `MILESTONES.md` §2 M1). Ревью M1 не
-   закрыто; `[stable]` не ставится.
+   собирается» не утверждается (§3.3–3.4, `MILESTONES.md` §2 M1). Ревью M1
+   закрыто (финальный approve, open findings нет); `[stable]` не ставится.
 5. **`PKGBUILD` `makedepends` не полон для фактической сборки**: `g++`,
    `moc`/`rcc`/`kcmdesktopfilegenerator` (из `qt6-tools`/`kcmutils`), `msgfmt`
    (`gettext`) требуются скриптами `build-kcm.sh`/`build-translations.sh`, но
@@ -383,7 +394,41 @@ GNOME Keyring) и System Secrets (systemd credentials/TPM) без извлече
    `clients/plasma/`, `sdk/`, `packaging/`, `tests/{unit,integration,
    compatibility,e2e}/`) не создавать раньше реальной функциональности (M2+/
    M3+/M5/M6/M9/M10) — это карта цели (`../architecture/TARGET.md` §10), не
-   текущая структура.Документ разделяет **текущее пакетирование Arch (`plasma-niti`)** — артефакты,
+   текущая структура.
+
+## 9. Проверки пакетирования по этапам (будущие изолированные)
+
+Это целевые проверки на подготовленном дереве пакета в рабочей копии или
+`/tmp`. Они не устанавливают пакет, не запускают реальные службы и не
+подтверждают совместимость с живой системой. Остальные сценарии описаны
+в [TESTING.md](TESTING.md) §2.9.
+
+- **M3 — упакованная идентичность исполнителя доверия и права выходов.**
+  В подготовленном дереве проверяются фактические владелец (UID/группа) и права
+  бинаря исполнителя, его юнита, D-Bus-политики и polkit-действий, а также
+  права целевого вывода доверия и backend-разрешения (ADR 0009 п. 7). Права не
+  предполагаются: `User=niti` в `systemd/niti-daemon.service` — идентичность
+  демона, а не исполнителя, и проверкой исполнителя не является
+  ([MILESTONES.md](../roadmap/MILESTONES.md#m3--credential-framework),
+  [ADR 0009](../adr/0009-system-trust-store-provider.md)).
+- **M3/M5 — снятие старых grants.** В дереве пакета не остаётся polkit-действий
+  и точек входа для уже выведенных групп: сертификатов и доверия после M3,
+  VPN после M5. Проверка состава пакета дополняет проверку операций на
+  приватной шине, но не заменяет её.
+- **M9 — пример на клиентском SDK вне дерева.** Пример собирается вне дерева
+  Niti по поставляемому SDK; проверяется, что пакет содержит только
+  документированные заголовки/интерфейсы SDK и пример не требует внутренних
+  путей репозитория ([MILESTONES.md](../roadmap/MILESTONES.md#m9--public-sdk)).
+- **M10 — подготовленное дерево и откат БД.** Неразрушающая симуляция
+  update/uninstall/восстановления владения на staged-дереве с заглушками (без
+  установки в систему) и миграции БД на копии: применение, откат, прерывание,
+  стабильность `sha256:` id. Проверяется отсутствие остаточных артефактов
+  прежней версии, а не только успешный код возврата. Откат БД M10 отделён от
+  переноса профилей M5: M5 отвечает за профили и handoff, M10 — за схему БД и
+  процедуры пакета (§5,
+  [MILESTONES.md](../roadmap/MILESTONES.md#m10--production-release)).
+
+Документ разделяет **текущее пакетирование Arch (`plasma-niti`)** — артефакты,
 пути, скрипты, которые реально есть в репозитории, — и **целевую раскладку
 systemd/dbus/провайдеров** из согласованной цели, которая требует реализации.
 Он не утверждает, что целевые пакеты существуют.
@@ -422,7 +467,7 @@ systemd/dbus/провайдеров** из согласованной цели, 
 | `niti-system-agent` (M1) | `/usr/lib/niti/niti-system-agent` | `systemd/niti-system-agent.service` → юнит; `dbus/org.niti.SystemAgent.service` + `dbus/org.niti.SystemAgent.conf` |
 | Перевод `tr` `.mo` | `/usr/share/locale/tr/LC_MESSAGES/plasma_applet_org.kde.plasma.networkmanagement.mo` | имя пакета `networkmanagement`, а не `networkd` |
 | Политика polkit M0 (переходная) | `/usr/share/polkit-1/actions/org.kde.niti.helper.policy` | actions `vpn`, `vpn.read`, `cert`, `cert.read`, `trust`, `trust.read` (argv1-группы helper) |
-| Политика polkit M1 (текущая граница API) | `/usr/share/polkit-1/actions/org.niti.v1.policy` | 12 действий `org.niti.v1.*` по операции; записи `auth_admin_keep`, чтения без polkit, `owner` `unix-user:niti`; live-проверка `crates/niti-daemon/tests/polkit_live.rs` |
+| Политика polkit M1 (текущая граница API) | `/usr/share/polkit-1/actions/org.niti.v1.policy` | 12 действий `org.niti.v1.*` по операции; записи `auth_admin_keep`, чтения без polkit, `owner` `unix-user:niti`; проверка `crates/niti-daemon/tests/polkit_live.rs` (`#[ignore]`, без песочницы пропускается) |
 | Правила polkit | `/usr/share/polkit-1/rules.d/10-plasma-niti.rules` | беспарольный доступ к сетевым действиям systemd/NetworkManager/iwd для `wheel`/`sudo` (не действия helper/демона) |
 | systemd-юниты M1 | `/usr/lib/systemd/system/niti-daemon.service`, `/usr/lib/systemd/system/niti-system-agent.service` | `Type=dbus`, `BusName=org.niti.v1` / `org.niti.SystemAgent`, `User=niti` (демон), `StateDirectory=niti/state`; `sysusers.d/niti.conf` (пользователь/группа `niti`) |
 | D-Bus M1 | `/usr/share/dbus-1/system.d/org.niti.v1.conf`, `org.niti.SystemAgent.conf`; `/usr/share/dbus-1/system-services/org.niti.v1.service`, `org.niti.SystemAgent.service` | политика: daemon владеет `org.niti.v1`, клиенты могут вызывать; агент владеет `org.niti.SystemAgent` |
@@ -444,9 +489,11 @@ systemd/dbus/провайдеров** из согласованной цели, 
   чтения без polkit, `owner` `unix-user:niti` — по адресу `systemd/niti-daemon.service`
   `User=niti`); агент — UID вызывающего. Пути/имена юнитов, сервисов и conf
   (`systemd/`, `dbus/`, `polkit/org.niti.v1.policy`) обязаны совпадать с
-  установленными файлами; расхождение — молчаливый отказ на шине. Live-проверка
-  только `crates/niti-daemon/tests/polkit_live.rs` (12 действий, fail-closed);
-  совпадение файлов пакета тестом не проверяется.
+  установленными файлами; расхождение — молчаливый отказ на шине. Авторизация на
+  приватной шине проверяется заглушкой (`Authorizer::mock`), не `polkitd`;
+  `crates/niti-daemon/tests/polkit_live.rs` (12 действий, fail-closed) помечен
+  `#[ignore]` и в обычном прогоне не выполняется. Совпадение файлов пакета
+  тестом не проверяется — целевая проверка в §9.
 
 ### 1.3 Скрипты установки
 
@@ -471,9 +518,10 @@ systemd/dbus/провайдеров** из согласованной цели, 
 (`cargo test --locked --manifest-path helper/Cargo.toml`) и `workspace`
 (`cargo test --locked --workspace`) на `push`, `pull_request` и `workflow_dispatch`;
 он **ещё ни разу не выполнялся в GitHub Actions** — выполненного run нет, «тесты
-проходят в CI» не утверждается. Локальные результаты (не CI): helper 37/0
-(M0-базис), workspace 188/0 (включая live-polkit sandbox; live-polkit 12 действий — отдельный
-тест с пропуском без песочницы; тот же 188/0 на чистом добавляемом снапшоте).
+проходят в CI» не утверждается. Локальные результаты — **историческая запись**
+(не CI, дерево ими не перепроверяется): helper 37/0 (M0-базис), workspace 188/0;
+live-polkit — отдельный `#[ignore]`-тест (12 действий, пропуск без песочницы), в
+прогон 188 не входит; тот же 188/0 на чистом добавляемом снапшоте.
 Пакет CI по-прежнему не собирает и `makepkg` не запускался: `release.yml` и
 `staging-release.yml` — только вручную (`workflow_dispatch`), тегируют версию из
 `PKGBUILD`, генерируют changelog, пакуют source tarball
@@ -507,7 +555,8 @@ Rust-first (демон/агент/SQLite) без Python в новом конту
 `dbus/org.niti.v1.conf`, `org.niti.v1.service`, `org.niti.SystemAgent.conf`/`.service`,
 `polkit/org.niti.v1.policy` (12 действий) + переходная `polkit/org.kde.niti.helper.policy`,
 `crates/*/Cargo.toml` workspace (сборка `cargo build --release --locked --workspace`,
-тесты `cargo test --workspace --locked` 188/0 локально + live-polkit 12 отдельно;
+тесты `cargo test --workspace --locked` 188/0 — исторический локальный прогон,
+live-polkit — отдельный `#[ignore]`-тест;
 GitHub Actions/makepkg не запускались — §1.4). Целевая раскладка ниже — что
 осталось реализовать (M2+/M3+/M5/M6/M9/M10), не описание существующих файлов.
 
@@ -556,7 +605,9 @@ Polkit, tracing/journald, Qt6/QML/Kirigami для Plasma.
   не D-Bus. D-Bus contract tests: M1 поверхность покрыта
   `crates/niti-daemon/tests/{dbus_integration_tests,connect_regression,polkit_live}.rs`
   (M1 принят по локальным проверкам; полная матрица приёмки M1 — `MILESTONES.md` §2);
-  целевые уровни/провайдерские контракты — M2+/M5.
+  на приватной шине авторизация подменена заглушкой `Authorizer::mock`, `polkit_live`
+  помечен `#[ignore]`; точный ответ `GetVersion` и полные имена ошибок не проверяются
+  (`TESTING.md` §2.3, §2.9); целевые уровни/провайдерские контракты — M2+/M5.
 
 ### 2.3 Провайдеры и layout
 
@@ -593,8 +644,10 @@ Polkit, tracing/journald, Qt6/QML/Kirigami для Plasma.
    и его работа на чужой машине не проверяются тестами репозитория. Тестовый
    workflow `test.yml` (jobs `helper` + `workspace`, `cargo test --locked`) и
    `makepkg` не выполнялись ни разу: «тесты проходят в CI» и «пакет
-   собирается» не утверждаются (локально helper 37/0 — M0-базис; workspace
-   188/0 + live-polkit 12 отдельно, тот же 188/0 на чистом добавляемом
+   собирается» не утверждаются. Записанные прогоны относятся только к M0/M1
+   (локально, историческая запись: helper 37/0 —
+   M0-базис; workspace 188/0, live-polkit — отдельный `#[ignore]`-тест; тот же
+   188/0 на чистом добавляемом
    снапшоте; ревью M1 закрыто (финальный approve, open findings нет) — M1 принят по локальным проверкам, §1.4).
 4. `makepkg -f --nodeps` в `install-system.sh` — локальное удобство с
    пропуском проверки зависимостей, а не воспроизводимая сборка; `makepkg`
@@ -622,7 +675,8 @@ Polkit, tracing/journald, Qt6/QML/Kirigami для Plasma.
   `org.niti.v1.*` (`polkit/org.niti.v1.policy`: записи `auth_admin_keep`,
   чтения без polkit, `owner`-аннотация `unix-user:niti` — демон авторизует
   вызовы как `User=niti` из `systemd/niti-daemon.service`); неизвестное действие
-  fail-closed (live-тест, 12 действий). `niti-system-agent` — не polkit:
+  fail-closed (live-тест 12 действий, `#[ignore]`: в обычном прогоне не
+  выполняется, на приватной шине решение выдаёт заглушка). `niti-system-agent` — не polkit:
   авторизация UID демона на шине (только `vpn`/`vpn-read`/`cert-read`/`trust-read`;
   запись `cert`/`trust` и секретные поля отвергаются до обработчика — M3 не
   реализован и не доступен через агента даже для UID демона).
@@ -717,11 +771,12 @@ GNOME Keyring) и System Secrets (systemd credentials/TPM) без извлече
    GitHub Actions его ещё ни разу не выполнял. Release notes не должны
    утверждать «test run» без прогона.
 4. **M1-проверки не выполнялись в CI/`makepkg`.** `cargo test --workspace
-   --locked` — 188/0 локально (live-polkit 12 отдельно), тот же результат на
+   --locked` — 188/0 в историческом локальном прогоне (live-polkit — отдельный
+   `#[ignore]`-тест), тот же результат на
    чистом добавляемом снапшоте; `.github/workflows/test.yml` (jobs `helper`,
    `workspace`) добавлен, но без единого run; `makepkg` не запускался — «пакет
-   собирается» не утверждается (§3.3–3.4, `MILESTONES.md` §2 M1). Ревью M1 не
-   закрыто; `[stable]` не ставится.
+   собирается» не утверждается (§3.3–3.4, `MILESTONES.md` §2 M1). Ревью M1
+   закрыто (финальный approve, open findings нет); `[stable]` не ставится.
 5. **`PKGBUILD` `makedepends` не полон для фактической сборки**: `g++`,
    `moc`/`rcc`/`kcmdesktopfilegenerator` (из `qt6-tools`/`kcmutils`), `msgfmt`
    (`gettext`) требуются скриптами `build-kcm.sh`/`build-translations.sh`, но

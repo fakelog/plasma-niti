@@ -57,7 +57,7 @@ DER без хвоста или один блок `CERTIFICATE` в PEM с про�
 
 ## Полномочия, данные и ошибки
 
-По [ADR 0007](../adr/0007-metadata-storage-and-filesystem-layout.md)
+По [ADR 0011](../adr/0011-sfera-credential-metadata.md)
 версионированная SQLite-схема хранит идентификаторы и метаданные под
 `/var/lib/niti/credentials/metadata`, а открытый DER хранится отдельным
 файлом под `/var/lib/niti/credentials/certificates`. Сервис непривилегирован;

@@ -11,7 +11,7 @@
 `helper/src/vpn.rs`, `helper/src/profile.rs`, `helper/src/paths.rs`,
 `helper/src/trust.rs`, `package/contents/scripts/backend.py`,
 `package/contents/scripts/niti/secrets.py`, `kcm/kcm.cpp`,
-`kcm_certificates/kcm_certificates.cpp`, `package/contents/ui/main.qml`,
+`kcm_certificates/kcm_certificates.cpp`, `package/plugin/niticlient.cpp`,
 `polkit/org.kde.niti.helper.policy`, `10-plasma-niti.rules`.
 `helper/PROTOCOL.md` — действующий внутренний контракт helper; его таблица
 прав соответствует действующей polkit-политике. Описание передачи секретов
@@ -24,7 +24,7 @@
 | EAP-секрет профиля (пароль/токен EAP-TLS) | секрет | `/etc/swanctl/conf.d/niti-<id>.secrets.conf` | `niti-helper` (root) | `0600`, temp+rename | stdin JSON `eap_secret` → helper; в листинге не возвращается (`skip_serializing_if`) |
 | Закрытый ключ (софт) | секрет | `/etc/swanctl/private/<stem>.pem` (импорт PKCS#12/PEM/DER) | `niti-helper` (root) | `0600`, temp+rename | приходит внутри `content_b64` stdin; распаковка `openssl pkcs12 -passin stdin` |
 | PKCS#12 контейнер при импорте | секрет (**постоянный файл — текущее ограничение**) | `/etc/swanctl/pkcs12/<stem>.p12`, остаётся после успешного извлечения; удаляется только при сбое `openssl` | `niti-helper` (root) | `0600`, temp+rename | stdin `content_b64`; пароль — stdin |
-| Пароль секрета/профиля из UI до `backend.py` | секрет (в полёте) | **переходное**: окружение `NITI_SECRET_B64` процесса `backend.py` **плюс** транзиентный argv `/bin/sh -c` (QML: `NITI_SECRET_B64=... exec backend.py`; `kcm/kcm.cpp` — `QString::clear()` без перезаписи, копия `QProcessEnvironment` не обнуляется) | сессия пользователя → `backend.py` | env процесса (UID владельца); обнуление **только** в `kcm_certificates.cpp` (`secretB64.fill('\0')`) | env + транзиентный argv shell + stdin; **переходное** (§4 п.1, K-1) |
+| Пароль для `backend.py` | секрет в пути | Память процесса | Клиент и Python | UID сессии | Wi-Fi через stdin, импорт сертификата через `NITI_SECRET_B64` |
 | Пользовательский Wi-Fi PSK | секрет | Secret Service (`ksecretd`, `org.freedesktop.secrets`), схема `org.kde.niti.Secret`, атрибуты `application/profile/key` | сессия пользователя | хранилище Secret Service | D-Bus Secret Service API (не argv) |
 | Системные секреты «до входа» (EAP для Always On VPN) | секрет | штатное хранилище strongSwan (`/etc/swanctl/...`), не Secret Service | `niti-helper`/strongSwan | `0600` | через helper, stdin |
 | Клиентские/CA сертификаты | публичные | `/etc/swanctl/x509`, `/etc/swanctl/x509ca`, якоря `/etc/ca-certificates/trust-source/anchors` | `niti-helper` (root) | `0644` (якоря `0644`), `update-ca-trust extract` | метаданные в stdout листинга, без секретов |
@@ -48,12 +48,12 @@
 | Поверхность | Действующее состояние | Проверено |
 |:--|:--|:--|
 | argv helper | тело (вкл. `eap_secret`, пароль PKCS#12) — только stdin; `main.rs` читает `args().nth(1)` — только группа | `helper/src/main.rs` |
-| argv `backend.py`→системных инструментов | `openssl pkcs12 -passin stdin` (не argv); `iwctl ... connect` через `input_data` (комментарий: `-P` положил бы пароль в cmdline); `nmcli ... passwd-file` — секрет в `0600` temp-файле, unlink после | `backend.py` `_nm_wifi_connect_with_secret`, `write_secret_file`, `cert.rs::import_pkcs12` |
-| env helper | `run_helper` фильтрует `NITI_SECRET_B64` из окружения порождённого `pkexec`-процесса | `backend.py:1083` |
-| env `backend.py` | **переходное**: секрет приходит от фронтенда в env `NITI_SECRET_B64` (QML `NITI_SECRET_B64=... exec backend.py`; C++ `QProcessEnvironment::insert`). Это окружение пользовательского процесса, доступное владельцу UID через `/proc/<pid>/environ` | `main.qml`, `kcm.cpp`, `kcm_certificates.cpp` |
-| транзиентный argv QML→`/bin/sh -c` | **переходная экспозиция (не контроль)**: QML строит `NITI_SECRET_B64=<секрет> exec backend.py ...` для `/bin/sh -c` (комментарий в `main.qml`); секрет виден в argv shell, пока shell жив до `exec`. `exec` заменяет shell потомком, но не стирает строку из argv до замены. В C++ KCM argv не используется (только env, копия окружения не обнуляется) | `main.qml` |
+| argv дочерних процессов | `openssl pkcs12 -passin stdin`, stdin для `iwctl`, временный passwd-file для `nmcli` | `niti/network.py`, `backend.py`, helper |
+| env helper | `run_helper` фильтрует `NITI_SECRET_B64` | `backend.py` |
+| env Python | Импорт в Certificates & Trust KCM всё ещё использует `NITI_SECRET_B64` | `kcm_certificates.cpp` |
+| Сетевой клиент M2 | Прямой запуск Python, удаление `NITI_SECRET_B64` из окружения, Wi-Fi через stdin, запрет передачи пароля VPN | `niticlient.cpp` |
 | stdout/stderr helper | ответы листинга не содержат `eap_secret` (`profile.rs` `skip_serializing_if`; тест `listed_profiles_carry_their_full_settings` — `eap_secret is None`); `redact()` подменяет `***` в ошибках `nmcli`/`iwctl` | `vpn.rs`, `backend.py` |
-| журналы | `load_secret` «never logs it»; `QByteArray` обнуляется только в `kcm_certificates.cpp` (`secretB64.fill('\0')`); `kcm/kcm.cpp` — `QString::clear()` без перезаписи, копия `QProcessEnvironment` не обнуляется; helper не эхо-выводит секрет в stdout | `backend.py`, `kcm_certificates.cpp`, `kcm.cpp` |
+| журналы | Секреты исключены из сообщений сетевого клиента. Полнота очистки памяти Qt не подтверждена | `niticlient.cpp` |
 | diagnostics | `journalctl -u strongswan.service -n N -o json --no-pager`, `lines` 1..2000 | `vpn.rs` |
 
 **Не подтверждено (требует проверки, не заявлять выполненным):**
@@ -196,9 +196,10 @@
    потребители (VPN, Wi-Fi, Ethernet, SDK) ссылаются на идентификаторы
    сертификатов/ключей из хранилищ провайдеров, никто не передаёт путь к
    закрытому ключу как параметр операции.
-5. **Credential Broker как единственный владелец использования ключей** (ADR
-   0004): сетевой агент не владеет секретами; брокер выдаёт результат операции
-   (например, подписанный вызов), не материал ключа. Не реализовано.
+5. **Credential Broker Sfera авторизует операции с ключами** по
+   [ADR 0010](../adr/0010-sfera-credential-service.md). Для сертификатов Sfera
+   Niti запрашивает результат операции у брокера. Закрытый ключ остаётся
+   в защищённом контуре. Системная интеграция — целевая (M3–M5).
 6. **Запрет секретов в argv, окружении и журналах** — целевой, без «переходных
    исключений» после M4: транспорт секрета не проходит через argv/env/journal
    ни на одном участке (фронтенд→демон, демон→брокер, брокер→провайдер).
@@ -215,11 +216,11 @@
 
 | # | Отклонение от цели | Действующий контроль | Условие вывода (что должно появиться) |
 |:--|:--|:--|:--|
-| K-1 | **Секрет фронтенд→`backend.py` в env `NITI_SECRET_B64` и транзиентном argv `/bin/sh -c`** — прямое отклонение от целевого запрета argv/env/journal | env не передаётся helper (`run_helper` фильтрует `NITI_SECRET_B64`), не логируется; обнуление `QByteArray` только в `kcm_certificates.cpp` (`secretB64.fill('\0')`); `kcm/kcm.cpp` — `QString::clear()` без перезаписи, копия `QProcessEnvironment` не обнуляется; QML строит `NITI_SECRET_B64=<секрет> exec backend.py` для `/bin/sh -c` — секрет транзиентно в argv shell до `exec` (экспозиция, не контроль; живой shell-носитель до замены) | транспорт вне argv/env/journal: D-Bus-контракт с отдельным секретным каналом или Secret Service/`systemd credentials` (ADR 0005, M4). До вывода — «переходное исключение» в любом аудите, никогда «соответствие запрету» |
+| K-1 | Переходный backend принимает `NITI_SECRET_B64` для импорта сертификата и при прямом вызове `vpn_save`; сетевой UI сохранение пароля VPN отклоняет | Фильтрация перед запуском helper | [M4](../roadmap/MILESTONES.md#m4--secret-framework): безопасный канал и отключение legacy-приёма |
 | K-2 | **Один root-helper владеет и сетевыми операциями, и ключами, и доверием** (нет разделения сетевых и ключевых привилегий) | единственный вход `pkexec`, фиксированные группы, пути из проверенных id, env фильтруется | `niti-daemon` (непривилегированный) + `niti-system-agent` (сетевые привилегии, без ключей) + Credential Broker (использование ключей) — ADR 0004, M1/M3/M4 |
 | K-3 | **Софт-ключи файлами `0600` в `/etc/swanctl/private`** — не аппаратные/неэкспортируемые | права `0600`, temp+rename, листинг не отдаёт материал | провайдеры PKCS#11/TPM/p11-kit/OpenSC + использование ключа через криптографический интерфейс без выдачи материала (M3) |
 | K-4 | **`trust` копирует якоря файлами в `/etc/ca-certificates/...`** (публичные, но файловый путь, не URI-идентификатор хранилища) | копирование только из хранилища Niti по `sha256:` id, откат файла при ошибке `update-ca-trust` (не атомарный для перестроенного trust-store — см. THREAT_MODEL T-2) | якоря как объекты доверия провайдера (p11-kit trust) с URI-идентификатором и аудитом добавления/удаления; файловый путь — деталь провайдера, не контракта |
-| K-5 | **Диагностика возвращает журнал strongSwan без фильтрации секретов** | `lines` 1..2000, `journalctl --no-pager` | гарантия, что strongSwan не логирует секреты (проверяемая конфигурация), плюс фильтрация на границе ответа (не эхо-вывод секрета в stderr инструментов — отдельно) |
+| K-5 | **Диагностика возвращает журнал strongSwan без фильтрации секретов** | `lines` 1..2000, `journalctl --no-pager` | [M5](../roadmap/MILESTONES.md#m5--vpn-framework): переход на авторизованную диагностику операции без секретов и сырых журналов до вывода старого маршрута |
 | K-6 | **Нет аудита операций с сертификатами/ключами** (целевой [`architecture/TARGET.md`](../architecture/TARGET.md) §3.5/§8, §12) | нет | журнал на границе авторизации: кто/какая операция/какой объект (sha256 id)/результат; не журнал strongSwan |
 
 ## 5. Проверяемые ожидания (подтверждается из репозитория)
@@ -235,9 +236,9 @@
   `sha256:`+64 hex).
 - `backend.py`: `run_helper` фильтрует `NITI_SECRET_B64` из env; `write_secret_file`
   — `0600` temp, unlink после; `redact()`; `load_secret` не логирует.
-- Обнуление секрета в UI-процессах (переходное, узко): `kcm_certificates/kcm_certificates.cpp` выполняет `secretB64.fill('\0'); secretB64.clear();`. `kcm/kcm.cpp` — только `secret.clear()` (QString, буфер не перезаписывается), и копия `QProcessEnvironment env` не обнуляется ни в одном KCM. Ни один путь не очищает транзиентный argv `/bin/sh -c` (QML) — это экспозиция перехода, не контроль.
-- `main.qml`: `NITI_SECRET_B64=... exec backend.py` + stdin-тело heredoc с
-  уникальным разделителем (JSON — одна строка, коллизия невозможна).
+- `niticlient.cpp` передаёт пароль Wi-Fi в stdin и обнуляет локальный
+  буфер. `kcm_certificates.cpp` обнуляет локальную копию base64.
+  Полное затирание копий в памяти Qt не гарантируется.
 - `niti/secrets.py`: Secret Service (`org.freedesktop.secrets`, `ksecretd`),
   схема `org.kde.niti.Secret`; нет собственного хранилища; системные секреты
   до входа — strongSwan, не здесь.

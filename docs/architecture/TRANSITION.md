@@ -21,7 +21,7 @@ polkit по операции 12 действий `org.niti.v1.*`), `crates/niti-
 `CURRENT.md` §2.1). M1-компоненты не являются переходными конструкциями: они не
 имеют «условия вывода» в этом документе, их ворота — приёмка M1 (`MILESTONES.md`
 §2). Сетевые клиенты M2 используют API M1 для профилей, их
-состояний и метаданных сертификатов; приёмка M2 открыта. Остальные операции
+состояний и метаданных сертификатов. Остальные операции
 описаны в [CURRENT.md](CURRENT.md) §4.
 
 ## 1. Принцип переходного слоя
@@ -41,16 +41,16 @@ polkit по операции 12 действий `org.niti.v1.*`), `crates/niti-
 
 | # | Конструкция | Где подтверждена | Чем заменяется (цель) | Условие замены/вывода | Этап |
 |:--|:--|:--|:--|:--|:--|
-| 1 | Апплет Plasma | `package/contents/ui/main.qml` | Клиент D-Bus (ADR 0002) | Проверка подписки и совместимости по воротам M2 | M2 |
-| 2 | Network & VPN KCM | `kcm/ui/main.qml`, `package/plugin/niticlient.cpp` | Тот же API и события | Доступные методы вызываются по D-Bus, остальные переходят по мере готовности | M2, M5, M6 |
-| 3 | Certificates & Trust KCM (`kcm_certificates/`) через тот же `backend.py` | `kcm_certificates/kcm_certificates.cpp`, `CURRENT.md` §3.3 | D-Bus-клиент Credential/Trust-провайдера | Импорт/доверие идут через провайдер + store (TARGET.md §3), не через `pkexec cert`-группу | M3 |
-| 4 | Процесс Python на переходную операцию | `backend.py`, `niti/network.py`, `CURRENT.md` §4 | Нативные провайдеры | Оставшиеся вызовы перенесены с сохранением единственного владельца интерфейса | M3, M5, M6 |
-| 5 | `NITI_SECRET_B64` (env) как одноразовый канал секрета | `backend.py` `load_secret()`, `kcm_certificates.cpp`, `CURRENT.md` §4 | Secret Framework, User/System контуры (ADR 0005) | Секрет не проходит через env ни одного дочернего процесса контура; Wi-Fi PSK и VPN-секреты — через Secret API; `Secret.AuthorizeSecret` объявлен (M1) → `NotInstalled` до M4 | M4 |
-| 6 | `pkexec niti-helper <group>` — один процесс на запрос, гранулярность по argv1 | `helper/src/main.rs`, `helper/PROTOCOL.md`, `CURRENT.md` §5 | niti-system-agent + Credential Broker + polkit по операции (ADR 0004) | **M1 частично выполнено**: демон авторизует `org.niti.v1.*` по операции (12 действий, чтения без polkit, live-тест); pkexec-группа остаётся действующей границей helper-контура до M5 | M1 частично, M5 |
-| 7 | helper-группы `vpn`/`vpn-read`/`cert`/`cert-read`/`trust`/`trust-read` (фиксированный набор, без версии контракта) | `helper/PROTOCOL.md`, `CURRENT.md` §5 | Версионированные контракты провайдеров (ADR 0003) | Провайдер зарегистрирован в Provider Registry с версией контракта; `PROTOCOL.md` перестаёт быть единственным контрактом | M5, M9 |
-| 8 | Профили IKEv2 как файлы `niti-<id>.conf` + `swanctl --initiate/--terminate` | `helper/src/vpn.rs`, `CURRENT.md` §5 | VPN-провайдер `niti-vpn-ikev2` (strongSwan/VICI) по контракту | Движок управляется Lifecycle Manager по контракту (capabilities/lifecycle), не `pkexec`-группой | M5 |
-| 9 | `niti_secrets` (KWallet/Secret Service) только User-контур для Wi-Fi PSK | `package/contents/scripts/niti/secrets.py`, `CURRENT.md` §4, §7 | Secret Framework: User-контур + System-контур (systemd credentials/TPM) | Есть System-контур; ключи не извлекаются (broker) | M4 |
-| 10 | Периодический опрос состояния демона заменён подписками | `kcm/nitidbus.cpp`, `package/plugin/niticlient.cpp` | События и перечитывание состояния | Проверки подписок, смены владельца и устаревших ответов (M2 открыт); переходный `vpn_status` остаётся на таймере только при видимой панели | M2 |
+| 1 | Апплет Plasma | `package/contents/ui/main.qml` | Клиент D-Bus (ADR 0002) | Подписка и метаданные совместимости проверены в M2 по изолированным сценариям | M2 |
+| 2 | Network & VPN KCM | `kcm/ui/main.qml`, `package/plugin/niticlient.cpp` | Тот же API и события | Доступные методы вызываются по D-Bus, это подтверждено проверками M2. Остальные операции переходят по готовности замены | M2, M5, M6 |
+| 3 | Certificates & Trust KCM (`kcm_certificates/`) через тот же `backend.py` | `kcm_certificates/kcm_certificates.cpp`, `CURRENT.md` §3.3 | D-Bus-клиент Credential/Trust-провайдера | Импорт/доверие идут через сервис Sfera и store (TARGET.md §3, ADR 0011), а не через `pkexec cert`-группу. Legacy-маршрут сертификатов и доверия снимается в M3 только после фактической замены операций, которые он обслуживает, а не по объявлению этапа. Для управляемых якорей старые писатели отключаются **до** включения нового (ADR 0009) — в том числе во время миграции | M3 |
+| 4 | Процесс Python на переходную операцию | `backend.py`, `niti/network.py`, `CURRENT.md` §4 | Нативные провайдеры и API Sfera | Оставшиеся вызовы перенесены с сохранением единственного владельца интерфейса: сертификатная часть снимается в M3, VPN-часть — в M5, физическая сеть и механизм передачи владельца — в M6 | M3, M5, M6 |
+| 5 | `NITI_SECRET_B64` (env) как одноразовый канал секрета | `backend.py` `load_secret()`, `kcm_certificates.cpp`, `CURRENT.md` §4 | Secret Framework, User/System контуры (ADR 0005) | Секрет не проходит через env ни одного дочернего процесса контура; Wi-Fi PSK и EAP-секреты — через Secret API. Env-канал и legacy-запись `*.secrets.conf` (`helper/src/vpn.rs`, `eap_secret`) отключаются в M4 вместе с прямым вызовом legacy backend; для ранее сохранённых секретов нужен перенос в защищённый контур или явно согласованный повторный ввод — без молчаливого удаления и без потери возможности подключения. `Secret.AuthorizeSecret` объявлен (M1) → `NotInstalled` до M4 | M4 |
+| 6 | `pkexec niti-helper <group>` — один процесс на запрос, авторизация по группе | `helper/src/main.rs`, `helper/PROTOCOL.md`, `CURRENT.md` §5 | Выделенные исполнители и polkit по операции (ADR 0004) | Группы сертификатов и доверия снимаются при переключении M3, VPN-группы — после переноса профилей и диагностики M5 | M3, M5 |
+| 7 | helper-группы `vpn`/`vpn-read`/`cert`/`cert-read`/`trust`/`trust-read` (фиксированный набор, без версии контракта) | `helper/PROTOCOL.md`, `CURRENT.md` §5 | Версионированные контракты провайдеров (ADR 0003) | Провайдер зарегистрирован в Provider Registry с версией контракта; `PROTOCOL.md` перестаёт быть единственным контрактом. Замена внутреннего helper-контракта в M9 не возвращает снятые привилегированные группы и не делает `PROTOCOL.md` снова публичным входом | M5, M9 |
+| 8 | Профили IKEv2 как файлы `niti-<id>.conf` + `swanctl --initiate/--terminate` | `helper/src/vpn.rs`, `CURRENT.md` §5 | VPN-провайдер `niti-vpn-ikev2` (strongSwan/VICI) по контракту | Движок управляется Lifecycle Manager по контракту (capabilities/lifecycle), не `pkexec`-группой. Перенос профилей и откат к прежнему каталогу проверяются до снятия файловой формы; для профилей, которые нельзя перенести, нужно явное решение, а не потеря профиля. Минимальная фильтрованная диагностика (`Diagnostics.GetEntries` в объёме разрешённой операции) заменяет `vpn_diagnostics` до удаления legacy-маршрута | M5 |
+| 9 | `niti_secrets` (KWallet/Secret Service) только User-контур для Wi-Fi PSK | `package/contents/scripts/niti/secrets.py`, `CURRENT.md` §4, §7 | Secret Framework: User-контур + System-контур (systemd credentials/TPM) | Есть System-контур; ключи не извлекаются (broker); Wi-Fi PSK и EAP-секреты идут через Secret API, а не через env или `*.secrets.conf` | M4 |
+| 10 | Периодический опрос состояния | `kcm/nitidbus.cpp`, `package/plugin/niticlient.cpp` | События и перечитывание состояния | Данные демона уже читаются по событиям. Переходный `vpn_status` использует таймер до снятия старого VPN-пути; счётчик трафика не относится к этому выводу | M2, M5 |
 | 11 | `org.kde.plasma.networkmanagement` | `package/metadata.json` | Отдельный API Niti | Сохранение ID для совместимости при переходе клиентов на API | M2, M9 |
 
 ### 2.1. Текущее M1 (не переходное; не снимается документацией)
@@ -81,8 +81,7 @@ polkit по операции 12 действий `org.niti.v1.*`), `crates/niti-
   `polkit/org.niti.v1.policy` + переходная `polkit/org.kde.niti.helper.policy`.
 - **Workspace**: корневой `Cargo.toml` + `crates/niti-core`, `crates/niti-daemon`,
   `crates/niti-system-agent`, `helper` (lib `niti_helper` + bin); локальный прогон
-  `cargo test --workspace --locked` — 188 passed / 0 failed (включая live-polkit sandbox);
-  `makepkg` и GitHub Actions не выполнялись.
+  историческую локальную приёмку и границы проверок см. в [TESTING.md](../development/TESTING.md).
 
 ## 3. Условия замены: проверяемые критерии (привязка к приёмке roadmap)
 
@@ -94,26 +93,33 @@ polkit по операции 12 действий `org.niti.v1.*`), `crates/niti-
    Для его API действуют 12 действий polkit. Граница pkexec сохраняется
    для переходных операций.
 2. **M2 (Reactive Plasma)**: Plasmoid и Network & VPN KCM используют D-Bus
-   и события для доступных операций; приёмка M2 открыта. Совместимость iwd
-   и systemd-networkd проверяется по воротам
-   [M2](../roadmap/MILESTONES.md#m2--reactive-plasma).
+   и события для доступных операций. Для сценариев iwd и systemd-networkd
+   открыта проверка результата DHCP по [воротам M2](../roadmap/MILESTONES.md#m2--reactive-plasma).
    Звенья 1, 2 и 10 переходят в объёме доступных операций, а звено 11 —
    в части использования API клиентами. Переходные операции сохраняют
    маршрут до M3/M5/M6.
-3. **M3 (Credential Framework)**: импорт/доверие — провайдер + store
-   (System/User/Trust/Hardware); «импорт не делает доверенным» остаётся правилом
-   контракта. Вывод: звено 3, часть 9.
+3. **M3 (Credential Framework)**: сертификаты — каталоги Sfera, запись
+   системных якорей — Trust Store через API Niti. Выводятся звено 3 и
+   сертификатная часть звеньев 4, 6 и 7. Для управляемых якорей старые
+   писатели отключаются до включения нового (ADR 0009).
 4. **M4 (Secret Framework)**: два изолированных контура (User/System); секрет
-   не в env/argv/журналах как контракт, не как свойство одноразового процесса.
-   Вывод: звенья 5, 9.
+   не в env/argv/журналах как контракт, не как свойство одноразового процесса;
+   Wi-Fi PSK и EAP (включая env-канал и `*.secrets.conf`) идут через Secret API,
+   с переносом существующих секретов или согласованным повторным вводом.
+   Вывод: звенья 5, 9 и секретная часть звена 8.
 5. **M5 (VPN Framework)**: движки по контракту (capabilities/lifecycle), включая
-   strongSwan/VICI; автозапуск — Lifecycle Manager. Вывод: звенья 6 (частично),
-   7, 8.
+   strongSwan/VICI; автозапуск — Lifecycle Manager. Выводятся VPN-части
+   звеньев 4, 6, 7, 10 и остаток звена 8 — с переносом и откатом профилей и минимальной
+   фильтрованной диагностикой, замещающей `vpn_diagnostics`, до удаления
+   legacy VPN-маршрута `pkexec`/Python.
 6. **M6 (Network Framework)**: перенос Python backend на нативные Rust API;
-   выбор владельца переходит из Python в нативный провайдер. Снимается звено 4.
+   выбор владельца и механизм его передачи переходят из Python в нативный
+   провайдер. Снимается остаток звена 4. Автоматизация решения политики — M7.
 7. **M9 (Public SDK)**: публичный версионированный API; `PROTOCOL.md` —
    исторический внутренний контракт переходной реализации, не единственный
-   интерфейс. Вывод: звено 7, 11 полностью.
+   интерфейс. Вывод: звено 7, 11 полностью. Замена внутреннего helper-контракта,
+   оставшаяся к этому этапу, не возвращает снятые привилегированные группы и не
+   делает legacy privileged gateway снова доступным.
 
 ## 4. Что остаётся действующим до выполнения условия
 

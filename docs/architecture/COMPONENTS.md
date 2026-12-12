@@ -92,14 +92,14 @@ UI на их основе — [TARGET.md](TARGET.md) §5). Сетевые кли
 
 | Модуль | Ответственность | Владелец данных | Примечание |
 |:--|:--|:--|:--|
-| State Manager | единое состояние системы | состояние (SQLite, ADR 0007) | единственный источник правды о состоянии; **текущий (M1)** в объёме профилей/линков/состояний/журнала событий/реестра операций (`crates/niti-core/src/state.rs`, `/var/lib/niti/state/state.sqlite3`, `schema_migrations` v1; полный контур `/var/lib/niti/{profiles,credentials,migrations}` — целевой M3/M10) |
+| State Manager | единое состояние Niti | состояние Niti (SQLite, ADR 0007) | единственный источник правды о состоянии Niti; **текущий (M1)** в объёме профилей/линков/состояний/журнала событий/реестра операций (`crates/niti-core/src/state.rs`, `/var/lib/niti/state/state.sqlite3`, `schema_migrations` v1; полный контур `/var/lib/niti/{profiles,migrations}` — целевой M3/M10). Метаданные сертификатов и ключей, обслуживаемых Sfera, ему не принадлежат — только ссылки `cert_id`/`ca_id` ([ADR 0011](../adr/0011-sfera-credential-metadata.md)) |
 | Connection Manager | жизненный цикл соединений | соединения, текущие состояния | **текущий (M1)** в объёме профильных ссылок: `Validating → … → Connected`, cancel, disconnect no-op, компенсация (`CURRENT.md` §2.1.6); целевой автомат — для всех провайдеров (TARGET.md §5.1) |
 | Profile Manager | конфигурации и профили | `/var/lib/niti/profiles`, ссылки на credential id | **текущий (M1)**: CRUD + connect/disconnect, валидация, компенсация; профиль хранит ссылку на сертификат, не путь к ключу |
 | Policy Engine | политики и автоматизация (M7) | `/etc/niti/policies.d` | декларативный: желаемое vs фактическое; **целевой** (`Policy.*` → `NotInstalled`) |
 | Provider Registry | регистрация провайдеров, capabilities | `/usr/share/niti/provider-manifests` + runtime | реестр, не сами движки; **целевой** (M5/M9; `GetCapabilities` различает declared/implemented из State Manager) |
 | Lifecycle Manager | управление движками (автозапуск, остановка) | `/run/niti/providers` | процессуальная изоляция сторонних провайдеров; **целевой** (M5) |
 | Event Dispatcher | реактивные события | подписки клиентов | вместо постоянного polling; **текущий (M1)** в объёме журнала `CommittedEvent` + `EventPublisher` (сигналы `org.niti.v1.Connection`); полные подписки/публикация `CapabilitiesChanged` — целевые |
-| Diagnostics | диагностика, журналы | `/var/lib/niti/state`, journald | аудит операций с сертификатами; **целевой** (`Diagnostics.GetEntries` → `NotInstalled`, M10) |
+| Diagnostics | диагностика, журналы | `/var/lib/niti/state`, journald | аудит операций с сертификатами; **целевой**: минимальный `Diagnostics.GetEntries` с фильтрацией по разрешённой операции нужен в M5 до снятия legacy-маршрута VPN-диагностики, полный сервис — M10; сейчас `NotInstalled` |
 
 Daemon **не** является одним root-процессом (ADR 0004): координация, состояние,
 политики — непривилегированно (M1: `niti-daemon`, `User=niti`); привилегированные
@@ -141,6 +141,17 @@ Revocation Checking; Access Control; Credential Provider API.
 - Consumers: VPN, Wi-Fi, Ethernet, Apps/SDK.
 - **Ссылочная модель**: профиль ссылается на идентификатор сертификата, не на
   путь к закрытому ключу (ADR 0005).
+- **Владелец данных** — Sfera (`ru.medusa.sfera`), не Niti
+  ([ADR 0010](../adr/0010-sfera-credential-service.md)): машинный каталог
+  (индекс метаданных и отдельный открытый DER) живёт в выделенных подкаталогах
+  сервиса Sfera под `/var/lib/niti/credentials/{metadata,certificates}`, личный
+  — в Secret Service под управлением брокера Sfera. Прямого читателя этих
+  подкаталогов у Niti нет; Niti хранит только ссылки `cert_id`/`ca_id` и не
+  является авторитетным каталогом
+  ([ADR 0011](../adr/0011-sfera-credential-metadata.md)). Политики доверия и
+  запись системных якорей — отдельная граница
+  [ADR 0009](../adr/0009-system-trust-store-provider.md); Sfera управляет ими
+  через авторизующий API Niti.
 
 ### 5.4. Secret Framework
 Не собственная криптографическая замена KWallet (целевой принцип). Два
@@ -213,14 +224,13 @@ State Manager (SQLite, ограниченный контур), Connection/Profil
 Event Publisher (журнал `CommittedEvent` → сигналы `org.niti.v1.Connection`;
 `CapabilitiesChanged` объявлен, не публикуется), `niti-daemon` (`org.niti.v1` на `/org/niti/v1`,
 непривилегированный, polkit по операции), `niti-system-agent` (UID-авторизация,
-только read-группы + `vpn`), systemd/dbus/polkit-юниты M1, workspace
-(`cargo test --workspace --locked` — 188 passed / 0 failed включая live-polkit sandbox,
-`../development/TESTING.md` §1.2).
+только read-группы + `vpn`), systemd/dbus/polkit-юниты M1 и workspace.
+Историческую приёмку и покрытие см. в [TESTING.md](../development/TESTING.md).
 
 **Целевое (не реализовано)**: Provider Registry / Lifecycle Manager (контракт
 провайдеров, автозапуск движков), Policy Engine, Diagnostics как сервис
 (постранично, аудит), Credential/Secret/Routing/DNS Frameworks, Versioned
-Provider API с реестром манифестов, полные подписки Event Dispatcher
-(воспроизведение событий), `/var/lib/niti/{profiles,credentials,migrations}`,
+Provider API с реестром манифестов, дополнительные события Event Dispatcher,
+`/var/lib/niti/{profiles,credentials,migrations}`,
 `/etc/niti`, `/run/niti/providers`, `/usr/share/niti`.
 Состав переходных компонентов описан в [TRANSITION.md](TRANSITION.md).

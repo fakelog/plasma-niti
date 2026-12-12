@@ -45,12 +45,10 @@ system) реализует единый версионированный кон�
 | wpa_supplicant | Wi-Fi fallback | capabilities; в текущем устройстве подключение через wpa_supplicant не поддерживается (CURRENT.md §4) |
 | ModemManager | Mobile LTE/5G/SIM | capabilities, lifecycle SIM/профиля |
 
-Каталог сетевых провайдеров и их областей — [`TARGET.md`](TARGET.md) §6; здесь только контрактная семантика (переход от текущего `detect_backend()` к реестру + версии контракта).
-
-Поведение контракта (переход из текущего): в текущем устройстве «провайдер» —
-это выбор `detect_backend()` внутри одного `backend.py` на каждый вызов
-(CURRENT.md §4), без версии, capabilities и изоляции. Целевой контракт требует
-отдельного движка с версией и реестром (Provider Registry, [COMPONENTS.md](COMPONENTS.md) §4).
+Каталог сетевых провайдеров приведён в [TARGET.md](TARGET.md) §6.
+В M2 `Snapshot.owner` проверяет текущего владельца для каждого интерфейса
+([CURRENT.md](CURRENT.md) §4). Версионирование провайдеров и реестр
+остаются целевыми ([COMPONENTS.md](COMPONENTS.md) §4).
 
 ## 3. VPN-провайдеры
 
@@ -69,10 +67,12 @@ capabilities формируют UI.
 - профиль хранит ссылку на credential id, не путь к закрытому ключу (ADR 0005);
 - автозапуск движка — Lifecycle Manager, не UI и не `pkexec`-путь.
 
-Соответствие текущему устройству: только `niti-vpn-ikev2`-часть реализована
-одноразовым helper (`vpn`/`vpn-read`, `swanctl --initiate/--terminate`,
-`--load-conns`), без общего конечного автомата, rollback и версионирования
-(CURRENT.md §5, [TRANSITION.md](TRANSITION.md)).
+Сейчас управляемые профили используют автомат M1 и системный агент, а старые
+профили — одноразовый helper. Оба пути используют обработчики helper и
+`swanctl`, а не версионированный VPN-провайдер
+([TRANSITION.md](TRANSITION.md)). В M5 VICI отвечает за управление движком;
+связь операции аутентификации с брокером Sfera требует документированного
+интерфейса подписи движка, без передачи ключа, пути или PIN в Niti.
 
 | Провайдер | Хранилище | Контракт |
 |:--|:--|:--|
@@ -83,6 +83,10 @@ capabilities формируют UI.
 | OpenSC | smart cards | discovery, hardware-backed |
 | File provider | PEM / PKCS#12 | import (PKCS#12/PFX, PEM/DER/CER, цепочки) |
 | PKCS#11 | cryptoki-интерфейс (ключи и сертификаты, не извлекаются) | discovery и криптографическая операция над ключом, не путь к ключу |
+
+Провайдеры сертификатов и ключей подключает Sfera. Для сетевой
+аутентификации Niti обращается к [API Sfera](../api/SFERA.md#целевая-интеграция-с-niti)
+по [ADR 0010](../adr/0010-sfera-credential-service.md).
 
 Обязанности контракта (целевые): Certificate Discovery/Import/Validation, Trust
 Management (отдельно от импорта — «Импорт никогда не делает сертификат
@@ -147,6 +151,6 @@ lifecycle как у прочих провайдеров; polkit — границ
   групп (`vpn`, `vpn-read`, `cert`, `cert-read`, `trust`, `trust-read`), а не
   версионированный провайдер; его протокол (`helper/PROTOCOL.md`) — переходный
   (TRANSITION.md).
-- Текущие «движки» — два Python-драйвера (`nm_get_status`, `netd_get_status`) в
-  одном `backend.py`, выбираемые `detect_backend()` на каждый вызов; это не
-  провайдеры с контрактами (CURRENT.md §4).
+- Переходные сетевые адаптеры в `backend.py` и `niti/network.py`
+  используют API служб и утилиты. Версионированного контракта
+  провайдера у них пока нет (CURRENT.md §4).

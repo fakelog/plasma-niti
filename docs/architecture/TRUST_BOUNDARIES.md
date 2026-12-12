@@ -70,14 +70,16 @@ flowchart TD
    текущее**: 12 действий `org.niti.v1.*` по операции в
    `polkit/org.niti.v1.policy` (write — `auth_admin_keep`, чтения без polkit),
    проверка `zbus_polkit` в `crates/niti-daemon/src/authorization.rs`;
-   live-проверка `crates/niti-daemon/tests/polkit_live.rs` (fail-closed).
+   отказ проверяется изолированно, без реального `polkitd`
+   ([TESTING.md](../development/TESTING.md#23-d-bus-контрактные-тесты)).
 3. **daemon ↔ agent/broker**: daemon координирует и хранит состояние
    непривилегированно; привилегированные сетевые операции — только agent;
    ключи — только broker, без извлечения из хранилища (ADR 0004, 0005). **M1 —
    текущее**: `niti-system-agent` (отдельный бинарник, системная шина,
    `org.niti.SystemAgent1`, авторизация UID демона, группы `vpn`/`vpn-read`/
    `cert-read`/`trust-read`; отклонение `cert`/`trust`-записи и секретных полей
-   до обработчика). Credential Broker — целевой (M3/M5).
+   до обработчика). Личный Credential Broker обслуживает Sfera; машинные
+   операции Sfera — M4, интеграция Niti с ними — M5.
    Целевая запись системного доверия (M3) идёт через выделенный Trust Store
    по ADR 0009, а не через сетевой агент или брокер ключей.
 4. **User/System secret contours**: изолированы друг от друга (TARGET.md §4).
@@ -93,16 +95,19 @@ flowchart TD
 - Закрытый ключ используется через криптографический интерфейс (broker),
   не извлекается из хранилища.
 - VPN-профиль хранит ссылку на credential id, не путь к ключу и не сам секрет.
-- Секреты остаются в защищённых хранилищах; в `/var/lib/niti/credentials/`
-  — метаданные и ссылки (ADR 0007), не ключи.
+- Секреты остаются в защищённых хранилищах. Дерево `/var/lib/niti/credentials/`
+  содержит несекретные метаданные и открытые сертификаты; Sfera владеет
+  своим каталогом, Niti использует ссылки и API
+  ([ADR 0011](../adr/0011-sfera-credential-metadata.md)).
 
 ## 3. Переходная граница M0 (фактическая для UI-пути, подтверждена кодом)
 
 Статус: **Переходное** (действующая граница Plasmoid/KCM сегодня). M1 добавляет
 вторую, **текущую** границу для D-Bus API (см. §3.1), а не заменяет эту: звено 6
-TRANSITION.md снимается M1 частично / M5.
+`TRANSITION.md` снимается для сертификатов и доверия на M3, для VPN на M5,
+после проверки их замен.
 
-Единственная действующая граница UI-пути — `pkexec /usr/lib/niti/niti-helper <group>`
+Граница привилегий для переходных операций helper — `pkexec /usr/lib/niti/niti-helper <group>`
 с гранулярностью по **группе argv1** (`vpn`, `vpn-read`, `cert`, `cert-read`,
 `trust`, `trust-read`), чтение групп `*-read` — `allow_active=yes`; запись групп
 `vpn`/`cert`/`trust` — `auth_admin_keep` (политика
@@ -121,7 +126,7 @@ flowchart TD
     H["niti-helper (один процесс, pkexec)"]
     SW["strongSwan / p11-kit (привилегированные каталоги /etc/swanctl, /etc/ca-certificates)"]
   end
-  Q -->|"QProcess, секрет в env NITI_SECRET_B64"| BP
+  Q -->|"QProcess, Wi-Fi через stdin, пароль импорта через env"| BP
   BP -->|"pkexec niti-helper <group> · stdin JSON"| H
   H -->|"swanctl / update-ca-trust"| SW
   BP -.->|"NITI_SECRET_B64 удалён из env дочернего процесса"| H
@@ -139,7 +144,7 @@ flowchart TD
 
 Статус: **Текущее (M1)** — реализация и локальные проверки завершены, ревью M1
 закрыто (финальный approve; M1 принята локально). Не снимает звено 6 TRANSITION.md (pkexec-граница M0-пути остаётся
-действующей для UI); вторая граница сосуществует.
+действующей для переходных операций). Сетевые клиенты M2 используют обе границы.
 
 - **Демон → polkit по операции (не pkexec, не группа)**: каждый чувствительный
   метод `org.niti.v1.*` авторизуется действием `org.niti.v1.<ресурс>.<операция>`
@@ -198,7 +203,7 @@ broker: секрет проходит через env→payload→файл 0600 �
 - `helper/PROTOCOL.md` остаётся переходным внутренним контрактом и базой агента
   (не стабильный публичный API Niti; ADR 0002/0006).
 - `org.kde.plasma.networkmanagement` — идентификатор совместимости Plasmoid, не
-  доказательство границы «клиент ↔ публичный API» (UI на M0-пути, M2).
+  доказательство границы «клиент ↔ публичный API» (см. CURRENT.md §3).
 
 **Остаётся целевым** (не реализовано):
 - Границы 1 (клиенты не запускают процессы-операции — UI на `QProcess backend.py`

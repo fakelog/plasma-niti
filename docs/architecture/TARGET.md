@@ -6,9 +6,9 @@
 существует в текущем коде, если только это не подтверждено в
 [CURRENT.md](CURRENT.md): реализация M1 (Rust workspace, `niti-daemon`,
 `org.niti.v1` на `/org/niti/v1`, версионированные события, polkit по операции,
-`niti-system-agent`, SQLite-состояние) подтверждена там как текущая (не
-принятая: ревью M1 закрыто (финальный approve, open findings нет)); `backend.py`, poll из QTimer и helper-протокол
-остаются переходными конструкциями M0-пути, см. [TRANSITION.md](TRANSITION.md).
+`niti-system-agent`, SQLite-состояние) принята по локальным проверкам.
+Общий клиент M2 описан в [CURRENT.md](CURRENT.md) §3, оставшиеся
+переходные операции — в [TRANSITION.md](TRANSITION.md).
 
 Основание: согласованная пользователем целевая архитектура, полностью
 зафиксированная в этом документе, и принятые ADR (см. раздел 14). Границы
@@ -30,7 +30,7 @@ Niti Public API
         │  граница привилегий: polkit-авторизация каждой чувствительной операции
         ▼
 Niti Core Daemon (Rust, Tokio, zbus)
-  State Manager        — единое состояние системы
+  State Manager        — единое состояние Niti
   Connection Manager   — жизненный цикл соединений
   Profile Manager      — конфигурации и профили
   Policy Engine        — политики и автоматизация
@@ -39,7 +39,7 @@ Niti Core Daemon (Rust, Tokio, zbus)
   Event Dispatcher     — реактивные события (без постоянного polling)
   Diagnostics
         │  версионированные контракты провайдеров (capabilities, lifecycle,
-        │  configuration, isolation) + Credential Broker
+        │  configuration, isolation) + API сертификатов Sfera
         ▼
 Функциональные подсистемы (провайдеры, см. [PROVIDER_CONTRACTS.md](PROVIDER_CONTRACTS.md))
   Network Framework · VPN Framework · Credential Framework · Secret Framework
@@ -48,7 +48,8 @@ Niti Core Daemon (Rust, Tokio, zbus)
         ▼
 Network Providers: NetworkManager, systemd-networkd, iwd, wpa_supplicant, ModemManager.
 VPN Providers: strongSwan / VICI, WireGuard / Netlink, OpenVPN, OpenConnect, third-party.
-Credential Providers: p11-kit Trust, PKCS#11, SoftHSM2, TPM 2.0, NSS / OpenSC.
+Sfera: API сертификатов → Credential Broker Sfera → PKCS#11, SoftHSM2, TPM 2.0, NSS / OpenSC.
+System Trust Store: p11-kit Trust.
 System Providers: oo7 / Secret Service, systemd, systemd-resolved, Polkit, Netlink.
 
 Linux System Layer
@@ -67,7 +68,7 @@ Linux System Layer
 - **Security by design, не «один огромный root-процесс».** Непривилегированные
   приложения → Public D-Bus API → niti-daemon (координация, состояние,
   политики; граница привилегий, polkit) → niti-system-agent (привилегированные
-  сетевые операции), Credential Broker (контролируемое использование ключей) →
+  сетевые операции), Credential Broker Sfera (контролируемое использование ключей) →
   Linux System Services / Kernel. Существующий `niti-helper` — **основа**
   привилегированного компонента M1: отдельный `niti-system-agent`
   (`crates/niti-system-agent`, `org.niti.SystemAgent1`, авторизация UID демона)
@@ -98,9 +99,30 @@ Linux System Layer
 ## 3. Credential Framework
 
 Независимая от VPN и сетевых движков единая инфраструктура сертификатов и
-ключей. **Целевая**; не существует в текущем коде (в текущем устройстве
-сертификаты — файлы strongSwan в `/etc/swanctl`, доверие — p11-kit anchors;
-см. [CURRENT.md](CURRENT.md)).
+ключей — **целевая**. Личный срез Sfera реализован; машинный каталог,
+машинные ключевые операции и полноценная замена переходного хранения
+сертификатов остаются задачами M3–M5 (см. [SFERA.md](../api/SFERA.md)).
+
+### Граница Sfera и Niti
+
+Sfera владеет сервисом сертификатов и ключей, Credential Broker и
+интеграцией с ключевыми провайдерами. Niti использует версионированный API
+Sfera для чтения сертификата и запроса операции с его ключом.
+Системный сервис Sfera работает отдельно от пользовательской сессии.
+Системное доверие обслуживает выделенный провайдер Trust Store.
+
+Метаданные сертификатов и ключей, которыми управляет Sfera, принадлежат
+Sfera. Для машинного каталога SQLite-индекс и открытый DER живут в выделенных
+подкаталогах её сервиса под `/var/lib/niti/credentials/{metadata,certificates}`
+(§9), личный каталог — в Secret Service. Прямого читателя этих подкаталогов
+нет; Niti хранит состояние Niti и ссылки `cert_id`/`ca_id`, а не авторитетный
+каталог и не материал ключей. Политики доверия и запись системных якорей
+остаются в границе [ADR 0009](../adr/0009-system-trust-store-provider.md).
+
+[ADR 0010](../adr/0010-sfera-credential-service.md) ·
+[ADR 0011](../adr/0011-sfera-credential-metadata.md) ·
+[Граница API](../api/SFERA.md#целевая-интеграция-с-niti) ·
+[Машинный каталог](../api/SFERA_MACHINE_CERTIFICATES.md)
 
 ### 3.1. Stores
 
@@ -243,7 +265,7 @@ polling — Event Dispatcher (раздел 1).
   → niti-daemon (координация, состояние, политики; граница привилегий,
                  polkit, проверка операций)
   → niti-system-agent (привилегированные сетевые операции),
-     Credential Broker (контролируемое использование ключей)
+     Credential Broker Sfera (контролируемое использование ключей)
   → Linux System Services / Kernel
 ```
 
@@ -293,8 +315,13 @@ polling — Event Dispatcher (раздел 1).
 
 Преимущественно конфигурация, метаданные и ссылки на криптографические
 объекты. Закрытые ключи и секреты остаются в защищённых хранилищах (раздел 4;
-ADR 0005, 0007). Эта карта — целевые границы (ADR 0007), не описание текущих
-файлов репозитория.
+ADR 0005, 0007). `credentials/metadata/` и `credentials/certificates/` —
+целевые каталоги сервиса Sfera: в них живут его подкаталоги с SQLite-схемой
+метаданных и отдельным открытым DER, прямого читателя у них нет
+([ADR 0011](../adr/0011-sfera-credential-metadata.md)). Состояние Niti
+(`state/`, `profiles/`, `migrations/`) и ссылки `cert_id`/`ca_id` остаются за
+Niti. Эта карта — целевые границы (ADR 0007), не описание текущих файлов
+репозитория.
 
 ## 10. Целевая структура репозитория (карта целевых границ)
 
@@ -359,8 +386,8 @@ plasma-niti/
 |:--|:--|
 | M0 Architecture Baseline | аудит, ADR, документация, регрессионные тесты. Документационная часть доставлена и закоммичена (`3e9f7fe`); регрессионный базис подтверждён локальным прогоном `cargo test --locked --manifest-path helper/Cargo.toml` (37 passed / 0 failed); CI-прогон в GitHub Actions не выполнялся. Статус M0 не смешивается со статусом M1 (ворота — `../roadmap/MILESTONES.md` §2) |
 | M1 Core Daemon | **Реализация и локальные проверки завершены, независимое ревью закрыто (финальный approve, open findings нет); M1 принят по локальным проверкам; GitHub Actions/`makepkg` не запускались — не засчитаны; отдельная разметка `[stable]` не применяется)**: Rust workspace (`helper` lib+bin, `crates/niti-core` с SQLite-состоянием, `crates/niti-daemon`, `crates/niti-system-agent`); непривилегированный `niti-daemon` (`org.niti.v1` на `/org/niti/v1`, systemd `Type=dbus`, `User=niti`); версионированные события (`CommittedEvent`-журнал в SQLite, `EventPublisher`, сигналы `org.niti.v1.Connection`); polkit по операции — 12 действий `org.niti.v1.*`, чтения без polkit; отдельный привилегированный `niti-system-agent` (`org.niti.SystemAgent1`, авторизация UID демона, группы `vpn`/`vpn-read`/`cert-read`/`trust-read`) на основе helper; профили CRUD/connect/disconnect, lifecycle `Validating → … → Connected`, cancel, disconnect no-op, компенсация, восстановление после перезапуска (B3). Ворота выхода и снятие звеньев — `../roadmap/MILESTONES.md` §2 M1; что осталось целевым внутри M1-границ (реестр провайдеров, Policy Engine, Diagnostics, Secret/Credential контуры) — `CURRENT.md` §7.2 |
-| M2 Reactive Plasma | Plasmoid и KCM на D-Bus: ни один UI не вызывает `QProcess backend.py` и не опрашивает по `m_pollTimer`; события демона становятся источником реактивности для UI (сейчас UI остаётся на M0-пути — `CURRENT.md` §7.2) |
-| M3 Credential Framework | независимые сертификаты и ключи |
+| M2 Reactive Plasma | Plasmoid и Network & VPN KCM используют D-Bus и события для доступных операций. Приёмка совместимости iwd и systemd-networkd открыта по критерию DHCP в [MILESTONES.md](../roadmap/MILESTONES.md#m2--reactive-plasma). |
+| M3 Credential Framework | первый приоритет после M1: менеджер сертификатов и доверия Sfera, независимые сертификаты и ключи |
 | M4 Secret Framework | пользовательские и системные секреты |
 | M5 VPN Framework | универсальные провайдеры, strongSwan/VICI |
 | M6 Network Framework | перенос Python backend на нативные Rust API |
@@ -373,14 +400,21 @@ plasma-niti/
 Привязка конкретных возможностей к этапам и проверяемая приёмка —
 `roadmap/MILESTONES.md` (этот раздел только фиксирует этапы как целевые).
 
-## 13. Итоговые продукты и принципы
+## 13. Целевые проекты и принципы
 
-- **Niti Network** — универсальное управление сетью.
-- **Niti VPN** — расширяемая VPN-платформа.
-- **Niti Certificates** — системный менеджер сертификатов.
-- **Niti Credentials** — ключи и секреты.
-- **Niti Enterprise** — корпоративные политики.
-- **Niti SDK** — API сторонних разработчиков.
+Из текущего `plasma-niti` развиваются два проекта.
+
+- **Niti** (`ru.medusa.niti`) управляет сетью. В его область входят сетевые и VPN-провайдеры, сетевые политики и API для клиентов.
+- **Sfera** (`ru.medusa.sfera`) управляет личными и машинными сертификатами и доверием. Владеет сервисом сертификатов и ключей и метаданными обслуживаемых объектов по [ADR 0010](../adr/0010-sfera-credential-service.md) и [ADR 0011](../adr/0011-sfera-credential-metadata.md). Это первый приоритет после M1. Начальная реализация входит в M3 и ведётся в текущем репозитории. После неё Sfera выделяется в отдельный репозиторий.
+
+Выделение Sfera — свойство сборки и проверок, а не работающая автономия
+доверия: чистая копия только будущего репозитория Sfera собирает её KCM и
+сервисы, содержит собственные фикстуры и запускает изолированные проверки;
+пакетный артефакт проверяется без установки. Зависимость управления системным
+доверием от Niti проверяется через заглушку его API, а не через файлы соседней
+рабочей копии. Сама запись системного доверия остаётся за границей
+[ADR 0009](../adr/0009-system-trust-store-provider.md), поэтому готовность к
+выделению не означает, что Sfera пишет системные якоря без Niti.
 
 Принципы: Rust-first без Python в основном runtime; event-driven вместо
 постоянного polling; provider-based; API-first вместо запуска CLI из UI;
@@ -401,6 +435,9 @@ security by design вместо избыточных root privileges; desktop-in
 - [`0007-metadata-storage-and-filesystem-layout.md`](../adr/0007-metadata-storage-and-filesystem-layout.md) — метаданные, файловая система, границы репозитория.
 - [`0008-exclusive-interface-ownership.md`](../adr/0008-exclusive-interface-ownership.md) — исключительное владение интерфейсом (один управляющий провайдер на интерфейс).
 - [`0009-system-trust-store-provider.md`](../adr/0009-system-trust-store-provider.md) — отдельная граница записи системного доверия.
+
+- [`0010-sfera-credential-service.md`](../adr/0010-sfera-credential-service.md) — Sfera владеет сервисом сертификатов и ключей.
+- [`0011-sfera-credential-metadata.md`](../adr/0011-sfera-credential-metadata.md) — метаданные сертификатов и ключей Sfera принадлежат Sfera (заменяет пункт 1 ADR 0007 в этой части).
 
 Эти ADR — основание целевых границ этого документа. Любое изменение решения —
 новый ADR, не переписывание существующего (правило согласованности docs/README).
@@ -423,7 +460,8 @@ security by design вместо избыточных root privileges; desktop-in
 lifecycle `Validating → … → Connected`, cancel, disconnect no-op, компенсация,
 восстановление после перезапуска (B3), workspace + SQLite-состояние
 (`StateManager`, `/var/lib/niti/state/state.sqlite3`, `schema_migrations` v1).
-Не реализовано и остаётся целевым: M2 (UI на D-Bus, снятие звеньев 1/2/3/10/11),
+Клиенты M2 используют этот API в пределах доступных операций (§12).
+Целевыми остаются полный перенос сетевых обвязок и доверия в провайдеры,
 реестр провайдеров/Lifecycle Manager/Policy Engine/Diagnostics как компоненты,
 Credential/Secret/Routing/DNS Frameworks, Versioned Provider API/контракты
 провайдеров, миграции с откатом (M10), e2e/QEMU (`CURRENT.md` §7.2).

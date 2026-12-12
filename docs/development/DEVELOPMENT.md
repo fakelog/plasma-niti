@@ -47,9 +47,10 @@ gitignored `.upstream/`). Это Plasmoid + два C++ KCM для Plasma 6, ра
 поверх `systemd-networkd` и `NetworkManager`, плюс привилегированный helper на
 Rust для IKEv2 VPN, сертификатов и системного доверия.
 
-M0-слой (текущий для UI, переходный): Plasmoid/KCM → `backend.py` →
-`pkexec niti-helper` (группы argv1), `NITI_SECRET_B64`, poll `m_pollTimer`
-(`../architecture/TRANSITION.md` §2).
+В M2 общий модуль `org.niti.qml` нужен и апплету, и Network & VPN KCM.
+Он собирается через `package/plugin/build-plugin.sh` и поставляется пакетом.
+Переходные операции описаны в [текущей архитектуре](../architecture/CURRENT.md).
+Для изолированных проверок см. [TESTING.md](TESTING.md#28-plasma-совместимость).
 
 M1-слой (текущий; принятый по локальным проверкам — ревью M1 закрыто, финальный approve, open findings нет; отдельная разметка `[stable]` не применяется):
 Rust workspace — корневой `Cargo.toml` (`helper` lib `niti_helper` + bin,
@@ -79,7 +80,7 @@ compatibility,e2e}/`, QEMU) — направление, не текущая ре
 | Привилегированный helper (M0 бинарник + M1 библиотека) | `cargo build --release --locked --manifest-path helper/Cargo.toml` | `helper/target/release/niti-helper`; `helper/target/release/libniti_helper*.rlib` |
 | niti-daemon (M1) | `cargo build --release --locked --workspace` (PKGBUILD `build()`) | `crates/niti-daemon/target/.../niti-daemon` → `/usr/lib/niti/niti-daemon` |
 | niti-system-agent (M1) | `cargo build --release --locked --workspace` | `/usr/lib/niti/niti-system-agent`; сервис `org.niti.SystemAgent1` |
-| Workspace-тесты (M1) | `cargo test --workspace --locked` | 188 passed / 0 failed локально (включая live-polkit sandbox); live-polkit 12 действий — отдельный `crates/niti-daemon/tests/polkit_live.rs` (пропуск без `bwrap`/`dbus-daemon`/`busctl`/`polkitd`) |
+| Workspace-тесты (M1) | `cargo test --workspace --locked` | Исторически 188/0; тест с настоящим polkit помечен `#[ignore]` ([TESTING.md](TESTING.md)) |
 | Весь пакет (M0+M1 файлы) | `makepkg -f --nodeps` (см. `install-system.sh`) | `plasma-niti-*.pkg.tar.zst` — **не запускался** |
 
 Минимальная локальная установка без пакета: `./install.sh` (пользовательский
@@ -123,16 +124,8 @@ KCM — в домашний `applications`; при доступном беспа
   0 failed локально; фикстуры `helper/tests/fixtures/{ca,client}.pem` и
   `helper/tests/fixtures/niti-sample.conf` восстановлены байт-в-байт из `82fceb8`
   (`TESTING.md` §1.2.1).
-- M1: `cargo test --workspace --locked` — 188 passed / 0 failed локально
-  (unit+integration: `crates/niti-core` 49, `crates/niti-daemon` 5 connect
-  regression + 9 dbus-integration + 16 integration + 1 polkit-live, `niti-helper`
-  39 lib + 39 bin, `niti-system-agent` 14 lib + 16 bus; `niti-daemon` lib — 0).
-  Live-polkit тест (`crates/niti-daemon/tests/polkit_live.rs`, 1) подтверждает
-  12 действий `org.niti.v1.policy` в песочнице `bwrap` и пропускается без
-  `bwrap`/`dbus-daemon`/`busctl`/`polkitd` — из 188 суммарно он исключён: 188.
-  Тот же результат 188/0 получен на чистом добавляемом снапшоте рабочего дерева
-  (`git add -A`, без незакоммиченных правок). **Оговорка:** GitHub Actions и
-  `makepkg` не запускались — результаты локальные, не CI-прогон.
+- M1: `cargo test --workspace --locked`. История прогона и текущее покрытие
+  на приватной шине различаются; см. [TESTING.md](TESTING.md).
 
 CI: `.github/workflows/test.yml` содержит jobs `helper`
 (`cargo test --locked --manifest-path helper/Cargo.toml`) и `workspace`
@@ -172,10 +165,8 @@ AUR — шаг CI; корректность AUR-пакета тестами ре
   (`backend.py:1184,1276,1318`).
 - M1 (текущее; принятое по локальным проверкам): `cargo build --release --locked --workspace`
   (PKGBUILD `build()`) → `niti-daemon`/`niti-system-agent`/`niti-helper`;
-  `cargo test --workspace --locked` — 188 passed / 0 failed локально
-  (live-polkit 12 отдельно, `polkit_live.rs`); тот же результат на чистом
-  добавляемом снапшоте рабочего дерева; `makepkg` и GitHub Actions не
-  запускались — «тесты проходят в CI» и «пакет собирается» не утверждаются.
+  `cargo test --workspace --locked` — команда для изолированных проверок
+  [TESTING.md](TESTING.md), не свидетельство нового прогона.
 - Сборка двух KCM и переводов, локальная установка через `install.sh`.
 - Пакет `plasma-niti` через `makepkg`: polkit-файлы `polkit/*.policy`
   (M0 `org.kde.niti.helper.policy` 6 действий argv1 + M1 `org.niti.v1.policy`
@@ -193,14 +184,8 @@ AUR — шаг CI; корректность AUR-пакета тестами ре
 
 ### 2.2 Целевое (требует реализации по roadmap, сейчас отсутствует)
 
-- **M1 реализован и принят по локальным проверкам** (ревью закрыто, финальный approve, open findings нет; отдельная разметка `[stable]` не применяется): `niti-daemon` (D-Bus API `org.niti.v1` на
-  `/org/niti/v1`, события, polkit 12 действий), `niti-system-agent`,
-  `crates/niti-core` (SQLite), `crates/{niti-daemon,niti-system-agent}`, `helper`
-  lib+bin, `systemd/`, `dbus/`, `polkit/org.niti.v1.policy`, workspace-тесты 188/0
-  (live-polkit 12 отдельно), `.github/workflows/test.yml` (jobs `helper`+
-  `workspace`). Не «цель» — текущее (ревью M1 закрыто (финальный approve, open findings нет)).
-- **M2/M3+/M5/M6/M7/M9/M10 целевое (отсутствует как код):** UI на D-Bus
-  (Plasmoid/KCM не делают `QProcess backend.py`, звенья 1/2/3/10/11), Provider
+- **Целевое, а не факт реализации:** завершение приёмки DHCPv4 M2 и снятие
+  оставшихся переходных операций по [роадмапу](../roadmap/MILESTONES.md), Provider
   Registry/Lifecycle Manager/Policy Engine/Diagnostics как компоненты, контракты
   провайдеров (методы Policy/Diagnostics/Secret/Credential import-trust →
   `NotInstalled`), Credential/Secret/Routing/DNS Frameworks, `/etc/niti`,
@@ -208,7 +193,7 @@ AUR — шаг CI; корректность AUR-пакета тестами ре
   `/usr/share/niti`, `tests/{unit,integration,compatibility,e2e}/` как целевая
   карта (есть `crates/*/tests/*`), QEMU/namespace-стенды, clippy/fmt/матрицы CI
   (`cargo clippy`/`cargo fmt --check` не настроены), polkit-авторизация как
-  полный контракт (12 действий M1 — live-проверяемый факт; остальное целевое),
+  полный контракт (12 действий сформулированы в политике M1; остальное целевое),
   проверки утечки секретов как автоматический слой, persistence/migrations/
   rollback (M10). Критерии — `TESTING.md` §2 как целевые требования, не отчёты.
 
@@ -285,9 +270,8 @@ tokio 1.53, zbus 6.6). `Cargo.lock` версионируется в корне (
 Практические следствия для разработки сегодня:
 
 - Сборка: `cargo build --release --locked --workspace` (PKGBUILD `build()`,
-  `--target-dir "${srcdir}/target"`); тесты: `cargo test --workspace --locked`
-  (188/0 локально; live-polkit `polkit_live.rs` — отдельно, пропуск без
-  bwrap/dbus-daemon/busctl/polkitd).
+  `--target-dir "${srcdir}/target"`); тесты: `cargo test --workspace --locked`.
+  Проверка с реальным `polkitd` исключена из разрешённого прогона.
 - `--locked` фиксирует корневой `Cargo.lock`; workspace не должен собираться без
   него (проверки M1 — `cargo test --workspace --locked`).
 - «Не создавайте корневой Cargo.toml/workspace в рамках этой документации» —
@@ -312,9 +296,8 @@ tokio 1.53, zbus 6.6). `Cargo.lock` версионируется в корне (
 - `install.sh` правит `~/.config/plasma-org.kde.plasma.desktop-appletsrc`
   (секции `extraItems`/`knownItems`/`shownItems`), т.е. поведение зависит от
   наличия этого файла Plasma 6.
-- Бэкенд аплета `backend.py` — Python (sys-dep `python`); M0-путь UI (переходный).
-  M1: `niti-daemon` — Rust (не демон M0: отдельный долгоживущий процесс
-  `org.niti.v1`/`/org/niti/v1`, `User=niti`); UI остаётся на `backend.py` до M2.
+- Апплет и Network & VPN KCM используют D-Bus для операций демона.
+  `backend.py` остаётся для переходных операций до проверки их замены.
 - Никаких ограничений по версиям Plasma/Qt в коде не закодировано (нет
   проверок минимальной версии); совместимость обеспечивается только набором
   зависимостей пакета. Целевые требования (контракт версии D-Bus, матрица
@@ -324,14 +307,8 @@ tokio 1.53, zbus 6.6). `Cargo.lock` версионируется в корне (
 
 Это открытая работа в коде, а не выполненные изменения документации:
 
-1. **CI-прогон не выполнялся; ревью M1 закрыто (финальный approve, open findings нет).** `.github/workflows/test.yml`
-   (jobs `helper` = `cargo test --locked --manifest-path helper/Cargo.toml` и
-   `workspace` = `cargo test --locked --workspace`) существует, но GitHub Actions
-   его ещё ни разу не запускал — «тесты проходят в CI» не утверждается. Локальные
-   результаты: helper 37/0 (M0-базис); workspace 188/0 (включая live-polkit sandbox; live-polkit
-   12 действий отдельно), тот же результат на чистом добавляемом снапшоте.
-   Ревью M1: approve + non-blocking disconnect no-op fix в работе — M1 принят по локальным проверкам,
-   `[stable]` не ставится (`../api/PUBLIC_API.md` §4.4/§4.5).
+1. **Локальная история M1 не является CI или проверкой текущего дерева.**
+   Состояние изолированных проверок указано в [TESTING.md](TESTING.md).
 2. **`scripts/upstream-sync.sh` не существует** — автоматическая
    синхронизация с upstream недоступна (см. §1.4). Восстановить скрипт для
    описанного зеркального рабочего процесса.
@@ -355,10 +332,8 @@ tokio 1.53, zbus 6.6). `Cargo.lock` версионируется в корне (
    означает: `makepkg` клонирует **удалённую ветку `main`**, а не произвольные
    правки рабочего дерева; локальные незакоммиченные/не запушенные изменения в
    сборку не попадают, для воспроизводимого выпуска нужен тег/коммит в origin
-   (или правка `source` на локальный путь). `makepkg` не выполнялся ни разу
-   (M1-проверки: `cargo test --workspace --locked` 188/0 локально — включая тот
-   же результат на чистом добавляемом снапшоте; live-polkit 12 действий отдельно;
-   GitHub Actions jobs `helper`/`workspace` добавлены, но не запускались).
+   (или правка `source` на локальный путь). Историческая приёмка M1 не
+   включает `makepkg` или результаты GitHub Actions.
    «Пакет собирается»/«CI проходит» не утверждается (`PACKAGING.md` §1.4/§3).
    Ограничение пакетирования, не дефект кода; здесь документировано, `PKGBUILD`
    не меняется.
@@ -372,7 +347,7 @@ tokio 1.53, zbus 6.6). `Cargo.lock` версионируется в корне (
 их `allow_active` уже задан политикой. Путь helper (`/usr/lib/niti/niti-helper`)
 совпадает в `PROTOCOL.md`, политике и `PKGBUILD` шаге 3 — расхождения нет.
 M1 добавляет вторую, не переходную границу: `polkit/org.niti.v1.policy` (12
-действий `org.niti.v1.*` по операции, чтения без polkit, `owner`
-`unix-user:niti`, live-проверка `crates/niti-daemon/tests/polkit_live.rs`);
-pkexec-граница M0 остаётся для UI-пути и helper-контура агента до M5. Снятие —
-ворота этапов (`../architecture/TRANSITION.md` §3), не это изменение.
+действий `org.niti.v1.*` по операции, чтения M1 без polkit, `owner`
+`unix-user:niti`). Агент переиспользует helper как библиотеку, без `pkexec`.
+Вывод переходных прав привязан к отдельным операциям
+([TRANSITION.md](../architecture/TRANSITION.md)).

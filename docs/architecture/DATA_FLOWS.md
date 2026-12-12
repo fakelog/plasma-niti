@@ -30,8 +30,9 @@ flowchart TD
   PM["Profile Manager<br/>профиль → ссылка на credential id"]
   PE["Policy Engine<br/>желаемое vs фактическое"]
   PR["Provider Registry / Lifecycle Manager<br/>capabilities, автозапуск, изоляция"]
-  CB["Credential Broker<br/>контролируемое использование ключей, без извлечения"]
-  PF["Провайдер (Network / VPN / Credential / Secret / Routing / DNS)"]
+  CB["Credential Broker Sfera<br/>авторизация операций с ключами"]
+  KP["Провайдер сертификатов и ключей Sfera"]
+  PF["Провайдер Niti (Network / VPN / Routing / DNS)"]
   SYS["Linux System Layer<br/>ядро, XFRM, TUN/TAP, Netlink, systemd, systemd-resolved, Polkit"]
 
   C -->|"запрос (D-Bus, версия контракта)"| API
@@ -41,22 +42,20 @@ flowchart TD
   D --> PM
   D --> PE
   D --> PR
-  D -->|"потребовался ключ/секрет"| CB
-  CB -->|"криптографический интерфейс, не путь к ключу"| PF
+  D -->|"сертификат и операция с ключом через API Sfera"| CB
+  CB -->|"операция у провайдера"| KP
   D -->|"контракт провайдера (ADR 0003)"| PF
-  PF -->|"нативный API (VICI / Netlink / PKCS#11 / systemd / ...)"| SYS
+  PF -->|"нативный API (VICI / Netlink / systemd / ...)"| SYS
   SYS -->|"фактическое состояние/события"| PF
   PF -->|"событие контракта (не poll)"| D
   D -->|"Event Dispatcher (реактивно)"| API
   API -->|"событие (подписка)"| C
 ```
 
-Правила потока (целевые; реализовано только то, что помечено «M1 — текущее»):
+Правила потока и текущие ограничения
 
-1. **Никакого запуска процессов из UI.** Клиент не вызывает `backend.py`,
-   `pkexec`, `nmcli`, `swanctl` — только D-Bus API (ADR 0001, 0002). M1 не
-   закрывает это правило: UI (Plasmoid/KCM) всё ещё запускает `backend.py`
-   (M0-путь). D-Bus путь существует (M1) и используется тестами, не UI.
+1. **D-Bus API** (ADR 0001, 0002). Сетевые клиенты M2 используют API M1.
+   Для операций §5 остаётся запуск `backend.py`.
 2. **Авторизация по операции**, не по группе argv1 (целевой принцип, ADR 0004).
    **M1 — текущее**: демон авторизует `org.niti.v1.*` действие на каждый метод
    (`zbus_polkit` в `crates/niti-daemon/src/authorization.rs`); 12 действий в
@@ -67,11 +66,9 @@ flowchart TD
    (User/System) остаётся в Secret-провайдере. M1: агент принимает только
    команды без секретных полей (отклон до обработчика), события не несут
    секретов; полный брокер — целевой (M3/M4).
-4. **События вместо polling**: Event Dispatcher реактивно доставляет изменения
-   состояния подписчикам; нет периодического опроса `backend.py` из QTimer
-   (текущий poll — переходный, [CURRENT.md](CURRENT.md) §7.2). M1 — текущее в
-   объёме журнала `CommittedEvent` + `EventPublisher` (§2.1.3 CURRENT.md);
-   подписки клиентов/replay/reconciliation — целевые (M2).
+4. **События**. M1 публикует сигналы из журнала `CommittedEvent`.
+   В M2 клиент перечитывает состояние после сигналов и смены владельца.
+   После переподключения перечитывается снимок, пропущенные сигналы не воспроизводятся.
 
 ## 2. Целевой поток: VPN-соединение (lifecycle по контракту)
 
@@ -118,123 +115,96 @@ rollback. Провайдер сообщает capabilities; Niti формиру�
 sequenceDiagram
   autonumber
   actor U as Пользователь (KCM / CLI / SDK)
-  participant API as Public D-Bus API
-  participant D as Niti Core Daemon
-  participant CF as Credential Framework (provider)
-  participant CB as Credential Broker
-  participant ST as Store (System/User/Trust/Hardware)
-  participant EV as Event Dispatcher
+  participant API as API Sfera
+  participant CF as Сервис сертификатов Sfera
+  participant CB as Credential Broker Sfera
+  participant ST as Хранилище сертификатов
+  participant KP as Провайдер ключей
 
   U->>API: import (PKCS#12/PFX, PEM/DER/CER, цепочка)
-  API->>D: validate + авторизация операции (polkit)
-  D->>CF: import через провайдер (p11-kit/SoftHSM2/TPM/NSS/OpenSC/File)
-  CF->>CB: закрытый ключ — через криптографический интерфейс
-  CB->>ST: ключ остаётся в хранилище (не извлекается)
-  ST-->>CF: ссылка/идентификатор объекта
-  CF-->>D: метаданные сертификата (id, subject, EKU, Key Usage)
-  D->>ST: запись метаданных (/var/lib/niti/credentials/metadata, ADR 0007)
-  D->>EV: событие «credential changed»
-  EV-->>U: реактивное обновление (без poll)
+  API->>CF: проверка и авторизация импорта (polkit)
+  opt Контейнер включает закрытый ключ
+    CF->>CB: импорт ключа в соответствующем контуре
+    CB->>KP: сохранить ключ в защищённом хранилище
+    KP-->>CB: идентификатор ключа
+    CB-->>CF: ссылка на ключ
+  end
+  CF->>ST: сохранить открытый сертификат и метаданные
+  CF-->>API: идентификатор сертификата
+  API-->>U: результат импорта
   Note over U,ST: Импорт не делает сертификат доверенным.<br/>Доверие — отдельная операция Trust Store.
 ```
 
-Соответствие текущему: сегодня это `cert_import` → `pkexec niti-helper cert`
-(одноразовый процесс, пишет в `/etc/swanctl`, секрет через `NITI_SECRET_B64` →
-`password` payload, `helper/PROTOCOL.md`). Целевой поток — демон + провайдер +
-store, без pkexec-пути и без секрета в окружении дочернего процесса
-([TRANSITION.md](TRANSITION.md)).
+Личный срез уже обслуживает [сессионный сервис Sfera](../api/SFERA.md).
+У [машинного каталога M3](../api/SFERA_MACHINE_CERTIFICATES.md) отдельный
+публичный контракт только для открытого сертификата; привязка ключа — M4.
+В переходном KCM всё ещё есть `cert_import` через `pkexec niti-helper cert`
+и `NITI_SECRET_B64` ([TRANSITION.md](TRANSITION.md)).
 
 ## 4. Целевой поток: доверие (Trust Store) — отдельная операция
 
 ```mermaid
-flowchart TD
-  I["Импортированный сертификат (id sha256:...)"]
-  T{"Операция: trust add / remove"}
-  TS["Trust Store<br/>политики доверия CA (доверенные/недоверенные)"]
-  P11["p11-kit trust / etc/ca-certificates/trust-source/anchors"]
-  EV["Event Dispatcher: событие trust changed"]
-
-  I --> T
-  T -->|"add (авторизовано polkit)"| TS
-  TS -->|"копия anchor + update-ca-trust extract"| P11
-  P11 --> EV
-  T -->|"remove (авторизовано polkit)"| TS
+sequenceDiagram
+  participant S as Sfera KCM
+  participant N as Niti API
+  participant T as Trust Store
+  S->>N: SetTrust для управляемого CA
+  N->>N: polkit для исходного вызывающего
+  N->>T: Типизированная операция по идентификатору CA
+  T->>T: Проверить UID Niti и происхождение CA
+  T-->>N: Результат применения или восстановления
+  N->>N: Аудит результата
+  opt Изменение подтверждено
+    N->>N: Записать CredentialChanged
+  end
+  N-->>S: Результат
 ```
 
-Правило зафиксировано и в текущем helper (`helper/PROTOCOL.md`, группа `trust`):
-импорт никогда не делает сертификат доверенным; доверие — отдельная группа/операция.
-Это единственное место, где целевая форма (провайдер + store) совпадает по
-смыслу с текущим поведением, но механизм другой (pkexec-процесс → демон).
+Импорт в Sfera не создаёт якорь или кандидата автоматически. Новый
+исполнитель — единственный писатель после отключения старых путей записи;
+при неподтверждённом восстановлении новые записи блокируются
+([ADR 0009](../adr/0009-system-trust-store-provider.md)).
 
-## 5. Переходный поток (фактический для UI — НЕ целевой)
+## 5. Переходные операции клиентов
 
-Статус: **Переходное** — действующий путь данных UI сегодня (Plasmoid/KCM →
-`backend.py` → `pkexec niti-helper`). С M1 существует **второй текущий путь** —
-D-Bus API демона (профили/connect/disconnect/cancel, события, SQLite) — но UI
-его не потребляет (M2); звенья ниже не сняты, условия замены в
-[TRANSITION.md](TRANSITION.md).
+Клиенты M2 используют [публичный контракт M1](../api/PUBLIC_API.md)
+для профилей Niti и их состояний. [Внутренний контракт](../api/CURRENT.md)
+описывает команды для оставшихся операций. Они сохраняются до приёмки
+соответствующего провайдера по [плану перехода](TRANSITION.md).
+
+Например, при запросе диагностики VPN применяются права группы `vpn`.
+Загрузка профиля через API M1 не даёт права читать диагностику.
 
 ```mermaid
 sequenceDiagram
-  autonumber
-  actor U as Пользователь (Plasma UI)
-  participant Q as QML/KCM (KQuickConfigModule)
-  participant B as backend.py (один процесс на запрос)
-  participant H as niti-helper (pkexec, один процесс)
-  participant S as systemd-networkd / NetworkManager / strongSwan / p11-kit
-
-  U->>Q: действие (connectVpn / cert_import / wifi_connect / flushDns)
-  Q->>B: QProcess exec backend.py (argv-команда, секрет в env NITI_SECRET_B64)
-  B->>B: detect_backend() — выбор одного драйвера на вызов
-  B->>S: сеть — nmcli/networkctl/resolvectl/ip/iwctl/wpa_cli (без pkexec)
-  B->>H: pkexec /usr/lib/niti/niti-helper <group> stdin JSON
-  Note over B: NITI_SECRET_B64 удаляется из env дочернего процесса
-  Note over H: polkit: read allow_active=yes / write auth_admin_keep (per argv1 group)
-  H->>S: "swanctl --initiate/--terminate/--load-conns/--list-sas<br/>p11-kit / update-ca-trust extract"
-  S-->>H: результат
-  H-->>B: stdout JSON (секреты никогда в stdout/stderr/argv)
-  B-->>Q: stdout JSON
-  Q-->>U: обновление Q_PROPERTY (poll по QTimer m_pollTimer)
+  participant Q as NitiClient
+  participant B as backend.py
+  participant H as niti-helper
+  Q->>B: vpn_diagnostics и идентификатор профиля
+  B->>B: Проверка идентификатора
+  B->>H: pkexec с группой vpn и JSON в stdin
+  H-->>B: Ответ или ошибка
+  B-->>Q: JSON
+  Q->>Q: Проверка актуальности запроса
 ```
 
-Звенья и их переходные свойства (каждое — с условием замены в (TRANSITION.md):
-
-| # | Звено | Переходное свойство | Условие замены |
-|:--|:--|:--|:--|
-| 0 | `org.niti.v1` на `/org/niti/v1` (демон, события, SQLite, агент) | **текущее M1** (не переходное): второй путь данных, не UI-путь; работает в объёме профилей/connect/disconnect/cancel + журнал событий; `NotInstalled` для M3+/secret/policy/diagnostics | не снимается документацией; ворота M1 ревью + M2 (UI на D-Bus) снимают «UI не использует» |
-| 1 | QML/KCM → `backend.py` через QProcess | запуск процесса из UI, argv-команда | D-Bus API + события (ADR 0002), UI не запускает процессы (ADR 0001); M1 даёт путь, M2 снимает звено |
-| 2 | `NITI_SECRET_B64` (env) | секрет в окружении процесса-секрета; одноразовый канал | Secret Framework: контур User/System, без секрета в env/argv (ADR 0005) |
-| 3 | `detect_backend()` в `backend.py` | выбор драйвера на каждый вызов, нет реестра | Provider Registry + Lifecycle Manager (TARGET.md §1); в M1 у демона нет реестра — `GetCapabilities` различает declared/implemented из State Manager |
-| 4 | `pkexec niti-helper <group>` | один процесс на запрос, гранулярность по argv1 | niti-system-agent + polkit по операции (ADR 0004); M1 частично: демон авторизует по операции, pkexec-путь остаётся для helper-контура до M5 |
-| 5 | helper группы vpn/cert/trust | фиксированный набор, без версии контракта | версионированные контракты провайдеров (ADR 0003); M1: агент допускает только `vpn`/`vpn-read`/`cert-read`/`trust-read`, запись `cert`/`trust` отклоняется даже для UID демона |
-| 6 | poll `backend.py` из QTimer (`m_pollTimer`) | реактивность через периодический опрос | Event Publisher (M1 существует: журнал→сигналы), подписки UI — M2 |
-| 7 | секреты Wi-Fi в `niti_secrets` (KWallet/Secret Service) | только пользовательский контур | + System Secrets (systemd credentials/TPM) (TARGET.md §4) |
-| 8 | `org.kde.plasma.networkmanagement` | идентификатор совместимости plasma-nm | публичный Niti API в `docs/api/PUBLIC_API.md`, не совместимость; M1: API существует в объёме M1, Plasmoid остаётся на M0-пути |
-
-## 6. Сетевой поток: выбор backend (переходный) → владелец интерфейса (целевой)
+## 6. Выбор владельца интерфейса
 
 ```mermaid
 flowchart TD
-  subgraph NOW["Переходное (CURRENT.md §4): один выбор на вызов"]
-    DB["detect_backend() в backend.py"] -->|"systemctl is-active NetworkManager"| NM["nmcli драйвер (nm_get_status)"]
-    DB -->|"systemctl is-active systemd-networkd"| ND["networkctl драйвер (netd_get_status)"]
-    DB -->|"fallback: наличие nmcli"| NM
-    DB -->|"fallback"| ND
-  end
-  subgraph TARGET["Целевое (TARGET.md §6, ADR 0008): исключительное владение интерфейсом"]
-    REG["Provider Registry: capabilities + владелец интерфейса"]
-    PRF["Network-провайдер (версия контракта)"]
-    IF{"Другой провайдер уже владеет интерфейсом?"}
-    PRF --> IF
-    IF -->|"да"| CONFLICT["конфликт: отказ/переназначение через Policy Engine"]
-    IF -->|"нет"| OWN["провайдер становится владельцем интерфейса"]
-    OWN -->|"нативный API"| SYS2["Linux System Layer"]
-  end
+  S["Снимок служб для интерфейса"] --> O{"Кто управляет IP?"}
+  O -->|"Только NetworkManager"| M["Операция через NetworkManager"]
+  O -->|"Только networkd, Wi-Fi через iwd"| I{"iwd подтвердил отключение IP?"}
+  O -->|"Конфликт или неизвестно"| R["Отказ без записи"]
+  I -->|"Нет"| R
+  I -->|"Да"| A["Ассоциация через iwd"]
+  A --> L["Ожидание настройки IP через networkd"]
 ```
 
-Правило (целевое): NetworkManager и systemd-networkd **не** изменяют
-конфигурацию одного интерфейса одновременно (TARGET.md §6, ADR 0008). В
-переходном устройстве это один выбранный драйвер на вызов (per-call selection only, no ownership state) — условие замены в [TRANSITION.md](TRANSITION.md).
+Для Wi-Fi показан сценарий iwd. В M2 `Snapshot.owner` проверяет фактического
+владельца перед операцией и при ожидании настройки IP. При смене владельца
+клиент завершает ожидание с ошибкой. Реестр провайдеров и передача управления
+с откатом остаются целевыми (ADR 0008, [CURRENT.md](CURRENT.md) §4).
 
 ## 7. Поток секретов: два изолированных контура (целевое)
 
@@ -270,10 +240,10 @@ flowchart TD
 
 **Текущее в объёме M1** (факт кода — `CURRENT.md` §2.1):
 - D-Bus-поток раздела 1 реализован в объёме M1 для профильных/connection-операций:
-  клиент (тесты) → `org.niti.v1` на `/org/niti/v1` → polkit по операции
+  клиент → `org.niti.v1` на `/org/niti/v1` → polkit по операции
   (`org.niti.v1.*`, 12 действий) → `StateManager` (SQLite: профиль, состояние
   линка, журнал `CommittedEvent`) → `niti-system-agent` (`vpn` connect/disconnect).
-  События (EventPublisher) публикуются подписчикам — подписчиков-клиентов UI нет (M2).
+  Апплет и Network & VPN KCM подписаны на реализованные события (M2).
 - SQLite-состояние: `/var/lib/niti/state/state.sqlite3` (WAL, `schema_migrations`
   v1), journal drains → сигналы `org.niti.v1.Connection` (§2.1.3 CURRENT.md).
 
@@ -281,13 +251,10 @@ flowchart TD
 - D-Bus-потоки разделов 1–4 в полном целевом виде: Credential Framework
   (импорт/доверие через провайдер + store), Secret `AuthorizeSecret` канал
   (`Secret.AuthorizeSecret` → `NotInstalled`), Policy Engine, Diagnostics
-  (постранично), провайдеры по контракту (Lifecycle Manager, реестр, движки),
-  Event Dispatcher с подписками/replay/reconciliation (M2-контракт UI).
-- Переходный поток раздела 5 — действующий путь UI; его звенья не описываются
-  как целевые и имеют условия замены в [TRANSITION.md](TRANSITION.md) (звено 0:
-  daemon-путь — текущее M1, не переходное; снятие «UI не использует» — M2).
-- `helper/PROTOCOL.md` остаётся источником контракта переходного звена 4/агента
-  M1; здесь не копируется, только для подписей последовательности.
+  (минимальная VPN-диагностика в M5), провайдеры по контракту
+  (Lifecycle Manager, реестр, движки).
+- Переходные операции §5 сохраняют условия замены из [TRANSITION.md](TRANSITION.md).
+- [Протокол helper](../../helper/PROTOCOL.md) описывает одноразовые запросы.
 - Диаграммы показывают границы доверия (polkit по операции, изоляция контуров,
   UID авторизация агента), но нормативные требования авторизации — в
   `docs/security`, не здесь (правило согласованности docs/README).

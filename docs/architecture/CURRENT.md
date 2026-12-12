@@ -8,19 +8,18 @@
 **Статус M1.** Реализация M1 (Rust workspace, `niti-daemon`, `niti-system-agent`,
 SQLite-состояние, версионированные события, polkit по операции) и её локальные
 проверки **завершены**, независимое ревью M1 **закрыто** — финальный approve без
-открытых findings. M1 принят по локальным проверкам: **188 passed / 0 failed**.
-GitHub Actions и `makepkg` не запускались. Ворота выхода и снятие переходных
+открытых findings. M1 принят по историческому локальному прогону **188/0**.
+Это не текущий прогон, CI или проверка пакета. Ворота выхода и снятие переходных
 звеньев остаются в [`../roadmap/MILESTONES.md`](../roadmap/MILESTONES.md) §2.
 
-**M2 (приёмка открыта).** Апплет и Network & VPN KCM используют
+**M2, приёмка открыта.** Апплет и Network & VPN KCM используют
 общий клиент M1 (§3): при запуске и после возврата владельца имени —
 `GetVersion`/`GetCapabilities`, затем `ListProfiles`, `ListLinks`,
 `ListCredentials(personal|ca)`. Временный маршрут остаётся у операций §4.
 Изолированные сценарии
 [проверок](../development/TESTING.md#28-plasma-совместимость) проходят с
-заглушками и инъецированными ответами. Реальная совместимость с провайдерами
-и активация служб не проверялись. Наблюдение готовности IP не закрывает
-часть [ворот M2](../roadmap/MILESTONES.md#m2--reactive-plasma) про результат DHCP.
+заглушками и инъецированными ответами. Проверка результата DHCP для текущей
+ассоциации остаётся открытой. См. [ворота M2](../roadmap/MILESTONES.md#m2--reactive-plasma).
 
 ## 1. Что это сегодня
 
@@ -106,7 +105,7 @@ flowchart TD
   `org.niti.error.NotInstalled` — M3 не реализован), `org.niti.v1.Secret`
   (`AuthorizeSecret` — polkit-действие есть, реализация `NotInstalled`,
   M4), `org.niti.v1.Policy` (`GetPolicy`/`SetPolicy` — `NotInstalled`, M7),
-  `org.niti.v1.Diagnostics` (`GetEntries` — `NotInstalled`, M10).
+  `org.niti.v1.Diagnostics` (`GetEntries` — `NotInstalled`; минимум для VPN — M5).
 - Секреты на границе агента: `niti-system-agent` отклоняет payload с
   секретными полями (`eap_secret` и т.п.) **до** обработчика
   (`service.rs: secret_field`); демон не передаёт секрет агенту —
@@ -208,7 +207,7 @@ flowchart TD
     profile/connection-операций, `connect_regression.rs` 5 тестов);
   - `DisconnectProfile`/`DisconnectLink`: prevalidation конфликта с живым
     connect (Conflict без вызова агента), идемпотентный no-op на
-    `Disconnected` (non-blocking disconnect no-op fix ревью M1 — в работе),
+    `Disconnected` без вызова агента,
     компенсация: при сбое state-disconnect после успешного агента —
     повторный `vpn connect` только если был `Connected`;
   - восстановление после перезапуска (B3): `StateManager::new` →
@@ -293,15 +292,15 @@ D-Bus по новому снимку. При конфликте или неяс�
 `NetworkConfigurationEnabled=false` от `Daemon.GetInfo`. При отсутствии
 этого свойства управление через эту пару блокируется.
 
-iwd сканирует и ассоциирует станцию. networkd настраивает IP. Успех
-подключения требует ассоциации с выбранной сетью и наблюдаемой готовности линка
-по документированным свойствам networkd: `AdministrativeState=configured`,
-`OperationalState=routable`, `AddressState=routable`. Если до подключения
-`AddressState` уже был `routable` или отсутствовал, адаптер ждёт
-подтверждённого состояния, отличного от `routable`, перед тем как принять
-готовность линка. Это не подтверждение аренды DHCP: статический адрес и
-аренда не различаются. При потере ассоциации оставшийся адрес не
-удерживает статус Connected.
+iwd сканирует и ассоциирует станцию. networkd настраивает IP. Закоммиченный
+адаптер проверяет ассоциацию с выбранной сетью и готовность линка по свойствам
+`AdministrativeState`, `OperationalState` и `AddressState`. Уже имевшийся
+routable-адрес сам по себе не подтверждает новое подключение. Этот маршрут
+не подтверждает результат DHCP для текущей ассоциации. Эксперимент на
+локальном снимке с `DHCPv4Client.State` описан в
+[TESTING.md](../development/TESTING.md#28-plasma-совместимость), не в составе
+текущего контрактного покрытия.
+При потере ассоциации оставшийся адрес не удерживает статус Connected.
 Пути NetworkManager и wpa_supplicant сохраняют переходные обвязки.
 Поведение проверено на заглушках; реальная совместимость с провайдерами
 не проверялась. Условия удаления обвязок приведены
@@ -411,8 +410,8 @@ UID демона, а не pkexec-группой (§2.1.5). `helper/PROTOCOL.md` 
   группы `vpn`/`vpn-read`/`cert-read`/`trust-read`); на основе helper
   (библиотека `niti_helper`).
 - **Workspace есть**: корневой `Cargo.toml` + `crates/{niti-core,niti-daemon,niti-system-agent}` +
-  `helper` (lib+bin); `cargo test --workspace --locked` — 188 passed / 0 failed
-  (включая live-polkit sandbox теста; `../development/TESTING.md` §1.2).
+  `helper` (lib+bin). Границы локальных проверок описаны в
+  [TESTING.md](../development/TESTING.md).
 - **systemd/dbus/polkit файлы пакета есть**: `systemd/niti-daemon.service`,
   `systemd/niti-system-agent.service`, `systemd/niti.conf` (sysusers),
   `dbus/org.niti.v1.conf`, `dbus/org.niti.SystemAgent.conf`,
@@ -527,9 +526,8 @@ sequenceDiagram
   `vpn`/`vpn-read`/`cert-read`/`trust-read`, отказ секретных полей до
   обработчика; тесты (в т.ч. отказ `cert`/`trust` записи и секретных полей).
 - `crates/niti-daemon/tests/{integration_tests,dbus_integration_tests,connect_regression,polkit_live}.rs`,
-  `crates/niti-system-agent/tests/bus.rs` — локальный прогон M1 (см.
-  `../development/TESTING.md` §1.2): 188 passed / 0 failed (включая live-polkit sandbox),
-  `polkit_live` — 12 действий `org.niti.v1.policy`, fail-closed.
+  `crates/niti-system-agent/tests/bus.rs` — тесты M1. `polkit_live` помечен
+  `#[ignore]` и не входит в разрешённые проверки с заглушками.
 - `Cargo.toml` (корневой workspace), `Cargo.lock`, `crates/*/Cargo.toml`,
   `dbus/`, `systemd/`, `polkit/org.niti.v1.policy`, `PKGBUILD`,
   `.github/workflows/test.yml` (jobs `helper` и `workspace`; не выполнялся).
