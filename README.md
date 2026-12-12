@@ -33,22 +33,22 @@ It provides both the native system tray applet and the native System Settings mo
 
 ## Architecture
 
-The Plasma client (Plasmoid and two C++ KCMs) still runs through the single-shot Python `backend.py` and the privileged `niti-helper` invoked through `pkexec`; that path remains the one used by the current UI and is **transitional** (see [TRANSITION.md](docs/architecture/TRANSITION.md)), not the target form.
+The Plasma client (Plasmoid and two C++ KCMs) still runs through the single-shot Python `backend.py` and the privileged `niti-helper` invoked through `pkexec`; that path remains the one used by the current UI and is **transitional** (see [transitional paths](docs/architecture/CURRENT.md#transition)), not the target form.
 
 M1 adds the first standalone Niti layer, implemented and accepted by an independent review with **188 tests passing locally** (GitHub Actions and `makepkg` were not run): a Rust workspace (`crates/niti-core` with SQLite state, `crates/niti-daemon`, `crates/niti-system-agent`, `helper` as a library used by the agent), the unprivileged `niti-daemon` serving the versioned D-Bus API `org.niti.v1` on `/org/niti/v1` with versioned events and per-operation polkit, and a separate privileged `niti-system-agent` (`org.niti.SystemAgent1`) that routes only `vpn`/`vpn-read`/`cert-read`/`trust-read`. Profiles CRUD, connect/disconnect, the connection lifecycle, cancel and restart recovery are implemented in the daemon; M3+/secret/policy/diagnostics are declared on the API but return `NotInstalled`. systemd units, D-Bus configs/services and the `org.niti.v1` polkit policy are added. The pre-M1 negative maps in this repository are superseded by the M1 facts in [CURRENT.md](docs/architecture/CURRENT.md); the remaining gaps stay target.
 
 The agreed direction is **Niti Linux Network & Credential Framework**: a desktop-independent, provider-based system framework with Plasma as its first graphical client. Current, transitional and target states are documented separately so planned capabilities are not presented as existing features.
 
-See [Current architecture](docs/architecture/CURRENT.md), [Target architecture](docs/architecture/TARGET.md) and [Migration plan](docs/roadmap/MIGRATION.md).
+See [Current architecture](docs/architecture/CURRENT.md), [Target architecture](docs/architecture/TARGET.md) and [Migration plan](docs/README.md#linear).
 
 ## Documentation
 
 The normative documentation index is [docs/README.md](docs/README.md). It covers:
 
-- [Architecture](docs/architecture/OVERVIEW.md), components, provider contracts, data flows and trust boundaries;
+- [Architecture](docs/README.md#разделы), components, provider contracts, data flows and trust boundaries;
 - [Architecture Decision Records](docs/adr/README.md);
 - [Security model, authorization, keys and secrets](docs/security/THREAT_MODEL.md);
-- [Milestones, acceptance criteria and migration](docs/roadmap/MILESTONES.md);
+- [Milestones, acceptance criteria and migration in Linear](docs/README.md#linear);
 - [Current internal and target public APIs](docs/api/README.md);
 - [Development, testing and packaging](docs/development/DEVELOPMENT.md).
 
@@ -102,7 +102,7 @@ The `scripts/upstream-sync.sh` helper is not present in the current tree, so the
 
 ### Documentation
 
-The [normative documentation](docs/README.md) is part of this repository. It records the current implementation separately from the target Niti platform and tracks migration and acceptance in the roadmap.
+The [technical documentation](docs/README.md) distinguishes the current implementation from the target platform. Planning and milestone acceptance live in [Linear](docs/README.md#linear).
 
 ## Acknowledgments
 

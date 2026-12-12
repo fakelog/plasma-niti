@@ -105,19 +105,14 @@ KCM — в домашний `applications`; при доступном беспа
   библиотека `niti_helper` (`helper/Cargo.toml` `[lib]`) для `niti-system-agent`.
 - Корневой `Cargo.toml` workspace есть (§4). `PREFIX`/`DESTDIR` в скриптах сборки
   KCM нет — пути жёстко `/usr`.
-- `makepkg` локально не запускался (§1.4, §6.3) — «пакет собирается» не
-  утверждается; GitHub Actions (jobs `helper` и `workspace` в
-  `.github/workflows/test.yml`) тоже не выполнялись.
+- Исторические локальные проверки не подтверждают сборку `makepkg`
+  или результат GitHub Actions для текущей ревизии.
 
 ### 1.3 Текущий цикл изменения кода
 
-1. Изменить исходник (`helper/src/*.rs`, `kcm/*.cpp`, `package/contents/**`).
-2. Пересобрать затронутый артефакт (helper: `cargo build --release --locked
-   --manifest-path helper/Cargo.toml`; KCM: соответствующий `build-kcm.sh`).
-3. Пересобрать переводы при изменении строк: `./build-translations.sh`.
-4. Проверить локально через `./install.sh` или собрать пакет `./install-system.sh`
-   и `sudo pacman -U plasma-niti-*.pkg.tar.zst`.
-5. Обновить `PKGBUILD` `pkgver`/`pkgrel` и `.SRCINFO` при выпуске.
+Процесс разработки и выпуска описан в [Linear](../README.md#linear).
+Команды сборки приведены в §1.2. Для локальной проверки используйте
+[изолированные тесты](TESTING.md) и подготовленное дерево пакета без установки.
 
 Тесты Rust:
 - M0-базис: `cargo test --locked --manifest-path helper/Cargo.toml` — 37 passed /
@@ -127,11 +122,10 @@ KCM — в домашний `applications`; при доступном беспа
 - M1: `cargo test --workspace --locked`. История прогона и текущее покрытие
   на приватной шине различаются; см. [TESTING.md](TESTING.md).
 
-CI: `.github/workflows/test.yml` содержит jobs `helper`
-(`cargo test --locked --manifest-path helper/Cargo.toml`) и `workspace`
-(`cargo test --locked --workspace`) на `push`, `pull_request` и
-`workflow_dispatch`, но GitHub Actions их **ещё ни разу не запускал** —
-выполненного run нет. Оба прежних workflow (`release.yml`, `staging-release.yml`)
+CI: `.github/workflows/test.yml` содержит задания `helper`, `workspace`
+и `sfera` на `push`, `pull_request` и `workflow_dispatch`. Результат для
+конкретного SHA фиксируется в [MED-73](https://linear.app/medusium/issue/MED-73).
+Оба workflow выпуска (`release.yml`, `staging-release.yml`)
 по-прежнему запускаются только вручную (`workflow_dispatch`) и выполняют лишь
 сборку тарбола, тег и публикацию GitHub Release/AUR; ни `cargo build --release
 --locked --workspace`, ни `makepkg` с проверкой зависимостей, ни сборки KCM в
@@ -174,7 +168,7 @@ AUR — шаг CI; корректность AUR-пакета тестами ре
   **Ограничение `source`:** `PKGBUILD` `source=("git+https://github.com/fakelog/plasma-niti.git#branch=main")` —
   `makepkg` клонирует **удалённую ветку `main`**, а не правки рабочего дерева;
   локальные незакоммиченные/не запушенные изменения в пакет не попадают
-  (подробнее `PACKAGING.md` §7.5). `makepkg` не запускался — воспроизводимый
+  (подробнее `PACKAGING.md` §1.4–1.5). `makepkg` не запускался — воспроизводимый
   выпуск требует тега/коммита в origin.
 - `helper/PROTOCOL.md` — действующий внутренний контракт переходного M0-контура
   (stdin/stdout, один процесс на запрос, `pkexec`), база `niti-system-agent`
@@ -185,7 +179,7 @@ AUR — шаг CI; корректность AUR-пакета тестами ре
 ### 2.2 Целевое (требует реализации по roadmap, сейчас отсутствует)
 
 - **Целевое, а не факт реализации:** завершение приёмки DHCPv4 M2 и снятие
-  оставшихся переходных операций по [роадмапу](../roadmap/MILESTONES.md), Provider
+  оставшихся переходных операций по [дорожной карте](../README.md#linear), Provider
   Registry/Lifecycle Manager/Policy Engine/Diagnostics как компоненты, контракты
   провайдеров (методы Policy/Diagnostics/Secret/Credential import-trust →
   `NotInstalled`), Credential/Secret/Routing/DNS Frameworks, `/etc/niti`,
@@ -303,40 +297,12 @@ tokio 1.53, zbus 6.6). `Cargo.lock` версионируется в корне (
   зависимостей пакета. Целевые требования (контракт версии D-Bus, матрица
   Plasma) — в `TESTING.md`, раздел «Целевые слои», и не существуют как код.
 
-## 6. Известные пробелы реализации / блокеры выпуска
+## 6. Сопровождение
 
-Это открытая работа в коде, а не выполненные изменения документации:
-
-1. **Локальная история M1 не является CI или проверкой текущего дерева.**
-   Состояние изолированных проверок указано в [TESTING.md](TESTING.md).
-2. **`scripts/upstream-sync.sh` не существует** — автоматическая
-   синхронизация с upstream недоступна (см. §1.4). Восстановить скрипт для
-   описанного зеркального рабочего процесса.
-3. **Workflow выпуска не собирают и не тестируют пакет.** `release.yml` и
-   `staging-release.yml` запускаются только вручную и не вызывают ни сборку
-   KCM/helper, ни `makepkg` с проверкой зависимостей, ни `cargo test` (см.
-   `TESTING.md` §1.2.1). Если «текущий workflow» должен быть воспроизводимым,
-   добавить job сборки — это изменение `.github/workflows`, вне
-   `docs/development/`.
-4. **`uninstall.sh` жёстко зашита на `org.kde.plasma.networkd`**, тогда как
-   `install.sh`/`PKGBUILD` ставят `org.kde.plasma.networkmanagement`. При
-   установке из пакета деинсталлятор по этому пути ничего не найдёт.
-   Согласовать ID в `uninstall.sh` с фактическим ID установки.
-5. **`PKGBUILD` `makedepends` не полон для фактической сборки**: `g++`,
-   `moc`/`rcc`/`kcmdesktopfilegenerator` (из `qt6-tools`/`kcmutils`), `msgfmt`
-   (`gettext`) требуются скриптами `build-kcm.sh`/`build-translations.sh`, но
-   часть присутствует неявно. Перечислить явно, иначе `makepkg` без них упадёт
-   (в `install-system.sh` стоит `--nodeps`, что маскирует проблему).
-6. **`makepkg` и GitHub Actions не запускались (M1-статус проверок).**
-   `PKGBUILD` `source=("git+https://github.com/fakelog/plasma-niti.git#branch=main")`
-   означает: `makepkg` клонирует **удалённую ветку `main`**, а не произвольные
-   правки рабочего дерева; локальные незакоммиченные/не запушенные изменения в
-   сборку не попадают, для воспроизводимого выпуска нужен тег/коммит в origin
-   (или правка `source` на локальный путь). Историческая приёмка M1 не
-   включает `makepkg` или результаты GitHub Actions.
-   «Пакет собирается»/«CI проходит» не утверждается (`PACKAGING.md` §1.4/§3).
-   Ограничение пакетирования, не дефект кода; здесь документировано, `PKGBUILD`
-   не меняется.
+Работы по [синхронизации с upstream](https://linear.app/medusium/issue/MED-69),
+[проверкам перед выпуском](https://linear.app/medusium/issue/MED-75) и
+[пакетированию](PACKAGING.md#7-сопровождение-пакета) ведём в Linear.
+Порядок регистрации ошибок описан в [регламенте](../README.md#разделы).
 
 Старое «расхождение polkit» M0-контура закрыто: `helper/PROTOCOL.md`,
 `polkit/org.kde.niti.helper.policy` и `helper/src/main.rs::dispatch`
@@ -350,4 +316,4 @@ M1 добавляет вторую, не переходную границу: `p
 действий `org.niti.v1.*` по операции, чтения M1 без polkit, `owner`
 `unix-user:niti`). Агент переиспользует helper как библиотеку, без `pkexec`.
 Вывод переходных прав привязан к отдельным операциям
-([TRANSITION.md](../architecture/TRANSITION.md)).
+([условия перехода](../architecture/CURRENT.md#transition)).

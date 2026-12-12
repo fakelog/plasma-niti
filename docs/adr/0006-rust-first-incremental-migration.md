@@ -1,7 +1,7 @@
 # ADR 0006: Rust-first инкрементальная миграция
 
 - **Статус:** Accepted
-- **Связано:** [`architecture/TARGET.md`](../architecture/TARGET.md), [`roadmap/MILESTONES.md`](../roadmap/MILESTONES.md), [`roadmap/MIGRATION.md`](../roadmap/MIGRATION.md), ADR 0002, ADR 0003; действующий код — `backend.py`, `helper/`
+- **Связано:** [`architecture/TARGET.md`](../architecture/TARGET.md), [этапы, приёмка и план миграции](../README.md#linear), ADR 0002, ADR 0003; действующий код — `backend.py`, `helper/`
 
 ## Контекст
 
@@ -98,5 +98,5 @@ RustCrypto, tss-esapi, oo7, strongSwan/VICI, systemd D-Bus, Polkit, Qt6/QML
 - M11: исследование собственных Rust-движков — отдельная поздняя фаза, не
   ранняя цель.
 - Действующий `backend.py` и `niti-helper` — переходное устройство
-  (`TRANSITION.md` на уровне репозитория); их наличие не объявляет Rust-first
-  реализованным. Статус «Accepted» — направление.
+  ([`CURRENT.md`](../architecture/CURRENT.md#transition)); их наличие не
+  объявляет Rust-first реализованным. Статус «Accepted» — направление.

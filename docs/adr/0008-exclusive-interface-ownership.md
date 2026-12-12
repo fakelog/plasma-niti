@@ -1,7 +1,7 @@
 # ADR 0008: Исключительное владение интерфейсом
 
 - **Статус:** Accepted
-- **Связано:** [`architecture/TARGET.md`](../architecture/TARGET.md), [`roadmap/MILESTONES.md`](../roadmap/MILESTONES.md), ADR 0001, ADR 0003, ADR 0006
+- **Связано:** [`architecture/TARGET.md`](../architecture/TARGET.md), [этапы и приёмка](../README.md#linear), ADR 0001, ADR 0003, ADR 0006
 
 ## Контекст
 
@@ -103,7 +103,7 @@ NetworkManager и systemd-networkd одновременно изменяют к�
   владельца на интерфейс и запрет одновременной записи — целевое свойство
   этого переноса, а не поздняя добавка; переходный `backend.py` с двумя
   пишущими backend'ами — устройство до переноса, не целевая форма
-  (`TRANSITION.md`).
+  ([`CURRENT.md`](../architecture/CURRENT.md#transition)).
 - M8 (Multi-provider: WireGuard, OpenVPN, конфликты маршрутизации): владение
   интерфейсом распространяется на VPN-интерфейсы (TUN/TAP владельца), те же
   правила — один владелец на `tunX`, конфликт маршрутизации решается

@@ -13,7 +13,7 @@
 
 - **[CURRENT.md](CURRENT.md)** — единственное описание M0-устройства: однократные
   JSON/CLI-вызовы `backend.py` и внутренний протокол привилегированного
-  `niti-helper` (переходный, `../architecture/TRANSITION.md`). Подтверждено кодом
+  `niti-helper` (переходный, `../architecture/CURRENT.md#transition`). Подтверждено кодом
   (`package/contents/scripts/backend.py`, `helper/PROTOCOL.md`).
 - **Текущее M1** — реализованный версионированный D-Bus слой: `crates/niti-daemon`
   обслуживает `org.niti.v1` на `/org/niti/v1` (методы §4.2 таблицы в объёме M1:
@@ -77,8 +77,7 @@ helper), не повторяя схемы `Profile`/`Sa`/`Cert`.
   [ADR 0008](../adr/0008-exclusive-interface-ownership.md).
 - Полная целевая архитектура, карта подсистем и провайдеров:
   [architecture/TARGET.md](../architecture/TARGET.md).
-- Roadmap, связывающий контракты с этапами M0–M11:
-  [roadmap/MILESTONES.md](../roadmap/MILESTONES.md).
+- Планирование и приёмка этапов M0–M11: [Linear](../README.md#linear).
 - Действующий протокол helper: [`helper/PROTOCOL.md`](../../helper/PROTOCOL.md)
   (M0 переходный контур; база `niti-system-agent` M1 — внутренний контракт, не
   публичный API, ADR 0002/0006).

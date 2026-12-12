@@ -1,7 +1,7 @@
 # ADR 0002: D-Bus, версионированный API и события
 
 - **Статус:** Accepted
-- **Связано:** [`architecture/TARGET.md`](../architecture/TARGET.md), [`api/PUBLIC_API.md`](../api/PUBLIC_API.md), [`api/EVENTS.md`](../api/EVENTS.md), [`roadmap/MILESTONES.md`](../roadmap/MILESTONES.md), ADR 0001, ADR 0003, ADR 0004
+- **Связано:** [`architecture/TARGET.md`](../architecture/TARGET.md), [`api/PUBLIC_API.md`](../api/PUBLIC_API.md), [`api/EVENTS.md`](../api/EVENTS.md), [этапы и приёмка](../README.md#linear), ADR 0001, ADR 0003, ADR 0004
 
 ## Контекст
 

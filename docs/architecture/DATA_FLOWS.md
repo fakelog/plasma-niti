@@ -9,7 +9,7 @@
 узлов, без неэкранированных `|`/`(` внутри текстовых узлов — метки в кавычках).
 
 Источники формы потоков:
-- целевые границы — [`TARGET.md`](TARGET.md) (§1, §5–8), [`COMPONENTS.md`](COMPONENTS.md),
+- целевые границы — [`TARGET.md`](TARGET.md) (§1, §5–8), [`TARGET.md`](TARGET.md),
   [`PROVIDER_CONTRACTS.md`](PROVIDER_CONTRACTS.md);
 - переходный фактический путь — [`CURRENT.md`](CURRENT.md) §4–5, §8 и
   [`helper/PROTOCOL.md`](../../helper/PROTOCOL.md) (не копируется, ссылка);
@@ -60,7 +60,7 @@ flowchart TD
    **M1 — текущее**: демон авторизует `org.niti.v1.*` действие на каждый метод
    (`zbus_polkit` в `crates/niti-daemon/src/authorization.rs`); 12 действий в
    `polkit/org.niti.v1.policy`, чтения без polkit. Групповая гранулярность
-   pkexec остаётся переходной для M0 helper-пути (TRANSITION.md звено 6).
+   pkexec остаётся переходной для M0 helper-пути (CURRENT.md#transition звено 6).
 3. **Секрет не проходит через daemon**: Credential Broker выдаёт
    криптографическую операцию над ключом, не сам ключ (ADR 0005). Секрет контура
    (User/System) остаётся в Secret-провайдере. M1: агент принимает только
@@ -107,7 +107,7 @@ provider, Connecting, Applying network policy) возможны cancel, error и
 rollback. Провайдер сообщает capabilities; Niti формирует UI (TARGET.md §5.1).
 Это целевой конечный автомат; в текущем устройстве реализована только часть
 (`vpn connect/disconnect` через `swanctl --initiate/--terminate`, без общего
-автомата и rollback) — переходный слой ([TRANSITION.md](TRANSITION.md)).
+автомата и rollback) — переходный слой ([CURRENT.md#transition](CURRENT.md#transition)).
 
 ## 3. Целевой поток: импорт сертификата (Credential Framework)
 
@@ -139,7 +139,7 @@ sequenceDiagram
 У [машинного каталога M3](../api/SFERA_MACHINE_CERTIFICATES.md) отдельный
 публичный контракт только для открытого сертификата; привязка ключа — M4.
 В переходном KCM всё ещё есть `cert_import` через `pkexec niti-helper cert`
-и `NITI_SECRET_B64` ([TRANSITION.md](TRANSITION.md)).
+и `NITI_SECRET_B64` ([CURRENT.md#transition](CURRENT.md#transition)).
 
 ## 4. Целевой поток: доверие (Trust Store) — отдельная операция
 
@@ -170,7 +170,7 @@ sequenceDiagram
 Клиенты M2 используют [публичный контракт M1](../api/PUBLIC_API.md)
 для профилей Niti и их состояний. [Внутренний контракт](../api/CURRENT.md)
 описывает команды для оставшихся операций. Они сохраняются до приёмки
-соответствующего провайдера по [плану перехода](TRANSITION.md).
+соответствующего провайдера по [плану перехода](CURRENT.md#transition).
 
 Например, при запросе диагностики VPN применяются права группы `vpn`.
 Загрузка профиля через API M1 не даёт права читать диагностику.
@@ -253,7 +253,7 @@ flowchart TD
   (`Secret.AuthorizeSecret` → `NotInstalled`), Policy Engine, Diagnostics
   (минимальная VPN-диагностика в M5), провайдеры по контракту
   (Lifecycle Manager, реестр, движки).
-- Переходные операции §5 сохраняют условия замены из [TRANSITION.md](TRANSITION.md).
+- Переходные операции §5 сохраняют условия замены из [CURRENT.md#transition](CURRENT.md#transition).
 - [Протокол helper](../../helper/PROTOCOL.md) описывает одноразовые запросы.
 - Диаграммы показывают границы доверия (polkit по операции, изоляция контуров,
   UID авторизация агента), но нормативные требования авторизации — в

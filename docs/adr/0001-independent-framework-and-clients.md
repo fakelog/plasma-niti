@@ -1,7 +1,7 @@
 # ADR 0001: Независимый фреймворк и клиенты
 
 - **Статус:** Accepted
-- **Связано:** [`architecture/TARGET.md`](../architecture/TARGET.md), [`roadmap/MILESTONES.md`](../roadmap/MILESTONES.md), ADR 0002, ADR 0004, ADR 0006
+- **Связано:** [`architecture/TARGET.md`](../architecture/TARGET.md), [этапы и приёмка](../README.md#linear), ADR 0002, ADR 0004, ADR 0006
 
 ## Контекст
 
@@ -82,6 +82,7 @@ Niti принимается как самостоятельный системн
   M3 (независимый Credential Framework). Plasma-клиенты появляются как
   потребители API, а не как его замена.
 - Текущий `backend.py` и C++ KCM — переходное устройство (см.
-  `architecture/TRANSITION.md` на уровне репозитория), а не целевая форма.
+  [`architecture/CURRENT.md`](../architecture/CURRENT.md#transition)), а не
+  целевая форма.
   Статус «Accepted» здесь — про направление; наличие описанных компонентов в
   коде он не утверждает.

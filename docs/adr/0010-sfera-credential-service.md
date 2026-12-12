@@ -2,7 +2,7 @@
 
 - **Статус:** Accepted
 - **Дата:** 2026-12-12
-- **Связано:** [целевая архитектура](../architecture/TARGET.md#3-credential-framework), [границы API](../api/SFERA.md#целевая-интеграция-с-niti), [M3–M5](../roadmap/MILESTONES.md#m3--credential-framework).
+- **Связано:** [целевая архитектура](../architecture/TARGET.md#3-credential-framework), [границы API](../api/SFERA.md#целевая-интеграция-с-niti), [M3–M5](../README.md#linear).
 
 ## Контекст
 

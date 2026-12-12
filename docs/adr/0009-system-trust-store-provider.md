@@ -2,7 +2,7 @@
 
 - **Статус:** Accepted
 - **Дата:** 2026-12-12
-- **Связано:** [целевая архитектура](../architecture/TARGET.md#33-providers), [M3](../roadmap/MILESTONES.md#m3--credential-framework), [публичный API](../api/PUBLIC_API.md#4-объекты-и-интерфейсы-целевые-нестабильно), [ADR 0004](0004-privilege-separation.md), [ADR 0005](0005-credential-and-secret-separation.md), [ADR 0007](0007-metadata-storage-and-filesystem-layout.md).
+- **Связано:** [целевая архитектура](../architecture/TARGET.md#33-providers), [M3](../README.md#linear), [публичный API](../api/PUBLIC_API.md#4-объекты-и-интерфейсы), [ADR 0004](0004-privilege-separation.md), [ADR 0005](0005-credential-and-secret-separation.md), [ADR 0007](0007-metadata-storage-and-filesystem-layout.md).
 
 ## Контекст
 

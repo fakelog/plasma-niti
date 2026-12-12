@@ -1,7 +1,7 @@
 # ADR 0007: Хранилище метаданных и файловая система
 
 - **Статус:** Accepted
-- **Связано:** [`architecture/TARGET.md`](../architecture/TARGET.md) (§9 — единственное полное дерево layout), [`roadmap/MILESTONES.md`](../roadmap/MILESTONES.md), ADR 0002, ADR 0005; действующий пересекающийся путь — `PKGBUILD` (`/usr/lib/niti/niti-helper`)
+- **Связано:** [`architecture/TARGET.md`](../architecture/TARGET.md) (§9 — единственное полное дерево layout), [этапы и приёмка](../README.md#linear), ADR 0002, ADR 0005; действующий пересекающийся путь — `PKGBUILD` (`/usr/lib/niti/niti-helper`)
 
 ## Контекст
 

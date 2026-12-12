@@ -1,7 +1,7 @@
 # ADR 0004: Разделение привилегий
 
 - **Статус:** Accepted
-- **Связано:** [`architecture/TARGET.md`](../architecture/TARGET.md), [`architecture/TRUST_BOUNDARIES.md`](../architecture/TRUST_BOUNDARIES.md), [`security/AUTHORIZATION.md`](../security/AUTHORIZATION.md), [`roadmap/MILESTONES.md`](../roadmap/MILESTONES.md), ADR 0002, ADR 0003, ADR 0005; действующий протокол — `helper/PROTOCOL.md` (уровень репозитория)
+- **Связано:** [`architecture/TARGET.md`](../architecture/TARGET.md), [`architecture/TRUST_BOUNDARIES.md`](../architecture/TRUST_BOUNDARIES.md), [`security/AUTHORIZATION.md`](../security/AUTHORIZATION.md), [этапы и приёмка](../README.md#linear), ADR 0002, ADR 0003, ADR 0005; действующий протокол — `helper/PROTOCOL.md` (уровень репозитория)
 
 ## Контекст
 

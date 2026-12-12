@@ -2,7 +2,7 @@
 
 - **Статус:** Accepted
 - **Дата:** 2026-12-12
-- **Связано:** [целевая архитектура](../architecture/TARGET.md#3-credential-framework), [машинный каталог Sfera](../api/SFERA_MACHINE_CERTIFICATES.md), [личный срез Sfera](../api/SFERA.md), [M3](../roadmap/MILESTONES.md#m3--credential-framework), [M4](../roadmap/MILESTONES.md#m4--secret-framework), ADR 0005, ADR 0007, ADR 0009, ADR 0010.
+- **Связано:** [целевая архитектура](../architecture/TARGET.md#3-credential-framework), [машинный каталог Sfera](../api/SFERA_MACHINE_CERTIFICATES.md), [личный срез Sfera](../api/SFERA.md), [M3 и M4](../README.md#linear), ADR 0005, ADR 0007, ADR 0009, ADR 0010.
 
 ## Контекст
 
@@ -130,7 +130,7 @@ Secret Service, которой управляет брокер Sfera
 - M3: машинный каталог Sfera — подкаталоги сервиса, версионированная схема,
   отдельный DER, права при пакетировании, изолированные проверки на фикстурах
   ([`api/SFERA_MACHINE_CERTIFICATES.md`](../api/SFERA_MACHINE_CERTIFICATES.md),
-  [ворота M3](../roadmap/MILESTONES.md#m3--credential-framework)). Готовность
+  [ворота M3](../README.md#linear)). Готовность
   к выделению Sfera в отдельный репозиторий проверяется отдельно от приёмки
   полного M3.
 - M4: машинный ключ и операции без пользовательской сессии — в контуре Sfera;

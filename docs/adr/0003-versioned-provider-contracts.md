@@ -1,7 +1,7 @@
 # ADR 0003: Версионированные контракты провайдеров
 
 - **Статус:** Accepted
-- **Связано:** [`architecture/TARGET.md`](../architecture/TARGET.md), [`architecture/PROVIDER_CONTRACTS.md`](../architecture/PROVIDER_CONTRACTS.md), [`roadmap/MILESTONES.md`](../roadmap/MILESTONES.md), ADR 0002, ADR 0006, ADR 0008
+- **Связано:** [`architecture/TARGET.md`](../architecture/TARGET.md), [`architecture/PROVIDER_CONTRACTS.md`](../architecture/PROVIDER_CONTRACTS.md), [этапы и приёмка](../README.md#linear), ADR 0002, ADR 0006, ADR 0008
 
 ## Контекст
 
@@ -81,7 +81,8 @@ Service, systemd credentials). Каждый движок имеет собств
   ломает авторизацию на границе API и делает контракт непроверяемым.
 - **Невыверенный контракт «по факту»** (как сейчас в `backend.py`) — отклонено
   как целевое направление: переходное устройство допустимо (см.
-  `TRANSITION.md`), но не является контрактом; без версии невозможна
+  [`CURRENT.md`](../architecture/CURRENT.md#transition)), но не является
+  контрактом; без версии невозможна
   сосуществующая миграция (ADR 0006).
 - **Один провайдер на подсистему, жёстко выбранный** — частично: на этапе M5–M8
   движки добавляются по одному (strongSwan/VICI первым), но контракт у всех

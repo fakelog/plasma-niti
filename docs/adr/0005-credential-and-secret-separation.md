@@ -1,7 +1,7 @@
 # ADR 0005: Разделение учётных данных и секретов
 
 - **Статус:** Accepted
-- **Связано:** [`architecture/TARGET.md`](../architecture/TARGET.md), [`security/KEY_MANAGEMENT.md`](../security/KEY_MANAGEMENT.md), [`security/AUTHORIZATION.md`](../security/AUTHORIZATION.md), [`roadmap/MILESTONES.md`](../roadmap/MILESTONES.md), ADR 0003, ADR 0004, ADR 0007
+- **Связано:** [`architecture/TARGET.md`](../architecture/TARGET.md), [`security/KEY_MANAGEMENT.md`](../security/KEY_MANAGEMENT.md), [`security/AUTHORIZATION.md`](../security/AUTHORIZATION.md), [этапы и приёмка](../README.md#linear), ADR 0003, ADR 0004, ADR 0007
 
 ## Контекст
 

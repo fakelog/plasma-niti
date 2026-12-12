@@ -7,7 +7,7 @@
 **целевая форма**; ни один из них не реализован. Текущий одноразовый
 `niti-helper` реализует лишь часть VPN-группы и **не** является контрактом этой
 формы — его протокол остаётся в [`helper/PROTOCOL.md`](../../helper/PROTOCOL.md),
-а переходная роль описана в [TRANSITION.md](TRANSITION.md).
+а переходная роль описана в [CURRENT.md#transition](CURRENT.md#transition).
 
 ## 1. Назначение контракта
 
@@ -48,7 +48,7 @@ system) реализует единый версионированный кон�
 Каталог сетевых провайдеров приведён в [TARGET.md](TARGET.md) §6.
 В M2 `Snapshot.owner` проверяет текущего владельца для каждого интерфейса
 ([CURRENT.md](CURRENT.md) §4). Версионирование провайдеров и реестр
-остаются целевыми ([COMPONENTS.md](COMPONENTS.md) §4).
+остаются целевыми ([TARGET.md](TARGET.md) §4).
 
 ## 3. VPN-провайдеры
 
@@ -70,7 +70,7 @@ capabilities формируют UI.
 Сейчас управляемые профили используют автомат M1 и системный агент, а старые
 профили — одноразовый helper. Оба пути используют обработчики helper и
 `swanctl`, а не версионированный VPN-провайдер
-([TRANSITION.md](TRANSITION.md)). В M5 VICI отвечает за управление движком;
+([CURRENT.md#transition](CURRENT.md#transition)). В M5 VICI отвечает за управление движком;
 связь операции аутентификации с брокером Sfera требует документированного
 интерфейса подписи движка, без передачи ключа, пути или PIN в Niti.
 
@@ -116,7 +116,7 @@ lifecycle как у прочих провайдеров; polkit — границ
 
 ## 7. Версионирование и реестр
 
-- **Provider Registry** (COMPONENTS.md §4) регистрирует провайдеров и их
+- **Provider Registry** (TARGET.md §4) регистрирует провайдеров и их
   capabilities; источник — `/usr/share/niti/provider-manifests` + runtime
   `/run/niti/providers`.
 - **Lifecycle Manager** управляет движками (автозапуск, остановка, изоляция).
@@ -129,12 +129,12 @@ lifecycle как у прочих провайдеров; polkit — границ
 
 - [`TARGET.md`](TARGET.md) §5 (VPN), §6 (Network), §3–4 (Credential/Secret),
   §8 (безопасность), §10 (границы репозитория, `providers/*`).
-- [`COMPONENTS.md`](COMPONENTS.md) §5 — владельцы данных подсистем.
+- [`TARGET.md`](TARGET.md) §5 — владельцы данных подсистем.
 - [`DATA_FLOWS.md`](DATA_FLOWS.md) — потоки через контракты (как вызовы, а не
   как запуск процессов).
 - [`TRUST_BOUNDARIES.md`](TRUST_BOUNDARIES.md) — где в контракте живёт граница
   привилегий (polkit между Public API и daemon; agent/broker ниже daemon).
-- [`TRANSITION.md`](TRANSITION.md) — как текущий helper/backend становятся
+- [`CURRENT.md#transition`](CURRENT.md#transition) — как текущий helper/backend становятся
   провайдерами этой формы (переход, не целевое описание).
 - Принятые ADR:
   [0003](../adr/0003-versioned-provider-contracts.md),
@@ -150,7 +150,7 @@ lifecycle как у прочих провайдеров; polkit — границ
 - Текущий `niti-helper` — одноразовый pkexec-процесс с фиксированным набором
   групп (`vpn`, `vpn-read`, `cert`, `cert-read`, `trust`, `trust-read`), а не
   версионированный провайдер; его протокол (`helper/PROTOCOL.md`) — переходный
-  (TRANSITION.md).
+  (CURRENT.md#transition).
 - Переходные сетевые адаптеры в `backend.py` и `niti/network.py`
   используют API служб и утилиты. Версионированного контракта
   провайдера у них пока нет (CURRENT.md §4).

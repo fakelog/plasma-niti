@@ -9,7 +9,7 @@
 > (ConnectionStateChanged/ProfileChanged/CredentialChanged/PolicyChanged;
 > `CapabilitiesChanged` объявлен на интерфейсе с сигнатурой `a{sv}`
 > (`crates/niti-daemon/src/connection.rs`), но `EventPublisher::emit_event`
-> его не публикует — ветка TODO до реестра провайдеров). Реализация и локальные
+> его не публикует). Реализация и локальные
 > проверки M1 завершены; независимое ревью M1 закрыто (финальный approve, open
 > findings нет), `[stable]` не ставится. Клиенты M2
 > подписываются на публикуемые сигналы; изолированные сценарии проходят,
@@ -24,7 +24,7 @@
 - Версионированные контракты провайдеров, единый lifecycle, capabilities: **ADR 0003** [`../adr/0003-versioned-provider-contracts.md`](../adr/0003-versioned-provider-contracts.md).
 - Секреты не в полезной нагрузке сигналов/журналов; путь секрета вне API: **ADR 0005** [`../adr/0005-credential-and-secret-separation.md`](../adr/0005-credential-and-secret-separation.md).
 - Исключительное владение интерфейсом/состоянием (Event Dispatcher не второй источник правды): **ADR 0008** [`../adr/0008-exclusive-interface-ownership.md`](../adr/0008-exclusive-interface-ownership.md).
-- Целевая карта компонентов (Event Dispatcher, Connection Manager): [`../architecture/TARGET.md`](../architecture/TARGET.md), [`../architecture/COMPONENTS.md`](../architecture/COMPONENTS.md).
+- Целевая карта компонентов (Event Dispatcher, Connection Manager): [`../architecture/TARGET.md`](../architecture/TARGET.md).
 - Действующие коды ошибок текущей реализации (не события) — [ERRORS.md](ERRORS.md), [`../../helper/PROTOCOL.md`](../../helper/PROTOCOL.md).
 
 ## 1. Природа события
@@ -105,7 +105,7 @@ error=<имя из ERRORS.md §2>)` без секретов (§6). Никако�
 | `ProfileChanged` | `{profile_id, change, operation_id}` | да (save/delete применено) |
 | `CredentialChanged` | `{credential_id, change, operation_id}` | да (import/delete/trust применено) |
 | `PolicyChanged` | `{scope, operation_id}` | да (policy применено) |
-| `CapabilitiesChanged` | `{provider_id, declared, implemented}` | **нет** в M1: сигнал объявлен с сигнатурой `a{sv}`, но `EventPublisher::emit_event` его не публикует (ветка TODO до реестра провайдеров); публикация — целевое (PUBLIC_API §5) |
+| `CapabilitiesChanged` | `{provider_id, declared, implemented}` | **нет** в M1: сигнал объявлен с сигнатурой `a{sv}`, но `EventPublisher::emit_event` его не публикует; публикация зависит от реестра провайдеров ([MED-16](https://linear.app/medusium/issue/MED-16), PUBLIC_API §5) |
 | `Validating` / `PreparingCredentials` / `StartingProvider` / `Connecting` / `ApplyingNetworkPolicy` / `Connected` / `Disconnected` | — | **нет** — не сигналы. `Disconnected` — значение `state`; `cancelled`/`failed` — значения `reason` у `ConnectionStateChanged`. Именованные **фильтры подписки** клиента на `ConnectionStateChanged` (значение `state`/`reason`), публикуются как события никогда (§3.1/§7.3). |
 
 3.1. `state` в `ConnectionStateChanged` — одно из значений §2.1. `reason` —
