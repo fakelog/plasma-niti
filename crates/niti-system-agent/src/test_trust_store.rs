@@ -149,6 +149,13 @@ impl TestTrustStore {
         self.service.authorize(sender_uid)
     }
 
+    fn ready_backend(&self) -> Result<std::sync::MutexGuard<'_, SyntheticBackend>, TrustStoreError> {
+        let backend = self.backend.lock().map_err(|_| unavailable())?;
+        if backend.pending.is_some() {
+            return Err(unavailable());
+        }
+        Ok(backend)
+    }
 }
 
 #[interface(name = "org.niti.TrustStore1")]
@@ -159,7 +166,7 @@ impl TestTrustStore {
         #[zbus(connection)] connection: &Connection,
     ) -> Result<bool, TrustStoreError> {
         self.authorize(sender_uid(connection, &header).await)?;
-        Ok(true)
+        Ok(self.ready_backend().is_ok())
     }
 
     async fn list_managed_trust_candidates(
@@ -168,7 +175,7 @@ impl TestTrustStore {
         #[zbus(connection)] connection: &Connection,
     ) -> Result<Vec<TrustCandidateRow>, TrustStoreError> {
         self.authorize(sender_uid(connection, &header).await)?;
-        let backend = self.backend.lock().expect("the backend lock is not poisoned");
+        let backend = self.ready_backend()?;
         let candidates: Vec<ManagedCandidate> = backend
             .entries
             .iter()
@@ -197,7 +204,7 @@ impl TestTrustStore {
             credential_id: credential_id.to_owned(),
             trusted,
         };
-        let mut backend = self.backend.lock().expect("the backend lock is not poisoned");
+        let mut backend = self.ready_backend()?;
         backend.apply_trust_calls += 1;
         // A terminal error can also have a durable receipt.
         let _ = set_trust(&mut *backend, &change);
@@ -445,6 +452,54 @@ async fn check_store_access(bus: PrivateBus, accepted_uid: u32, can_list: bool) 
     assert_eq!(backend.apply_trust_calls, 0);
     assert_eq!(backend.outcome_reads, 0);
     assert_eq!(backend.resolve_calls, 0);
+}
+
+#[tokio::test]
+async fn executor_pending_alone_blocks_snapshots_and_new_tokens_until_resolved() {
+    let env = TestEnv::start().await;
+    let store = env.store_proxy().await;
+    let daemon = env.daemon_proxy().await;
+    let interrupted = Change {
+        operation_id: "interrupted".into(),
+        credential_id: CA_ID.into(),
+        trusted: true,
+    };
+    {
+        let mut backend = env.backend.lock().unwrap();
+        backend.prepare(&Pending {
+            change: interrupted.clone(),
+            previous_anchor: None,
+        }).unwrap();
+        backend.replace_anchor(CA_ID, Some(CA_PEM)).unwrap();
+    }
+    assert!(env.state.pending_trust().await.unwrap().is_none());
+    assert!(!store.call::<_, _, bool>("IsReady", &()).await.unwrap());
+    let rows = store.call::<_, _, Vec<TrustCandidateRow>>("ListManagedTrustCandidates", &()).await;
+    assert_eq!(error_name(rows.unwrap_err()), UNAVAILABLE);
+    let snapshot = daemon.call::<_, _, Vec<Dictionary>>("ListManagedTrustCandidates", &()).await;
+    assert_eq!(error_name(snapshot.unwrap_err()), UNAVAILABLE);
+    assert_eq!(error_name(env.set_trust(CA_ID, true, "next").await.unwrap_err()), UNAVAILABLE);
+    assert!(env.state.pending_trust().await.unwrap().is_none());
+    assert!(env.state.drain_events(0).await.unwrap().is_empty());
+    assert_eq!(env.backend.lock().unwrap().apply_trust_calls, 0);
+    let late = store.call::<_, _, TrustReceiptWire>("ApplyTrust", &("late", CA_ID, true)).await;
+    assert_eq!(error_name(late.unwrap_err()), UNAVAILABLE);
+    {
+        let backend = env.backend.lock().unwrap();
+        assert_eq!(backend.pending.as_ref().unwrap().change, interrupted);
+        assert!(backend.finished.is_empty());
+    }
+    let receipt: TrustReceiptWire = store
+        .call("ResolveTrust", &("interrupted", CA_ID, true))
+        .await
+        .unwrap();
+    assert_eq!(receipt.3, "RolledBack");
+    assert!(store.call::<_, _, bool>("IsReady", &()).await.unwrap());
+    let rows: Vec<TrustCandidateRow> = store.call("ListManagedTrustCandidates", &()).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, CA_ID);
+    assert!(!rows[0].4);
+    assert_eq!(env.set_trust(CA_ID, true, "next").await.unwrap(), "next");
 }
 
 /// The public `SetTrust` add/remove path dispatches to the store; both terminal
