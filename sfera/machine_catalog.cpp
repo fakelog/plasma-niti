@@ -521,13 +521,13 @@ Error deleteRecord(sqlite3 *database, QByteArrayView id)
 }
 }
 
-MachineCatalog::MachineCatalog(QString metadataDirectory, QString certificatesDirectory)
+CppMachineCatalog::CppMachineCatalog(QString metadataDirectory, QString certificatesDirectory)
     : m_metadataDirectory(std::move(metadataDirectory))
     , m_certificatesDirectory(std::move(certificatesDirectory))
 {
 }
 
-MachineCatalog::Error MachineCatalog::importCertificate(QByteArrayView input, QByteArray &id) const
+CppMachineCatalog::Error CppMachineCatalog::importCertificate(QByteArrayView input, QByteArray &id) const
 {
     if (input.size() > maxInputSize)
         return Error::InvalidInput;
@@ -578,7 +578,7 @@ MachineCatalog::Error MachineCatalog::importCertificate(QByteArrayView input, QB
     return Error::None;
 }
 
-MachineCatalog::Error MachineCatalog::list(QByteArrayView after, quint32 limit, QList<QByteArray> &ids) const
+CppMachineCatalog::Error CppMachineCatalog::list(QByteArrayView after, quint32 limit, QList<QByteArray> &ids) const
 {
     if (limit == 0 || limit > maxPageSize)
         return Error::InvalidInput;
@@ -619,7 +619,7 @@ MachineCatalog::Error MachineCatalog::list(QByteArrayView after, quint32 limit, 
     return Error::None;
 }
 
-MachineCatalog::Error MachineCatalog::get(QByteArrayView id, QByteArray &der) const
+CppMachineCatalog::Error CppMachineCatalog::get(QByteArrayView id, QByteArray &der) const
 {
     if (!isValidId(id))
         return Error::InvalidInput;
@@ -642,7 +642,7 @@ MachineCatalog::Error MachineCatalog::get(QByteArrayView id, QByteArray &der) co
     return Error::None;
 }
 
-MachineCatalog::Error MachineCatalog::remove(QByteArrayView id) const
+CppMachineCatalog::Error CppMachineCatalog::remove(QByteArrayView id) const
 {
     if (!isValidId(id))
         return Error::InvalidInput;

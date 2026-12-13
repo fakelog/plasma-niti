@@ -15,6 +15,9 @@ MACHINE := Qt6DBus openssl sqlite3
 MACHINE_TEST := $(MACHINE) Qt6Test Qt6Widgets
 MACHINE_SOURCES := machine_service.cpp machine_authorization.cpp machine_catalog.cpp certificate.cpp
 MACHINE_HEADERS := machine_service.h machine_authorization.h auth.h machine_catalog.h certificate.h
+RUST_MACHINE_SOURCES := $(subst machine_catalog.cpp,machine_catalog_rust.cpp,$(MACHINE_SOURCES))
+RUST_CATALOG := $(OUT)/cargo/release/libsfera_machine_catalog.a
+RUST_LIBS := $(RUST_CATALOG) -ldl -pthread -lm
 TEST_FIXTURES := $(abspath tests/fixtures)
 FLAGS := -std=c++17 -fPIC -I. $(CPPFLAGS) $(CXXFLAGS)
 
@@ -87,6 +90,32 @@ $(OUT)/machine-service-test: tests/machine_service_test.cpp $(MACHINE_PANEL_TEST
 $(OUT)/sfera-machine-certificates: machine_main.cpp $(MACHINE_SOURCES) $(MACHINE_HEADERS) $(OUT)/moc_machine_service.cpp
 	$(CXX) $(FLAGS) $(shell pkg-config --cflags $(MACHINE)) \
 	    $(filter %.cpp,$^) $(LDFLAGS) $(shell pkg-config --libs $(MACHINE)) -o "$@"
+
+$(RUST_CATALOG): catalog/Cargo.toml catalog/Cargo.lock $(wildcard catalog/src/*.rs) | $(OUT)
+	cargo build --manifest-path catalog/Cargo.toml --locked --release --target-dir "$(abspath $(OUT))/cargo"
+
+$(OUT)/sfera-machine-certificates-rust: machine_main.cpp $(RUST_MACHINE_SOURCES) $(MACHINE_HEADERS) $(OUT)/moc_machine_service.cpp $(RUST_CATALOG)
+	$(CXX) $(FLAGS) -DSFERA_RUST_CATALOG $(shell pkg-config --cflags $(MACHINE)) \
+	    $(filter %.cpp,$^) $(LDFLAGS) $(RUST_LIBS) $(shell pkg-config --libs $(MACHINE)) -o "$@"
+
+$(OUT)/machine-service-rust-test: tests/machine_service_test.cpp $(MACHINE_PANEL_TEST_HEADERS) $(RUST_MACHINE_SOURCES) $(MACHINE_HEADERS) $(OUT)/moc_machine_service.cpp $(OUT)/machine_service_test.moc $(RUST_CATALOG)
+	$(CXX) $(FLAGS) -DSFERA_RUST_CATALOG -I"$(OUT)" $(shell pkg-config --cflags $(MACHINE_TEST)) \
+	    -DSFERA_TEST_FIXTURES='"$(TEST_FIXTURES)"' \
+	    $(filter %.cpp,$^) $(LDFLAGS) $(RUST_LIBS) $(shell pkg-config --libs $(MACHINE_TEST)) -o "$@"
+
+$(OUT)/machine-catalog-rust-test: tests/machine_catalog_test.cpp machine_catalog_rust.cpp machine_catalog.h certificate.cpp certificate.h $(OUT)/machine_catalog_test.moc $(RUST_CATALOG)
+	$(CXX) $(FLAGS) -DSFERA_RUST_CATALOG -I"$(OUT)" $(shell pkg-config --cflags $(CATALOG_TEST)) \
+	    -DSFERA_TEST_FIXTURES='"$(TEST_FIXTURES)"' \
+	    $(filter %.cpp,$^) $(LDFLAGS) $(RUST_LIBS) $(shell pkg-config --libs $(CATALOG_TEST)) -o "$@"
+
+$(OUT)/compat/machine_catalog_test.moc: tests/machine_catalog_test.cpp | $(OUT)
+	mkdir -p "$(OUT)/compat"
+	$(MOC) -DSFERA_CATALOG_COMPAT $(shell pkg-config --cflags $(CATALOG_TEST)) "$<" -o "$@"
+
+$(OUT)/machine-catalog-compat-test: tests/machine_catalog_test.cpp machine_catalog.cpp machine_catalog_rust.cpp machine_catalog.h certificate.cpp certificate.h $(OUT)/compat/machine_catalog_test.moc $(RUST_CATALOG)
+	$(CXX) $(FLAGS) -DSFERA_CATALOG_COMPAT -I"$(OUT)/compat" $(shell pkg-config --cflags $(CATALOG_TEST)) \
+	    -DSFERA_TEST_FIXTURES='"$(TEST_FIXTURES)"' \
+	    $(filter %.cpp,$^) $(LDFLAGS) $(RUST_LIBS) $(shell pkg-config --libs $(CATALOG_TEST)) -o "$@"
 
 $(OUT)/sfera-broker: broker_main.cpp broker.cpp auth.cpp store.cpp certificate.cpp broker.h auth.h store.h certificate.h $(OUT)/moc_broker.cpp | $(OUT)
 	$(CXX) $(FLAGS) $(shell pkg-config --cflags $(BROKER)) $(filter %.cpp,$^) $(LDFLAGS) $(shell pkg-config --libs $(BROKER)) -o "$@"

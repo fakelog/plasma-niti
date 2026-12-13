@@ -5,15 +5,24 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QList>
+#include <QRegularExpression>
 #include <QScopeGuard>
 #include <QStringList>
 #include <QTemporaryDir>
 #include <QTest>
 #include <sqlite3.h>
 
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include <openssl/bio.h>
+#include <openssl/pem.h>
+#include <openssl/pkcs12.h>
+#include <openssl/x509.h>
+
 #include <algorithm>
+#include <cerrno>
 #include <initializer_list>
 
 #ifndef SFERA_TEST_FIXTURES
@@ -66,6 +75,31 @@ QByteArray catalogId(const QByteArray &der)
 {
     return QByteArrayLiteral("sha256:")
         + QCryptographicHash::hash(der, QCryptographicHash::Sha256).toHex();
+}
+
+QByteArray pkcs12CertificateOnly(const QByteArray &pem)
+{
+    QByteArray container;
+    BIO *bio = BIO_new_mem_buf(pem.constData(), pem.size());
+    if (!bio)
+        return container;
+    const auto freeBio = qScopeGuard([&] { BIO_free_all(bio); });
+    X509 *certificate = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+    if (!certificate)
+        return container;
+    const auto freeCertificate = qScopeGuard([&] { X509_free(certificate); });
+    PKCS12 *pkcs12 = PKCS12_create("", nullptr, nullptr, certificate, nullptr, -1, -1, 0, PKCS12_DEFAULT_ITER, 0);
+    if (!pkcs12)
+        return container;
+    const auto freePkcs12 = qScopeGuard([&] { PKCS12_free(pkcs12); });
+    int length = i2d_PKCS12(pkcs12, nullptr);
+    if (length <= 0)
+        return container;
+    container.resize(length);
+    auto output = reinterpret_cast<unsigned char *>(container.data());
+    if (i2d_PKCS12(pkcs12, &output) != length)
+        container.clear();
+    return container;
 }
 
 bool isPrivateDirectory(const QString &path)
@@ -154,6 +188,38 @@ int schemaObjectCount(const QString &databasePath)
     return queryValue(databasePath, "SELECT count(*) FROM sqlite_master", value) ? value.toInt() : -1;
 }
 
+bool isPrivateRegularFile(const QString &path)
+{
+    struct stat info {};
+    if (::lstat(QFile::encodeName(path).constData(), &info) != 0)
+        return false;
+    return S_ISREG(info.st_mode) && info.st_uid == ::geteuid() && info.st_nlink == 1
+        && (info.st_mode & 07777) == 0600;
+}
+
+QStringList entryNames(const QString &directory)
+{
+    return QDir(directory).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
+                                     QDir::Name);
+}
+
+QByteArray fileDigest(const QString &path)
+{
+    QFile file(path);
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    if (!isPrivateRegularFile(path) || !file.open(QIODevice::ReadOnly) || !hash.addData(&file))
+        return {};
+    return hash.result();
+}
+
+// The v1 index schema is identified by these exact bytes in sqlite_master.
+QByteArray expectedV1SchemaSql()
+{
+    return QByteArrayLiteral("CREATE TABLE certificates (id TEXT PRIMARY KEY NOT NULL CHECK (length(id) = 71"
+                             " AND substr(id, 1, 7) = 'sha256:'"
+                             " AND substr(id, 8) NOT GLOB '*[^0-9a-f]*')) WITHOUT ROWID");
+}
+
 QList<QByteArray> sortedIds(std::initializer_list<QByteArray> ids)
 {
     QList<QByteArray> sorted(ids);
@@ -161,15 +227,16 @@ QList<QByteArray> sortedIds(std::initializer_list<QByteArray> ids)
     return sorted;
 }
 
-QList<QByteArray> listPage(const MachineCatalog &catalog, QByteArrayView after, quint32 limit,
-                           Error &error)
+template<class Catalog>
+QList<QByteArray> listPage(const Catalog &catalog, QByteArrayView after, quint32 limit, Error &error)
 {
     QList<QByteArray> ids;
     error = catalog.list(after, limit, ids);
     return ids;
 }
 
-QByteArray fetch(const MachineCatalog &catalog, QByteArrayView id, Error &error)
+template<class Catalog>
+QByteArray fetch(const Catalog &catalog, QByteArrayView id, Error &error)
 {
     QByteArray der;
     error = catalog.get(id, der);
@@ -282,6 +349,78 @@ private slots:
         QVERIFY(clientId != nonSigningCaId);
     }
 
+    // VM only: the runner owns a fresh, traversable /tmp/sfera-access-XXXXXX
+    // (0711) and its cleanup. Run this slot as owner, then as a different
+    // existing UID with the same SFERA_ACCESS_DIR and SFERA_ACCESS_ROLE=client.
+    void crossUidCatalogAccess()
+    {
+        const auto role = qgetenv("SFERA_ACCESS_ROLE");
+        const auto root = qEnvironmentVariable("SFERA_ACCESS_DIR");
+        if (role.isEmpty() && root.isEmpty())
+            QSKIP("Requires a dedicated VM fixture with two unprivileged UIDs");
+        QVERIFY(role == "owner" || role == "client");
+        QVERIFY(::geteuid() != 0 && ::getuid() == ::geteuid());
+        QVERIFY(QRegularExpression(QStringLiteral("\\A/tmp/sfera-access-[a-zA-Z0-9_-]+\\z"))
+                    .match(root).hasMatch());
+        struct stat parent {};
+        QVERIFY(::lstat(QFile::encodeName(root).constData(), &parent) == 0);
+        QVERIFY(S_ISDIR(parent.st_mode) && (parent.st_mode & 07777) == 0711 && parent.st_uid != 0);
+        const auto metadata = root + QStringLiteral("/metadata");
+        const auto certificates = root + QStringLiteral("/certificates");
+        const auto index = metadata + QStringLiteral("/catalog.sqlite3");
+        const auto journal = index + QStringLiteral("-journal");
+        const auto der = certificates + '/' + QString::fromLatin1(caId.mid(7)) + QStringLiteral(".der");
+        const auto ready = root + QStringLiteral("/ready");
+        if (role == "owner") {
+            QCOMPARE(parent.st_uid, ::geteuid());
+            QVERIFY(QDir(root).isEmpty(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot));
+            QVERIFY(createPrivateDirectory(metadata));
+            QVERIFY(createPrivateDirectory(certificates));
+            MachineCatalog catalog(metadata, certificates);
+            QByteArray id;
+            QCOMPARE(catalog.importCertificate(caPem, id), Error::None);
+            QCOMPARE(id, caId);
+            // Retain a real SQLite sidecar for the second UID without a live writer.
+            QVERIFY(execSql(index, "PRAGMA journal_mode=PERSIST; BEGIN IMMEDIATE;"
+                                   " DELETE FROM certificates; ROLLBACK"));
+            for (const auto &path : {index, journal, der}) {
+                QVERIFY(isPrivateRegularFile(path));
+                QVERIFY(QFileInfo(path).size() > 0);
+            }
+            QFile marker(ready);
+            QVERIFY(marker.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+            QCOMPARE(marker.write(caId), caId.size());
+            QVERIFY(marker.flush());
+            QVERIFY(marker.setPermissions(QFileDevice::ReadOwner | QFileDevice::ReadGroup | QFileDevice::ReadOther));
+            return;
+        }
+
+        QVERIFY(parent.st_uid != ::geteuid());
+        struct stat info {};
+        QVERIFY(::lstat(QFile::encodeName(ready).constData(), &info) == 0);
+        QVERIFY(S_ISREG(info.st_mode) && info.st_uid == parent.st_uid && info.st_size == caId.size());
+        QFile marker(ready);
+        QVERIFY(marker.open(QIODevice::ReadOnly));
+        QVERIFY(marker.readAll() == caId);
+        for (const auto &path : {metadata, certificates}) {
+            const auto name = QFile::encodeName(path);
+            QVERIFY(::lstat(name.constData(), &info) == 0);
+            QVERIFY(S_ISDIR(info.st_mode) && info.st_uid == parent.st_uid && (info.st_mode & 07777) == 0700);
+            for (const int mode : {R_OK, W_OK, X_OK})
+                QVERIFY(::access(name.constData(), mode) == -1 && errno == EACCES);
+        }
+        for (const auto &path : {index, journal, der}) {
+            for (const int mode : {O_RDONLY, O_WRONLY}) {
+                const auto name = QFile::encodeName(path);
+                const int fd = ::open(name.constData(), mode | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+                const int error = errno;
+                if (fd >= 0)
+                    ::close(fd);
+                QVERIFY(fd == -1 && error == EACCES);
+            }
+        }
+    }
+
     void importAcceptsPemAndDerUnderTheSameIdentifier()
     {
         Sandbox sandbox(QStringLiteral("import"));
@@ -305,14 +444,22 @@ private slots:
         QCOMPARE(fetch(catalog, caId, error), caDer);
         QVERIFY2(error == Error::None, errorName(error));
 
-        QVERIFY(QFileInfo(sandbox.databasePath()).isFile());
+        QVERIFY(isPrivateRegularFile(sandbox.databasePath()));
+        QVERIFY(isPrivateRegularFile(sandbox.certificatePath(caId)));
         QCOMPARE(userVersion(sandbox.databasePath()), 1);
-        QCOMPARE(QDir(sandbox.certificatesDirectory())
-                     .entryList(QDir::Files | QDir::Hidden | QDir::System),
+        QCOMPARE(schemaObjectCount(sandbox.databasePath()), 1);
+        QByteArray value;
+        QVERIFY(queryValue(sandbox.databasePath(), "SELECT sql FROM sqlite_master", value));
+        QCOMPARE(value, expectedV1SchemaSql());
+        QVERIFY(queryValue(sandbox.databasePath(), "SELECT id FROM certificates WHERE "
+                           "(SELECT count(*) FROM certificates) = 1", value));
+        QVERIFY(value == caId);
+        QCOMPARE(entryNames(sandbox.metadataDirectory()), QStringList{QStringLiteral("catalog.sqlite3")});
+        QCOMPARE(entryNames(sandbox.certificatesDirectory()),
                  QStringList{QString::fromLatin1(caId.mid(7)) + QStringLiteral(".der")});
         QFile stored(sandbox.certificatePath(caId));
         QVERIFY(stored.open(QIODevice::ReadOnly));
-        QCOMPARE(stored.readAll(), caDer);
+        QVERIFY(stored.readAll() == caDer);
     }
 
     void reopenKeepsListedCertificates()
@@ -732,9 +879,16 @@ private slots:
 
         const auto privateKey =
             QByteArrayLiteral("-----BEGIN PRIVATE KEY-----\nAA==\n-----END PRIVATE KEY-----\n");
+        const auto indexBefore = fileDigest(sandbox.databasePath());
+        QVERIFY(!indexBefore.isEmpty());
+        const auto derDigest = QCryptographicHash::hash(caDer, QCryptographicHash::Sha256);
+        const auto clientPkcs12 = pkcs12CertificateOnly(clientPem);
+        QVERIFY(!clientPkcs12.isEmpty());
         const QList<QByteArray> invalid{
             caPem + clientPem,
             privateKey,
+            caPem + privateKey,
+            clientPkcs12,
             caDer + clientDer,
             caDer + '\0',
             caDer.chopped(1),
@@ -744,14 +898,18 @@ private slots:
             QByteArray rejected;
             error = catalog.importCertificate(input, rejected);
             QVERIFY2(error == Error::InvalidCertificate, errorName(error));
+            QVERIFY(rejected.isEmpty());
+            QVERIFY(entryNames(sandbox.metadataDirectory()) == QStringList{QStringLiteral("catalog.sqlite3")});
+            QVERIFY(entryNames(sandbox.certificatesDirectory())
+                    == QStringList{QFileInfo(sandbox.certificatePath(caId)).fileName()});
+            QVERIFY(fileDigest(sandbox.databasePath()) == indexBefore);
+            QVERIFY(fileDigest(sandbox.certificatePath(caId)) == derDigest);
         }
 
         QCOMPARE(listPage(catalog, QByteArray(), 128, error), (QList<QByteArray>{caId}));
         QVERIFY2(error == Error::None, errorName(error));
         QCOMPARE(fetch(catalog, caId, error), caDer);
         QVERIFY2(error == Error::None, errorName(error));
-        QCOMPARE(QDir(sandbox.certificatesDirectory()).entryList(QDir::Files | QDir::Hidden),
-                 QStringList{QString::fromLatin1(caId.mid(7)) + QStringLiteral(".der")});
     }
 
     void rejectsInvalidArguments()
@@ -860,6 +1018,34 @@ private slots:
         }
     }
 
+    void refusesAliasedRootsAndSymlinkedIndex()
+    {
+        Sandbox sandbox(QStringLiteral("index-boundary"));
+        QVERIFY(sandbox.prepare());
+        const auto metadata = sandbox.metadataDirectory();
+        MachineCatalog aliased(metadata, metadata + QStringLiteral("/."));
+        QByteArray id;
+        QCOMPARE(aliased.importCertificate(caPem, id), Error::StorageUnavailable);
+        QVERIFY(entryNames(metadata).isEmpty());
+
+        MachineCatalog catalog(metadata, sandbox.certificatesDirectory());
+        QCOMPARE(catalog.importCertificate(caPem, id), Error::None);
+        const auto original = sandbox.path() + QStringLiteral("/original.sqlite3");
+        QVERIFY(QFile::rename(sandbox.databasePath(), original));
+        const auto digest = fileDigest(original);
+        QVERIFY(!digest.isEmpty());
+        QVERIFY(createSymlink(original, sandbox.databasePath()));
+        QList<QByteArray> page{caId};
+        QCOMPARE(catalog.list({}, 128, page), Error::StorageUnavailable);
+        QCOMPARE(page, (QList<QByteArray>{caId}));
+        QCOMPARE(catalog.importCertificate(clientPem, id), Error::StorageUnavailable);
+        QCOMPARE(catalog.remove(caId), Error::StorageUnavailable);
+        QVERIFY(QFileInfo(sandbox.databasePath()).isSymLink());
+        QVERIFY(fileDigest(original) == digest);
+        QVERIFY(!QFileInfo::exists(sandbox.certificatePath(clientId)));
+        QVERIFY(fileDigest(sandbox.certificatePath(caId)) == QCryptographicHash::hash(caDer, QCryptographicHash::Sha256));
+    }
+
     void refusesSymlinkedCertificateFile()
     {
         Sandbox sandbox(QStringLiteral("unsafe-leaf"));
@@ -880,6 +1066,141 @@ private slots:
         QCOMPARE(listPage(catalog, QByteArray(), 128, error), (QList<QByteArray>{caId}));
         QVERIFY2(error == Error::None, errorName(error));
     }
+
+    void rejectsByteSchemaDriftWithoutMutatingFile()
+    {
+        Sandbox sandbox(QStringLiteral("schema-drift"));
+        QVERIFY(sandbox.prepare());
+        auto driftedSql = expectedV1SchemaSql();
+        driftedSql.replace("id TEXT", "id  TEXT");
+        QVERIFY(execSql(sandbox.databasePath(), "PRAGMA user_version = 1; " + driftedSql,
+                        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE));
+        QByteArray sql;
+        const auto query = QByteArrayLiteral("SELECT sql FROM sqlite_master WHERE name = 'certificates'");
+        QVERIFY(queryValue(sandbox.databasePath(), query, sql));
+        QCOMPARE(sql, driftedSql);
+        QVERIFY(sql != expectedV1SchemaSql());
+
+        MachineCatalog catalog(sandbox.metadataDirectory(), sandbox.certificatesDirectory());
+        QList<QByteArray> ids;
+        QCOMPARE(catalog.list({}, 128, ids), Error::StorageUnavailable);
+        QByteArray id;
+        QCOMPARE(catalog.importCertificate(clientPem, id), Error::StorageUnavailable);
+        QByteArray der;
+        QCOMPARE(catalog.get(caId, der), Error::StorageUnavailable);
+        QCOMPARE(catalog.remove(caId), Error::StorageUnavailable);
+        QVERIFY(!QFileInfo::exists(sandbox.certificatePath(clientId)));
+        QVERIFY(queryValue(sandbox.databasePath(), query, sql));
+        QCOMPARE(sql, driftedSql);
+        QCOMPARE(userVersion(sandbox.databasePath()), 1);
+        QCOMPARE(schemaObjectCount(sandbox.databasePath()), 1);
+    }
+
+    void leavesConflictingUnindexedLeafUntouched()
+    {
+        Sandbox sandbox(QStringLiteral("orphan-mismatch"));
+        QVERIFY(sandbox.prepare());
+        QFile orphan(sandbox.certificatePath(clientId));
+        QVERIFY(orphan.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QCOMPARE(orphan.write(nonSigningCaDer), static_cast<qint64>(nonSigningCaDer.size()));
+        orphan.close();
+
+        MachineCatalog catalog(sandbox.metadataDirectory(), sandbox.certificatesDirectory());
+        QByteArray id;
+        Error error = catalog.importCertificate(clientPem, id);
+        QVERIFY2(error == Error::Failed, errorName(error));
+
+        QFile untouched(sandbox.certificatePath(clientId));
+        QVERIFY(untouched.open(QIODevice::ReadOnly));
+        QCOMPARE(untouched.readAll(), nonSigningCaDer);
+        QList<QByteArray> ids;
+        error = catalog.list(QByteArray(), 128, ids);
+        QVERIFY2(error == Error::None, errorName(error));
+        QVERIFY(ids.isEmpty());
+        QVERIFY(fetch(catalog, clientId, error).isEmpty());
+        QVERIFY2(error == Error::NotFound, errorName(error));
+
+    }
+
+    void failedIndexCommitPreservesMembershipAndAllowsRecovery()
+    {
+        Sandbox sandbox(QStringLiteral("commit-busy"));
+        QVERIFY(sandbox.prepare());
+        MachineCatalog catalog(sandbox.metadataDirectory(), sandbox.certificatesDirectory());
+        QByteArray id;
+        QCOMPARE(catalog.importCertificate(caPem, id), Error::None);
+
+        // A DELETE-mode reader permits BEGIN IMMEDIATE but blocks the exclusive commit.
+        ReaderPin reader;
+        QVERIFY(reader.pin(sandbox.databasePath()));
+        QCOMPARE(catalog.importCertificate(clientPem, id), Error::StorageUnavailable);
+        reader.release();
+        QCOMPARE(id, caId);
+        QVERIFY(QFileInfo::exists(sandbox.certificatePath(clientId)));
+        QByteArray der;
+        QCOMPARE(catalog.get(clientId, der), Error::NotFound);
+        QCOMPARE(catalog.importCertificate(clientPem, id), Error::None);
+        QCOMPARE(id, clientId);
+
+        QVERIFY(reader.pin(sandbox.databasePath()));
+        QCOMPARE(catalog.remove(clientId), Error::StorageUnavailable);
+        reader.release();
+        QCOMPARE(catalog.get(clientId, der), Error::None);
+        QCOMPARE(der, clientDer);
+        QCOMPARE(catalog.remove(clientId), Error::None);
+    }
+
+#ifdef SFERA_CATALOG_COMPAT
+    void compatCppWritesRustReadsV1RoundTrip()
+    {
+        runCompatV1RoundTrip<CppMachineCatalog, RustMachineCatalog>(QStringLiteral("compat-cpp-rust"));
+    }
+
+    void compatRustWritesCppReadsV1RoundTrip()
+    {
+        runCompatV1RoundTrip<RustMachineCatalog, CppMachineCatalog>(QStringLiteral("compat-rust-cpp"));
+    }
+
+private:
+    template<class First, class Second>
+    void runCompatV1RoundTrip(const QString &tag)
+    {
+        Sandbox sandbox(tag);
+        QVERIFY(sandbox.prepare());
+        QByteArray id;
+        {
+            First writer(sandbox.metadataDirectory(), sandbox.certificatesDirectory());
+            QCOMPARE(writer.importCertificate(caPem, id), Error::None);
+            QCOMPARE(id, caId);
+        }
+        QCOMPARE(userVersion(sandbox.databasePath()), 1);
+        QByteArray sql;
+        QVERIFY(queryValue(sandbox.databasePath(), "SELECT sql FROM sqlite_master", sql));
+        QCOMPARE(sql, expectedV1SchemaSql());
+        Error error = Error::None;
+        {
+            Second other(sandbox.metadataDirectory(), sandbox.certificatesDirectory());
+            QCOMPARE(listPage(other, {}, 128, error), (QList<QByteArray>{caId}));
+            QCOMPARE(error, Error::None);
+            QCOMPARE(fetch(other, caId, error), caDer);
+            QCOMPARE(error, Error::None);
+            QByteArray duplicateId;
+            QCOMPARE(other.importCertificate(caDer, duplicateId), Error::None);
+            QCOMPARE(duplicateId, caId);
+            QCOMPARE(other.importCertificate(clientDer, id), Error::None);
+            QCOMPARE(id, clientId);
+            QCOMPARE(other.remove(caId), Error::None);
+        }
+        First reopened(sandbox.metadataDirectory(), sandbox.certificatesDirectory());
+        QCOMPARE(listPage(reopened, {}, 128, error), (QList<QByteArray>{clientId}));
+        QCOMPARE(error, Error::None);
+        QCOMPARE(fetch(reopened, clientId, error), clientDer);
+        QCOMPARE(error, Error::None);
+        QCOMPARE(reopened.remove(caId), Error::NotFound);
+        QVERIFY(!QFileInfo::exists(sandbox.certificatePath(caId)));
+        QCOMPARE(reopened.remove(clientId), Error::None);
+    }
+#endif
 
 private:
     QByteArray caPem, clientPem, nonSigningCaPem;
