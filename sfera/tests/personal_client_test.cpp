@@ -30,6 +30,17 @@ private slots:
         QTRY_VERIFY(tab.selected() && tab.add->isEnabled());
     }
 
+    void reimportIdentity()
+    {
+        PersonalTab tab;
+        QTRY_COMPARE(tab.table->rowCount(), 1);
+        tab.table->selectRow(0);
+        QVERIFY(tab.selected());
+        QVERIFY(tab.submitImport(true));
+        QTRY_VERIFY(tab.shows("already present") && tab.shows("key was not replaced"));
+        QVERIFY(tab.selected() && tab.add->isEnabled());
+    }
+
     void exportPublicCertificate()
     {
         PersonalTab tab;

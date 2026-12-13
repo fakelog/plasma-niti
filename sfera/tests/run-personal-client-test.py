@@ -120,6 +120,11 @@ def run(root, capabilities, panel, broker):
         exercise("cancelImport", None, None, False)
         exercise("denyImport", cases.IMPORT_ACTION, "deny", False)
         exercise("importIdentity", cases.IMPORT_ACTION, "allow", True)
+        harness.store.call("ClearCalls")
+        exercise("reimportIdentity", cases.IMPORT_ACTION, "allow", True)
+        writes = {"create_item", "set_secret", "delete"}
+        cases.require(not any(writes.intersection(call) for call in harness.calls()),
+                      "re-import attempted to change the stored identity")
         exercise("exportPublicCertificate", None, None, True)
         exercise("cancelDelete", None, None, True)
         exercise("denyDelete", cases.DELETE_ACTION, "deny", True)

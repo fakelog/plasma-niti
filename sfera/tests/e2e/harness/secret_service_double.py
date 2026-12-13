@@ -379,6 +379,7 @@ class Item(dbus.service.Object):
 
     @dbus.service.method(ITEM_IFACE, in_signature="(oayays)", out_signature="")
     def SetSecret(self, secret):
+        STORE.record({"set_secret": True})
         STORE.items[self.path]["secret"] = open_secret(secret[0], secret[1], secret[2])
         STORE.items[self.path]["content_type"] = str(secret[3])
 
