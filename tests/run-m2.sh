@@ -3,7 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$(mktemp -d /tmp/niti-m2-test-XXXXXXXX)
-trap 'rm -rf -- "$work"' EXIT
+if [[ ${M2_KEEP_WORK:-0} == 1 ]]; then
+    printf 'M2 work: %s\n' "$work"
+else
+    trap 'rm -rf -- "$work"' EXIT
+fi
 export TMPDIR="$work" TMP="$work" TEMP="$work" HOME="$work"
 export XDG_DATA_HOME="$work/data" XDG_CONFIG_HOME="$work/config" XDG_CACHE_HOME="$work/cache"
 export XDG_STATE_HOME="$work/state" XDG_DATA_DIRS="$work/data" XDG_CONFIG_DIRS="$work/config"
@@ -27,7 +31,7 @@ qt="${QT_BIN:-/usr/lib/qt6}"
 g++ -fPIC -std=c++17 -Wall -I"$work" -Ikcm -Ipackage/plugin tests/m2_client.cpp \
     kcm/nitidbus.cpp package/plugin/niticlient.cpp "$work"/moc_*.cpp \
     $(pkg-config --cflags --libs Qt6Core Qt6DBus Qt6Test) -o "$work/client-test"
-"$work/client-test" injectedContract
+"$work/client-test" injectedContract staleRecreatedProfileState wifiAssociationErrors
 if [[ ${1:-} == --private-bus ]]; then
     for test_case in absentServiceRecovery subscriptions; do
         bus_dir=$(mktemp -d "$work/bus.XXXXXXXX")

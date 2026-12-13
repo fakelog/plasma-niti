@@ -13,6 +13,7 @@ NETWORK = IWD + ".Network"
 NM_PATH = "/org/freedesktop/NetworkManager"
 NETD_PATH = "/org/freedesktop/network1"
 SCAN_TIMEOUT = 12
+DHCPV4_CLIENT = NETD + ".DHCPv4Client"
 
 
 class NetworkError(Exception):
@@ -135,9 +136,20 @@ class Providers:
     def properties(self, name, path, interface):
         return self.call(name, path, PROPS, "GetAll", interface)
 
+    def dhcpv4_state(self, view, iface):
+        try:
+            state = self.call(view.owners[NETD], view.netd_paths[iface], PROPS,
+                              "Get", DHCPV4_CLIENT, "State")
+        except dbus.DBusException as err:
+            if err.get_dbus_name() not in ("org.freedesktop.DBus.Error.UnknownInterface",
+                                          "org.freedesktop.DBus.Error.UnknownProperty"):
+                raise
+            return None
+        return state if isinstance(state, str) else None
+
     def snapshot(self):
         # Do not activate a stopped manager while looking for the owner.
-        nm, netd, devices = {}, {}, {}
+        nm, netd, netd_paths, devices = {}, {}, {}, {}
         owners, iwd_unknown = {}, False
         if self.bus.name_has_owner(NM):
             owner = self.bus.get_name_owner(NM)
@@ -149,6 +161,7 @@ class Providers:
             owner = self.bus.get_name_owner(NETD)
             owners[NETD] = owner
             for _, iface, path in self.call(owner, NETD_PATH, NETD + ".Manager", "ListLinks"):
+                netd_paths[str(iface)] = path
                 netd[str(iface)] = self.properties(owner, path, NETD + ".Link")
         config = None
         objects = {}
@@ -174,12 +187,13 @@ class Providers:
                 pass
             if self.bus.get_name_owner(IWD) != owner:
                 iwd_unknown = True
-        return Snapshot(nm, netd, devices, objects, config, owners, iwd_unknown)
+        return Snapshot(nm, netd, netd_paths, devices, objects, config, owners, iwd_unknown)
 
 
 class Snapshot:
-    def __init__(self, nm, netd, devices, objects, config, owners, unknown=False):
+    def __init__(self, nm, netd, netd_paths, devices, objects, config, owners, unknown=False):
         self.nm, self.netd = nm, netd
+        self.netd_paths = netd_paths
         self.devices, self.objects, self.config = devices, objects, config
         self.owners, self.unknown = owners, unknown
 
@@ -339,6 +353,7 @@ class Network:
         # A second observation can reject a visible conflict, not lock providers.
         fresh = self.providers.snapshot()
         if (fresh.owners != view.owners or fresh.devices.get(iface) != view.devices.get(iface)
+                or (owner == NETD and fresh.netd_paths.get(iface) != view.netd_paths.get(iface))
                 or fresh.owner(iface) != owner):
             raise NetworkError("owner_changed")
         return fresh
@@ -422,8 +437,6 @@ class Network:
                    if props.get(NETWORK, {}).get("Device") == path and props[NETWORK].get("Name") == ssid]
         if len(matches) != 1:
             raise NetworkError("network_not_unique" if matches else "network_not_found")
-        # A missing or already routable baseline cannot establish IP freshness.
-        observed = view.netd[name].get("AddressState") not in (None, "routable")
         if password:
             # Transitional iwctl agent receives the answer only over the input pipe.
             code, _, _ = self.legacy.run_cmd(["iwctl", "station", name, "connect", ssid],
@@ -434,19 +447,24 @@ class Network:
             # Mutations go to the unique owner recorded in the snapshot, so a
             # restarted iwd cannot inherit an operation meant for the old one.
             self.providers.call(view.iwd_owner(), matches[0], NETWORK, "Connect", timeout=35)
-        # networkd owns DHCP. Do not force ip link, renew or reconfigure here.
-        deadline = self.clock() + 30
-        while True:
+
+        def ipv4_ready():
             fresh = self._revalidate(view, name, NETD)
             sta = fresh.station(name)[1]
             if sta.get("ConnectedNetwork") != matches[0] or sta.get("State") != "connected":
                 raise NetworkError("association_lost")
-            if fresh.netd[name].get("AdministrativeState") == "failed":
+            link = fresh.netd[name]
+            if link.get("AdministrativeState") == "failed":
                 raise NetworkError("ip_configuration_failed")
-            if fresh.netd[name].get("AddressState") not in (None, "routable"):
-                observed = True
-            if observed and fresh.ready(name):
-                return {"success": True}
+            return fresh.ready(name) and link.get("IPv4AddressState") == "routable"
+
+        deadline = self.clock() + 30
+        while True:
+            if ipv4_ready():
+                state = self.providers.dhcpv4_state(view, name)
+                if ipv4_ready():
+                    # State describes a link, not the iwd association that obtained a lease.
+                    raise NetworkError("dhcp_unconfirmed" if state else "dhcp_status_unavailable")
             if self.clock() >= deadline:
                 raise NetworkError("ip_configuration_timeout")
             self.sleep(0.5)
@@ -494,7 +512,11 @@ class Network:
             raise NetworkError("radio_unavailable")
         fresh = self._revalidate(view, name, NM)
         wireless = set(fresh.wifi_ifaces())
-        if (any(fresh.owner(i) != NM for i in wireless)
-                or any(self.legacy.wpa_status(i) for i in fresh.netd.keys() - wireless)):
+        if any(fresh.owner(i) != NM for i in wireless):
             raise NetworkError("owner_conflict")
+        for other in fresh.netd.keys() - wireless - {"lo"}:
+            if self.legacy.wpa_status(other):
+                raise NetworkError("owner_conflict")
+            if not fresh.nm.get(other, {}).get("DeviceType"):
+                raise NetworkError("owner_unknown")
         return self.legacy.wifi_radio(state, "NetworkManager")

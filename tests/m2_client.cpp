@@ -156,6 +156,35 @@ class ClientTest : public QObject
     }
 
 private Q_SLOTS:
+    void wifiAssociationErrors()
+    {
+        NitiClient client(new Stub, {});
+        QString error;
+        client.m_adapter = [&](const QStringList &args, NitiClient::Reply done, const QByteArray &) {
+            if (args.first() == "wifi_connect")
+                done({}, error);
+            else if (args.first() == "network_status")
+                done(networkSnapshot, {});
+            else
+                QFAIL("Unexpected fallback after association");
+        };
+        error = "ip_configuration_timeout";
+        client.connectWifi("Lab", {}, "test-wlan");
+        QVERIFY(client.bannerIsError());
+        QVERIFY(client.bannerMessage().contains("IPv4"));
+        QVERIFY(client.bannerMessage().contains("timed out"));
+        error = "ip_configuration_failed";
+        client.connectWifi("Lab", {}, "test-wlan");
+        QVERIFY(client.bannerMessage().contains("IP configuration failed"));
+        error = "dhcp_unconfirmed";
+        client.connectWifi("Lab", {}, "test-wlan");
+        QVERIFY(client.bannerIsError());
+        QVERIFY(client.bannerMessage().contains("DHCPv4 lease could not be confirmed"));
+        error = "dhcp_status_unavailable";
+        client.connectWifi("Lab", {}, "test-wlan");
+        QVERIFY(client.bannerMessage().contains("did not report DHCPv4 status"));
+    }
+
     void injectedContract()
     {
         auto *api = new Stub;
@@ -418,6 +447,45 @@ private Q_SLOTS:
         QCOMPARE(replies["vpn_save"].size(), 1);
         replies["vpn_save"].takeFirst()({}, {});
         QVERIFY(saved.last().first().toBool());
+    }
+
+    void staleRecreatedProfileState()
+    {
+        auto *api = new Stub;
+        NitiClient client(api, {});
+        client.m_adapter = [&](const QStringList &args, NitiClient::Reply done, const QByteArray &) {
+            if (args.first() == "network_status")
+                done(networkSnapshot, {});
+            else if (args.first() == "vpn_status")
+                done(QVariantMap{}, {});
+        };
+        api->connected = true;
+        client.start();
+        QCOMPARE(client.vpnSas().value(0).toMap().value("state").toString(), "ESTABLISHED");
+
+        api->delayWrites = api->delayReads = true;
+        Q_EMIT api->linksChanged();
+        const auto staleLinks = std::exchange(api->completeLinks, {});
+        QVERIFY(staleLinks);
+        client.deleteVpnProfile("office");
+        QVERIFY(api->completeWrite);
+        api->hasProfile = false;
+        api->completeWrite({});
+        QVERIFY(!client.vpnBusy());
+        QVERIFY(client.vpnSas().isEmpty());
+
+        api->hasProfile = true;
+        Q_EMIT api->profilesChanged("office", false);
+        QCOMPARE(client.vpnProfiles().value(0).toMap().value("id").toString(), "office");
+        QVERIFY(api->completeLinks);
+        QVERIFY(client.vpnSas().isEmpty());
+        staleLinks({QVariantMap{{"type", "vpn-profile"}, {"profile_id", "office"},
+                                {"state", "Connected"}}}, {});
+        QVERIFY(client.vpnSas().isEmpty());
+
+        api->completeLinks({QVariantMap{{"type", "vpn-profile"}, {"profile_id", "office"},
+                                      {"state", "Disconnected"}}}, {});
+        QCOMPARE(client.vpnSas().value(0).toMap().value("state").toString(), "Disconnected");
     }
 
     void absentServiceRecovery()

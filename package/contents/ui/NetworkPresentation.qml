@@ -77,7 +77,7 @@ QtObject {
             gateway: "",
             dns: [],
             mac: "",
-            mtu: 1500,
+            mtu: 0,
             rx_speed: 0,
             tx_speed: 0,
             security: security,

@@ -32,6 +32,11 @@ TestCase {
                 connected: true,
                 carrier: true,
                 signal: 0,
+                security: "psk",
+                mac: "02:00:00:00:00:01",
+                mtu: 1432,
+                rx_speed: 4096,
+                tx_speed: 1024,
                 ipv4: ["192.0.2.10/24"],
                 gateway: "192.0.2.1",
                 dns: ["192.0.2.53"]
@@ -70,10 +75,16 @@ TestCase {
         compare(row.ip, "");
         compare(row.gateway, "");
         compare(row.dns.length, 0);
+        compare(row.mac, "");
+        compare(row.security, "");
+        compare(row.rx_speed, 0);
+        compare(row.tx_speed, 0);
         compare(row.scanSsid, "");
         compare(network.activeIcon, "network-offline");
+        compare(network.activeName, "");
         compare(network.activeIp, "");
         compare(network.activeGateway, "");
+        compare(row.mtu, 0, "Disconnected Wi-Fi must clear the previous MTU without inventing a default");
 
         network.snapshot = wifiSnapshot("Connecting", true);
         compare(network.disconnectedWifiRows[0].statusText, "Connecting");

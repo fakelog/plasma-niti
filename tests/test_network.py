@@ -1,18 +1,23 @@
 """M2 contract fixtures. No bus, provider process or network is used."""
+import io
+import json
 import sys
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import ANY, Mock, call
+from unittest.mock import ANY, Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "package/contents/scripts"))
+import backend
 import dbus
-from niti.network import (DEVICE, IWD, NETD, NETWORK, NM, PROPS, STATION,
+from niti.network import (DEVICE, DHCPV4_CLIENT, IWD, NETD, NETWORK, NM, PROPS, STATION,
                           Network, NetworkError, Providers, ScanWatch)
 
 ON, OFF = dbus.Boolean(True), dbus.Boolean(False)
 # Documented readiness of one networkd link: configured + routable address.
 READY = {"AdministrativeState": "configured", "OperationalState": "routable",
-         "AddressState": "routable"}
+         "AddressState": "routable", "IPv4AddressState": "routable"}
+BOUND = {**READY, "DhcpState": "bound"}
 
 
 class Match:
@@ -56,13 +61,15 @@ class Fixture(Providers):
         self.device = {"Name": "wlan0", "Powered": True}
         self.station_props = {"State": "disconnected", "Scanning": OFF}
         self.link = {"AdministrativeState": "configured", "OperationalState": "no-carrier",
-                     "AddressState": "off"}
+                     "AddressState": "off", "IPv4AddressState": "off"}
+        self.link_path = "/link"
+        self.dhcp_state = "stopped"
         self.nm = {"Interface": "wlan0", "Managed": False, "DeviceType": 2, "State": 30}
         self.config = False
         self.writes = []
         self.now = 0
         # Link/owner changes applied one per advance(), oldest first.
-        self.steps = [{"AddressState": "off"}, dict(READY)]
+        self.steps = [{"DhcpState": "requesting"}, dict(BOUND)]
         # The scan of this fixture never finishes.
         self.scan_silent = False
         # Scanning=false is reported before the scan is seen running.
@@ -98,7 +105,7 @@ class Fixture(Providers):
         if (service, method) == (NM, "GetDevices"):
             return ["/nm"]
         if (service, method) == (NETD, "ListLinks"):
-            return [(2, "wlan0", "/link")]
+            return [(2, "wlan0", self.link_path)]
         if (service, method) == (IWD, "GetManagedObjects"):
             if self.discovery_fails:
                 raise dbus.DBusException("discovery failed")
@@ -108,9 +115,14 @@ class Fixture(Providers):
                     "/net": {NETWORK: {"Device": "/sta", "Type": "psk",
                                        "Name": "Lab", "KnownNetwork": "/known"}}}
         if (interface, method) == (IWD + ".Daemon", "GetInfo"):
-            return {"NetworkConfigurationEnabled": self.config}
+            return {} if self.config is None else {"NetworkConfigurationEnabled": self.config}
         if (interface, method) == (PROPS, "GetAll"):
-            return {"/link": self.link, "/sta": self.station(), "/nm": self.nm}[path]
+            return {self.link_path: dict(self.link), "/sta": self.station(), "/nm": self.nm}[path]
+        if (service, interface, method) == (NETD, PROPS, "Get"):
+            assert path == self.link_path and args == (DHCPV4_CLIENT, "State")
+            if self.dhcp_state is None:
+                raise dbus.DBusException(name="org.freedesktop.DBus.Error.UnknownInterface")
+            return self.dhcp_state
         if (interface, method) == (STATION, "GetOrderedNetworks"):
             return [("/net", -6000)]
         self.writes.append((name, path, interface, method))
@@ -146,6 +158,10 @@ class Fixture(Providers):
             entry = dict(self.steps.pop(0))
             if "Managed" in entry:
                 self.nm["Managed"] = entry.pop("Managed")
+            if "DhcpState" in entry:
+                self.dhcp_state = entry.pop("DhcpState")
+            if "LinkPath" in entry:
+                self.link_path = entry.pop("LinkPath")
             self.link.update(entry)
 
 
@@ -179,19 +195,23 @@ class Contracts(unittest.TestCase):
 
         self.net = Network(self.api, self.legacy, lambda: self.api.now, self.api.advance, watch)
 
-    def test_scan_associate_and_observe_ip_readiness_after_reconnect(self):
+    def test_scan_associate_and_reconnect_without_proof_of_lease_origin(self):
         self.assertEqual(self.net.scan(None)["networks"], [
             dict(ssid="Lab", known=True, security="psk", connected=False, signal=80,
                  interface="wlan0")])
-        self.assertTrue(self.net.connect("wlan0", "Lab", None)["success"])
+        with self.assertRaisesRegex(NetworkError, "^dhcp_unconfirmed$"):
+            self.net.connect("wlan0", "Lab", None)
         self.assertEqual(self.net.status()["links"][0]["state"], "Connected")
         self.assertTrue(self.net.disconnect("wlan0")["success"])
         status = self.net.status()
         self.assertFalse(status["online"])
+        self.assertEqual(status["active_link"], "")
+        self.assertNotIn("connected", status["wifi"])
         self.assertEqual(status["links"][0]["state"], "Disconnected")
         self.assertEqual(status["links"][0]["ipv4"], [])
-        self.api.steps = [{"AddressState": "off"}, dict(READY)]
-        self.assertTrue(self.net.connect("wlan0", "Lab", None)["success"])
+        self.api.steps = [{"AddressState": "off", "DhcpState": "requesting"}, dict(BOUND)]
+        with self.assertRaisesRegex(NetworkError, "^dhcp_unconfirmed$"):
+            self.net.connect("wlan0", "Lab", None)
         self.assertTrue(self.net.status()["online"])
         self.assertEqual([w[-1] for w in self.api.writes], ["Scan", "Connect", "Disconnect", "Connect"])
         # Every iwd mutation is addressed to the unique owner of the snapshot.
@@ -211,6 +231,7 @@ class Contracts(unittest.TestCase):
         self.assertEqual([w[-1] for w in self.api.writes], ["Scan"])
 
     def test_scan_timeout_does_not_reuse_a_false(self):
+        self.api.off_first = True
         self.api.scan_silent = True
         with self.assertRaisesRegex(NetworkError, "scan_timeout"):
             self.net.scan("wlan0")
@@ -255,11 +276,10 @@ class Contracts(unittest.TestCase):
                 request()
         self.assertEqual(self.api.writes, [])
 
-    def test_missing_address_state_is_not_a_departure(self):
-        self.api.link.update(AdministrativeState="configured", OperationalState="routable")
-        self.api.link.pop("AddressState")
-        self.api.steps = [dict(READY)]
-        with self.assertRaisesRegex(NetworkError, "ip_configuration_timeout"):
+    def test_missing_dhcp_baseline_does_not_prove_a_lease_is_new(self):
+        self.api.dhcp_state = None
+        self.api.steps = [dict(BOUND)]
+        with self.assertRaisesRegex(NetworkError, "^dhcp_unconfirmed$"):
             self.net.connect("wlan0", "Lab", None)
 
     def test_scan_without_documented_scanning_property(self):
@@ -271,8 +291,8 @@ class Contracts(unittest.TestCase):
         self.assertTrue(self.api.watch.closed)
 
     def test_association_alone_does_not_confirm_ip_readiness(self):
-        self.api.steps = [{"AddressState": "off"}]
-        with self.assertRaisesRegex(NetworkError, "ip_configuration_timeout"):
+        self.api.steps = [{"DhcpState": "requesting"}]
+        with self.assertRaisesRegex(NetworkError, "^ip_configuration_timeout$"):
             self.net.connect(None, "Lab", None)
         self.assertEqual(self.net.status()["links"][0]["state"], "Connecting")
         self.assertFalse(self.net.status()["online"])
@@ -280,29 +300,32 @@ class Contracts(unittest.TestCase):
     def test_stale_routable_address_is_not_confirmation(self):
         # Reconnect while networkd still reports the previous lease as routable.
         self.api.link.update(READY)
+        self.api.dhcp_state = "bound"
         self.api.hold = True
         self.api.steps = []
-        with self.assertRaisesRegex(NetworkError, "ip_configuration_timeout"):
+        with self.assertRaisesRegex(NetworkError, "^dhcp_unconfirmed$"):
             self.net.connect("wlan0", "Lab", None)
         self.assertEqual([w[-1] for w in self.api.writes], ["Connect"])
         self.legacy.run_cmd.assert_not_called()
 
     def test_administrative_change_alone_is_not_confirmation(self):
         self.api.link.update(READY)
-        self.api.hold = True
         self.api.steps = [{"AdministrativeState": "configuring", "OperationalState": "carrier"},
                           dict(READY)]
-        with self.assertRaisesRegex(NetworkError, "ip_configuration_timeout"):
+        with self.assertRaisesRegex(NetworkError, "^dhcp_unconfirmed$"):
             self.net.connect("wlan0", "Lab", None)
 
-    def test_reconnect_needs_address_readiness_of_this_association(self):
-        self.assertTrue(self.net.connect("wlan0", "Lab", None)["success"])
+    def test_reconnect_needs_a_lease_of_this_association(self):
+        self.api.station_props.update(State="connected", ConnectedNetwork="/net")
+        self.api.link.update(READY)
+        self.api.dhcp_state = "requesting"
         self.assertTrue(self.net.disconnect("wlan0")["success"])
         # The previous address is still routable, so it proves nothing yet.
         self.assertEqual(self.net.status()["links"][0]["state"], "Disconnected")
-        self.api.steps = [{"AddressState": "off"}, dict(READY)]
-        self.assertTrue(self.net.connect("wlan0", "Lab", None)["success"])
-        self.assertEqual([w[-1] for w in self.api.writes], ["Connect", "Disconnect", "Connect"])
+        self.api.steps = [dict(BOUND)]
+        with self.assertRaisesRegex(NetworkError, "^dhcp_unconfirmed$"):
+            self.net.connect("wlan0", "Lab", None)
+        self.assertEqual([w[-1] for w in self.api.writes], ["Disconnect", "Connect"])
 
     def test_ip_is_ready_at_first_sample_after_association(self):
         original = self.api.call
@@ -312,24 +335,105 @@ class Contracts(unittest.TestCase):
             result = original(name, path, interface, method, *args, **kwargs)
             if method == "Connect":
                 self.api.link.update(READY)
+                self.api.dhcp_state = "bound"
             return result
 
         self.api.call = call
-        self.assertTrue(self.net.connect("wlan0", "Lab", None)["success"])
+        with self.assertRaisesRegex(NetworkError, "^dhcp_unconfirmed$"):
+            self.net.connect("wlan0", "Lab", None)
         self.assertEqual(self.api.now, 0)
+
+    def test_unconfirmed_association_does_not_save_a_password_or_report_success(self):
+        self.api.link.update(READY)
+        output = io.StringIO()
+
+        def associate(cmd, **kwargs):
+            self.assertEqual(cmd, ["iwctl", "station", "wlan0", "connect", "Lab"])
+            self.api.station_props.update(State="connected", ConnectedNetwork="/net")
+            self.api.dhcp_state = "bound"
+            return 0, "", ""
+
+        with (patch("niti.network.Providers", return_value=self.api),
+              patch.object(backend, "run_cmd", side_effect=associate),
+              patch.object(backend, "niti_secrets") as store,
+              patch.object(sys, "argv", ["backend.py", "wifi_connect", "Lab", "wlan0", "--stdin"]),
+              patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"fixture"))),
+              redirect_stdout(output)):
+            store.available.return_value = True
+            backend.main()
+        self.assertEqual(json.loads(output.getvalue()), {"success": False, "error": "dhcp_unconfirmed"})
+        store.store.assert_not_called()
 
     def test_address_without_routable_state_is_not_readiness(self):
         self.api.steps = [{"AdministrativeState": "configured", "OperationalState": "routable",
-                           "AddressState": "degraded"}]
+                           "AddressState": "degraded", "IPv4AddressState": "degraded",
+                           "DhcpState": "bound"}]
         with self.assertRaisesRegex(NetworkError, "ip_configuration_timeout"):
             self.net.connect("wlan0", "Lab", None)
         self.assertEqual(self.net.status()["links"][0]["state"], "Connecting")
 
+    def test_routable_ipv6_does_not_confirm_a_dhcpv4_address(self):
+        self.api.steps = [dict(BOUND, IPv4AddressState="degraded")]
+        with self.assertRaisesRegex(NetworkError, "ip_configuration_timeout"):
+            self.net.connect(None, "Lab", None)
+
     def test_ip_configuration_failure(self):
-        self.api.steps = [{"AdministrativeState": "failed"}]
+        self.api.steps = [{"DhcpState": "requesting"}, {"AdministrativeState": "failed"}]
         with self.assertRaisesRegex(NetworkError, "ip_configuration_failed"):
             self.net.connect(None, "Lab", None)
         self.assertFalse(self.net.status()["online"])
+        self.assertEqual(len(self.api.writes), 1)
+
+    def test_no_dhcp_status_cannot_confirm_a_lease(self):
+        self.api.dhcp_state = None
+        self.api.steps = [dict(READY)]
+        with self.assertRaisesRegex(NetworkError, "dhcp_status_unavailable"):
+            self.net.connect(None, "Lab", None)
+
+    def test_association_lost_while_reading_client_state(self):
+        original = self.api.call
+
+        def call(name, path, interface, method, *args, **kwargs):
+            result = original(name, path, interface, method, *args, **kwargs)
+            if args == (DHCPV4_CLIENT, "State"):
+                self.api.station_props.update(State="disconnected")
+                self.api.station_props.pop("ConnectedNetwork", None)
+            return result
+
+        self.api.call = call
+        with self.assertRaisesRegex(NetworkError, "^association_lost$"):
+            self.net.connect(None, "Lab", None)
+        self.assertFalse(self.net.status()["online"])
+
+    def test_old_lease_renewal_does_not_count_as_a_new_lease(self):
+        self.api.dhcp_state = "bound"
+        self.api.steps = [dict(READY, DhcpState="renewing"), dict(BOUND)]
+        with self.assertRaisesRegex(NetworkError, "^dhcp_unconfirmed$"):
+            self.net.connect(None, "Lab", None)
+
+    def test_switching_associations_cannot_reuse_an_old_exchange(self):
+        self.api.station_props.update(State="connected", ConnectedNetwork="/old")
+        self.api.dhcp_state = "requesting"
+        self.api.steps = [dict(BOUND)]
+        with self.assertRaisesRegex(NetworkError, "^dhcp_unconfirmed$"):
+            self.net.connect(None, "Lab", None)
+
+    def test_restarted_exchange_does_not_identify_the_association(self):
+        self.api.station_props.update(State="connected", ConnectedNetwork="/old")
+        self.api.dhcp_state = "requesting"
+        self.api.steps = [{"DhcpState": "initialization"}, {"DhcpState": "requesting"}, dict(BOUND)]
+        with self.assertRaisesRegex(NetworkError, "^dhcp_unconfirmed$"):
+            self.net.connect(None, "Lab", None)
+
+    def test_opaque_client_state_is_not_a_documented_dhcp_rejection(self):
+        self.api.steps = [dict(READY, DhcpState="failed")]
+        with self.assertRaisesRegex(NetworkError, "^dhcp_unconfirmed$"):
+            self.net.connect(None, "Lab", None)
+
+    def test_networkd_replaced_the_link_during_dhcp(self):
+        self.api.steps = [dict(BOUND, LinkPath="/new_link")]
+        with self.assertRaisesRegex(NetworkError, "owner_changed"):
+            self.net.connect(None, "Lab", None)
         self.assertEqual(len(self.api.writes), 1)
 
     def test_change_while_waiting_does_not_trigger_second_provider(self):
@@ -381,7 +485,8 @@ class Contracts(unittest.TestCase):
         self.legacy.nm_wifi_connect.assert_not_called()
 
     def test_disconnect_link_does_not_reselect_provider(self):
-        self.net.connect("wlan0", "Lab", None)
+        self.api.station_props.update(State="connected", ConnectedNetwork="/net")
+        self.api.link.update(READY)
         self.net.link_action("disconnect", "wlan0")
         self.assertEqual(self.api.writes[-1], (self.api.unique(IWD), "/sta", STATION, "Disconnect"))
         self.legacy.nm_link_action.assert_not_called()
@@ -435,6 +540,14 @@ class Contracts(unittest.TestCase):
         self.api.device = None
         self.legacy.wpa_status.side_effect = lambda iface: {"wpa_state": "COMPLETED"} if iface == "wlan0" else {}
         with self.assertRaisesRegex(NetworkError, "owner_conflict"):
+            self.net.radio("off", "wlan1")
+        self.legacy.wifi_radio.assert_not_called()
+
+    def test_global_radio_cannot_assume_an_unclassified_networkd_link_is_wired(self):
+        self.api.nm.update(Interface="wlan1", Managed=True)
+        self.api.device = None
+        self.legacy.wpa_status.return_value = {}
+        with self.assertRaisesRegex(NetworkError, "^owner_unknown$"):
             self.net.radio("off", "wlan1")
         self.legacy.wifi_radio.assert_not_called()
 

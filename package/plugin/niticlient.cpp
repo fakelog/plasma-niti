@@ -164,8 +164,6 @@ void NitiClient::run(const QStringList &args, Reply done, QByteArray input)
         if (!result.value("success", true).toBool() || !result.value("ok", true).toBool() || !error.isEmpty()) {
             if (error == "owner_conflict" || error == "iwd_ip_conflict")
                 error = tr("Multiple providers manage the interface. No change was made.");
-            else if (error == "ip_configuration_timeout" || error == "ip_configuration_failed")
-                error = tr("Wi-Fi associated, but IP configuration failed.");
             else if (error == "iwd_ip_unknown")
                 error = tr("Cannot confirm that iwd IP configuration is disabled.");
             else if (!QRegularExpression("^[a-z_]{1,64}$").match(error).hasMatch())
@@ -344,6 +342,14 @@ void NitiClient::action(const QStringList &args, const QByteArray &input, bool r
             m_radioChanging = false;
         if (rev == m_actionRev) {
             m_actionPending = false;
+            if (error == "dhcp_unconfirmed")
+                error = tr("Wi-Fi associated, but a new DHCPv4 lease could not be confirmed.");
+            else if (error == "dhcp_status_unavailable")
+                error = tr("Wi-Fi associated, but networkd did not report DHCPv4 status.");
+            else if (error == "ip_configuration_timeout")
+                error = tr("Wi-Fi associated, but waiting for IPv4 configuration timed out.");
+            else if (error == "ip_configuration_failed")
+                error = tr("Wi-Fi associated, but IP configuration failed.");
             banner(error.isEmpty() ? tr("Operation completed") : error, !error.isEmpty());
         } else if (!radioFinished) {
             return;
@@ -487,6 +493,7 @@ void NitiClient::forgetProfile(const QString &id)
 {
     m_nonLegacyIds.insert(id);
     m_managed.removeIf([&id](const QVariant &row) { return row.toMap().value("id") == id; });
+    m_links.removeIf([&id](const QVariant &row) { return row.toMap().value("profile_id").toString() == id; });
     if (m_diagnosticsProfile == id)
         loadVpnDiagnostics({});
     if (m_pending == id && m_pendingMethod != "DeleteProfile")
