@@ -47,12 +47,77 @@ impl ProfileApi {
         profile: Dictionary,
         operation_id: String,
         #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<Dictionary> {
-        self.authorizer
-            .authorize(&header, "org.niti.v1.profile.save")
-            .await
-            .map_err(error)?;
+        let mut attempt = self
+            .authorizer
+            .begin(connection, &header, "org.niti.v1.profile.save", None)
+            .await?;
+        let result = self
+            .save_profile_inner(profile, operation_id, &mut attempt)
+            .await;
+        attempt.finish(result, "Success")
+    }
 
+    async fn delete_profile(
+        &self,
+        profile_id: &str,
+        operation_id: String,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> Result<Dictionary> {
+        let mut attempt = self
+            .authorizer
+            .begin(connection, &header, "org.niti.v1.profile.delete", None)
+            .await?;
+        let result = self
+            .delete_profile_inner(profile_id, operation_id, &mut attempt)
+            .await;
+        attempt.finish(result, "Success")
+    }
+
+    async fn connect_profile(
+        &self,
+        profile_id: &str,
+        operation_id: String,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> Result<Dictionary> {
+        let mut attempt = self
+            .authorizer
+            .begin(connection, &header, "org.niti.v1.profile.connect", None)
+            .await?;
+        let result = self
+            .connect_profile_inner(profile_id, operation_id, &mut attempt)
+            .await;
+        attempt.finish(result, "Accepted")
+    }
+
+    async fn disconnect_profile(
+        &self,
+        profile_id: &str,
+        operation_id: String,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> Result<Dictionary> {
+        let mut attempt = self
+            .authorizer
+            .begin(connection, &header, "org.niti.v1.profile.disconnect", None)
+            .await?;
+        let result = self
+            .disconnect_profile_inner(profile_id, operation_id, &mut attempt)
+            .await;
+        attempt.finish(result, "Success")
+    }
+}
+
+impl ProfileApi {
+    async fn save_profile_inner(
+        &self,
+        profile: Dictionary,
+        operation_id: String,
+        attempt: &mut crate::audit::Attempt,
+    ) -> Result<Dictionary> {
         // Extract fields from Dictionary manually since OwnedVariant doesn't serialize to JSON directly
         let get_string = |dict: &Dictionary, key: &str| -> Result<String> {
             dict.get(key)
@@ -75,6 +140,7 @@ impl ProfileApi {
         // Support both profile_id (contract) and id (fallback)
         let id_str = get_string(&profile, "profile_id").or_else(|_| get_string(&profile, "id"))?;
         let id = ProfileId::new(id_str).map_err(|_| error(ApiError::InvalidArg))?;
+        attempt.profile(&id);
 
         // Get previous profile for potential compensation
         let previous = self.api.get_profile(&id).await.ok();
@@ -196,17 +262,14 @@ impl ProfileApi {
         crate::api::operation_result_save(&saved).map_err(error)
     }
 
-    async fn delete_profile(
+    async fn delete_profile_inner(
         &self,
         profile_id: &str,
         operation_id: String,
-        #[zbus(header)] header: Header<'_>,
+        attempt: &mut crate::audit::Attempt,
     ) -> Result<Dictionary> {
-        self.authorizer
-            .authorize(&header, "org.niti.v1.profile.delete")
-            .await
-            .map_err(error)?;
         let id = parse_profile_id(profile_id).map_err(error)?;
+        attempt.profile(&id);
         let operation = parse_operation_id(operation_id).unwrap_or_default();
 
         // Prevalidation: check profile exists and capture it for compensation
@@ -239,17 +302,14 @@ impl ProfileApi {
         crate::api::operation_result_delete(&deleted).map_err(error)
     }
 
-    async fn connect_profile(
+    async fn connect_profile_inner(
         &self,
         profile_id: &str,
         operation_id: String,
-        #[zbus(header)] header: Header<'_>,
+        attempt: &mut crate::audit::Attempt,
     ) -> Result<Dictionary> {
-        self.authorizer
-            .authorize(&header, "org.niti.v1.profile.connect")
-            .await
-            .map_err(error)?;
         let id = parse_profile_id(profile_id).map_err(error)?;
+        attempt.profile(&id);
         let _ = self.api.get_profile(&id).await.map_err(error)?;
         let operation = parse_operation_id(operation_id).unwrap_or_default();
         let link_name = id.as_str();
@@ -291,17 +351,14 @@ impl ProfileApi {
         operation_result(&op_for_api).map_err(error)
     }
 
-    async fn disconnect_profile(
+    async fn disconnect_profile_inner(
         &self,
         profile_id: &str,
         operation_id: String,
-        #[zbus(header)] header: Header<'_>,
+        attempt: &mut crate::audit::Attempt,
     ) -> Result<Dictionary> {
-        self.authorizer
-            .authorize(&header, "org.niti.v1.profile.disconnect")
-            .await
-            .map_err(error)?;
         let id = parse_profile_id(profile_id).map_err(error)?;
+        attempt.profile(&id);
         let link_name = id.as_str();
         let operation = parse_operation_id(operation_id).unwrap_or_default();
 

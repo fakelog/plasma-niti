@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use niti_core::{
     AgentClient, ApiError, ConnectionState, DaemonApi, DisconnectReason, Link, OperationId,
+    ProfileId,
 };
 use zbus::{
     interface, message::Header, object_server::SignalEmitter, Array, OwnedVariant, Signature, Str,
@@ -218,11 +219,105 @@ impl ConnectionApi {
         link_name: &str,
         operation_id: String,
         #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<Dictionary> {
-        self.authorizer
-            .authorize(&header, "org.niti.v1.connection.connect")
+        let mut attempt = self
+            .authorizer
+            .begin(connection, &header, "org.niti.v1.connection.connect", None)
+            .await?;
+        let result = self
+            .connect_link_inner(link_name, operation_id, &mut attempt)
+            .await;
+        attempt.finish(result, "Accepted")
+    }
+
+    async fn disconnect_link(
+        &self,
+        link_name: &str,
+        operation_id: String,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> Result<Dictionary> {
+        let mut attempt = self
+            .authorizer
+            .begin(connection, &header, "org.niti.v1.connection.disconnect", None)
+            .await?;
+        let result = self
+            .disconnect_link_inner(link_name, operation_id, &mut attempt)
+            .await;
+        attempt.finish(result, "Success")
+    }
+
+    async fn cancel_operation(
+        &self,
+        operation_id: &str,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> Result<Dictionary> {
+        let mut attempt = self
+            .authorizer
+            .begin(connection, &header, "org.niti.v1.connection.cancel", None)
+            .await?;
+        let outcome = self.cancel_operation_inner(operation_id).await;
+        let (result, accepted, profile_id) = match outcome {
+            Ok((dictionary, accepted, profile_id)) => (Ok(dictionary), accepted, profile_id),
+            Err(error) => (Err(error), false, None),
+        };
+        if let Some(id) = profile_id {
+            attempt.profile(&id);
+        }
+        attempt.finish(result, if accepted { "Accepted" } else { "NotAccepted" })
+    }
+
+    async fn get_connection_state(&self, link_name: &str) -> Result<String> {
+        if link_name.is_empty() {
+            return Err(error(ApiError::InvalidArg));
+        }
+        self.api
+            .get_connection_state(link_name)
             .await
-            .map_err(error)?;
+            .map(|state| state.to_string())
+            .map_err(error)
+    }
+
+    #[zbus(signal)]
+    pub async fn connection_state_changed(
+        emitter: &SignalEmitter<'_>,
+        change: Dictionary,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    pub async fn profile_changed(
+        emitter: &SignalEmitter<'_>,
+        change: Dictionary,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    pub async fn credential_changed(
+        emitter: &SignalEmitter<'_>,
+        change: Dictionary,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    pub async fn policy_changed(
+        emitter: &SignalEmitter<'_>,
+        change: Dictionary,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    pub async fn capabilities_changed(
+        emitter: &SignalEmitter<'_>,
+        change: Dictionary,
+    ) -> zbus::Result<()>;
+}
+
+impl ConnectionApi {
+    async fn connect_link_inner(
+        &self,
+        link_name: &str,
+        operation_id: String,
+        attempt: &mut crate::audit::Attempt,
+    ) -> Result<Dictionary> {
         let op_id = parse_operation_id(operation_id).unwrap_or_default();
 
         // Check if link exists and has an associated profile
@@ -231,6 +326,7 @@ impl ConnectionApi {
         // If link has no profile, we can't connect it - NotFound
         let profile_id = link.profile_id.ok_or_else(|| error(ApiError::NotFound))?;
         let _ = self.api.get_profile(&profile_id).await.map_err(error)?;
+        attempt.profile(&profile_id);
 
         // Start connect using the profile - all state ops by link_name
         let result = self
@@ -275,16 +371,12 @@ impl ConnectionApi {
         Ok(dictionary([("operation_id", text(op_id.as_str()))]))
     }
 
-    async fn disconnect_link(
+    async fn disconnect_link_inner(
         &self,
         link_name: &str,
         operation_id: String,
-        #[zbus(header)] header: Header<'_>,
+        attempt: &mut crate::audit::Attempt,
     ) -> Result<Dictionary> {
-        self.authorizer
-            .authorize(&header, "org.niti.v1.connection.disconnect")
-            .await
-            .map_err(error)?;
         let op_id = parse_operation_id(operation_id).unwrap_or_default();
 
         // Get the link to check if it exists and has a profile
@@ -292,6 +384,7 @@ impl ConnectionApi {
 
         // If no profile associated, can't disconnect via agent
         let profile_id = link.profile_id.ok_or_else(|| error(ApiError::NotFound))?;
+        attempt.profile(&profile_id);
 
         // PREVALIDATION: check for running connect conflict BEFORE agent call
         let current_state = self
@@ -379,31 +472,27 @@ impl ConnectionApi {
         )]))
     }
 
-    async fn cancel_operation(
+    async fn cancel_operation_inner(
         &self,
         operation_id: &str,
-        #[zbus(header)] header: Header<'_>,
-    ) -> Result<Dictionary> {
-        self.authorizer
-            .authorize(&header, "org.niti.v1.connection.cancel")
-            .await
-            .map_err(error)?;
-
-        let target = self
-            .cancellation_registry
-            .lock()
-            .await
-            .get(operation_id)
-            .cloned();
-
+    ) -> Result<(Dictionary, bool, Option<niti_core::ProfileId>)> {
         let accepted = self
             .api
             .cancel_operation(&OperationId::from_string(operation_id.to_string()))
             .await
             .map_err(error)?;
 
+        let mut typed_profile_id: Option<niti_core::ProfileId> = None;
         if accepted {
-            if let Some((_, profile_id)) = target {
+            let target = self
+                .cancellation_registry
+                .lock()
+                .await
+                .get(operation_id)
+                .cloned();
+
+            if let Some((_, ref profile_id)) = target {
+                typed_profile_id = ProfileId::new(profile_id.clone()).ok();
                 let _ = self
                     .agent
                     .execute("vpn", "disconnect", serde_json::json!({"id": profile_id}))
@@ -413,47 +502,10 @@ impl ConnectionApi {
             let _ = self.publisher.publish_new().await;
         }
 
-        Ok(dictionary([("accepted", crate::api::boolean(accepted))]))
+        Ok((
+            dictionary([("accepted", crate::api::boolean(accepted))]),
+            accepted,
+            typed_profile_id,
+        ))
     }
-
-    async fn get_connection_state(&self, link_name: &str) -> Result<String> {
-        if link_name.is_empty() {
-            return Err(error(ApiError::InvalidArg));
-        }
-        self.api
-            .get_connection_state(link_name)
-            .await
-            .map(|state| state.to_string())
-            .map_err(error)
-    }
-
-    #[zbus(signal)]
-    pub async fn connection_state_changed(
-        emitter: &SignalEmitter<'_>,
-        change: Dictionary,
-    ) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    pub async fn profile_changed(
-        emitter: &SignalEmitter<'_>,
-        change: Dictionary,
-    ) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    pub async fn credential_changed(
-        emitter: &SignalEmitter<'_>,
-        change: Dictionary,
-    ) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    pub async fn policy_changed(
-        emitter: &SignalEmitter<'_>,
-        change: Dictionary,
-    ) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    pub async fn capabilities_changed(
-        emitter: &SignalEmitter<'_>,
-        change: Dictionary,
-    ) -> zbus::Result<()>;
 }

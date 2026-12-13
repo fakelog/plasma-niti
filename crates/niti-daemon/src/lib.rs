@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod api;
+pub mod audit;
 pub mod authorization;
 pub mod connection;
 pub mod events;
@@ -12,7 +13,7 @@ use authorization::Authorizer;
 use connection::ConnectionApi;
 use events::EventPublisher;
 use niti_core::{AgentClientConfig, DaemonApi, StateManager};
-use other::{CredentialApi, DiagnosticsApi, PolicyApi, SecretApi};
+use other::{trust::TrustCoordinator, CredentialApi, DiagnosticsApi, PolicyApi, SecretApi};
 use profile::ProfileApi;
 use zbus::{connection::Builder, object_server::SignalEmitter};
 
@@ -89,6 +90,7 @@ pub async fn serve(
             CredentialApi {
                 agent,
                 authorizer: authorizer.clone(),
+                trust: Arc::new(TrustCoordinator::new(api, publisher, None)),
             },
         )
         .await?;

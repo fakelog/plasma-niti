@@ -1,84 +1,36 @@
-use std::{
-    fs,
-    io::{BufRead, BufReader},
-    process::{Child, Command, Stdio},
-    sync::Arc,
-};
+use std::sync::Arc;
 
 use niti_core::{
     trust_store::{OBJECT_PATH as STORE_PATH, SERVICE as STORE_NAME, TrustCandidateRow},
-    AgentClient,
+    AgentClient, DaemonApi, StateManager,
 };
-use niti_daemon::{api::Dictionary, authorization::Authorizer, other::CredentialApi};
-use zbus::{connection::Builder, interface, Connection, Proxy};
+use niti_daemon::{
+    api::Dictionary,
+    authorization::Authorizer,
+    events::EventPublisher,
+    other::{
+        trust::{TrustCoordinator, TrustExecutor},
+        CredentialApi,
+    },
+    OBJECT_PATH,
+};
+use zbus::{connection::Builder, interface, object_server::SignalEmitter, Connection, Proxy};
 
 const ID: &str = "sha256:1fdc8ae486e5de0d35de46ef47d4c3490b4b593c2bc44907fc9d03afb248870a";
 
-struct PrivateBus {
-    child: Child,
-    dir: tempfile::TempDir,
-}
+#[path = "managed_trust_bus/executor.rs"]
+mod executor;
+#[path = "managed_trust_bus/scenarios.rs"]
+mod scenarios;
+#[path = "managed_trust_bus/audit.rs"]
+mod audit;
 
-impl PrivateBus {
-    fn start() -> Self {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
-        let config = dir.path().join("bus.conf");
-        fs::write(
-            &config,
-            format!(
-                "<busconfig><type>session</type><listen>unix:path={}/bus</listen>\
-                 <auth>EXTERNAL</auth><policy context=\"default\">\
-                 <allow user=\"*\"/><allow own=\"*\"/><allow send_destination=\"*\"/>\
-                 <allow receive_sender=\"*\"/></policy></busconfig>",
-                dir.path().display()
-            ),
-        )
-        .unwrap();
+#[path = "common/private_bus.rs"]
+mod private_bus;
+use private_bus::{PrivateBus, NoAgent};
 
-        let absent = format!("unix:path={}/absent", dir.path().display());
-        let child = Command::new("dbus-daemon")
-            .arg("--config-file")
-            .arg(config)
-            .args(["--nofork", "--print-address"])
-            .env_clear()
-            .env("HOME", dir.path())
-            .env("TMPDIR", dir.path())
-            .env("DBUS_SYSTEM_BUS_ADDRESS", &absent)
-            .env("DBUS_SESSION_BUS_ADDRESS", &absent)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut bus = Self { child, dir };
-        let mut address = String::new();
-        BufReader::new(bus.child.stdout.take().unwrap())
-            .read_line(&mut address)
-            .unwrap();
-        assert!(address.starts_with(&bus.address()));
-        bus
-    }
-
-    fn address(&self) -> String {
-        format!("unix:path={}/bus", self.dir.path().display())
-    }
-}
-
-impl Drop for PrivateBus {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-struct NoAgent;
-
-#[async_trait::async_trait]
-impl AgentClient for NoAgent {
-    async fn execute(&self, _: &str, _: &str, _: serde_json::Value) -> niti_core::Result<serde_json::Value> {
-        panic!("managed trust may not consult the legacy agent");
-    }
-}
-
-struct StoreDouble;
+#[derive(Clone, Default)]
+struct StoreDouble(Arc<std::sync::Mutex<Vec<TrustCandidateRow>>>);
 
 #[derive(Debug, zbus::DBusError)]
 #[zbus(prefix = "org.niti.error")]
@@ -89,7 +41,7 @@ enum BackendError {
 #[interface(name = "org.niti.TrustStore1")]
 impl StoreDouble {
     fn list_managed_trust_candidates(&self) -> Vec<TrustCandidateRow> {
-        vec![(ID.into(), "Fixture CA".into(), "Fixture Issuer".into(), false, true)]
+        self.0.lock().unwrap().clone()
     }
 }
 
@@ -115,23 +67,53 @@ async fn connect(address: &str) -> Connection {
     Builder::address(address).build().await.unwrap()
 }
 
+async fn register(
+    daemon: &Connection,
+    path: &'static str,
+    trust: Arc<TrustCoordinator>,
+    authorized: bool,
+) {
+    daemon
+        .object_server()
+        .at(
+            path,
+            CredentialApi {
+                agent: Arc::new(NoAgent),
+                authorizer: Authorizer::mock(authorized),
+                trust,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+async fn install(
+    daemon: &Connection,
+    dir: &tempfile::TempDir,
+    authorized: bool,
+    executor: Option<Arc<dyn TrustExecutor>>,
+) -> (Arc<StateManager>, Arc<TrustCoordinator>) {
+    let state = Arc::new(
+        StateManager::new(Some(dir.path().to_str().unwrap().to_owned()))
+            .await
+            .unwrap(),
+    );
+    let api = Arc::new(DaemonApi::new(state.clone()));
+    let emitter = SignalEmitter::new(daemon, OBJECT_PATH).unwrap();
+    let publisher = Arc::new(EventPublisher::new(api.clone(), emitter));
+    publisher.initialize().await.unwrap();
+    let trust = Arc::new(TrustCoordinator::new(api, publisher, executor));
+    register(daemon, OBJECT_PATH, trust.clone(), authorized).await;
+    daemon.request_name("org.niti.v1").await.unwrap();
+    (state, trust)
+}
+
 #[tokio::test]
 async fn exports_metadata_and_distinguishes_missing_from_invalid_provider() {
     let bus = PrivateBus::start();
     let address = bus.address();
     let daemon = connect(&address).await;
-    daemon
-        .object_server()
-        .at(
-            "/org/niti/v1",
-            CredentialApi {
-                agent: Arc::new(NoAgent),
-                authorizer: Authorizer::mock(false),
-            },
-        )
-        .await
-        .unwrap();
-    daemon.request_name("org.niti.v1").await.unwrap();
+    install(&daemon, &bus.dir(), false, None).await;
     let client = connect(&address).await;
     let proxy = Proxy::new(&client, "org.niti.v1", "/org/niti/v1", "org.niti.v1.Credential")
         .await
@@ -146,17 +128,29 @@ async fn exports_metadata_and_distinguishes_missing_from_invalid_provider() {
     ));
 
     let provider = connect(&address).await;
-    provider.object_server().at(STORE_PATH, StoreDouble).await.unwrap();
+    let store = StoreDouble::default();
+    provider.object_server().at(STORE_PATH, store.clone()).await.unwrap();
     provider.request_name(STORE_NAME).await.unwrap();
     let rows: Vec<Dictionary> = proxy.call("ListManagedTrustCandidates", &()).await.unwrap();
-    assert_eq!(rows.len(), 1);
-    let row = &rows[0];
-    assert_eq!(row.len(), 5);
-    assert_eq!(row["credential_id"].downcast_ref::<&str>().unwrap(), ID);
-    assert_eq!(row["subject"].downcast_ref::<&str>().unwrap(), "Fixture CA");
-    assert_eq!(row["issuer"].downcast_ref::<&str>().unwrap(), "Fixture Issuer");
-    assert!(!row["source_available"].downcast_ref::<bool>().unwrap());
-    assert!(row["managed_anchor"].downcast_ref::<bool>().unwrap());
+    assert!(rows.is_empty());
+    for (source, anchor) in [(true, false), (true, true), (false, true)] {
+        *store.0.lock().unwrap() = vec![(
+            ID.into(),
+            "Fixture CA".into(),
+            "Fixture Issuer".into(),
+            source,
+            anchor,
+        )];
+        let rows: Vec<Dictionary> = proxy.call("ListManagedTrustCandidates", &()).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.len(), 5);
+        assert_eq!(row["credential_id"].downcast_ref::<&str>().unwrap(), ID);
+        assert_eq!(row["subject"].downcast_ref::<&str>().unwrap(), "Fixture CA");
+        assert_eq!(row["issuer"].downcast_ref::<&str>().unwrap(), "Fixture Issuer");
+        assert_eq!(row["source_available"].downcast_ref::<bool>().unwrap(), source);
+        assert_eq!(row["managed_anchor"].downcast_ref::<bool>().unwrap(), anchor);
+    }
 
     provider.release_name(STORE_NAME).await.unwrap();
     let unavailable = connect(&address).await;
@@ -187,4 +181,58 @@ async fn exports_metadata_and_distinguishes_missing_from_invalid_provider() {
         malformed,
         zbus::Error::MethodError(name, _, _) if name.as_str() == "org.niti.error.Failed"
     ));
+}
+
+async fn expect_set_trust_errors(
+    bus: &PrivateBus,
+    authorized: bool,
+    cases: &[(&str, bool, &str, &str)],
+) {
+    let daemon = connect(&bus.address()).await;
+    let (state, _) = install(&daemon, &bus.dir(), authorized, None).await;
+    let client = connect(&bus.address()).await;
+    let proxy = Proxy::new(&client, "org.niti.v1", "/org/niti/v1", "org.niti.v1.Credential")
+        .await
+        .unwrap();
+    for &(credential_id, trusted, operation_id, expected) in cases {
+        let err = proxy
+            .call::<_, _, Dictionary>("SetTrust", &(credential_id, trusted, operation_id.to_string()))
+            .await
+            .unwrap_err();
+        match err {
+            zbus::Error::MethodError(name, _, _) => assert_eq!(name.as_str(), expected),
+            other => panic!("expected {expected}, got {other:?}"),
+        }
+    }
+    assert!(state.pending_trust().await.unwrap().is_none());
+    assert!(state.drain_events(0).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn set_trust_without_authorization_is_auth_required() {
+    let bus = PrivateBus::start();
+    expect_set_trust_errors(
+        &bus,
+        false,
+        &[
+            (ID, true, "fixture-trust-add", "org.niti.error.AuthRequired"),
+            ("", false, "fixture-trust-empty-id", "org.niti.error.AuthRequired"),
+            ("SHA256:00", true, "fixture-trust-noncanonical", "org.niti.error.AuthRequired"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn set_trust_authorized_valid_request_is_not_installed() {
+    let bus = PrivateBus::start();
+    expect_set_trust_errors(
+        &bus,
+        true,
+        &[
+            (ID, true, "fixture-trust-add", "org.niti.error.NotInstalled"),
+            (ID, false, "fixture-trust-remove", "org.niti.error.NotInstalled"),
+        ],
+    )
+    .await;
 }

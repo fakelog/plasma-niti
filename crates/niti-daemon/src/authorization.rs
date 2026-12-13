@@ -7,6 +7,7 @@ use zbus_polkit::policykit1::{AuthorityProxy, CheckAuthorizationFlags, Subject};
 #[derive(Clone)]
 pub struct Authorizer {
     inner: Arc<dyn Authorization>,
+    sink: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 impl Authorizer {
@@ -16,17 +17,56 @@ impl Authorizer {
             .map_err(|_| ApiError::ServiceUnavailable)?;
         Ok(Self {
             inner: Arc::new(proxy),
+            sink: Some(crate::audit::stderr_sink()),
         })
     }
 
     pub fn mock(authorized: bool) -> Self {
         Self {
             inner: Arc::new(MockAuthorization { authorized }),
+            sink: None,
+        }
+    }
+
+    pub fn with_audit_sink(self, sink: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
+        Self {
+            inner: self.inner,
+            sink: Some(sink),
         }
     }
 
     pub async fn authorize(&self, header: &Header<'_>, action: &str) -> Result<()> {
-        self.inner.authorize(header, action).await
+        self.inner.authorize(header, action).await.map_err(|_| ApiError::AuthRequired)
+    }
+
+    pub(crate) async fn begin(
+        &self,
+        connection: &zbus::Connection,
+        header: &Header<'_>,
+        action: &'static str,
+        trusted: Option<bool>,
+    ) -> NitiResult<crate::audit::Attempt> {
+        let sender = header.sender().map(|s| s.to_string());
+        let uid = Self::verified_uid(connection, header).await;
+        let attempt = crate::audit::Attempt::new(sender, uid, action, trusted, self.sink.clone());
+        match self.inner.authorize(header, action).await {
+            Ok(()) => Ok(attempt),
+            Err(failure) => {
+                let result = if matches!(failure, ApiError::AuthRequired) {
+                    "Denied"
+                } else {
+                    "AuthorizationFailed"
+                };
+                attempt.record(result);
+                Err(error(ApiError::AuthRequired))
+            }
+        }
+    }
+
+    async fn verified_uid(connection: &zbus::Connection, header: &Header<'_>) -> Option<u32> {
+        let sender = header.sender()?;
+        let proxy = zbus::fdo::DBusProxy::new(connection).await.ok()?;
+        proxy.get_connection_unix_user(sender.to_owned().into()).await.ok()
     }
 }
 
@@ -46,7 +86,7 @@ impl Authorization for AuthorityProxy<'static> {
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
             let subject =
-                Subject::new_for_message_header(header).map_err(|_| ApiError::AuthRequired)?;
+                Subject::new_for_message_header(header).map_err(|_| ApiError::ServiceUnavailable)?;
             let result = self
                 .check_authorization(
                     &subject,
@@ -56,7 +96,7 @@ impl Authorization for AuthorityProxy<'static> {
                     "",
                 )
                 .await
-                .map_err(|_| ApiError::AuthRequired)?;
+                .map_err(|_| ApiError::ServiceUnavailable)?;
             if result.is_authorized {
                 Ok(())
             } else {

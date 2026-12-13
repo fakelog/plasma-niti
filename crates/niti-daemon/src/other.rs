@@ -2,19 +2,22 @@ use std::{collections::HashSet, sync::Arc};
 
 use niti_core::{
     trust_store::{TrustCandidateRow, TrustStoreProxy},
-    AgentClient, ApiError, CredentialId,
+    AgentClient, ApiError, CredentialId, TrustRequest,
 };
 use zbus::{interface, message::Header, zvariant::OwnedVariant, OwnedFd};
 
 use crate::{
-    api::{boolean, dictionary, text, Dictionary},
+    api::{boolean, dictionary, operation_result, text, Dictionary},
     authorization::{error, Authorizer, NitiError, NitiResult as Result},
 };
+
+pub mod trust;
 
 #[derive(Clone)]
 pub struct CredentialApi {
     pub agent: Arc<dyn AgentClient>,
     pub authorizer: Authorizer,
+    pub trust: Arc<trust::TrustCoordinator>,
 }
 
 fn trust_anchor_labels(data: &serde_json::Value) -> Result<Vec<String>> {
@@ -94,6 +97,7 @@ fn backend_unavailable(failure: &zbus::Error) -> bool {
 #[interface(name = "org.niti.v1.Credential")]
 impl CredentialApi {
     async fn list_trust_anchors(&self) -> Result<Vec<String>> {
+        let _snapshot = self.trust.read().await.map_err(error)?;
         let data = self
             .agent
             .execute("trust-read", "list", serde_json::json!({}))
@@ -106,6 +110,14 @@ impl CredentialApi {
         &self,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<Vec<Dictionary>> {
+        let _snapshot = self.trust.read().await.map_err(error)?;
+        if let Some(executor) = self.trust.executor() {
+            let rows = executor
+                .candidates()
+                .await
+                .ok_or_else(|| error(ApiError::ServiceUnavailable))?;
+            return managed_trust_candidates(rows);
+        }
         let store = TrustStoreProxy::new(connection)
             .await
             .map_err(trust_store_error)?;
@@ -220,13 +232,14 @@ impl CredentialApi {
         payload: &str,
         operation_id: String,
         #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<Dictionary> {
-        self.authorizer
-            .authorize(&header, "org.niti.v1.credential.import")
-            .await
-            .map_err(error)?;
+        let attempt = self
+            .authorizer
+            .begin(connection, &header, "org.niti.v1.credential.import", None)
+            .await?;
         let _ = (payload, operation_id);
-        Err(error(ApiError::NotInstalled))
+        attempt.finish(Err(error(ApiError::NotInstalled)), "Success")
     }
 
     async fn delete_credential(
@@ -234,13 +247,19 @@ impl CredentialApi {
         credential_id: &str,
         operation_id: String,
         #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<Dictionary> {
-        self.authorizer
-            .authorize(&header, "org.niti.v1.credential.delete")
-            .await
-            .map_err(error)?;
+        let mut attempt = self
+            .authorizer
+            .begin(connection, &header, "org.niti.v1.credential.delete", None)
+            .await?;
+        if let Ok(id) = CredentialId::new(credential_id.to_string()) {
+            if is_canonical_credential_id(credential_id) {
+                attempt.credential(&id);
+            }
+        }
         let _ = (credential_id, operation_id);
-        Err(error(ApiError::NotInstalled))
+        attempt.finish(Err(error(ApiError::NotInstalled)), "Success")
     }
 
     async fn set_trust(
@@ -249,13 +268,40 @@ impl CredentialApi {
         trusted: bool,
         operation_id: String,
         #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<Dictionary> {
-        self.authorizer
-            .authorize(&header, "org.niti.v1.credential.trust")
-            .await
-            .map_err(error)?;
-        let _ = (credential_id, trusted, operation_id);
-        Err(error(ApiError::NotInstalled))
+        let mut attempt = self
+            .authorizer
+            .begin(connection, &header, "org.niti.v1.credential.trust", Some(trusted))
+            .await?;
+        let result = self
+            .set_trust_inner(credential_id, trusted, operation_id, &mut attempt)
+            .await;
+        attempt.finish(result, "Success")
+    }
+}
+
+impl CredentialApi {
+    async fn set_trust_inner(
+        &self,
+        credential_id: &str,
+        trusted: bool,
+        operation_id: String,
+        attempt: &mut crate::audit::Attempt,
+    ) -> Result<Dictionary> {
+        if self.trust.executor().is_none() {
+            if let Ok(id) = CredentialId::new(credential_id.to_string()) {
+                if is_canonical_credential_id(credential_id) {
+                    attempt.credential(&id);
+                }
+            }
+            return Err(error(ApiError::NotInstalled));
+        }
+        let uid = attempt.uid().ok_or_else(|| error(ApiError::AuthRequired))?;
+        let request = TrustRequest::new(uid, credential_id, trusted, operation_id).map_err(error)?;
+        attempt.credential(request.credential_id());
+        self.trust.submit(&request).await.map_err(error)?;
+        operation_result(request.operation_id()).map_err(error)
     }
 }
 
@@ -271,13 +317,14 @@ impl SecretApi {
         operation_id: &str,
         purpose: &str,
         #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<(OwnedFd, String, u64)> {
-        self.authorizer
-            .authorize(&header, "org.niti.v1.secret.authorize")
-            .await
-            .map_err(error)?;
+        let attempt = self
+            .authorizer
+            .begin(connection, &header, "org.niti.v1.secret.authorize", None)
+            .await?;
         let _ = (operation_id, purpose);
-        Err(error(ApiError::NotInstalled))
+        attempt.finish(Err(error(ApiError::NotInstalled)), "Success")
     }
 }
 
@@ -299,13 +346,14 @@ impl PolicyApi {
         policy: &str,
         operation_id: String,
         #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<Dictionary> {
-        self.authorizer
-            .authorize(&header, "org.niti.v1.policy.set")
-            .await
-            .map_err(error)?;
+        let attempt = self
+            .authorizer
+            .begin(connection, &header, "org.niti.v1.policy.set", None)
+            .await?;
         let _ = (scope, policy, operation_id);
-        Err(error(ApiError::NotInstalled))
+        attempt.finish(Err(error(ApiError::NotInstalled)), "Success")
     }
 }
 
