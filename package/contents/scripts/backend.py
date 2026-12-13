@@ -977,7 +977,7 @@ def cert_import(body):
 
 
 def cert_delete(cert_id):
-    if not isinstance(cert_id, str) or not _CERT_ID_RE.match(cert_id):
+    if not isinstance(cert_id, str) or not _CERT_ID_RE.fullmatch(cert_id):
         return helper_error("invalid_arg", "cert", "Недопустимый идентификатор сертификата.")
     res = run_helper("cert", "delete", {"id": cert_id})
     if not res["ok"]:
@@ -993,7 +993,7 @@ def trust_list():
 
 
 def trust_add(cert_id):
-    if not isinstance(cert_id, str) or not _CERT_ID_RE.match(cert_id):
+    if not isinstance(cert_id, str) or not _CERT_ID_RE.fullmatch(cert_id):
         return helper_error("invalid_arg", "trust", "Недопустимый идентификатор сертификата.")
     res = run_helper("trust", "add", {"id": cert_id})
     if not res["ok"]:
@@ -1002,7 +1002,7 @@ def trust_add(cert_id):
 
 
 def trust_remove(cert_id):
-    if not isinstance(cert_id, str) or not _CERT_ID_RE.match(cert_id):
+    if not isinstance(cert_id, str) or not _CERT_ID_RE.fullmatch(cert_id):
         return helper_error("invalid_arg", "trust", "Недопустимый идентификатор сертификата.")
     res = run_helper("trust", "remove", {"id": cert_id})
     if not res["ok"]:

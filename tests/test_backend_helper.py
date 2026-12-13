@@ -107,6 +107,33 @@ class RunHelperEnvelope(unittest.TestCase):
             self.assertEqual(second, {"anchors": []})
             self.assertEqual(len(b.runner.calls), 2)
 
+    def test_cert_id_fullmatch_routes_dispatch_and_reject_trailing_lf(self):
+        mixed_hex = "sha256:" + "aB" * 32
+        table = (
+            ("cert_delete", "cert", "delete", mixed_hex),
+            ("trust_add", "trust", "add", mixed_hex),
+            ("trust_remove", "trust", "remove", mixed_hex),
+            ("vpn_delete", "vpn", "delete", "Corp.VPN_1"),
+            ("vpn_connect", "vpn", "connect", "Corp.VPN_1"),
+            ("vpn_disconnect", "vpn", "disconnect", "Corp.VPN_1"),
+            ("vpn_diagnostics", "vpn", "diagnostics", "Corp.VPN_1"),
+        )
+        for route, group, action, valid_id in table:
+            with self.subTest(route=route):
+                data = {"id": valid_id} if route != "vpn_diagnostics" else {"id": valid_id, "entries": []}
+                with FakeBoundary(out=json.dumps({"ok": True, "data": data})) as b:
+                    result = getattr(backend, route)(valid_id)
+                call, = b.runner.calls
+                self.assertEqual(call["cmd"], ["pkexec", "/usr/lib/niti/niti-helper", group])
+                body = json.loads(call["input"])
+                self.assertEqual((body["action"], body["payload"]["id"]), (action, valid_id))
+                self.assertEqual(result, {"entries": []}) if route == "vpn_diagnostics" else self.assertTrue(result["ok"])
+            with self.subTest(route=route + "_lf"):
+                with FakeBoundary() as b:
+                    result = getattr(backend, route)(valid_id + "\n")
+                self.assertEqual(result["error"], "invalid_arg")
+                self.assertEqual(b.runner.calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()
