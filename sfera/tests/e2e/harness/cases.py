@@ -29,7 +29,7 @@ import signal
 import subprocess
 import sys
 import time
-import traceback
+import uuid
 from contextlib import contextmanager
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -89,8 +89,8 @@ class Control:
     def call(self, method, *args):
         try:
             return getattr(self.iface, method)(*args)
-        except dbus.exceptions.DBusException as error:
-            raise RuntimeError(f"{method}: {error.get_dbus_message()}") from error
+        except dbus.exceptions.DBusException:
+            raise RuntimeError(f"{method}: fixture control call failed") from None
 
 
 def write_bus_config(path, socket):
@@ -304,19 +304,33 @@ class Harness:
         return self.dump()["count"]
 
 
+class CaseFailure(AssertionError):
+    """Only contract diagnostics, never exception text from the services."""
+
+
 def require(condition, message):
     if not condition:
-        raise AssertionError(message)
+        raise CaseFailure(message)
+
+
+@contextmanager
+def collect_failure(errors):
+    try:
+        yield
+    except CaseFailure as error:
+        errors.append(str(error))
+    except Exception as error:
+        errors.append(f"{type(error).__name__} during fixture case")
 
 
 def expect_code(code, action):
     """Assert one call fails with the contract's error code, else fail loudly."""
     try:
-        value = action()
+        action()
     except SferaError as error:
-        require(error.code == code, f"expected {code}, got {error.code} ({error.name})")
+        require(error.code == code, f"expected {code}, got a different error")
         return error
-    raise AssertionError(f"expected {code}, the call returned {value!r}")
+    raise CaseFailure(f"expected {code}, the call succeeded")
 
 
 def credential_id(der):
@@ -351,73 +365,105 @@ def case_capabilities_describe_implementation_without_store_access(h, result, wo
 
 
 # ---------------------------------------------------------------------------
-# Audit. The broker writes one structured `SferaAudit` record per import, sign
-# and Delete attempt into its own log file under the suite work directory; the
-# cases read that file and never a journal or keyring.
+# The fixture broker flushes an audit line before replying. Its log is opened
+# in append mode even when the broker restarts in the middle of a case.
 # ---------------------------------------------------------------------------
 
-AUDIT_TOKEN = "SferaAudit "
-AUDIT_FIELDS = {"action", "uid", "sender", "operation_id", "credential_id", "result"}
+AUDIT_TOKEN = b"SferaAudit "
 AUDIT_PAYLOAD = b"sfera e2e audit payload\n"
 
 
-def audit_offset(h):
-    return os.path.getsize(os.path.join(h.workdir, "broker.log"))
+def audit_object(pairs):
+    fields = dict(pairs)
+    require(len(fields) == len(pairs), "duplicate field in SferaAudit")
+    return fields
 
 
-def audit_entries(h, offset):
-    """Every structured audit record the broker wrote, as compact-JSON objects."""
-    path = os.path.join(h.workdir, "broker.log")
-    entries = []
-    with open(path, "r", encoding="utf-8", errors="replace") as handle:
-        handle.seek(offset)
-        for line in handle:
-            index = line.find(AUDIT_TOKEN)
-            if index < 0:
-                continue
-            payload = line[index + len(AUDIT_TOKEN):].strip()
-            require(payload.startswith("{"),
-                    f"the record after {AUDIT_TOKEN} carries no JSON object")
-            try:
-                entry = json.loads(payload)
-            except ValueError:
-                raise AssertionError(
-                    f"the record after {AUDIT_TOKEN} is not one JSON object") from None
-            require(isinstance(entry, dict), "an audit record is not a JSON object")
-            entries.append(entry)
-    return entries
+class AuditHarness(Harness):
+    """Only the broker suite knows the expected callers and terminal outcomes."""
+
+    def __init__(self, workdir, broker):
+        super().__init__(workdir, broker)
+        self.offset = 0
+        self.actions = []
+
+    def client(self):
+        return AuditClient(self)
+
+    def check_audit(self, expected=None):
+        count = 0
+        with open(os.path.join(self.workdir, "broker.log"), "rb") as log:
+            truncated = os.fstat(log.fileno()).st_size < self.offset
+            if truncated:
+                self.offset = 0
+            log.seek(self.offset)
+            for line in log:
+                if b"SferaAudit" in line:
+                    count += 1
+                    record = line
+            # Consume the entire interval even when its contents fail validation.
+            self.offset = log.tell()
+        require(not truncated, "broker audit log was truncated")
+        if expected is None:
+            require(count == 0, "unexpected SferaAudit record")
+            return
+        require(count == 1, "expected exactly one SferaAudit record")
+        require(record.startswith(AUDIT_TOKEN) and record.endswith(b"\n"),
+                "invalid SferaAudit framing")
+        try:
+            entry = json.loads(record[len(AUDIT_TOKEN):].decode("utf-8"),
+                               object_pairs_hook=audit_object)
+        except (ValueError, RecursionError):
+            raise CaseFailure("invalid SferaAudit JSON") from None
+        require(isinstance(entry, dict) and entry.keys() == expected.keys(),
+                "SferaAudit fields do not match the operation outcome")
+        # Python otherwise compares booleans and floats equal to integer UIDs.
+        require(type(entry["uid"]) is type(expected["uid"]), "invalid SferaAudit UID type")
+        for key, value in expected.items():
+            require(entry[key] == value, f"unexpected SferaAudit {key}")
+
+    def check_authorizations(self):
+        actions = [call["action_id"] for call in self.auth_calls() if call.get("method") == "Describe"]
+        require(actions == self.actions, "unexpected sequence of polkit actions")
 
 
-def require_audit_shape(entry):
-    """One record on the settled wire/log shape: known fields, verified types."""
-    unknown = set(entry) - AUDIT_FIELDS
-    require(not unknown, "an audit record carries undocumented fields")
-    missing = {"action", "uid", "sender", "result"} - set(entry)
-    require(not missing, f"an audit record lacks {sorted(missing)}")
-    require(isinstance(entry["action"], str) and entry["action"],
-            "an audit record has no action")
-    require(entry["uid"] is None or type(entry["uid"]) is int,
-            "an audit record's uid is neither an integer nor null")
-    require(isinstance(entry["sender"], str) and entry["sender"].startswith(":"),
-            "an audit record's sender is not a unique bus name")
-    require(isinstance(entry["result"], str) and entry["result"],
-            "an audit record has no result")
-    for field in ("operation_id", "credential_id"):
-        if field in entry:
-            require(isinstance(entry[field], str) and entry[field],
-                    f"an audit record's {field} is not a string")
+class AuditClient(Sfera):
+    def __init__(self, harness):
+        super().__init__(harness.address)
+        self.harness = harness
 
+    def begin_import(self, container_path):
+        operation = super().begin_import(container_path)
+        try:
+            parsed = uuid.UUID(operation)
+        except ValueError:
+            raise CaseFailure("BeginImport returned an invalid operation id") from None
+        require(str(parsed) == operation and parsed.version == 4,
+                "BeginImport did not return a canonical random UUID")
+        self.operation = operation
+        return operation
 
-def require_no_secret_material(entries, identity, payload):
-    """No password, path, container or signed data appears in any audit value."""
-    forbidden = [identity["password"], identity["container"], identity["key"],
-                 payload.decode("utf-8")]
-    for entry in entries:
-        for value in entry.values():
-            text = "" if value is None else str(value)
-            for secret in forbidden:
-                require(not secret or secret not in text,
-                        "an audit record carries material the contract excludes")
+    def expect(self, action, result, credential=None, *, verified=True, checked=True):
+        expected = {"action": action, "result": result, "sender": self.name,
+                    "uid": os.geteuid() if verified else None}
+        if action == IMPORT_ACTION:
+            expected["operation_id"] = self.operation
+        if result == "Success":
+            require(credential is not None, "missing fixture credential for successful operation")
+            expected["credential_id"] = credential
+        if checked:
+            self.harness.actions.append(action)
+        self.harness.check_audit(expected)
+
+    def import_fixture(self, identity):
+        credential = import_identity(self, identity["container"], identity["password"])
+        self.expect_import(identity, credential)
+        return credential
+
+    def expect_import(self, identity, credential):
+        expected = credential_id(identity["der"])
+        require(credential == expected, "import returned an id other than the fixture DER hash")
+        self.expect(IMPORT_ACTION, "Success", expected)
 
 
 # ---------------------------------------------------------------------------
@@ -433,13 +479,9 @@ def case_import_roundtrip(h, result, work, identity):
     h.allow_actions(IMPORT_ACTION, SIGN_ACTION)
     client = h.client()
     try:
-        credential = import_identity(client, identity["container"], identity["password"])
-        expected = credential_id(identity["der"])
-        require(credential == expected,
-                f"the broker returned {credential}, the DER hashes to {expected}")
+        client.import_fixture(identity)
         published = client.list()
-        require(published == [identity["der"]],
-                f"List returned {len(published)} certificates, not the imported DER")
+        require(published == [identity["der"]], "List did not return exactly the imported DER")
         result.passed("import publishes exactly the imported certificate", LANES_IMPORT,
                       "credential id is sha256 of the DER; List returns that DER")
     finally:
@@ -451,29 +493,12 @@ def case_audit_records_successful_import(h, result, work, identity):
     h.allow_actions(IMPORT_ACTION, SIGN_ACTION)
     client = h.client()
     try:
-        offset = audit_offset(h)
         operation = client.begin_import(identity["container"])
         channel = client.authorize_secret(operation)
         write_password(channel, identity["password"])
+        h.check_audit()
         credential = client.finish_import(operation)
-        require(credential == credential_id(identity["der"]),
-                "the broker returned another credential id than the DER hashes to")
-
-        entries = audit_entries(h, offset)
-        require(len(entries) == 1, "FinishImport did not produce exactly one audit record")
-        entry = entries[0]
-        require_audit_shape(entry)
-        require(entry["action"] == IMPORT_ACTION and entry["result"] == "Success",
-                "the import record has the wrong action or result")
-        require(entry["sender"] == client.name,
-                "the record does not name the importing connection")
-        require(entry["uid"] == os.geteuid(),
-                "the record's uid is not the verified uid of the caller")
-        require(entry.get("credential_id") == credential,
-                "a successful FinishImport record does not carry the new credential id")
-        require(entry.get("operation_id") == operation,
-                "the record does not carry the importing operation id")
-        require_no_secret_material(entries, identity, AUDIT_PAYLOAD)
+        client.expect_import(identity, credential)
         result.passed("a successful import leaves one audit record with its operation",
                       LANES_IMPORT,
                       "SferaAudit action=sfera import, result=Success, the fixture operation "
@@ -489,25 +514,8 @@ def case_audit_records_denied_delete(h, result, work, identity):
     client = h.client()
     try:
         unverified = "sha256:" + "a5" * 32
-        offset = audit_offset(h)
         expect_code("Denied", lambda: client.delete(unverified))
-
-        matches = audit_entries(h, offset)
-        require(len(matches) == 1, "denied Delete did not produce exactly one audit record")
-        entry = matches[0]
-        require_audit_shape(entry)
-        require(entry["action"] == DELETE_ACTION,
-                "the denied Delete record has the wrong action")
-        require(entry["result"] == "Denied",
-                "the denied Delete record has the wrong result")
-        require("credential_id" not in entry and unverified not in entry.values(),
-                "the denied Delete record includes unverified caller input")
-        require(entry["sender"] == client.name,
-                "the denied Delete record names another sender")
-        require(entry["uid"] == os.geteuid(),
-                "the denied Delete record's uid is not the caller uid")
-        require("operation_id" not in entry,
-                "a Delete record carries an operation id")
+        client.expect(DELETE_ACTION, "Denied")
         result.passed("a denied Delete is audited without an unverified credential id",
                       LANES_IMPORT,
                       "SferaAudit action=sfera delete, result=Denied, verified UID and unique sender")
@@ -520,27 +528,11 @@ def case_audit_records_permitted_sign_without_secrets(h, result, work, identity)
     h.allow_actions(IMPORT_ACTION, SIGN_ACTION)
     client = h.client()
     try:
-        credential = import_identity(client, identity["container"], identity["password"])
-        offset = audit_offset(h)
+        credential = client.import_fixture(identity)
         signature = client.sign(credential, AUDIT_PAYLOAD)
-        ok, detail = fixtures.verify_signature(work, identity, AUDIT_PAYLOAD, signature)
-        require(ok, f"the audited signature does not verify: {detail}")
-
-        matches = audit_entries(h, offset)
-        require(len(matches) == 1,
-                f"{len(matches)} sign records, expected one for the permitted call")
-        entry = matches[0]
-        require_audit_shape(entry)
-        require(entry["action"] == SIGN_ACTION, "the Sign record has the wrong action")
-        require(entry["result"] == "Success",
-                "the permitted Sign record has the wrong result")
-        require(entry.get("credential_id") == credential,
-                "the Sign record does not carry the signed credential id")
-        require(entry["sender"] == client.name,
-                "the Sign record names another sender")
-        require(entry["uid"] == os.geteuid(), "the Sign record has the wrong UID")
-        require("operation_id" not in entry, "a Sign record carries an operation id")
-        require_no_secret_material(matches, identity, AUDIT_PAYLOAD)
+        client.expect(SIGN_ACTION, "Success", credential)
+        ok, _ = fixtures.verify_signature(work, identity, AUDIT_PAYLOAD, signature)
+        require(ok, "the audited signature does not verify")
         result.passed("a permitted Sign is audited without the key or the signed data",
                       LANES_IMPORT,
                       "SferaAudit action=sfera sign, result=Success, the fixture credential id; "
@@ -554,16 +546,16 @@ def case_list_does_not_open_secret_session(h, result, work, identity):
     h.allow_actions(IMPORT_ACTION, SIGN_ACTION)
     client = h.client()
     try:
-        import_identity(client, identity["container"], identity["password"])
+        client.import_fixture(identity)
         h.store.call("ClearCalls")
         h.store.call("ClearSessions")
         require(len(client.list()) == 1, "List did not return the imported certificate")
         calls = h.calls()
         secret_reads = [call for call in calls
                         if "get_secret" in call or "secret_read_session" in call]
-        require(not secret_reads, f"List opened a secret read: {secret_reads}")
+        require(not secret_reads, "List opened a secret read")
         algorithms = list(h.store.call("SessionAlgorithms"))
-        require(not algorithms, f"List negotiated a secret session: {algorithms}")
+        require(not algorithms, "List negotiated a secret session")
         result.passed("List opens no secret session", [SIM_STORE],
                       "no GetSecret, no session negotiated")
     finally:
@@ -575,14 +567,15 @@ def case_sign_rsa_verifies(h, result, work, identity):
     h.allow_actions(IMPORT_ACTION, SIGN_ACTION)
     client = h.client()
     try:
-        credential = import_identity(client, identity["container"], identity["password"])
+        credential = client.import_fixture(identity)
         payload = b"sfera e2e payload\n"
         signature = client.sign(credential, payload)
+        client.expect(SIGN_ACTION, "Success", credential)
         require(signature, "Sign returned no signature")
         # A PKCS#1 v1.5 signature is exactly one modulus wide.
-        require(len(signature) == 256, f"RSA signature is {len(signature)} bytes, expected 256")
-        ok, detail = fixtures.verify_signature(work, identity, payload, signature)
-        require(ok, f"openssl did not verify the signature: {detail}")
+        require(len(signature) == 256, "expected a 256-byte RSA signature")
+        ok, _ = fixtures.verify_signature(work, identity, payload, signature)
+        require(ok, "openssl did not verify the signature")
         result.passed("Sign produces a verifiable RSA SHA-256 signature", LANES_IMPORT,
                       "openssl dgst -sha256 -verify succeeds against the fixture key")
     finally:
@@ -594,12 +587,13 @@ def case_sign_ec_verifies(h, result, work, identity):
     h.allow_actions(IMPORT_ACTION, SIGN_ACTION)
     client = h.client()
     try:
-        credential = import_identity(client, identity["container"], identity["password"])
+        credential = client.import_fixture(identity)
         payload = b"sfera e2e ec payload\n"
         signature = client.sign(credential, payload)
+        client.expect(SIGN_ACTION, "Success", credential)
         require(signature[:1] == b"\x30", "an ECDSA signature must be a DER SEQUENCE")
-        ok, detail = fixtures.verify_signature(work, identity, payload, signature)
-        require(ok, f"openssl did not verify the ECDSA signature: {detail}")
+        ok, _ = fixtures.verify_signature(work, identity, payload, signature)
+        require(ok, "openssl did not verify the ECDSA signature")
         result.passed("Sign produces a verifiable ECDSA SHA-256 signature", LANES_IMPORT,
                       "the DER signature verifies against the fixture key")
     finally:
@@ -616,7 +610,8 @@ def case_wrong_password_leaves_no_key(h, result, work, identity):
         channel = client.authorize_secret(operation)
         write_password(channel, identity["password"])
         expect_code("InvalidInput", lambda: client.finish_import(operation))
-        require(h.item_count() == 0, f"a failed import stored {h.item_count()} items")
+        client.expect(IMPORT_ACTION, "InvalidInput")
+        require(h.item_count() == 0, "a failed import changed the store")
         require(client.list() == [], "a failed import published a certificate")
         result.passed("wrong password fails with InvalidInput and stores no key",
                       LANES_IMPORT, "store count 0, List empty")
@@ -630,19 +625,9 @@ def case_cancelled_import_leaves_no_key(h, result, work, identity):
     client = h.client()
     try:
         operation = client.begin_import(identity["container"])
-        offset = audit_offset(h)
         client.cancel(operation)
-        records = audit_entries(h, offset)
-        require(len(records) == 1, "Cancel did not produce exactly one audit record")
-        cancellation = records[0]
-        require_audit_shape(cancellation)
-        require(cancellation.get("operation_id") == operation
-                and cancellation["sender"] == client.name
-                and cancellation["action"] == IMPORT_ACTION
-                and cancellation["result"] == "Cancelled"
-                and cancellation["uid"] is None,
-                "Cancel before authorization did not record an unknown UID")
-        require(h.item_count() == 0, f"a cancelled import stored {h.item_count()} items")
+        client.expect(IMPORT_ACTION, "Cancelled", verified=False, checked=False)
+        require(h.item_count() == 0, "a cancelled import changed the store")
         require(client.list() == [], "a cancelled import published a certificate")
         # The operation must be gone: any later step reports NotFound.
         expect_code("NotFound", lambda: client.authorize_secret(operation))
@@ -656,7 +641,8 @@ def case_cancelled_import_leaves_no_key(h, result, work, identity):
             except BrokenPipeError:
                 pass
             else:
-                raise AssertionError("Cancel replied before closing the password channel")
+                raise CaseFailure("Cancel replied before closing the password channel")
+            client.expect(IMPORT_ACTION, "Cancelled")
         result.passed("cancelled import stores no key and releases the operation",
                       LANES_IMPORT, "Cancel then AuthorizeSecret/FinishImport -> NotFound, store count 0")
     finally:
@@ -682,16 +668,15 @@ def case_cancel_during_authorization_settles_pending_call(h, result, work, ident
                 break
             time.sleep(0.05)
         else:
-            raise AssertionError("the authorization call never reached the authority")
+            raise CaseFailure("the authorization call never reached the authority")
 
         client.cancel(operation)
+        client.expect(IMPORT_ACTION, "Cancelled", verified=False)
         require(pending.pump(20), "AuthorizeSecret did not settle after Cancel")
         error = pending.error
-        require(error is not None,
-                f"AuthorizeSecret resolved with fd {pending.fd!r} instead of failing")
-        require(error.code == "Cancelled",
-                f"expected Cancelled, got {error.code} ({error.name})")
-        require(h.item_count() == 0, f"a cancelled authorization stored {h.item_count()} items")
+        require(error is not None, "AuthorizeSecret did not fail after cancellation")
+        require(error.code == "Cancelled", "expected Cancelled from AuthorizeSecret")
+        require(h.item_count() == 0, "a cancelled authorization changed the store")
         result.passed("Cancel settles a pending AuthorizeSecret with Error.Cancelled",
                       LANES_IMPORT,
                       "held CheckAuthorization; the pending AuthorizeSecret failed with "
@@ -719,9 +704,10 @@ def case_cancel_notifies_authority(h, result, work, identity):
                 break
             time.sleep(0.05)
         else:
-            raise AssertionError("the authorization call never reached the authority")
+            raise CaseFailure("the authorization call never reached the authority")
 
         client.cancel(operation)
+        client.expect(IMPORT_ACTION, "Cancelled", verified=False)
         require(pending.pump(20), "AuthorizeSecret did not settle after Cancel")
         # A short bounded wait: the notice is sent after the caller's reply.
         deadline = time.monotonic() + 5
@@ -731,9 +717,7 @@ def case_cancel_notifies_authority(h, result, work, identity):
                 break
             time.sleep(0.05)
         else:
-            raise AssertionError(
-                "CancelCheckAuthorization never reached the authority after Cancel: "
-                + json.dumps(h.auth_calls()))
+            raise CaseFailure("CancelCheckAuthorization never reached the authority after Cancel")
         result.passed("cancelling an authorization notifies the authority",
                       LANES_IMPORT, "CancelCheckAuthorization arrived after the pending check")
     finally:
@@ -759,8 +743,7 @@ def case_cross_sender_cannot_touch_operation(h, result, work, identity):
         channel = owner.authorize_secret(operation)
         write_password(channel, identity["password"])
         credential = owner.finish_import(operation)
-        require(credential == credential_id(identity["der"]),
-                "the owner could not finish its own operation")
+        owner.expect_import(identity, credential)
         result.passed("another sender cannot authorize, finish or cancel the operation",
                       LANES_IMPORT, "intruder got NotFound for all three; owner succeeded")
     finally:
@@ -775,7 +758,8 @@ def case_denied_import_creates_nothing(h, result, work, identity):
     try:
         operation = client.begin_import(identity["container"])
         expect_code("Denied", lambda: client.authorize_secret(operation))
-        require(h.item_count() == 0, f"a denied import stored {h.item_count()} items")
+        client.expect(IMPORT_ACTION, "Denied")
+        require(h.item_count() == 0, "a denied import changed the store")
         result.passed("import without authorization is denied and stores no key",
                       LANES_IMPORT, "AuthorizeSecret -> Denied, store count 0")
     finally:
@@ -787,11 +771,9 @@ def case_denied_sign_produces_no_signature(h, result, work, identity):
     h.allow_actions(IMPORT_ACTION)
     client = h.client()
     try:
-        credential = import_identity(client, identity["container"], identity["password"])
+        credential = client.import_fixture(identity)
         expect_code("Denied", lambda: client.sign(credential, b"denied payload"))
-        calls = h.auth_calls()
-        actions = {call.get("action_id") for call in calls if call.get("method") == "Describe"}
-        require(SIGN_ACTION in actions, f"Sign did not consult {SIGN_ACTION}: {actions}")
+        client.expect(SIGN_ACTION, "Denied")
         result.passed("sign without authorization is denied", LANES_IMPORT,
                       "Sign -> Denied after a CheckAuthorization for the sign action")
     finally:
@@ -803,17 +785,19 @@ def case_duplicate_import_keeps_existing_key(h, result, work, identity):
     h.allow_actions(IMPORT_ACTION, SIGN_ACTION)
     client = h.client()
     try:
-        first = import_identity(client, identity["container"], identity["password"])
+        first = client.import_fixture(identity)
         operation = client.begin_import(identity["container"])
         channel = client.authorize_secret(operation)
         write_password(channel, identity["password"])
         expect_code("AlreadyExists", lambda: client.finish_import(operation))
-        require(h.item_count() == 1, f"the store holds {h.item_count()} items, expected 1")
+        client.expect(IMPORT_ACTION, "AlreadyExists")
+        require(h.item_count() == 1, "expected one item after duplicate import")
         require(client.list() == [identity["der"]], "the published certificate changed")
         # The surviving key still signs, so it was not replaced or damaged.
         signature = client.sign(first, b"after duplicate import")
-        ok, detail = fixtures.verify_signature(work, identity, b"after duplicate import", signature)
-        require(ok, f"the surviving key no longer signs correctly: {detail}")
+        client.expect(SIGN_ACTION, "Success", first)
+        ok, _ = fixtures.verify_signature(work, identity, b"after duplicate import", signature)
+        require(ok, "the surviving key no longer signs correctly")
         result.passed("re-import of the same certificate is AlreadyExists and keeps the key",
                       LANES_IMPORT, "one item remains and still signs")
     finally:
@@ -825,9 +809,10 @@ def case_unknown_credential_is_not_found(h, result, work, identity):
     h.allow_actions(IMPORT_ACTION, SIGN_ACTION)
     client = h.client()
     try:
-        import_identity(client, identity["container"], identity["password"])
+        client.import_fixture(identity)
         unknown = "sha256:" + "0" * 64
         expect_code("NotFound", lambda: client.sign(unknown, b"payload"))
+        client.expect(SIGN_ACTION, "NotFound")
         expect_code("InvalidInput", lambda: client.sign("not-a-credential", b"payload"))
         result.passed("unknown credential is NotFound, malformed id is InvalidInput",
                       [SIM_STORE], "no store mutation, no signature")
@@ -845,7 +830,8 @@ def case_corrupt_and_absent_mac_fail(h, result, work, identity):
         channel = client.authorize_secret(operation)
         write_password(channel, identity["password"])
         expect_code("InvalidInput", lambda: client.finish_import(operation))
-        require(h.item_count() == 0, f"a corrupt container stored {h.item_count()} items")
+        client.expect(IMPORT_ACTION, "InvalidInput")
+        require(h.item_count() == 0, "a corrupt container changed the store")
         result.passed("a corrupt container fails with InvalidInput", LANES_IMPORT,
                       "store count 0")
     finally:
@@ -862,8 +848,7 @@ def case_empty_password_is_valid(h, result, work, identity):
         channel = client.authorize_secret(operation)
         write_password(channel, "")
         credential = client.finish_import(operation)
-        require(credential == credential_id(identity["der"]),
-                "an empty password did not import its own container")
+        client.expect_import(identity, credential)
         result.passed("an empty password imports a container whose MAC matches",
                       LANES_IMPORT, "imported via a closed channel carrying no bytes")
     finally:
@@ -874,10 +859,11 @@ def case_persistence_across_restart(h, result, work, identity):
     """An imported credential survives a broker restart and still signs."""
     h.allow_actions(IMPORT_ACTION, SIGN_ACTION)
     client = h.client()
-    credential = import_identity(client, identity["container"], identity["password"])
+    credential = client.import_fixture(identity)
     client.close()
 
     h.stop_broker()
+    h.check_audit()
     h.start_broker()
 
     after = h.client()
@@ -886,8 +872,9 @@ def case_persistence_across_restart(h, result, work, identity):
                 "the certificate did not survive the broker restart")
         payload = b"after restart"
         signature = after.sign(credential, payload)
-        ok, detail = fixtures.verify_signature(work, identity, payload, signature)
-        require(ok, f"the restored key does not sign correctly: {detail}")
+        after.expect(SIGN_ACTION, "Success", credential)
+        ok, _ = fixtures.verify_signature(work, identity, payload, signature)
+        require(ok, "the restored key does not sign correctly")
         result.passed("import persists across a broker restart and signs again",
                       LANES_IMPORT, "List and Sign succeed on the restarted broker")
     finally:
@@ -900,38 +887,38 @@ def case_delete_removes_pair_and_keeps_other_credentials(h, result, work, identi
     client = h.client()
     try:
         other = fixtures.make_keypair(work, "untouched", "rsa")
-        doomed = import_identity(client, identity["container"], identity["password"])
-        survivor = import_identity(client, other["container"], other["password"])
+        doomed = client.import_fixture(identity)
+        survivor = client.import_fixture(other)
         require(len(client.list()) == 2, "two imports did not publish two certificates")
         doomed_paths = [path for path, item in h.dump()["items"].items()
                         if item["attributes"].get("credential_id") == doomed]
-        require(len(doomed_paths) == 1,
-                f"the store holds {len(doomed_paths)} items for {doomed}, expected 1")
+        require(len(doomed_paths) == 1, "expected one item for the deletion target")
 
         # The removal must not load the key: neither read path of the store may
         # appear, and no session may be negotiated for it.
         h.store.call("ClearCalls")
         client.delete(doomed)
+        client.expect(DELETE_ACTION, "Success", doomed)
         calls = h.calls()
         removals = [call["delete"] for call in calls if "delete" in call]
-        require(removals == doomed_paths,
-                f"the store removed {removals}, expected {doomed_paths}")
+        require(removals == doomed_paths, "the store removed the wrong item")
         secret_reads = [call for call in calls
                         if "get_secret" in call or "get_secrets" in call
                         or "secret_read_session" in call or "open_session" in call]
-        require(not secret_reads, f"Delete loaded a secret or opened a session: {secret_reads}")
+        require(not secret_reads, "Delete loaded a secret or opened a session")
 
         require(client.list() == [other["der"]],
                 "List does not return exactly the credential that was not deleted")
         remaining = [item["attributes"].get("credential_id")
                      for item in h.dump()["items"].values()]
-        require(remaining == [survivor],
-                f"the store holds {remaining} after the delete, expected [{survivor}]")
+        require(remaining == [survivor], "the wrong credential survived deletion")
         expect_code("NotFound", lambda: client.sign(doomed, b"after delete"))
+        client.expect(SIGN_ACTION, "NotFound")
         payload = b"survivor still signs"
         signature = client.sign(survivor, payload)
-        ok, detail = fixtures.verify_signature(work, other, payload, signature)
-        require(ok, f"the untouched credential no longer signs correctly: {detail}")
+        client.expect(SIGN_ACTION, "Success", survivor)
+        ok, _ = fixtures.verify_signature(work, other, payload, signature)
+        require(ok, "the untouched credential no longer signs correctly")
         result.passed("Delete removes exactly one certificate with its key",
                       LANES_IMPORT,
                       "Item.Delete for that path and no secret read; the other credential "
@@ -946,26 +933,26 @@ def case_denied_delete_keeps_certificate_visible_and_signable(h, result, work, i
     h.auth.call("SetDecision", DELETE_ACTION, "deny")
     client = h.client()
     try:
-        credential = import_identity(client, identity["container"], identity["password"])
+        credential = client.import_fixture(identity)
         h.store.call("ClearCalls")
         expect_code("Denied", lambda: client.delete(credential))
+        client.expect(DELETE_ACTION, "Denied")
         calls = h.calls()
-        require(not calls,
-                f"a denied Delete reached the store, which the contract forbids: {calls}")
+        require(not calls, "a denied Delete reached the store")
         checks = [call for call in h.auth_calls() if call.get("method") == "Describe"]
         require(checks, "the broker did not consult the authority for Delete")
-        require(checks[-1]["action_id"] == DELETE_ACTION,
-                f"Delete consulted {checks[-1]['action_id']}, not {DELETE_ACTION}")
+        require(checks[-1]["action_id"] == DELETE_ACTION, "Delete consulted the wrong action")
         require(checks[-1]["subject"]["kind"] == "unix-process"
                 and checks[-1]["subject"].get("pidfd_resolved") is True,
-                f"the delete subject is not a resolved unix-process: {checks[-1]['subject']}")
-        require(h.item_count() == 1, f"a denied Delete left {h.item_count()} items")
+                "the delete subject is not a resolved unix-process")
+        require(h.item_count() == 1, "expected one item after denied Delete")
         require(client.list() == [identity["der"]],
                 "a denied Delete changed what List returns")
         payload = b"content after a denied delete"
         signature = client.sign(credential, payload)
-        ok, detail = fixtures.verify_signature(work, identity, payload, signature)
-        require(ok, f"the key no longer signs after a denied delete: {detail}")
+        client.expect(SIGN_ACTION, "Success", credential)
+        ok, _ = fixtures.verify_signature(work, identity, payload, signature)
+        require(ok, "the key no longer signs after a denied delete")
         result.passed("a denied Delete leaves the credential visible and signable",
                       LANES_IMPORT,
                       f"Denied after a CheckAuthorization for {DELETE_ACTION} with a pidfd; "
@@ -979,26 +966,28 @@ def case_delete_bad_ids_touch_nothing_and_the_credential_still_signs(h, result, 
     h.allow_actions(IMPORT_ACTION, SIGN_ACTION, DELETE_ACTION)
     client = h.client()
     try:
-        credential = import_identity(client, identity["container"], identity["password"])
+        credential = client.import_fixture(identity)
         # The documented order: format first, then the authority, then the store.
         auth_before = len(h.auth_calls())
         h.store.call("ClearCalls")
         expect_code("InvalidInput", lambda: client.delete("not-a-credential"))
         require(len(h.auth_calls()) == auth_before,
                 "a malformed id was sent to the authority")
-        require(h.calls() == [],
-                f"a malformed id reached the store: {h.calls()}")
+        require(h.calls() == [], "a malformed id reached the store")
+        h.check_audit()
 
         # A well-formed id that matches nothing is NotFound, after authorization.
         absent = "sha256:" + "0" * 64
         expect_code("NotFound", lambda: client.delete(absent))
+        client.expect(DELETE_ACTION, "NotFound")
         require(client.list() == [identity["der"]],
                 "the NotFound delete removed the imported certificate")
-        require(h.item_count() == 1, f"the store holds {h.item_count()} items, expected 1")
+        require(h.item_count() == 1, "expected one item after NotFound Delete")
         payload = b"content after a not found delete"
         signature = client.sign(credential, payload)
-        ok, detail = fixtures.verify_signature(work, identity, payload, signature)
-        require(ok, f"the credential no longer signs after a NotFound delete: {detail}")
+        client.expect(SIGN_ACTION, "Success", credential)
+        ok, _ = fixtures.verify_signature(work, identity, payload, signature)
+        require(ok, "the credential no longer signs after a NotFound delete")
         result.passed("malformed id is InvalidInput, absent id is NotFound",
                       LANES_IMPORT,
                       "the malformed id never reaches the store; the authorized absent id "
@@ -1018,7 +1007,7 @@ def case_busy_and_unknown_operation_codes(h, result, work, identity):
         expect_code("InvalidInput", lambda: client.authorize_secret(operation, "tls_key"))
         channel = client.authorize_secret(operation)
         write_password(channel, identity["password"])
-        client.finish_import(operation)
+        client.expect_import(identity, client.finish_import(operation))
         result.passed("Busy for a concurrent import; NotFound and InvalidInput for bad input",
                       LANES_IMPORT, "one operation per sender, purpose checked")
     finally:
@@ -1030,21 +1019,16 @@ def case_authorization_subject_carries_pidfd(h, result, work, identity):
     h.allow_actions(IMPORT_ACTION)
     client = h.client()
     try:
-        import_identity(client, identity["container"], identity["password"])
+        client.import_fixture(identity)
         checks = [call for call in h.auth_calls() if call.get("method") == "Describe"]
         require(checks, "the broker did not consult the authority")
         subject = checks[-1]["subject"]
-        require(subject["kind"] == "unix-process",
-                f"the subject is {subject['kind']}, not unix-process")
+        require(subject["kind"] == "unix-process", "the subject is not unix-process")
         details = subject["details"]
-        require(details.get("uid") == str(os.geteuid()),
-                f"the subject uid is {details.get('uid')}, not the caller uid")
-        require("pidfd_index" in details,
-                f"the subject carries no pidfd: {sorted(details)}")
-        require(subject.get("pidfd_resolved") is True,
-                f"the pidfd did not arrive as a usable descriptor: {subject}")
-        require(checks[-1]["action_id"] == IMPORT_ACTION,
-                f"the action is {checks[-1]['action_id']}, not {IMPORT_ACTION}")
+        require(details.get("uid") == str(os.geteuid()), "the subject uid is not the caller uid")
+        require("pidfd_index" in details, "the subject carries no pidfd")
+        require(subject.get("pidfd_resolved") is True, "the pidfd is not a usable descriptor")
+        require(checks[-1]["action_id"] == IMPORT_ACTION, "import consulted the wrong action")
         result.passed("authorization subject is unix-process with a usable pidfd",
                       [SIM_AUTH], "uid matches the caller; pidfd resolved from the fd list")
     finally:
@@ -1218,7 +1202,7 @@ def main(argv=None):
 
     result = Result()
     run_coverage_notices(result)
-    harness = Harness(workdir, broker)
+    harness = AuditHarness(workdir, broker)
     # Installed before the first fixture or child: a signal during setup or
     # startup must still take the detached bus and doubles down with the suite.
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -1231,11 +1215,14 @@ def main(argv=None):
         os.makedirs(fixtures_dir, exist_ok=True)
         identity_rsa = fixtures.make_keypair(fixtures_dir, "rsa", "rsa")
         identity_ec = fixtures.make_keypair(fixtures_dir, "ec", "ec")
-    except Exception as error:  # noqa: BLE001 - report the setup problem, never hide it
-        return setup_problem(f"{type(error).__name__}: {error}")
+    except fixtures.MissingDependency as error:
+        return setup_problem(str(error))
+    except Exception as error:
+        return setup_problem(f"{type(error).__name__} during fixture setup")
 
     try:
         harness.start()
+        harness.stop_broker()
         for case in CASES:
             name = case.__name__.removeprefix("case_").replace("_", "-")
             work = os.path.join(workdir, name)
@@ -1243,17 +1230,23 @@ def main(argv=None):
             identity = identity_ec if "ec" in name else identity_rsa
             # Each case starts from an empty store, a fresh broker and a clean
             # authorization table so cases cannot leak state into each other.
-            harness.stop_broker()
             clear_store(harness)
             harness.auth.call("Reset")
+            harness.actions.clear()
             harness.start_broker()
-            try:
-                case(harness, result, work, identity)
-            except AssertionError as error:
-                result.failed(name, LANES, error)
-            except Exception as error:  # noqa: BLE001 - report, never hide
-                result.failed(name, LANES, f"{type(error).__name__}: {error}",
-                              traceback.format_exc())
+            outcome = Result()
+            errors = []
+            with collect_failure(errors):
+                case(harness, outcome, work, identity)
+            harness.stop_broker()
+            with collect_failure(errors):
+                harness.check_audit()
+            with collect_failure(errors):
+                harness.check_authorizations()
+            if errors:
+                result.failed(name, LANES, "; ".join(errors))
+            else:
+                result.cases.extend(outcome.cases)
     finally:
         harness.stop()
 

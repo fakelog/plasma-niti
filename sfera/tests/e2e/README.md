@@ -98,6 +98,32 @@ an `Attributes` write on the fake item - new test infrastructure, not an
 existing fixture - and the broker's `Failed` results for inconsistent or
 ambiguous metadata and for a broken collection boundary stay unverified here.
 
+## Personal broker audit
+
+The broker suite checks `SferaAudit` in its private `broker.log` from byte zero
+through the final broker shutdown. The cursor follows the append-only log
+across restarts. Each terminal operation must produce exactly one JSON record;
+the suite also checks for unexpected records at shutdown. It does not inspect
+the host journal or treat unrelated diagnostic lines as audit records.
+
+Each record must match the case's complete expected field set and values:
+the operation's polkit action, the actual client connection's unique name,
+the caller UID (or `null` before authorization completes), and the terminal
+result. Imports must include the canonical UUID returned by `BeginImport`.
+Only success may include `credential_id`, and it must match the SHA-256 ID
+derived independently from the fixture certificate DER. Duplicate fields,
+malformed records and arbitrary additional data are rejected rather than
+searching for selected password, key, container, DER/PEM, path or payload
+strings. Audit failures do not print record contents.
+
+The suite checks the sequence of authorization requests separately from
+outcomes. An allowed check can still end in `InvalidInput`, `AlreadyExists`,
+`NotFound` or `Cancelled`. Cancellation before, during and after authorization
+distinguishes no request, a held request and an approved request. Denied
+operations have no credential ID. Malformed IDs rejected before authorization
+and rejected attempts to use another sender's import do not add records.
+These are checks against the fixture authority, not real polkit decisions.
+
 ## Cases
 
 | Case | Asserts |
