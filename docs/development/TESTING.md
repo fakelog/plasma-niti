@@ -12,41 +12,50 @@
 установка проекта, реальные службы, пользовательские сессии и сеть не
 используются даже на выделенном стенде.
 
-## 1. Текущее состояние (подтверждено кодом; прогон — только локальный)
+## 1. Текущее состояние (подтверждено кодом)
 
 Статусы: M0 — переходный UI-контур; M1 — текущий, принятый по локальным
-проверкам (ревью M1 закрыто — финальный approve, open findings нет; GitHub
-Actions/`makepkg` не запускались), `[stable]` не ставится. Словарь —
+проверкам (ревью M1 закрыто — финальный approve, open findings нет),
+`[stable]` не ставится. Словарь —
 [DEVELOPMENT.md](DEVELOPMENT.md#0-статусы-этого-документа).
 
 Числа прогонов M0/M1 (helper 37/0, workspace 188/0, live-polkit 12 отдельно) —
 **историческая запись** о выполненных локально прогонах, а не текущее
-утверждение о дереве: этот документ их не перепроверяет. Выполненное и
+утверждение о дереве: этот документ их не перепроверяет.
+
+Запуск CI `.github/workflows/test.yml` — закоммиченный workflow на origin/main
+`d5c5195`, run [49022235296](https://github.com/fakelog/plasma-niti/actions/runs/49022235296),
+задания `helper`, `workspace` и `sfera` успешны (результаты —
+[MED-73](https://linear.app/medusium/issue/MED-73)); он не относится к локальной
+рабочей копии. В прогоне нет `machine-client-test`, Rust-каталога, независимой
+копии Sfera и проверки KCM/пакета; `makepkg` не запускался. Выполненное и
 пропущенное по устройству разделяются:
 
 - **выполнено:** тесты на временной/приватной шине
   (`crates/niti-daemon/tests/{integration_tests,dbus_integration_tests,connect_regression}.rs`)
   с заглушкой авторизации `Authorizer::mock(true|false)`
   (`crates/niti-daemon/src/authorization.rs`) — заглушка выдаёт решение, решение
-  `polkitd` при этом не запрашивается;
+  `polkitd` при этом не запрашивается; это исторический прогон M1 (§1.1).
+  Изолированные проверки управляемого доверия этой ревизии (§1.5) — покрытие в
+  коде, в этот прогон не входят;
 - **пропущено по устройству:** `crates/niti-daemon/tests/polkit_live.rs` помечен
   `#[ignore]` («starts real polkitd; live-service runs are outside project
   verification»); в обычном прогоне он не запускается, а при явном запуске
   пропускается без `bwrap`/`dbus-daemon`/`busctl`/`polkitd`. Настоящий `polkitd`
   в штатных проверках не участвует;
-- **не проверено:** фактический ответ `Connection.GetVersion` на шине и точное
-  имя D-Bus-ошибки (§2.3). Будущие изолированные проверки — §2.9.
+- **добавлено после базиса:** проверка ответа `Connection.GetVersion` и полных
+  имён ошибок на шине (§2.3). Для этой ревизии прогон в ВМ и CI не подтверждён.
 
 ### 1.1 Что реально есть в дереве
 
-Два контура тестов (оба локальные; GitHub Actions и makepkg не запускались):
+Исторические локальные прогоны M0 и M1:
 
 **M0-базис** — модульные `#[cfg(test)]` внутри `helper/src/`
 (`cargo test --locked --manifest-path helper/Cargo.toml`, 37 passed / 0 failed):
 
 | Файл | Что покрывает |
 |---|---|
-| `helper/src/cert.rs` | обнаружение CA по `is_ca`, наличие SAN у клиентского сертификата, выбор ветки PKCS#12/PEM/DER по начальным байтам и PEM-заголовку, санитизация опасных файловых stem-имён (`../../etc/passwd.p12` → `passwd`), round-trip PEM-блоков. Не доказывает корректность классификации DER и encrypted PEM: известные дефекты — [KEY_MANAGEMENT.md](../security/KEY_MANAGEMENT.md) §2.4 |
+| `helper/src/cert.rs` | CA по Basic Constraints, SAN клиентского сертификата, безопасный stem имени и round-trip PEM. Исторический тест префиксов заменён проверками импорта; изменения после базиса перечислены ниже |
 | `helper/src/profile.rs` | full-tunnel рендерит `remote_ts = 0.0.0.0/0,::/0`, split-tunnel перечисляет только заданные подсети и требует хотя бы одну, обязательность `vips = 0.0.0.0, ::`, обязательность `server_id` и `ca_id`, `eap-tls` — отдельный secrets-файл, `cert`-режим не пишет secrets-файл |
 | `helper/src/swanctl.rs` | разбор вложенных блоков `swanctl.conf` по имени, комментарии не проглатывают значения/скобки, значения в кавычках сохраняют `#`, незакрытые блоки читают внешние секции |
 | `helper/src/trust.rs` | якоря доверия p11-kit спариваются со своими `label` (два якоря в одном потоке), пустой `trust-store` даёт пустой список |
@@ -74,14 +83,24 @@ lib `niti_helper` (база `niti-system-agent`); 39 lib + 39 bin тестов.
 | `crates/niti-system-agent/tests/bus.rs` | 16: живой agent на приватной session bus — только UID демона, отказ `cert`/`trust` записи даже для UID демона (M3), `vpn save` неполного профиля → `invalid_arg`, `cert-read`/`trust-read` доходят до helper |
 | `helper` lib + bin | 39 + 39: M0-базис, обработчики переиспользуются агентом |
 
-Исторический прогон не подтверждает корректность импорта всех форматов
-сертификатов и обработки ключей. Границы описаны в
-[KEY_MANAGEMENT.md](../security/KEY_MANAGEMENT.md) §2.3–2.4.
+**После базиса M0/M1** в `helper/src/cert.rs` добавлены проверки совпадения
+`has_private_key` в `list` и `import` для личного сертификата и CA (MED-13).
+Вместо ключей используются заранее известные SHA-256 DER SubjectPublicKeyInfo;
+чужой ключ и отпечаток сертификата не подтверждают соответствие. Сценарии
+импорта в `helper/src/cert/tests/` используют временные каталоги и заглушку
+извлечения PKCS#12. Тест некорректного PKCS#8 требует `openssl pkey`
+и передаёт ему только синтетический некорректный объект. Сценарии не входят
+в исторические числа и не подтверждают извлечение PKCS#12 через OpenSSL
+или работу `swanctl`. Границы —
+[KEY_MANAGEMENT.md](../security/KEY_MANAGEMENT.md) §2.2–2.4.
+
+Изолированные проверки [управляемого доверия](../api/PUBLIC_API.md) описаны
+в §1.5, проверки авторизации и аудита — в §2.5.
 
 ### 1.2 Регрессионный базис M0 и границы локального прогона
 
 1. **Фикстуры восстановлены.** Два вида:
-   - **compile-time**: `helper/src/cert.rs:496,497` использует
+   - **compile-time**: `CA_PEM` и `CLIENT_PEM` в `helper/src/cert.rs` используют
      `include_str!("../tests/fixtures/ca.pem")` и `../tests/fixtures/client.pem`;
    - **runtime**: `helper/src/vpn.rs:433` копирует
      `tests/fixtures/niti-sample.conf` через `fs::copy` во время выполнения
@@ -91,11 +110,10 @@ lib `niti_helper` (база `niti-system-agent`); 39 lib + 39 bin тестов.
    `chore: remove development artifacts`); тесты ради сокрытия разрыва не
    менялись, `#[cfg(test)]`-модули на месте.
    `cargo test --locked --manifest-path helper/Cargo.toml` **собирается и проходит
-   локально: 37 passed / 0 failed**. Это результат локального прогона, а не
-   отчёт GitHub Actions: `.github/workflows/test.yml` (push, `pull_request`,
-   `workflow_dispatch`) добавлен, но локальный прогон не подтверждает результат CI;
-   `release.yml`/`staging-release.yml` по-прежнему `cargo test` не вызывают.
-   Утверждение «тесты проходят в CI» не подтверждено и не утверждается.
+   локально: 37 passed / 0 failed** — историческая запись локального прогона, а не
+   отчёт CI (запуск `test.yml` и его исключения — §1). `release.yml`/`staging-release.yml`
+   по-прежнему `cargo test` не вызывают; «тесты проходят в CI» для рабочей копии
+   не утверждается.
 2. **M1 интеграционные тесты существуют** (`crates/niti-daemon/tests/*`,
    30): `integration_tests` (API: version/capabilities, CRUD профиля, lifecycle,
    cancel, disconnect no-op, конфликт, компенсация save/delete), `dbus_integration`
@@ -107,8 +125,8 @@ lib `niti_helper` (база `niti-system-agent`); 39 lib + 39 bin тестов.
    Этот прогон не охватывает обёртку `swanctl`, переходный путь `backend.py`
    и связку `cert`↔`paths`↔`swanctl` на реальных файлах.
 3. **D-Bus/CLI контрактные тесты — M1**: см. §2.3 (контракт поверхности M1
-   покрыт `dbus_integration_tests`, `connect_regression` и `polkit_live`).
-   Проверки клиентов M2 перечислены в §2.8.
+   покрыт `dbus_integration_tests`, `connect_regression` и `polkit_live`;
+   изолированные проверки этой ревизии — §1.5). Проверки клиентов M2 перечислены в §2.8.
 4. **Нет e2e/стендовых тестов** — QEMU, изолированные сетевые namespace'ы, стенд
    strongSwan отсутствуют. M1-проверки — юнит/интеграция на session/system bus
    (без реального strongSwan), не «целевой M1–M3 e2e».
@@ -119,8 +137,7 @@ lib `niti_helper` (база `niti-system-agent`); 39 lib + 39 bin тестов.
    `PROTOCOL.md`); систематическое сканирование argv/stdout/журнала — §2.6 цель.
 7. **polkit-авторизация — M1 частично**: live-тест регистрирует 12 действий и
    fail-closed (§1.1, §2.5), но помечен `#[ignore]` и в обычном прогоне не
-   выполняется; на приватной шине авторизация подменена заглушкой. `10-plasma-niti.rules`
-   и M0-политика `org.kde.niti.helper.policy` автоматически не проверяются.
+   выполняется. Проверки политик и приватной шины — §1.5, §2.5.
 8. **Персистентность: SQLite M1 есть** (`StateManager`, `state.sqlite3`,
    `schema_migrations` v1, восстановление после перезапуска — B3 reconciliation в
    `niti-core/src/state.rs`); версионированные миграции с откатом (M10) —
@@ -134,7 +151,7 @@ lib `niti_helper` (база `niti-system-agent`); 39 lib + 39 bin тестов.
   относится к историческому прогону. Тесты с настоящим `polkitd`, данными
   хоста (`swanctl`, сертификаты, NSS) и командами провайдеров исключены из
   стандартного прогона и не запускаются вручную.
-  GitHub Actions и `makepkg` не запускались.
+  Запуск CI `test.yml` и его исключения — §1; `makepkg` не запускался.
 - KCM: `kcm/build-kcm.sh` + `kcm_certificates/build-kcm.sh` (артефакты `.so`
   уже лежат в дереве, но это сборка, не тест).
 
@@ -151,14 +168,27 @@ polkit, установленным клиентом или личными клю
 Прогон с заглушками не подтверждает совместимость с конкретным хранилищем
 или сохранность ключей после выхода из пользовательской сессии.
 
-Для клиента системного доверия цель `build/trust-client-test` в
-`sfera/Makefile` собирает отдельный тест. На приватной D-Bus-шине без
-активации служб он проверяет получение меток (включая пустые и повторяющиеся),
-пустой результат, ошибку и некорректную сигнатуру ответа заглушки.
-`SFERA_TRUST_TEST_DIR` должен указывать на временный каталог этой шины
-с сокетом `bus`. Тест не загружает KCM и не запускает Niti.
-Проверки разбора ответа агента на стороне демона выбираются командой
-`cargo test --offline --locked -p niti-daemon --lib other::tests`.
+В `.github/workflows/test.yml` задание `sfera` предусматривает сборку KCM
+и сервисов из отдельной копии `sfera/`, изолированные проверки и
+[сверку артефактов в `DESTDIR`](PACKAGING.md#14-ci-не-собирает-и-не-тестирует-пакет).
+Декларации пакета и отдельная проверка с двумя UID описаны в
+[`CATALOG_ACCESS.md`](../../sfera/tests/CATALOG_ACCESS.md). В обычном CI
+нет второй учётной записи для сценария `crossUidCatalogAccess`; пропуск
+этого сценария не подтверждает изоляцию.
+Результат для ревизии из §1 на изменённое задание не распространяется.
+
+Клиент системного доверия проверяется в выделенной ВМ из корня репозитория:
+
+```sh
+make -C sfera build/trust-client-test
+python3 -B sfera/tests/run-machine-service-test.py --trust sfera/build/trust-client-test
+```
+
+Флаг `--trust` направляет клиент на приватную шину с заглушкой Niti.
+Тест различает пустой список, ошибку и неверную сигнатуру ответа,
+проверяет пустые и повторяющиеся метки. KCM и службы Niti не запускаются.
+Проверки разбора ответа агента на стороне демона
+выбираются командой `cargo test --offline --locked -p niti-daemon --lib other::tests`.
 
 Цели `build/public-certificate-test` и `build/machine-catalog-test` в
 `sfera/Makefile` собирают тесты разбора PEM/DER и машинного хранилища.
@@ -169,15 +199,121 @@ polkit, установленным клиентом или личными клю
 индексе. Они не проверяют потерю питания или пакетные права и не требуют
 доступа к шине.
 
-Цель `build/machine-service-test` собирает проверки четырёх методов
-машинного D-Bus API. `python3 -B sfera/tests/run-machine-service-test.py
-sfera/build/machine-service-test` запускает тест на отдельной шине без
-активации служб, с заглушкой polkit и временным каталогом сертификатов.
-Проверки охватывают сигнатуры, авторизацию до доступа к каталогу, аудит
-итога и импорт из дескриптора без изменения его смещения. Системный
-бинарник, действующий polkit и пакетная активация не запускаются.
+```sh
+make -C sfera build/machine-service-test
+python3 -B sfera/tests/run-machine-service-test.py sfera/build/machine-service-test
+```
+
+В процессе теста работают машинный сервис с временным каталогом и вкладка
+Qt в режиме offscreen. Шина приватная, без активации служб, polkit заменён
+заглушкой. Проверяются сигнатуры, авторизация до доступа к каталогу,
+одна запись аудита на операцию и импорт без изменения смещения дескриптора.
+Отмена диалога не должна отправлять запрос, отказ `Denied` — менять каталог.
+Без флагов runner с помощью OpenSSL создаёт одноразовый ключ и PKCS#12
+в приватном временном каталоге. При их передаче по дескриптору ожидается
+`InvalidCertificate`. Вызов `Sign` должен вернуть `UnknownMethod` без
+авторизации и аудита. Установленная служба и плагин KCM не запускаются.
+
+`migrationRehearsalSyntheticCopies` работает на копиях открытых фикстур.
+Пока для личной записи не выбран отдельный путь замены, перенос не начинается.
+При отказе второго импорта проверяется удаление только новой записи через
+тот же API. Два прохода сверяют ID и DER, а затем содержимое исходных копий.
+Выбор повторного личного импорта моделируется, а не выполняется: тест не
+переносит ключи и не переключает писателей.
+
+Для изолированной проверки вкладки машинных сертификатов (только заглушка):
+
+```sh
+make -C sfera build/machine-client-test
+python3 -B sfera/tests/run-machine-service-test.py --client sfera/build/machine-client-test
+```
+
+Флаг `--client` — тот же пусковой сценарий без openssl CLI: служба, каталог и
+одноразовые ключ/P12 не создаются, временный каталог и шину задаёт runner.
+Вкладка offscreen обращается к заглушке `MachineCertificates1` на приватной
+шине: записанные `ImportCertificate`/`ListCertificates`/`DeleteCertificate`,
+ответы по сценарию; отмена до отправки не создаёт вызова, смена владельца и
+неизвестный итог записи проверяются, `Denied` возвращает заглушка; KCM,
+другие вкладки, polkit, машинный сервис и хранилище не проверяются.
+
+Для проверки личной вкладки в выделенной ВМ:
+
+```sh
+make -C sfera build/sfera-broker build/personal-capabilities-test build/personal-client-test
+python3 -B sfera/tests/run-personal-client-test.py \
+    sfera/build/personal-capabilities-test sfera/build/personal-client-test sfera/build/sfera-broker
+```
+
+В режиме `offscreen` сначала проверяется выбор действий по возможностям
+заглушки брокера. Затем на приватной шине с брокером Sfera и заглушками
+Secret Service и polkit проверяются список, импорт, удаление, отмена и отказ
+в доступе. Подпись проверяется независимо от брокера открытым ключом фикстуры.
+
+**Rust-каталог, opt-in** ([MED-84](https://linear.app/medusium/issue/MED-84),
+[условия замены](../architecture/CURRENT.md#transition), звено 12).
+Задание `sfera` собирает оба варианта, для поставки по умолчанию остаётся
+C++. Для отдельной проверки из корня репозитория нужна выделенная ВМ с Rust
+от 1.89, Cargo, зависимостями `sfera/catalog/Cargo.lock`, системной SQLite
+и зависимостями тестов Qt. Служебный бинарник только собирается:
+не устанавливать и не запускать его. KCM не требуется.
+
+```sh
+make -C sfera build/machine-catalog-test build/sfera-machine-certificates-rust \
+    build/machine-catalog-rust-test build/machine-catalog-compat-test \
+    build/machine-service-rust-test
+sfera/build/machine-catalog-test
+sfera/build/machine-catalog-rust-test
+sfera/build/machine-catalog-compat-test
+python3 -B sfera/tests/run-machine-service-test.py sfera/build/machine-service-rust-test
+```
+
+Первые два теста применяют один набор Qt-сценариев к C++ и Rust.
+`machine-catalog-compat-test` поочерёдно открывает один временный каталог
+обеими реализациями, начиная по очереди с каждой. Проверяется и путь отката:
+после завершения записи через Rust каталог должен читаться и изменяться
+через C++ без конвертации SQLite v1 и DER. `machine-service-rust-test` — тот же `machine_service_test.cpp`, собранный
+с `-DSFERA_RUST_CATALOG` (цель `machine-service-rust-test` в `sfera/Makefile`):
+та же служба в процессе с временным Rust-каталогом, та же заглушка polkit и
+тот же пусковой сценарий без флага (одноразовые ключ и P12 от openssl CLI
+отклоняются по дескриптору, `Sign` → `org.freedesktop.DBus.Error.UnknownMethod`
+без аудита), тот же аудит каждого вызова. Фикстуры не подтверждают поведение
+при потере питания, права установленного пакета или приёмку [M3](../README.md#linear).
 
 Будущая изолированная проверка Sfera в чистом checkout — §2.9.
+
+### 1.5 Изолированные проверки доверия и авторизации Niti
+
+Команды для выделенной ВМ, из корня репозитория. Для этой ревизии их
+результаты не подтверждены. Системная шина и установленный `polkitd` не нужны.
+
+```sh
+python3 -B -m unittest discover -s tests -p test_polkit.py
+node --test tests/polkit.test.mjs
+cargo test --offline --locked -p niti-helper --lib managed_trust
+cargo test --offline --locked -p niti-daemon --test dbus_integration_tests
+cargo test --offline --locked -p niti-daemon --test managed_trust_bus
+cargo test --offline --locked -p niti-core --lib state::tests::trust_journal
+cargo test --offline --locked -p niti-core --lib trust_store
+cargo test --offline --locked -p niti-system-agent --bin niti-trust-store
+```
+
+Первые две команды входят в задание `workspace` в `.github/workflows/test.yml`.
+Python сверяет действия, значения по умолчанию и аннотации обеих XML-политик.
+Node.js исполняет `10-plasma-niti.rules` с синтетическими ролями. Из проверенных
+разрешений для `wheel` и `sudo` обязателен только `manage-units` для
+`systemd-networkd.service`. Остальные переходные разрешения можно сузить.
+
+Helper проверяет источник CA и сохранность якорей во временном дереве.
+`niti-core` проверяет журнал SQLite, привязку повтора к UID и параметрам
+операции и разбор квитанций. Сценарии демона на приватной шине проверяют
+`SetTrust`, чтение снимка, события и аудит (§2.5).
+
+В `crates/niti-system-agent/src/test_trust_store.rs` демон обращается по D-Bus
+к тестовому `TrustStore1`. Транзакции helper работают в памяти. После потери
+ответа демон читает итог без повторной записи; для неотправленного запроса
+только `ResolveTrust` фиксирует `NotApplied`. Несовпадение UID моделируется
+настройкой фикстуры, а не вторым пользователем ОС. Поставляемый
+`niti-trust-store` по-прежнему работает только на чтение.
 
 ## 2. Целевая стратегия тестирования (требует реализации; не существует)
 
@@ -220,16 +356,13 @@ M1 **существуют** (ревью M1 закрыто — финальный
   неизвестное действие fail-closed; тест помечен `#[ignore]`, в обычном прогоне
   не выполняется и работает только при наличии `bwrap`/`dbus-daemon`/`busctl`/
   `polkitd`. Настоящий `polkitd` в штатных проверках не участвует.
-- **не проверено:** фактический ответ `Connection.GetVersion` на шине. Имя метода
-  и трёх полей (`api`, `milestone`, `provider_contract`) зафиксировано реализацией
-  (`crates/niti-daemon/src/connection.rs:30`), но тест D-Bus его не вызывает:
-  `crates/niti-daemon/tests/integration_tests.rs:472`
-  (`test_get_version_structure`) проверяет локальный JSON-литерал, а не ответ
-  демона. Поэтому «`GetVersion` возвращает эти значения» — факт кода, а не
-  результат прогона; изолированная проверка точного ответа — §2.9. Точное имя
-  D-Bus-ошибки проверяется только подстрокой (`AuthRequired`:
-  `dbus_integration_tests.rs:1394`, `org.freedesktop.DBus.Error.UnknownMethod`:
-  `dbus_integration_tests.rs:1469`), полное имя — цель §2.9.
+- **После базиса M1** в `dbus_integration_tests.rs` проверка локального JSON
+  заменена вызовом `Connection.GetVersion` на приватной шине (MED-78).
+  Сверяются строковые значения `api`, `milestone` и `provider_contract` по
+  [PUBLIC_API §4.2](../api/PUBLIC_API.md#4-объекты-и-интерфейсы). Дополнительные
+  поля допустимы. При отказе `SaveProfile` ожидается `org.niti.error.AuthRequired`,
+  при вызове неизвестного метода — `org.freedesktop.DBus.Error.UnknownMethod`.
+  Прогон в выделенной ВМ не подтверждён (§1.5).
 - контракты поверхности, оставшейся целевым объёмом: M2 UI-подписка на события
   (ровно один раз на переход — приёмка EVENTS §9), полная матрица §2/§4/§6
   ERRORS (в т.ч. утечки секретов в ошибках) и `NotInstalled` для M3+/secret/
@@ -267,26 +400,17 @@ Connecting → ApplyingNetworkPolicy → Connected`, cancel/rollback на шаг
 
 ### 2.5 Polkit-авторизация
 
-Текущее M1 (факт кода, проверяемо): каждый чувствительный метод `niti-daemon`
-проверяет своё polkit-действие — 12 действий `org.niti.v1.*`
-(`polkit/org.niti.v1.policy`), записи `auth_admin_keep`, чтения без polkit,
-`owner` `unix-user:niti`. Live-тест `polkit_live.rs` доказывает регистрацию 12
-действий и fail-closed для неизвестного действия только при явном запуске: он
-помечен `#[ignore]` и пропускается без `bwrap`/`dbus-daemon`/`busctl`/`polkitd`,
-поэтому в штатном прогоне настоящий `polkitd` не проверяется. На приватной шине
-решение авторизации выдаёт заглушка (`Authorizer::mock(false)` в
-`dbus_integration_tests`), а не authority. `niti-system-agent` —
-UID-авторизация (только UID демона), не polkit; read-группы и отказ
-`cert`/`trust`-записи — unit + `bus.rs` (§1.1).
+В отличие от `Authorizer::mock`, в отказных сценариях
+`crates/niti-daemon/tests/managed_trust_bus/audit.rs` используется
+`Authorizer::system` с заглушкой `org.freedesktop.PolicyKit1` на приватной
+шине. Для каждого из 12 действий проверяются единственный запрос от демона,
+имя исходного клиента в `system-bus-name` и одна запись аудита на попытку.
+Отказ и сбой службы дают публичный `org.niti.error.AuthRequired`, но в аудите
+различаются как `Denied` и `AuthorizationFailed`. Тест `polkit_live.rs`
+помечен `#[ignore]`; применение правил настоящим `polkitd` не проверяется.
 
-Целевые тесты (не существуют как слой): полная матрица «без авторизации метод
-возвращает отказ, а не пустой успех» для всех 12 действий на приватной шине с заглушкой authority,
-`10-plasma-niti.rules` (только сетевые префиксы и 5 юнитов — не общий
-`manage-units`; не-сетевой юнит не получает `YES`), снятие M0-политики
-`org.kde.niti.helper.policy` (ворота M5), автоматическое сканирование утечки
-секретов в ошибках (§2.6). JS-правило для read-действий не требуется:
-`allow_active=yes` задан политикой (M0: `vpn-read`/`cert-read`/`trust-read`;
-M1: чтения демона без polkit).
+`niti-system-agent` сверяет UID демона, а не вызывает polkit. Чтения M1 не
+требуют polkit; для read-действий helper M0 задано `allow_active=yes`.
 
 ### 2.6 Проверки на утечку секретов
 
@@ -384,21 +508,16 @@ bash tests/run-m2.sh
 Прогон с дополнительными DHCPv4-фикстурами относится к экспериментальному
 незакоммиченному снимку и не подтверждает состояние текущей ревизии.
 
-### 2.9 Будущие изолированные проверки по этапам (не существуют)
+### 2.9 Изолированные проверки по этапам
 
-Ни одна проверка ниже не реализована. Общие правила для всех: работа только в
+Ниже перечислены критерии приёмки, а не результаты прогонов.
+Общие правила для всех: работа только в
 рабочей копии или `/tmp`, фикстуры/заглушки/отдельная шина, пакетные проверки
 работают с подготовленным деревом (`$pkgdir`), а не с установленной системой.
 Установка, реальные службы и провайдеры, пользовательская сессия, сеть и
 `makepkg` не используются; результат на заглушках не объявляется совместимостью
 с реальными службами.
 
-- **M1-долг: точный ответ `GetVersion` и имена D-Bus-ошибок** (§2.3). На
-  приватной шине с заглушкой авторизации вызывается `Connection.GetVersion` и
-  сверяется весь словарь (`api`/`milestone`/`provider_contract`), а не наличие
-  полей; затем сверяются полные имена ошибок отказа (`org.niti.error.AuthRequired`)
-  и неизвестного метода (`org.freedesktop.DBus.Error.UnknownMethod`), а не
-  подстрока.
 - **M2 — связь результата DHCP с ассоциацией.** Сценарий на заглушках для
   документированного способа связать результат DHCP с текущим подключением:
   прежняя аренда до подключения не засчитывается, новая аренда после
@@ -475,8 +594,9 @@ bash tests/run-m2.sh
 [Sfera](https://linear.app/medusium/project/sfera-645abf03c7d9) используйте метку
 `Testing`. В карточке укажите проверенную ревизию, условия, результат и пропущенные
 проверки. Различайте [результаты CI](https://linear.app/medusium/issue/MED-73)
-и исторические локальные прогоны (§1). Проверка ответа `Connection.GetVersion`
-и точных имён ошибок на шине — [MED-78](https://linear.app/medusium/issue/MED-78).
+и исторические локальные прогоны (§1). Проверка `Connection.GetVersion` и
+имён ошибок на шине — [MED-78](https://linear.app/medusium/issue/MED-78) (§2.3);
+проверки доверия, аудита и политик — §1.5.
 
 - M1-контур (`crates/niti-daemon/tests/*`, `crates/niti-system-agent/tests/bus.rs`,
   `niti-core` lib) — реализован и локально проверен, не вынесен в целевые каталоги
