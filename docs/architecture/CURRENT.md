@@ -64,9 +64,9 @@ flowchart TD
   версионируется в корне; сборка/тесты уровня workspace:
   `cargo build --release --locked --workspace` (шаг `build()` `PKGBUILD`),
   `cargo test --workspace --locked` — 188 passed / 0 failed локально (без
-  live-теста polkit; `../development/TESTING.md` §1.2). Прогон в GitHub
-  Actions (`.github/workflows/test.yml`: jobs `helper` и `workspace`) и
-  `makepkg` **не выполнялись**.
+  live-теста polkit; исторический результат). Ревизия и границы проверки
+  GitHub Actions указаны в [описании тестирования](../development/TESTING.md).
+  Проверка `makepkg` в этот прогон не входит.
 
 ### 2.1.2. niti-daemon: непривилегированный, `org.niti.v1` на `/org/niti/v1`
 
@@ -86,7 +86,8 @@ flowchart TD
   состояние из State Manager; `GetCapabilities` — `declared` vs
   `implemented` (ADR 0003: объявлено `vpn-profile` + connect/disconnect/save/
   delete/list/get и lifecycle-состояния, реализовано только то, что есть в
-  State Manager); `ConnectLink`/`DisconnectLink`/`CancelOperation`/
+  State Manager) и отдельный [снимок `providers`](../api/PUBLIC_API.md#5-discovery-возможностей);
+  `ConnectLink`/`DisconnectLink`/`CancelOperation`/
   `GetConnectionState`), `org.niti.v1.Profile` (`ListProfiles`/`GetProfile`/
   `SaveProfile`/`DeleteProfile`/`ConnectProfile`/`DisconnectProfile`),
   `org.niti.v1.Credential` (`ListCredentials` работает через агента
@@ -106,14 +107,14 @@ flowchart TD
 - `crates/niti-daemon/src/events.rs` `EventPublisher` + журнал
   `CommittedEvent` в SQLite (`niti-core/src/state.rs`): монотонный `id`,
   `event_type` (`ConnectionStateChanged`/`ProfileChanged`/
-  `CredentialChanged`/`PolicyChanged`/`CapabilitiesChanged`), `payload`
+  `CredentialChanged`/`PolicyChanged`), `payload`
   (идентификаторы, без секретов), `operation_id`, `created_at`; демон
   drains `drain_events(since_id)` и публикует ровно один сигнал на переход
   на интерфейсе `org.niti.v1.Connection` (`ConnectionStateChanged`/
-  `ProfileChanged`/`CredentialChanged`/`PolicyChanged`); `CapabilitiesChanged`
-  объявлен с сигнатурой `a{sv}`, но `EventPublisher::emit_event` его не
-  публикует. Событие — факт изменения; авторитетное состояние —
-  запрос к State Manager (ADR 0002). Версия события — версия интерфейса
+  `ProfileChanged`/`CredentialChanged`/`PolicyChanged`). Для `CapabilitiesChanged`
+  источник — очередь внутреннего реестра в памяти, состояние запрашивается
+  через `GetCapabilities`. Событие — факт изменения (ADR 0002).
+  Версия события — версия интерфейса
   `org.niti.v1` (имя/мажор, ADR 0002 §2); добавление поля совместимо только
   в `a{sv}`-хвосте. Диаграмма состояний и переходов — в
   [`EVENTS.md`](../api/EVENTS.md) §8 и [`PUBLIC_API.md`](../api/PUBLIC_API.md) §10
@@ -246,7 +247,7 @@ flowchart TD
 `org.niti.v1.Connection` устанавливается до первого запроса; при запуске и после
 возврата владельца имени выполняются `GetVersion`/`GetCapabilities`, затем
 `ListProfiles`, `ListLinks`, `ListCredentials(personal|ca)`. `CapabilitiesChanged`
-клиент подписывает, но M1 его не публикует (§2.1.3). При изменении профилей,
+публикуется при изменении записи реестра (§2.1.3). При изменении профилей,
 состояний или метаданных сертификатов клиент заново запрашивает
 соответствующие списки. После смены владельца имени сбрасывает снимки,
 игнорирует запоздалые ответы и при появлении сервиса перечитывает данные.
@@ -256,6 +257,9 @@ flowchart TD
 `vpn-profile`. Служба strongSwan, диагностика и профили вне каталога
 по-прежнему используют переходный маршрут. Ошибка D-Bus не вызывает
 повторную запись через helper. Подробности в [текущих интерфейсах](../api/CURRENT.md).
+
+При удалении профиля клиент исключает из кеша и его линк. Если профиль
+с тем же ID появится до ответа `ListLinks`, он не унаследует старое состояние.
 
 ### 3.3. Certificates & Trust KCM (C++ Qt6/KF6)
 
@@ -288,15 +292,13 @@ D-Bus по новому снимку. При конфликте или неяс�
 `NetworkConfigurationEnabled=false` от `Daemon.GetInfo`. При отсутствии
 этого свойства управление через эту пару блокируется.
 
-iwd сканирует и ассоциирует станцию. networkd настраивает IP. Закоммиченный
-адаптер проверяет ассоциацию с выбранной сетью и готовность линка по свойствам
-`AdministrativeState`, `OperationalState` и `AddressState`. Уже имевшийся
-routable-адрес сам по себе не подтверждает новое подключение. Этот маршрут
-не подтверждает результат DHCP для текущей ассоциации. Эксперимент на
-локальном снимке с `DHCPv4Client.State` описан в
-[TESTING.md](../development/TESTING.md#28-plasma-совместимость), не в составе
-текущего контрактного покрытия.
-При потере ассоциации оставшийся адрес не удерживает статус Connected.
+iwd сканирует и ассоциирует станцию, networkd настраивает IP. Снимок
+`network_status` показывает `Connected` при действующей ассоциации и готовом
+линке (`AdministrativeState`, `OperationalState`, `AddressState`). После
+отключения оставшийся адрес не удерживает этот статус. Команда `wifi_connect`
+дополнительно ждёт `IPv4AddressState=routable` и сверяет владельцев, путь
+линка и выбранную сеть до и после чтения `DHCPv4Client.State`. Это не доказывает
+принадлежность аренды ассоциации, поэтому [команда не сообщает об успехе](../api/CURRENT.md#11-команды-текущий-набор).
 Пути NetworkManager и wpa_supplicant сохраняют переходные обвязки.
 Поведение проверено на заглушках; реальная совместимость с провайдерами
 не проверялась. Условия удаления обвязок приведены
@@ -367,14 +369,10 @@ UID демона, а не pkexec-группой (§2.1.5). `helper/PROTOCOL.md` 
   `crates/niti-daemon/tests/polkit_live.rs` (12 действий, fail-closed).
 - **M0 (переходная граница helper-пути)**: одна политика `polkit/org.kde.niti.helper.policy` →
   `/usr/share/polkit-1/actions/org.kde.niti.helper.policy` (6 действий по argv1-группе).
-- `10-plasma-niti.rules` даёт группам `wheel`/`sudo` беспарольный доступ ко
-  всем действиям с префиксами `org.freedesktop.network1.`,
-  `org.freedesktop.resolve1.`, `org.freedesktop.iwd.` и
-  `org.freedesktop.NetworkManager.`, а также к `manage-units` для пяти
-  юнитов: `systemd-networkd.service`, `systemd-resolved.service`,
-  `iwd.service`, `NetworkManager.service`, `strongswan.service`. Это шире
-  link-state/DHCP/DNS; точная модель — в
-  [AUTHORIZATION.md](../security/AUTHORIZATION.md).
+- `10-plasma-niti.rules` даёт группам `wheel`/`sudo` беспарольный доступ
+  к [конкретным сетевым действиям](../security/AUTHORIZATION.md#14-идентичность-вызывающего).
+  Для `manage-units` должны совпасть и юнит `systemd-networkd.service`,
+  и операция. Правило не заменяет проверку владельца интерфейса.
 - VPN/cert/trust операции идут через `pkexec`: чтение групп `*-read` —
   `allow_active=yes` (без пароля в активной сессии), запись групп `vpn`/`cert`/`trust` —
   `auth_admin_keep`.
@@ -393,11 +391,10 @@ UID демона, а не pkexec-группой (§2.1.5). `helper/PROTOCOL.md` 
 - **Нет полного переноса в демон**. Физические интерфейсы остаются за
   адаптером §4. Certificates & Trust KCM по-прежнему использует M0.
   У клиента M2 нет канала для сохранения пароля VPN.
-- **Нет Provider Registry / Lifecycle Manager / Policy Engine / Diagnostics
-  как компонентов**: `GetCapabilities` объявляет vs реализует из State Manager
-  (`CapabilitiesChanged` не публикуется), `Policy.*`/`Diagnostics.GetEntries`
-  возвращают `NotInstalled`; реестр провайдеров, автозапуск движков,
-  декларативная политика, постраничная диагностика — целевые (M5/M7/M10).
+- **Нет внешней регистрации и запуска движков**: [внутренний реестр](PROVIDER_CONTRACTS.md#7-версионирование-и-реестр)
+  в поставке пуст. `Policy.*` и
+  `Diagnostics.GetEntries` возвращают `NotInstalled`; декларативная политика
+  и постраничная диагностика — целевые.
 - **Нет Secret Framework**: есть `NITI_SECRET_B64` (M0 env-канал) и
   `niti_secrets` (Secret Service; на KDE обычно `ksecretd`) для Wi-Fi PSK в
   `package/contents/scripts/niti/secrets.py`; `Secret.AuthorizeSecret`
@@ -411,6 +408,8 @@ UID демона, а не pkexec-группой (§2.1.5). `helper/PROTOCOL.md` 
   [Sfera](../api/SFERA.md) в `sfera/` содержит отдельный KCM и пользовательский
   брокер для личных сертификатов и подписи. Вкладка системного доверия KCM
   читает метки через системный API Niti, не обращаясь к брокеру Sfera.
+  До выхода беты [ручной повторный импорт](../api/SFERA.md) прежних личных
+  записей не блокирует обновление ([MED-64](https://linear.app/medusium/issue/MED-64)).
 - **Хранилище открытых машинных сертификатов Sfera:** `sfera/machine_catalog.cpp`
   хранит индекс в SQLite, а DER — отдельными файлами в приватных каталогах
   ([ADR 0011](../adr/0011-sfera-credential-metadata.md)).
@@ -551,4 +550,4 @@ sequenceDiagram
   `#[ignore]` и не входит в разрешённые проверки с заглушками.
 - `Cargo.toml` (корневой workspace), `Cargo.lock`, `crates/*/Cargo.toml`,
   `dbus/`, `systemd/`, `polkit/org.niti.v1.policy`, `PKGBUILD`,
-  `.github/workflows/test.yml` (jobs `helper` и `workspace`; не выполнялся).
+  `.github/workflows/test.yml` (задания `helper`, `workspace` и `sfera`).

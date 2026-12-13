@@ -33,7 +33,7 @@
 | `wifi_scan` | `[iface]` | список сетей с именем интерфейса | `Network.scan` |
 | `wifi_connect` | `ssid [iface]` | для Plasma пароль в stdin при флаге `--stdin` после iface, запасной источник — Secret Service | `Network.connect` |
 | `wifi_disconnect` | `[iface]` | отключение от станции | `Network.disconnect` |
-| `wifi_radio` | `on/off [iface]` | радио только для NetworkManager; для networkd и iwd — отказ `radio_unavailable` | `Network.radio` |
+| `wifi_radio` | `on/off [iface]` | глобально через NetworkManager; выбран другой провайдер — `radio_unavailable`, другой Wi-Fi-интерфейс вне управления NM — `owner_conflict`, неизвестен тип другого линка networkd (кроме `lo`) — `owner_unknown` | `Network.radio` |
 | `link_action` | `action link` | `up` / `down` / `reconfigure` / `renew`; для NetworkManager `renew` возвращает `renew_unsupported` | `Network.link_action` |
 | `service_action` | `start\|stop\|...` | `systemctl`/`networkctl reload` для `systemd-networkd` | `service_action` |
 | `vpn_status` | — | `vpn_status` (profiles/sas/service) | `vpn_status` |
@@ -52,11 +52,16 @@
 
 Всё остальное — `{"error": "Unknown command ..."}` (ветка `else` в `main()`).
 
-**`wifi_connect` через iwd и networkd.** В закоммиченном адаптере успех означает
-ассоциацию с выбранной сетью и готовность IP на линке, а не получение новой
-аренды DHCPv4. Ошибка настройки и истечение срока ожидания дают соответственно
-`ip_configuration_failed` и `ip_configuration_timeout`. Отдельные коды DHCP
-относятся только к [эксперименту на заглушках](../development/TESTING.md#28-plasma-совместимость).
+**`wifi_connect` через iwd и networkd.** Пока [происхождение аренды](../development/TESTING.md#28-plasma-совместимость)
+нельзя подтвердить, этот маршрут не возвращает `success: true` и backend
+не сохраняет PSK в Secret Service. При готовом IPv4 непустой `DHCPv4Client.State`
+даёт `dhcp_unconfirmed`, отсутствие интерфейса, свойства или пригодного
+значения — `dhcp_status_unavailable`. Дедлайн опроса IPv4 — 30 с
+(`ip_configuration_timeout`); синхронные запросы к провайдерам могут
+завершиться позже. `AdministrativeState=failed` означает
+`ip_configuration_failed`, потеря ассоциации — `association_lost`.
+Ни один из этих кодов не означает DHCPNAK. Команда не отменяет ассоциацию:
+`network_status` может независимо показать готовый линк.
 
 ### 1.2. Границы диспетчера (факты из кода)
 
@@ -92,10 +97,10 @@
   целевая модель авторизации (целевое — polkit на каждой чувствительной
   операции, ADR 0004; явное per-operation решение для чтений — ADR 0002 §5,
   переходное исключение A-3 в `security/AUTHORIZATION.md`).
-- **Ответ helper.** `run_helper` принимает успех только при `ok=true` и объекте
-  `data`, а ошибку — при `ok=false` и строковом `error`. Если эти условия
-  нарушены в JSON-объекте, диспетчер возвращает `failed`, не копируя `detail`
-  и не заполняя кэш. Отказ `pkexec` без ответа (126/127) даёт `auth_required`.
+- **Ответ helper.** `run_helper` различает успех и ошибку по
+  [формату helper](../../helper/PROTOCOL.md#формат). Некорректный ответ даёт
+  `failed` без копирования `detail` или stderr и без заполнения кэша.
+  Отказ `pkexec` без ответа (126/127) даёт `auth_required`.
 - **Кэш отказа.** `not_installed` от helper кэшируется в `_helper_state`
   и дальше отвечается из кэша без порождения `pkexec` на каждое чтение в рамках процесса —
   деталь текущей реализации, не обещание поведения.
