@@ -28,7 +28,7 @@ fn string_array<'a>(values: impl Iterator<Item = &'a String>) -> OwnedVariant {
     OwnedVariant::try_from(array).unwrap()
 }
 
-fn capabilities_dict(capabilities: &Capabilities) -> Result<OwnedVariant> {
+pub(crate) fn capabilities_dict(capabilities: &Capabilities) -> Result<OwnedVariant> {
     let mut links = HashMap::new();
     for (link_type, link) in capabilities {
         links.insert(

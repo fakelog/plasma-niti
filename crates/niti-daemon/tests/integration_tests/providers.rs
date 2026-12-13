@@ -4,7 +4,8 @@ use niti_daemon::{
     api::Dictionary, authorization::Authorizer, connection::ConnectionApi,
     events::EventPublisher, OBJECT_PATH,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use futures::{Stream, StreamExt};
 use zbus::{connection::Builder, object_server::SignalEmitter, Proxy};
 
 type Rows = HashMap<String, Dictionary>;
@@ -66,6 +67,47 @@ fn check_unavailable(row: &Dictionary) {
     assert_eq!(strings(&declared["wlan"], "lifecycle"), ["Connected", "Connecting"]);
 }
 
+// The next distinct signal fences earlier rejected or unchanged updates.
+async fn expect_capabilities_event(
+    events: &mut (impl Stream<Item = zbus::Message> + Unpin),
+    proxy: &Proxy<'_>,
+    provider_id: &str,
+    change: &str,
+) {
+    let body = next_event(events, provider_id, change).await;
+    let current = snapshot(proxy).await;
+    if change == "removed" {
+        assert!(!current.contains_key(provider_id));
+        assert!(!bool::try_from(body["available"].clone()).unwrap());
+        assert!(rows(&body, "declared").is_empty());
+        assert!(rows(&body, "implemented").is_empty());
+    } else {
+        check_payload(&body, &current[provider_id]);
+    }
+}
+
+async fn next_event(
+    events: &mut (impl Stream<Item = zbus::Message> + Unpin),
+    provider_id: &str,
+    change: &str,
+) -> Dictionary {
+    let signal = tokio::time::timeout(Duration::from_secs(10), events.next())
+        .await
+        .expect("missing CapabilitiesChanged")
+        .expect("signal stream closed");
+    let body: Dictionary = signal.body().deserialize().unwrap();
+    assert_eq!(zbus::Str::try_from(body["provider_id"].clone()).unwrap().as_str(), provider_id);
+    assert_eq!(zbus::Str::try_from(body["change"].clone()).unwrap().as_str(), change);
+    body
+}
+
+fn check_payload(body: &Dictionary, row: &Dictionary) {
+    assert_eq!(body["available"], row["available"]);
+    for key in ["declared", "implemented"] {
+        assert_eq!(rows(body, key), rows(row, key));
+    }
+}
+
 #[tokio::test]
 async fn provider_snapshot_never_combines_routes_or_revives_stale_capabilities() {
     let (api, _dir) = create_test_daemon().await;
@@ -76,18 +118,21 @@ async fn provider_snapshot_never_combines_routes_or_revives_stale_capabilities()
     let address = bus.address();
     let daemon = Builder::address(address.as_str()).build().await.unwrap();
     let emitter = SignalEmitter::new(&daemon, OBJECT_PATH).unwrap();
+    let publisher = Arc::new(EventPublisher::new(api.clone(), emitter));
+    publisher.initialize().await.unwrap();
     let connection = ConnectionApi {
         api: api.clone(),
         agent: Arc::new(NoAgent),
         authorizer: Authorizer::mock(false),
         milestone: "M1".into(),
-        publisher: Arc::new(EventPublisher::new(api.clone(), emitter)),
+        publisher,
         cancellation_registry: Default::default(),
     };
     daemon.object_server().at(OBJECT_PATH, connection).await.unwrap();
     daemon.request_name("org.niti.v1").await.unwrap();
     let client = Builder::address(address.as_str()).build().await.unwrap();
     let proxy = Proxy::new(&client, "org.niti.v1", OBJECT_PATH, "org.niti.v1.Connection").await.unwrap();
+    let mut events = proxy.receive_signal("CapabilitiesChanged").await.unwrap();
     let registry = api.providers();
     assert!(snapshot(&proxy).await.is_empty());
     for bad in [
@@ -100,6 +145,7 @@ async fn provider_snapshot_never_combines_routes_or_revives_stale_capabilities()
     registry.register(manifest("a")).unwrap();
     let initial = snapshot(&proxy).await;
     check_unavailable(&initial["a"]);
+    expect_capabilities_event(&mut events, &proxy, "a", "registered").await;
     assert_eq!(registry.register(manifest("a")), Err(ApiError::Conflict));
     assert_eq!(snapshot(&proxy).await, initial);
     assert_eq!(registry.bind("a", "impostor").unwrap_err(), ApiError::AuthRequired);
@@ -116,6 +162,7 @@ async fn provider_snapshot_never_combines_routes_or_revives_stale_capabilities()
     assert_eq!(strings(&implemented["wlan"], "operations"), ["connect"]);
     assert_eq!(strings(&implemented["wlan"], "lifecycle"), ["Connecting"]);
     assert_eq!(strings(&implemented["ether"], "operations"), ["renew"]);
+    expect_capabilities_event(&mut events, &proxy, "a", "updated").await;
     let invalid = [("ether".into(), link(&["connect"], &[]))].into();
     assert_eq!(registry.update(&first, 0, 2, invalid), Err(ApiError::InvalidArg));
     assert_eq!(snapshot(&proxy).await, ready);
@@ -123,6 +170,7 @@ async fn provider_snapshot_never_combines_routes_or_revives_stale_capabilities()
     registry.register(manifest("b")).unwrap();
     let registered = snapshot(&proxy).await;
     check_unavailable(&registered["b"]);
+    expect_capabilities_event(&mut events, &proxy, "b", "registered").await;
     let other = registry.bind("b", "fixture").unwrap();
     assert_eq!(snapshot(&proxy).await, registered);
     registry.update(&other, 0, 1, [("ether".into(), link(&["renew"], &[]))].into()).unwrap();
@@ -133,10 +181,12 @@ async fn provider_snapshot_never_combines_routes_or_revives_stale_capabilities()
     assert_eq!(b.len(), 1);
     assert_eq!(strings(&b["ether"], "operations"), ["renew"]);
     assert!(strings(&b["ether"], "lifecycle").is_empty());
+    expect_capabilities_event(&mut events, &proxy, "b", "updated").await;
     registry.update(&first, 0, 2, Capabilities::new()).unwrap();
     let revoked = snapshot(&proxy).await;
     assert!(rows(&revoked["a"], "implemented").is_empty());
     assert_eq!(revoked["b"], both["b"]);
+    expect_capabilities_event(&mut events, &proxy, "a", "updated").await;
     registry.update(&first, 0, 4, Capabilities::new()).unwrap();
     assert_eq!(snapshot(&proxy).await, revoked);
     assert_eq!(registry.update(&first, 0, 3, full.clone()), Err(ApiError::Conflict));
@@ -146,6 +196,7 @@ async fn provider_snapshot_never_combines_routes_or_revives_stale_capabilities()
     registry.lost(&first).unwrap();
     let lost = snapshot(&proxy).await;
     check_unavailable(&lost["a"]);
+    expect_capabilities_event(&mut events, &proxy, "a", "updated").await;
     let next = registry.bind("a", "fixture").unwrap();
     assert_eq!(snapshot(&proxy).await, lost);
     assert_eq!(registry.update(&next, 0, 1, full.clone()), Err(ApiError::Conflict));
@@ -154,22 +205,34 @@ async fn provider_snapshot_never_combines_routes_or_revives_stale_capabilities()
     assert_eq!(snapshot(&proxy).await, lost);
     registry.update(&next, 0, 5, full.clone()).unwrap();
     assert_eq!(snapshot(&proxy).await, both);
+    expect_capabilities_event(&mut events, &proxy, "a", "updated").await;
     registry.lost(&next).unwrap();
     assert_eq!(snapshot(&proxy).await, lost);
+    expect_capabilities_event(&mut events, &proxy, "a", "updated").await;
     registry.remove("a").unwrap();
     let remaining = snapshot(&proxy).await;
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining["b"], both["b"]);
+    expect_capabilities_event(&mut events, &proxy, "a", "removed").await;
     assert_eq!(registry.remove("a"), Err(ApiError::NotFound));
     assert_eq!(snapshot(&proxy).await, remaining);
     assert_eq!(registry.update(&next, 0, 6, full.clone()), Err(ApiError::NotFound));
     assert_eq!(snapshot(&proxy).await, remaining);
     registry.register(manifest("a")).unwrap();
     assert_eq!(snapshot(&proxy).await, lost);
+    expect_capabilities_event(&mut events, &proxy, "a", "registered").await;
     let fresh = registry.bind("a", "fixture").unwrap();
     assert_eq!(snapshot(&proxy).await, lost);
     assert_eq!(registry.update(&next, 0, 6, full.clone()), Err(ApiError::Conflict));
     check_unavailable(&snapshot(&proxy).await["a"]);
     registry.update(&fresh, 0, 1, full).unwrap();
     assert_eq!(snapshot(&proxy).await, both);
+    expect_capabilities_event(&mut events, &proxy, "a", "updated").await;
+    registry.update(&fresh, 0, 2, manifest("a").routes).unwrap();
+    assert_eq!(snapshot(&proxy).await, both);
+    registry.lost(&fresh).unwrap();
+    registry.remove("a").unwrap();
+    let loss = next_event(&mut events, "a", "updated").await;
+    check_payload(&loss, &lost["a"]);
+    expect_capabilities_event(&mut events, &proxy, "a", "removed").await;
 }

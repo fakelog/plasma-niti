@@ -1,6 +1,7 @@
 use crate::{ApiError, ConnectionState, Result};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use tokio::sync::mpsc;
 
 pub const PROVIDER_CONTRACT: &str = "org.niti.provider.v1";
 const MINOR: u32 = 0;
@@ -54,8 +55,17 @@ impl Entry {
     }
 }
 
+pub enum ProviderChange {
+    Registered(ProviderSnapshot),
+    Updated(ProviderSnapshot),
+    Removed,
+}
+
 #[derive(Default)]
-pub struct ProviderRegistry(Mutex<BTreeMap<String, Entry>>);
+pub struct ProviderRegistry {
+    entries: Mutex<BTreeMap<String, Entry>>,
+    publisher: OnceLock<mpsc::UnboundedSender<(String, ProviderChange)>>,
+}
 
 fn valid_name(name: &str) -> bool {
     !name.is_empty() && !name.contains('\0')
@@ -63,7 +73,20 @@ fn valid_name(name: &str) -> bool {
 
 impl ProviderRegistry {
     fn entries(&self) -> Result<MutexGuard<'_, BTreeMap<String, Entry>>> {
-        self.0.lock().map_err(|_| ApiError::ServiceUnavailable)
+        self.entries.lock().map_err(|_| ApiError::ServiceUnavailable)
+    }
+
+    pub fn subscribe(&self) -> Result<mpsc::UnboundedReceiver<(String, ProviderChange)>> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.publisher.set(tx).map_err(|_| ApiError::Conflict)?;
+        Ok(rx)
+    }
+
+    // Queue under the registry lock so notifications follow commit order.
+    fn notify(&self, id: &str, change: ProviderChange) {
+        if let Some(tx) = self.publisher.get() {
+            let _ = tx.send((id.to_owned(), change));
+        }
     }
 
     pub fn snapshot(&self) -> Result<BTreeMap<String, ProviderSnapshot>> {
@@ -89,18 +112,20 @@ impl ProviderRegistry {
         if entries.contains_key(&manifest.id) {
             return Err(ApiError::Conflict);
         }
-        entries.insert(manifest.id, Entry {
+        let snapshot = ProviderSnapshot {
+            minor: MINOR,
+            available: false,
+            declared: manifest.declared,
+            implemented: Capabilities::new(),
+        };
+        entries.insert(manifest.id.clone(), Entry {
             identity: manifest.identity,
             routes: manifest.routes,
             token: None,
             revision: None,
-            snapshot: ProviderSnapshot {
-                minor: MINOR,
-                available: false,
-                declared: manifest.declared,
-                implemented: Capabilities::new(),
-            },
+            snapshot: snapshot.clone(),
         });
+        self.notify(&manifest.id, ProviderChange::Registered(snapshot));
         Ok(())
     }
 
@@ -149,8 +174,11 @@ impl ProviderRegistry {
             }
         }
         entry.revision = Some(revision);
-        entry.snapshot.available = true;
-        entry.snapshot.implemented = implemented;
+        if !entry.snapshot.available || entry.snapshot.implemented != implemented {
+            entry.snapshot.available = true;
+            entry.snapshot.implemented = implemented;
+            self.notify(&instance.id, ProviderChange::Updated(entry.snapshot.clone()));
+        }
         Ok(())
     }
 
@@ -159,13 +187,18 @@ impl ProviderRegistry {
         let entry = entries.get_mut(&instance.id).ok_or(ApiError::NotFound)?;
         entry.check_instance(instance)?;
         entry.token = None;
-        entry.snapshot.available = false;
-        entry.snapshot.implemented.clear();
+        if entry.snapshot.available {
+            entry.snapshot.available = false;
+            entry.snapshot.implemented.clear();
+            self.notify(&instance.id, ProviderChange::Updated(entry.snapshot.clone()));
+        }
         Ok(())
     }
 
     pub fn remove(&self, id: &str) -> Result<()> {
-        self.entries()?.remove(id).ok_or(ApiError::NotFound)?;
+        let mut entries = self.entries()?;
+        entries.remove(id).ok_or(ApiError::NotFound)?;
+        self.notify(id, ProviderChange::Removed);
         Ok(())
     }
 }

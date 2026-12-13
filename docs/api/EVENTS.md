@@ -6,16 +6,15 @@
 > (SQLite, `crates/niti-core/src/state.rs`; монотонный `id`, `event_type`,
 > `payload` без секретов, `operation_id`, `created_at`) и публикует сигналы
 > `org.niti.v1.Connection` на `/org/niti/v1` — ровно один сигнал на переход
-> (ConnectionStateChanged/ProfileChanged/CredentialChanged/PolicyChanged;
-> `CapabilitiesChanged` объявлен на интерфейсе с сигнатурой `a{sv}`
-> (`crates/niti-daemon/src/connection.rs`), но `EventPublisher::emit_event`
-> его не публикует). Реализация и локальные
+> (ConnectionStateChanged/ProfileChanged/CredentialChanged/PolicyChanged).
+> После M1 `CapabilitiesChanged` с сигнатурой `a{sv}` публикуется отдельно
+> из внутреннего реестра, без записи в SQLite (§3.4). Реализация и локальные
 > проверки M1 завершены; независимое ревью M1 закрыто (финальный approve, open
 > findings нет), `[stable]` не ставится. Клиенты M2
 > подписываются на публикуемые сигналы; изолированные сценарии проходят,
 > реальная активация службы не проверялась. Вне объёма M1
 > (replay/reconciliation —
-> поведение UI, публикация `CapabilitiesChanged`, события как сервис раздела 1
+> поведение UI, события как сервис раздела 1
 > TARGET) — целевое (M2/M3+/M10).
 
 ## 0. Ссылки (не дублируются)
@@ -105,7 +104,7 @@ error=<имя из ERRORS.md §2>)` без секретов (§6). Никако�
 | `ProfileChanged` | `{profile_id, change, operation_id}` | да (save/delete применено) |
 | `CredentialChanged` | `{credential_id, change, operation_id}` | да (import/delete/trust применено) |
 | `PolicyChanged` | `{scope, operation_id}` | да (policy применено) |
-| `CapabilitiesChanged` | `{provider_id, declared, implemented, change, available}` (§3.4) | **нет** в M1: сигнал объявлен с сигнатурой `a{sv}`, но `EventPublisher::emit_event` его не публикует; публикация зависит от реестра провайдеров ([MED-16](https://linear.app/medusium/issue/MED-16), PUBLIC_API §5) |
+| `CapabilitiesChanged` | `{provider_id, declared, implemented, change, available}` (§3.4) | после M1: изменения внутреннего реестра ([MED-16](https://linear.app/medusium/issue/MED-16), PUBLIC_API §5) |
 | `Validating` / `PreparingCredentials` / `StartingProvider` / `Connecting` / `ApplyingNetworkPolicy` / `Connected` / `Disconnected` | — | **нет** — не сигналы. `Disconnected` — значение `state`; `cancelled`/`failed` — значения `reason` у `ConnectionStateChanged`. Именованные **фильтры подписки** клиента на `ConnectionStateChanged` (значение `state`/`reason`), публикуются как события никогда (§3.1/§7.3). |
 
 3.1. `state` в `ConnectionStateChanged` — одно из значений §2.1. `reason` —
@@ -128,7 +127,7 @@ payload). Именованные фильтры §3 не сигналы и не 
 подписывается на `ConnectionStateChanged` и фильтрует по `state ==
 "PreparingCredentials"` (имя фильтра стабильно как строковое значение, §7.3).
 
-3.4. **Изменение возможностей сетевого провайдера (целевое).** После
+3.4. **Изменение возможностей сетевого провайдера.** После
 фиксации изменения видимой записи в [снимке провайдеров](PUBLIC_API.md#5-discovery-возможностей)
 демон публикует один `CapabilitiesChanged` для её `provider_id` (`s`).
 `change` (`s`) принимает `registered`, `updated` или `removed`.
@@ -136,6 +135,8 @@ payload). Именованные фильтры §3 не сигналы и не 
 совпадают по типу и значению с полями новой записи. Потеря готовности —
 `updated`, не удаление. При `removed` оба словаря пусты, `available=false`.
 Отказ и обновление без изменения видимых данных события не создают.
+`EventPublisher` читает изменения в порядке фиксации из очереди в памяти
+демона. После перезапуска нет ни старых регистраций, ни повтора сигналов.
 
 Сигнал не заменяет снимок. При его получении клиент инвалидирует старые
 возможности и заново запрашивает `GetCapabilities` у текущего владельца

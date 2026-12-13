@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use niti_core::{
+    providers::{Capabilities, ProviderChange},
     CommittedEvent, CredentialChange, CredentialChangeType, DaemonApi, PolicyChange, ProfileChange,
     ProfileChangeType, StateChange,
 };
@@ -9,14 +10,15 @@ use tokio::sync::Mutex;
 use zbus::object_server::SignalEmitter;
 
 use crate::{
-    api::{dictionary, text, Dictionary},
+    api::{boolean, dictionary, text, Dictionary},
     authorization::{error, NitiResult as Result},
+    connection::{capabilities_dict, ConnectionApi},
 };
 
 /// Event publisher that drains committed events from StateManager and emits D-Bus signals
 pub struct EventPublisher {
     api: Arc<DaemonApi>,
-    emitter: SignalEmitter<'static>,
+    emitter: Arc<SignalEmitter<'static>>,
     last_event_id: AtomicI64,
     /// Mutex to prevent concurrent publish attempts - subsequent call must drain
     publishing: Mutex<()>,
@@ -26,7 +28,7 @@ impl EventPublisher {
     pub fn new(api: Arc<DaemonApi>, emitter: SignalEmitter<'static>) -> Self {
         Self {
             api,
-            emitter,
+            emitter: Arc::new(emitter),
             last_event_id: AtomicI64::new(0),
             publishing: Mutex::new(()),
         }
@@ -35,6 +37,16 @@ impl EventPublisher {
     /// Initialize last_event_id from the journal (call once at startup)
     pub async fn initialize(&self) -> Result<()> {
         let latest = self.api.latest_event_id().await.map_err(error)?;
+        let mut changes = self.api.providers().subscribe().map_err(error)?;
+        let emitter = Arc::downgrade(&self.emitter);
+        tokio::spawn(async move {
+            while let Some((id, change)) = changes.recv().await {
+                let Some(emitter) = emitter.upgrade() else { break };
+                if let Ok(dict) = provider_change_to_dict(id, change) {
+                    let _ = ConnectionApi::capabilities_changed(&emitter, dict).await;
+                }
+            }
+        });
         self.last_event_id.store(latest, Ordering::SeqCst);
         Ok(())
     }
@@ -91,9 +103,6 @@ impl EventPublisher {
                     }
                 }
             }
-            "CapabilitiesChanged" => {
-                // TODO: implement when provider registry available
-            }
             _ => {
                 // Unknown event type, skip
             }
@@ -122,6 +131,26 @@ impl EventPublisher {
     async fn policy_changed(emitter: &SignalEmitter<'_>, change: Dictionary) -> zbus::Result<()> {
         crate::connection::ConnectionApi::policy_changed(emitter, change).await
     }
+}
+
+fn provider_change_to_dict(id: String, change: ProviderChange) -> Result<Dictionary> {
+    let (kind, snapshot) = match change {
+        ProviderChange::Registered(row) => ("registered", Some(row)),
+        ProviderChange::Updated(row) => ("updated", Some(row)),
+        ProviderChange::Removed => ("removed", None),
+    };
+    let empty = Capabilities::new();
+    let (available, declared, implemented) = match &snapshot {
+        Some(row) => (row.available, &row.declared, &row.implemented),
+        None => (false, &empty, &empty),
+    };
+    Ok(dictionary([
+        ("provider_id", text(id)),
+        ("change", text(kind)),
+        ("available", boolean(available)),
+        ("declared", capabilities_dict(declared)?),
+        ("implemented", capabilities_dict(implemented)?),
+    ]))
 }
 
 /// Convert StateChange to Dictionary for D-Bus signal
