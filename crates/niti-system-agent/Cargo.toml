@@ -27,3 +27,6 @@ zbus.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tempfile = "3"
+niti-daemon = { path = "../niti-daemon" }
+async-trait = "0.1"

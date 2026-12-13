@@ -1,0 +1,730 @@
+//! Isolated `org.niti.TrustStore1` fixture on a private bus (MED-7). The
+//! synthetic backend keys on the fixture credential id, helper transactions
+//! run under the fixture's sole writer lock, and terminal receipts are read
+//! back from the persisted record, so `NotFound`, `RolledBack` and
+//! `NotApplied` survive verbatim.
+
+use std::{collections::BTreeMap, sync::{Arc, Mutex}};
+
+use niti_core::{
+    trust_store::{TrustCandidateRow, TrustReceipt, TrustReceiptWire, OBJECT_PATH, SERVICE},
+    ApiError, DaemonApi, StateManager, TrustAdmission, TrustRequest,
+};
+use niti_daemon::{
+    api::Dictionary,
+    authorization::Authorizer,
+    events::EventPublisher,
+    other::{
+        trust::{BusTrustExecutor, TrustCoordinator, TrustExecutor},
+        CredentialApi,
+    },
+    OBJECT_PATH as DAEMON_PATH,
+};
+use niti_helper::{
+    errors::Error as HelperError,
+    managed_trust::{ManagedCandidate, transaction::{Backend, Change, Finished, Pending, resolve, set_trust}},
+};
+use zbus::{connection::Builder, fdo::DBusProxy, interface, message::Header, Connection, Proxy};
+
+use super::{rows, sender_uid, unavailable, test_bus::{NoAgent, PrivateBus}, TrustStoreError, TrustStoreService};
+
+const CA_PEM: &[u8] = include_bytes!("../../../helper/tests/fixtures/ca.pem");
+const CA_ID: &str = "sha256:1fdc8ae486e5de0d35de46ef47d4c3490b4b593c2bc44907fc9d03afb248870a";
+const CA_SUBJECT: &str = "CN=Plasma Niti Test CA, O=Test";
+const CA_ISSUER: &str = "CN=Plasma Niti Test CA, O=Test";
+const MISSING_ID: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+const UNAVAILABLE: &str = "org.niti.error.ServiceUnavailable";
+const DENIED: &str = "org.freedesktop.DBus.Error.AccessDenied";
+
+/// In-memory backend keyed by fixture credential id.
+#[derive(Clone, Default)]
+struct SyntheticBackend {
+    entries: BTreeMap<String, TrustEntry>,
+    pending: Option<Pending>,
+    finished: BTreeMap<String, Finished>,
+    reject_finish: bool,
+    lose_reply: bool,
+    writes: usize,
+    apply_trust_calls: usize,
+    outcome_reads: usize,
+    resolve_calls: usize,
+}
+
+#[derive(Clone, Default)]
+struct TrustEntry {
+    source: Option<Vec<u8>>,
+    anchor: Option<Vec<u8>>,
+    effective: Option<Vec<u8>>,
+    subject: String,
+    issuer: String,
+}
+
+impl SyntheticBackend {
+    fn new() -> Self {
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            CA_ID.to_owned(),
+            TrustEntry {
+                source: Some(CA_PEM.to_vec()),
+                subject: CA_SUBJECT.to_owned(),
+                issuer: CA_ISSUER.to_owned(),
+                ..Default::default()
+            },
+        );
+        Self { entries, ..Default::default() }
+    }
+
+    fn entry(&self, credential_id: &str) -> Option<&TrustEntry> {
+        self.entries.get(credential_id)
+    }
+
+    fn persisted_receipt(&self, change: &Change) -> Result<TrustReceiptWire, TrustStoreError> {
+        let finished = self.finished.get(&change.operation_id)
+            .filter(|record| record.change == *change)
+            .ok_or_else(unavailable)?;
+        Ok(TrustReceipt::try_from(finished.clone()).map_err(|_| unavailable())?.into())
+    }
+}
+
+impl Backend for SyntheticBackend {
+    fn pending(&mut self) -> Result<Option<Pending>, HelperError> {
+        Ok(self.pending.clone())
+    }
+
+    fn finished(&mut self, operation_id: &str) -> Result<Option<Finished>, HelperError> {
+        Ok(self.finished.get(operation_id).cloned())
+    }
+
+    fn anchor(&mut self, credential_id: &str) -> Result<Option<Vec<u8>>, HelperError> {
+        Ok(self.entry(credential_id).and_then(|entry| entry.anchor.clone()))
+    }
+
+    fn source(&mut self, credential_id: &str) -> Result<Option<Vec<u8>>, HelperError> {
+        Ok(self.entry(credential_id).and_then(|entry| entry.source.clone()))
+    }
+
+    fn prepare(&mut self, pending: &Pending) -> Result<(), HelperError> {
+        assert!(self.pending.is_none(), "a pending change is already reserved");
+        self.pending = Some(pending.clone());
+        Ok(())
+    }
+
+    fn replace_anchor(&mut self, credential_id: &str, pem: Option<&[u8]>) -> Result<(), HelperError> {
+        assert!(self.pending.is_some(), "an anchor is only replaced inside a reservation");
+        self.entries.entry(credential_id.to_owned()).or_default().anchor = pem.map(<[u8]>::to_vec);
+        Ok(())
+    }
+
+    fn refresh_trust(&mut self) -> Result<(), HelperError> {
+        if let Some(pending) = &self.pending {
+            if let Some(entry) = self.entries.get_mut(&pending.change.credential_id) {
+                entry.effective = entry.anchor.clone();
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, finished: &Finished) -> Result<(), HelperError> {
+        if std::mem::take(&mut self.reject_finish) {
+            return Err(HelperError::Failed);
+        }
+        self.finished.insert(finished.change.operation_id.clone(), finished.clone());
+        self.pending = None;
+        self.writes += 1;
+        Ok(())
+    }
+}
+
+struct TestTrustStore {
+    service: TrustStoreService,
+    backend: Arc<Mutex<SyntheticBackend>>,
+}
+
+impl TestTrustStore {
+    fn new(daemon_uid: u32, backend: Arc<Mutex<SyntheticBackend>>) -> Self {
+        Self { service: TrustStoreService::new(daemon_uid), backend }
+    }
+
+    fn authorize(&self, sender_uid: Option<u32>) -> Result<(), TrustStoreError> {
+        self.service.authorize(sender_uid)
+    }
+
+}
+
+#[interface(name = "org.niti.TrustStore1")]
+impl TestTrustStore {
+    async fn is_ready(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<bool, TrustStoreError> {
+        self.authorize(sender_uid(connection, &header).await)?;
+        Ok(true)
+    }
+
+    async fn list_managed_trust_candidates(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<Vec<TrustCandidateRow>, TrustStoreError> {
+        self.authorize(sender_uid(connection, &header).await)?;
+        let backend = self.backend.lock().expect("the backend lock is not poisoned");
+        let candidates: Vec<ManagedCandidate> = backend
+            .entries
+            .iter()
+            .map(|(credential_id, entry)| ManagedCandidate {
+                credential_id: credential_id.clone(),
+                subject: entry.subject.clone(),
+                issuer: entry.issuer.clone(),
+                source_available: entry.source.is_some(),
+                managed_anchor: entry.anchor.is_some(),
+            })
+            .collect();
+        Ok(rows(candidates))
+    }
+
+    async fn apply_trust(
+        &self,
+        operation_id: &str,
+        credential_id: &str,
+        trusted: bool,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<TrustReceiptWire, TrustStoreError> {
+        self.authorize(sender_uid(connection, &header).await)?;
+        let change = Change {
+            operation_id: operation_id.to_owned(),
+            credential_id: credential_id.to_owned(),
+            trusted,
+        };
+        let mut backend = self.backend.lock().expect("the backend lock is not poisoned");
+        backend.apply_trust_calls += 1;
+        // A terminal error can also have a durable receipt.
+        let _ = set_trust(&mut *backend, &change);
+        let receipt = backend.persisted_receipt(&change)?;
+        if std::mem::take(&mut backend.lose_reply) {
+            return Err(unavailable());
+        }
+        Ok(receipt)
+    }
+
+    async fn get_trust_outcome(
+        &self,
+        operation_id: &str,
+        credential_id: &str,
+        trusted: bool,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<TrustReceiptWire, TrustStoreError> {
+        self.authorize(sender_uid(connection, &header).await)?;
+        let mut backend = self.backend.lock().expect("the backend lock is not poisoned");
+        backend.outcome_reads += 1;
+        backend.persisted_receipt(&Change {
+            operation_id: operation_id.to_owned(),
+            credential_id: credential_id.to_owned(),
+            trusted,
+        })
+    }
+
+    async fn resolve_trust(
+        &self,
+        operation_id: &str,
+        credential_id: &str,
+        trusted: bool,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<TrustReceiptWire, TrustStoreError> {
+        self.authorize(sender_uid(connection, &header).await)?;
+        let change = Change {
+            operation_id: operation_id.to_owned(),
+            credential_id: credential_id.to_owned(),
+            trusted,
+        };
+        let mut backend = self.backend.lock().expect("the backend lock is not poisoned");
+        backend.resolve_calls += 1;
+        match resolve(&mut *backend, &change) {
+            Ok(finished) => Ok(TrustReceipt::try_from(finished).map_err(|_| unavailable())?.into()),
+            Err(_) => Err(unavailable()),
+        }
+    }
+}
+
+struct TestEnv {
+    _store_conn: Connection,
+    daemon_conn: Connection,
+    client_conn: Connection,
+    daemon_uid: u32,
+    state: Arc<StateManager>,
+    trust: Arc<TrustCoordinator>,
+    backend: Arc<Mutex<SyntheticBackend>>,
+    bus: PrivateBus,
+}
+
+impl TestEnv {
+    async fn start() -> Self {
+        let bus = PrivateBus::start();
+        let address = bus.address();
+        let store_conn = connect(&address).await;
+        let daemon_conn = connect(&address).await;
+        let executor_conn = connect(&address).await;
+        let client_conn = connect(&address).await;
+
+        let state_dir = bus.dir().path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("the state directory is writable");
+        let state = Arc::new(
+            StateManager::new(Some(state_dir.to_str().expect("the state path is UTF-8").to_owned()))
+                .await
+                .expect("the state journal opens"),
+        );
+
+        let bus_proxy = DBusProxy::new(&daemon_conn).await.expect("the bus proxy binds");
+        let sender = daemon_conn.unique_name().expect("the daemon connection is named").to_owned();
+        let daemon_uid = bus_proxy
+            .get_connection_unix_user(sender.into())
+            .await
+            .expect("the daemon uid resolves");
+
+        let backend = Arc::new(Mutex::new(SyntheticBackend::new()));
+        let store = TestTrustStore::new(daemon_uid, backend.clone());
+        store_conn
+            .object_server()
+            .at(OBJECT_PATH, store)
+            .await
+            .expect("the store object registers");
+        store_conn.request_name(SERVICE).await.expect("the store name is owned");
+
+        let api = Arc::new(DaemonApi::new(state.clone()));
+        let emitter = zbus::object_server::SignalEmitter::new(&daemon_conn, DAEMON_PATH).expect("the signal emitter binds");
+        let publisher = Arc::new(EventPublisher::new(api.clone(), emitter));
+        publisher.initialize().await.expect("the event publisher initializes");
+        let executor: Arc<dyn TrustExecutor> = Arc::new(BusTrustExecutor::new(executor_conn));
+        let trust = Arc::new(TrustCoordinator::new(api, publisher, Some(executor)));
+        daemon_conn
+            .object_server()
+            .at(
+                DAEMON_PATH,
+                CredentialApi {
+                    agent: Arc::new(NoAgent),
+                    authorizer: Authorizer::mock(true),
+                    trust: trust.clone(),
+                },
+            )
+            .await
+            .expect("the daemon object registers");
+        daemon_conn.request_name("org.niti.v1").await.expect("the daemon name is owned");
+
+        Self {
+            _store_conn: store_conn,
+            daemon_conn,
+            client_conn,
+            daemon_uid,
+            state,
+            trust,
+            backend,
+            bus,
+        }
+    }
+
+    async fn store_proxy(&self) -> Proxy<'_> {
+        Proxy::new(&self.client_conn, SERVICE, OBJECT_PATH, "org.niti.TrustStore1")
+            .await
+            .expect("the store proxy binds")
+    }
+
+    async fn daemon_proxy(&self) -> Proxy<'_> {
+        Proxy::new(&self.client_conn, "org.niti.v1", DAEMON_PATH, "org.niti.v1.Credential")
+            .await
+            .expect("the daemon proxy binds")
+    }
+
+    async fn set_trust(&self, credential_id: &str, trusted: bool, operation_id: &str) -> Result<String, zbus::Error> {
+        let result: Dictionary = self
+            .daemon_proxy()
+            .await
+            .call::<_, _, Dictionary>("SetTrust", &(credential_id, trusted, operation_id))
+            .await?;
+        let operation: &str = result["operation_id"]
+            .downcast_ref::<&str>()
+            .expect("the daemon names the operation");
+        Ok(operation.to_owned())
+    }
+}
+
+async fn connect(address: &str) -> Connection {
+    Builder::address(address).build().await.expect("the private bus accepts the connection")
+}
+
+fn error_name(error: zbus::Error) -> String {
+    match error {
+        zbus::Error::MethodError(name, _, _) => name.as_str().to_owned(),
+        other => panic!("unexpected bus error: {other:?}"),
+    }
+}
+
+fn assert_denied<T: std::fmt::Debug>(result: Result<T, zbus::Error>) {
+    match result {
+        Ok(value) => panic!("a denied method answered with {value:?}"),
+        Err(zbus::Error::MethodError(name, _, _)) => assert_eq!(name.as_str(), DENIED),
+        Err(other) => panic!("expected AccessDenied, got {other:?}"),
+    }
+}
+
+/// Every method checks the parent gate first: the store is configured with the
+/// caller's UID flipped by one, so all five calls on the private bus answer
+/// exactly `org.freedesktop.DBus.Error.AccessDenied` and the backend is never
+/// written.
+#[tokio::test]
+async fn every_store_method_denies_a_mismatched_uid_on_the_private_bus() {
+    let bus = PrivateBus::start();
+    let address = bus.address();
+    let store_conn = connect(&address).await;
+    let client_conn = connect(&address).await;
+
+    let bus_proxy = DBusProxy::new(&client_conn).await.expect("the bus proxy binds");
+    let sender = client_conn.unique_name().expect("the client connection is named").to_owned();
+    let client_uid = bus_proxy
+        .get_connection_unix_user(sender.into())
+        .await
+        .expect("the client uid resolves");
+
+    let backend = Arc::new(Mutex::new(SyntheticBackend::new()));
+    let store = TestTrustStore::new(client_uid ^ 1, backend.clone());
+    store_conn
+        .object_server()
+        .at(OBJECT_PATH, store)
+        .await
+        .expect("the store object registers");
+    store_conn.request_name(SERVICE).await.expect("the store name is owned");
+
+    let store_proxy = Proxy::new(&client_conn, SERVICE, OBJECT_PATH, "org.niti.TrustStore1")
+        .await
+        .expect("the store proxy binds");
+
+    assert_denied(store_proxy.call::<_, _, bool>("IsReady", &()).await);
+    assert_denied(
+        store_proxy
+            .call::<_, _, Vec<TrustCandidateRow>>("ListManagedTrustCandidates", &())
+            .await,
+    );
+    assert_denied(
+        store_proxy
+            .call::<_, _, TrustReceiptWire>("ApplyTrust", &("denied-op", CA_ID, true))
+            .await,
+    );
+    assert_denied(
+        store_proxy
+            .call::<_, _, TrustReceiptWire>("GetTrustOutcome", &("denied-op", CA_ID, true))
+            .await,
+    );
+    assert_denied(
+        store_proxy
+            .call::<_, _, TrustReceiptWire>("ResolveTrust", &("denied-op", CA_ID, true))
+            .await,
+    );
+    let backend = backend.lock().expect("the backend lock is not poisoned");
+    assert_eq!(backend.writes, 0);
+    assert_eq!(backend.apply_trust_calls, 0);
+    assert_eq!(backend.outcome_reads, 0);
+    assert_eq!(backend.resolve_calls, 0);
+}
+
+/// The public `SetTrust` add/remove path dispatches to the store; both terminal
+/// receipts persist as exact `Applied` records and the row flags follow them.
+#[tokio::test]
+async fn public_add_and_remove_persist_applied_receipts() {
+    let env = TestEnv::start().await;
+    let store = env.store_proxy().await;
+
+    assert_eq!(env.set_trust(CA_ID, true, "add-op").await.expect("the add dispatches").as_str(), "add-op");
+    let receipt: TrustReceiptWire = store
+        .call::<_, _, TrustReceiptWire>("GetTrustOutcome", &("add-op", CA_ID, true))
+        .await
+        .expect("the add receipt persists");
+    assert_eq!(receipt, ("add-op".to_string(), CA_ID.to_string(), true, "Applied".to_string()));
+
+    let rows: Vec<TrustCandidateRow> = store
+        .call::<_, _, Vec<TrustCandidateRow>>("ListManagedTrustCandidates", &())
+        .await
+        .expect("the list reads the backend");
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].3, rows[0].4), (true, true));
+
+    assert_eq!(
+        env.set_trust(CA_ID, false, "remove-op").await.expect("the remove dispatches").as_str(),
+        "remove-op"
+    );
+    let receipt: TrustReceiptWire = store
+        .call::<_, _, TrustReceiptWire>("GetTrustOutcome", &("remove-op", CA_ID, false))
+        .await
+        .expect("the remove receipt persists");
+    assert_eq!(receipt.3, "Applied");
+
+    let rows: Vec<TrustCandidateRow> = store
+        .call::<_, _, Vec<TrustCandidateRow>>("ListManagedTrustCandidates", &())
+        .await
+        .expect("the list reads the backend");
+    assert_eq!(rows[0].4, false);
+
+    let backend = env.backend.lock().expect("the backend lock is not poisoned");
+    assert_eq!(backend.writes, 2);
+    assert_eq!(backend.apply_trust_calls, 2);
+    let entry = backend.entry(CA_ID).expect("the fixture entry exists");
+    assert!(entry.anchor.is_none());
+    assert!(entry.effective.is_none());
+}
+
+/// A committed operation replays its exact persisted outcome; a new operation
+/// on an already-trusted anchor is `Unchanged` and persists its own receipt.
+#[tokio::test]
+async fn exact_replay_returns_the_persisted_outcome_new_change_is_unchanged() {
+    let env = TestEnv::start().await;
+    let store = env.store_proxy().await;
+
+    assert_eq!(env.set_trust(CA_ID, true, "add-op").await.expect("the add dispatches").as_str(), "add-op");
+    let replay: TrustReceiptWire = store
+        .call::<_, _, TrustReceiptWire>("ApplyTrust", &("add-op", CA_ID, true))
+        .await
+        .expect("the exact replay answers");
+    assert_eq!(replay.3, "Applied");
+    let backend = env.backend.lock().expect("the backend lock is not poisoned");
+    assert_eq!(backend.writes, 1);
+    assert_eq!(backend.apply_trust_calls, 2);
+    assert_eq!(backend.outcome_reads, 0);
+    drop(backend);
+
+    let new_op: TrustReceiptWire = store
+        .call::<_, _, TrustReceiptWire>("ApplyTrust", &("add-op-2", CA_ID, true))
+        .await
+        .expect("the new change answers");
+    assert_eq!(new_op.3, "Unchanged");
+    let backend = env.backend.lock().expect("the backend lock is not poisoned");
+    assert_eq!(backend.writes, 2);
+    assert_eq!(backend.apply_trust_calls, 3);
+    drop(backend);
+
+    assert_eq!(env.set_trust(CA_ID, true, "add-op").await.expect("the daemon replays without dispatching").as_str(), "add-op");
+    let backend = env.backend.lock().expect("the backend lock is not poisoned");
+    assert_eq!(backend.writes, 2);
+    assert_eq!(backend.apply_trust_calls, 3);
+    drop(backend);
+    assert_eq!(env.state.pending_trust().await.expect("the state journal reads"), None);
+
+    let lookup: TrustReceiptWire = store
+        .call::<_, _, TrustReceiptWire>("GetTrustOutcome", &("add-op-2", CA_ID, true))
+        .await
+        .expect("the unchanged receipt persists");
+    assert_eq!(lookup.3, "Unchanged");
+    let exact: TrustReceiptWire = store
+        .call::<_, _, TrustReceiptWire>("GetTrustOutcome", &("add-op", CA_ID, true))
+        .await
+        .expect("the applied receipt persists");
+    assert_eq!(exact.3, "Applied");
+    let backend = env.backend.lock().expect("the backend lock is not poisoned");
+    assert_eq!(backend.outcome_reads, 2);
+    assert_eq!(backend.apply_trust_calls, 3);
+}
+
+/// A credential id with no persisted source yields a persisted `NotFound`
+/// receipt, and a journal-rejected terminal record compensates with a
+/// persisted `RolledBack` fence that blocks redispatch.
+#[tokio::test]
+async fn missing_ca_persists_not_found_and_compensation_records_the_rollback_fence() {
+    let env = TestEnv::start().await;
+    let store = env.store_proxy().await;
+
+    let missing = env.set_trust(MISSING_ID, true, "missing-op").await;
+    assert_eq!(error_name(missing.unwrap_err()), "org.niti.error.NotFound");
+
+    let receipt: TrustReceiptWire = store
+        .call::<_, _, TrustReceiptWire>("GetTrustOutcome", &("missing-op", MISSING_ID, true))
+        .await
+        .expect("the not-found receipt persists");
+    assert_eq!(receipt.3, "NotFound");
+
+    let backend = env.backend.lock().expect("the backend lock is not poisoned");
+    assert_eq!(backend.writes, 1);
+    assert_eq!(backend.apply_trust_calls, 1);
+    assert_eq!(backend.outcome_reads, 1);
+    drop(backend);
+
+    {
+        let mut backend = env.backend.lock().expect("the backend lock is not poisoned");
+        backend.reject_finish = true;
+    }
+    let compensation = env.set_trust(CA_ID, true, "comp-op").await;
+    assert_eq!(error_name(compensation.unwrap_err()), "org.niti.error.Failed");
+
+    let receipt: TrustReceiptWire = store
+        .call::<_, _, TrustReceiptWire>("GetTrustOutcome", &("comp-op", CA_ID, true))
+        .await
+        .expect("the compensation receipt persists");
+    assert_eq!(receipt.3, "RolledBack");
+    let backend = env.backend.lock().expect("the backend lock is not poisoned");
+    assert_eq!(backend.writes, 2);
+    assert_eq!(backend.apply_trust_calls, 2);
+    assert_eq!(backend.resolve_calls, 0);
+    drop(backend);
+
+    let fenced: TrustReceiptWire = store
+        .call::<_, _, TrustReceiptWire>("ApplyTrust", &("comp-op", CA_ID, true))
+        .await
+        .expect("the fence answers from the persisted record");
+    assert_eq!(fenced.3, "RolledBack");
+    let backend = env.backend.lock().expect("the backend lock is not poisoned");
+    assert_eq!(backend.writes, 2);
+    assert_eq!(backend.apply_trust_calls, 3);
+    let entry = backend.entry(CA_ID).expect("the fixture entry exists");
+    assert!(entry.anchor.is_none());
+    assert!(entry.effective.is_none());
+    drop(backend);
+
+    assert_eq!(
+        error_name(env.set_trust(CA_ID, true, "comp-op").await.unwrap_err()),
+        "org.niti.error.Failed"
+    );
+    assert_eq!(env.backend.lock().expect("the backend lock is not poisoned").apply_trust_calls, 3);
+
+    let events = env.state.drain_events(0).await.expect("the event journal drains");
+    assert!(events.is_empty());
+}
+
+/// The commit persists before the reply is lost, so the exact receipt is
+/// recovered by a read-only lookup with no redispatch, and the open
+/// reservation closes on the replayed answer.
+#[tokio::test]
+async fn lost_commit_reply_recovers_by_lookup_without_redispatch() {
+    let env = TestEnv::start().await;
+    let store = env.store_proxy().await;
+
+    {
+        let mut backend = env.backend.lock().expect("the backend lock is not poisoned");
+        backend.lose_reply = true;
+    }
+    let lost = env.set_trust(CA_ID, true, "lost-op").await;
+    assert_eq!(error_name(lost.unwrap_err()), UNAVAILABLE);
+    let request = TrustRequest::new(env.daemon_uid, CA_ID, true, "lost-op".to_owned())
+        .expect("the lost request is well formed");
+    assert_eq!(env.state.pending_trust().await.expect("the state journal reads"), Some(request));
+
+    let backend = env.backend.lock().expect("the backend lock is not poisoned");
+    assert_eq!(backend.writes, 1);
+    assert_eq!(backend.apply_trust_calls, 1);
+    assert_eq!(backend.outcome_reads, 0);
+    let entry = backend.entry(CA_ID).expect("the fixture entry exists");
+    assert!(entry.anchor.is_some());
+    assert!(entry.anchor == entry.effective);
+    drop(backend);
+
+    let events = env.state.drain_events(0).await.expect("the event journal drains");
+    assert!(events.is_empty());
+
+    let receipt: TrustReceiptWire = store
+        .call::<_, _, TrustReceiptWire>("GetTrustOutcome", &("lost-op", CA_ID, true))
+        .await
+        .expect("the persisted receipt recovers by lookup");
+    assert_eq!(receipt.3, "Applied");
+    let backend = env.backend.lock().expect("the backend lock is not poisoned");
+    assert_eq!(backend.writes, 1);
+    assert_eq!(backend.apply_trust_calls, 1);
+    assert_eq!(backend.outcome_reads, 1);
+    drop(backend);
+
+    assert_eq!(
+        env.set_trust(CA_ID, true, "lost-op")
+            .await
+            .expect("the replayed reservation names the operation")
+            .as_str(),
+        "lost-op"
+    );
+    assert!(env.state.pending_trust().await.expect("the state journal reads").is_none());
+    let backend = env.backend.lock().expect("the backend lock is not poisoned");
+    assert_eq!(backend.writes, 1);
+    assert_eq!(backend.apply_trust_calls, 1);
+    assert_eq!(backend.outcome_reads, 2);
+    drop(backend);
+
+    let events = env.state.drain_events(0).await.expect("the event journal drains");
+    assert_eq!(events.len(), 1);
+    let recovered = &events[0];
+    assert_eq!(recovered.event_type, "CredentialChanged");
+    assert_eq!(recovered.operation_id.as_deref(), Some("lost-op"));
+    assert_eq!(recovered.payload["credential_id"], serde_json::json!(CA_ID));
+    assert_eq!(recovered.payload["change"], serde_json::json!("trust_added"));
+}
+
+/// A pre-dispatch reservation leaves no store record, so the read-only lookup
+/// answers nothing and writes nothing; the explicit resolve fences the delayed
+/// apply with a persisted `NotApplied` record that blocks any later dispatch.
+#[tokio::test]
+async fn pre_dispatch_reservation_read_only_lookup_and_resolve_fence() {
+    let env = TestEnv::start().await;
+    let store = env.store_proxy().await;
+
+    let request = TrustRequest::new(env.daemon_uid, CA_ID, true, "reserved-op".to_owned())
+        .expect("the reservation request is well formed");
+    assert_eq!(
+        env.state.begin_trust(&request, true).await.expect("the reservation opens"),
+        TrustAdmission::Reserved
+    );
+    assert!(env.state.pending_trust().await.expect("the state journal reads").as_ref() == Some(&request));
+    let events = env.state.drain_events(0).await.expect("the event journal drains");
+    assert!(events.is_empty());
+
+    let lookup = store
+        .call::<_, _, TrustReceiptWire>("GetTrustOutcome", &("reserved-op", CA_ID, true))
+        .await;
+    assert_eq!(error_name(lookup.unwrap_err()), UNAVAILABLE);
+    let backend = env.backend.lock().expect("the backend lock is not poisoned");
+    assert_eq!(backend.writes, 0);
+    assert_eq!(backend.apply_trust_calls, 0);
+    assert_eq!(backend.outcome_reads, 1);
+    assert_eq!(backend.resolve_calls, 0);
+    drop(backend);
+    assert!(env.state.pending_trust().await.expect("the state journal reads").is_some());
+    assert!(env.state.drain_events(0).await.expect("the event journal drains").is_empty());
+
+    assert_eq!(env.trust.recover_pending().await.unwrap_err(), ApiError::ServiceUnavailable);
+    let backend = env.backend.lock().expect("the backend lock is not poisoned");
+    assert_eq!(backend.outcome_reads, 2);
+    assert_eq!(backend.writes, 0);
+    assert_eq!(backend.resolve_calls, 0);
+    drop(backend);
+    assert!(env.state.pending_trust().await.expect("the state journal reads").is_some());
+
+    assert_eq!(env.trust.resolve_pending().await.unwrap_err(), ApiError::Failed);
+    let backend = env.backend.lock().expect("the backend lock is not poisoned");
+    assert_eq!(backend.resolve_calls, 1);
+    assert_eq!(backend.writes, 1);
+    assert_eq!(backend.apply_trust_calls, 0);
+    let entry = backend.entry(CA_ID).expect("the fixture entry exists");
+    assert!(entry.anchor.is_none());
+    assert!(entry.effective.is_none());
+    drop(backend);
+    assert!(env.state.pending_trust().await.expect("the state journal reads").is_none());
+    let events = env.state.drain_events(0).await.expect("the event journal drains");
+    assert!(events.is_empty(), "the not-applied fence publishes no event");
+
+    let receipt: TrustReceiptWire = store
+        .call::<_, _, TrustReceiptWire>("GetTrustOutcome", &("reserved-op", CA_ID, true))
+        .await
+        .expect("the not-applied fence persists");
+    assert_eq!(receipt.3, "NotApplied");
+    assert_eq!(env.backend.lock().expect("the backend lock is not poisoned").outcome_reads, 3);
+
+    let fenced: TrustReceiptWire = store
+        .call::<_, _, TrustReceiptWire>("ApplyTrust", &("reserved-op", CA_ID, true))
+        .await
+        .expect("the fenced apply answers from the persisted record");
+    assert_eq!(fenced.3, "NotApplied");
+    let backend = env.backend.lock().expect("the backend lock is not poisoned");
+    assert_eq!(backend.writes, 1);
+    assert_eq!(backend.apply_trust_calls, 1);
+    drop(backend);
+
+    assert_eq!(
+        error_name(env.set_trust(CA_ID, true, "reserved-op").await.unwrap_err()),
+        "org.niti.error.Failed"
+    );
+    assert_eq!(env.backend.lock().expect("the backend lock is not poisoned").apply_trust_calls, 1);
+    assert!(env.state.drain_events(0).await.expect("the event journal drains").is_empty());
+}

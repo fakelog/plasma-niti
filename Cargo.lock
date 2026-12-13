@@ -480,10 +480,13 @@ dependencies = [
 name = "niti-system-agent"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "niti-core",
+ "niti-daemon",
  "niti-helper",
  "nix",
  "serde_json",
+ "tempfile",
  "tokio",
  "zbus",
 ]

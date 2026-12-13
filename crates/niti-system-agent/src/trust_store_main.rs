@@ -14,6 +14,13 @@ use nix::unistd::User;
 use tokio::signal::ctrl_c;
 use zbus::{connection::Builder, interface, message::Header, Connection};
 
+#[cfg(test)]
+#[path = "../../niti-daemon/tests/common/private_bus.rs"]
+mod test_bus;
+
+#[cfg(test)]
+mod test_trust_store;
+
 /// The one account allowed to read the snapshot. There is no override.
 pub const DAEMON_ACCOUNT: &str = "niti";
 
