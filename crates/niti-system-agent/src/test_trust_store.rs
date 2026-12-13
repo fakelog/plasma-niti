@@ -298,7 +298,7 @@ impl TestEnv {
         let publisher = Arc::new(EventPublisher::new(api.clone(), emitter));
         publisher.initialize().await.expect("the event publisher initializes");
         let executor: Arc<dyn TrustExecutor> = Arc::new(BusTrustExecutor::new(executor_conn));
-        let trust = Arc::new(TrustCoordinator::new(api, publisher, Some(executor)));
+        let trust = Arc::new(TrustCoordinator::startup(api, publisher, Some(executor)).await);
         daemon_conn
             .object_server()
             .at(

@@ -222,7 +222,7 @@ async fn restart_before_dispatch_never_converts_an_unknown_token_to_a_write_or_r
     assert_eq!(set(&api, ID, true, "reserved").await.unwrap_err(), UNAVAILABLE);
     fixture.blocked().await;
     assert_eq!(store.writes(), 0);
-    assert_eq!(store.lookups(), 2);
+    assert_eq!(store.lookups(), 3);
     assert_eq!(store.resolutions(), 1);
     assert_eq!(fixture.state.pending_trust().await.unwrap(), Some(request));
     assert!(fixture.state.drain_events(0).await.unwrap().is_empty());
@@ -258,7 +258,7 @@ async fn only_a_definitive_not_applied_receipt_frees_an_undispatched_reservation
     );
     assert_eq!(store.resolutions(), 2);
     assert_eq!(store.writes(), 0);
-    assert_eq!(store.lookups(), 0);
+    assert_eq!(store.lookups(), 1);
     assert!(fixture.state.pending_trust().await.unwrap().is_none());
     assert!(fixture.state.drain_events(0).await.unwrap().is_empty());
     drop(fixture);
@@ -297,7 +297,7 @@ async fn lost_commit_ack_recovers_only_a_matching_receipt_and_emits_once() {
     let denied = fixture.proxy(DENIED_PATH).await;
     assert_eq!(set(&denied, ID, true, "lost").await.unwrap_err(), DENIED);
     assert_eq!(set(&api, ID, false, "lost").await.unwrap_err(), CONFLICT);
-    assert_eq!(store.lookups(), 0);
+    assert_eq!(store.lookups(), 1);
     assert_eq!(set(&api, ID, true, "lost").await.unwrap_err(), UNAVAILABLE);
     store.confirm();
     store.fail_query();
@@ -310,7 +310,7 @@ async fn lost_commit_ack_recovers_only_a_matching_receipt_and_emits_once() {
     fixture.trust.recover_pending().await.unwrap();
     assert_eq!(set(&api, ID, true, "lost").await.unwrap(), "lost");
     expect_next_credential_event(&mut credential_events, ID, "trust_added", "lost").await;
-    assert_eq!(store.lookups(), 4);
+    assert_eq!(store.lookups(), 5);
     assert_eq!(store.writes(), 1);
     let events = fixture.state.drain_events(0).await.unwrap();
     assert_eq!(events.len(), 1);
@@ -338,4 +338,39 @@ async fn only_confirmed_rollback_is_terminal_and_replay_does_not_reapply() {
     assert!(!store.anchored());
     assert!(fixture.state.pending_trust().await.unwrap().is_none());
     assert!(fixture.state.drain_events(0).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn lost_reply_with_empty_token_reconciles_on_startup_via_outcome_lookup() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let store = Arc::new(FixtureStore::default());
+    store.lose_reply();
+    let token = {
+        let before = Fixture::start(&dir, &store).await;
+        let api = before.proxy(OBJECT_PATH).await;
+        assert_eq!(set(&api, ID, true, "").await.unwrap_err(), UNAVAILABLE);
+        let request = before.state.pending_trust().await.unwrap().unwrap();
+        assert!(before.state.drain_events(0).await.unwrap().is_empty());
+        request.operation_id().as_str().to_owned()
+    };
+    assert!(!token.is_empty());
+    store.confirm();
+    let fixture = Fixture::start(&dir, &store).await;
+    assert!(fixture.state.pending_trust().await.unwrap().is_none());
+    let events = fixture.state.drain_events(0).await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_type, "CredentialChanged");
+    assert_eq!(events[0].operation_id.as_deref(), Some(token.as_str()));
+    assert_eq!(events[0].payload["credential_id"], ID);
+    assert_eq!(events[0].payload["change"], "trust_added");
+
+    let api = fixture.proxy(OBJECT_PATH).await;
+    let rows: Vec<Dictionary> = api.call("ListManagedTrustCandidates", &()).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0]["managed_anchor"].downcast_ref::<bool>().unwrap());
+    assert_eq!(set(&api, ID, true, &token).await.unwrap(), token);
+    assert_eq!(fixture.state.drain_events(0).await.unwrap().len(), 1);
+    assert_eq!(store.writes(), 1);
+    assert_eq!(store.lookups(), 1);
+    assert_eq!(store.resolutions(), 0);
 }

@@ -188,6 +188,7 @@ impl AuditFixture {
             )
             .await
             .unwrap();
+        let trust = Arc::new(TrustCoordinator::startup(api.clone(), publisher, executor).await);
         daemon
             .object_server()
             .at(
@@ -195,7 +196,7 @@ impl AuditFixture {
                 CredentialApi {
                     agent: agent.clone(),
                     authorizer: authorizer.clone(),
-                    trust: Arc::new(TrustCoordinator::new(api.clone(), publisher, executor)),
+                    trust,
                 },
             )
             .await

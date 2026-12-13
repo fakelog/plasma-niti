@@ -60,7 +60,7 @@ pub struct TrustCoordinator {
 }
 
 impl TrustCoordinator {
-    pub fn new(
+    pub(crate) fn new(
         api: Arc<DaemonApi>,
         publisher: Arc<EventPublisher>,
         executor: Option<Arc<dyn TrustExecutor>>,
@@ -71,6 +71,19 @@ impl TrustCoordinator {
             executor,
             gate: Mutex::new(()),
         }
+    }
+
+    pub async fn startup(
+        api: Arc<DaemonApi>,
+        publisher: Arc<EventPublisher>,
+        executor: Option<Arc<dyn TrustExecutor>>,
+    ) -> Self {
+        let coordinator = Self::new(api, publisher, executor);
+        if coordinator.executor.is_some() {
+            // Terminal errors are journaled; an unresolved reservation still blocks reads and writes.
+            let _ = coordinator.recover_pending().await;
+        }
+        coordinator
     }
 
     pub(super) fn executor(&self) -> Option<&dyn TrustExecutor> {

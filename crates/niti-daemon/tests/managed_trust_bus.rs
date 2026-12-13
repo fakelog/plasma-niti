@@ -102,7 +102,7 @@ async fn install(
     let emitter = SignalEmitter::new(daemon, OBJECT_PATH).unwrap();
     let publisher = Arc::new(EventPublisher::new(api.clone(), emitter));
     publisher.initialize().await.unwrap();
-    let trust = Arc::new(TrustCoordinator::new(api, publisher, executor));
+    let trust = Arc::new(TrustCoordinator::startup(api, publisher, executor).await);
     register(daemon, OBJECT_PATH, trust.clone(), authorized).await;
     daemon.request_name("org.niti.v1").await.unwrap();
     (state, trust)
