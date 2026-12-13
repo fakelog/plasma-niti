@@ -1,3 +1,4 @@
+#include "certificate.h"
 #include "machine_catalog.h"
 #include "machine_service.h"
 #include "machine_test_panel.h"
@@ -1546,9 +1547,19 @@ private slots:
 
         enum class Result { Blocked, RolledBack, Complete, Failed };
         const auto migrate = [&](bool denySecond) {
+            QList<SferaCertificate::PublicCertificate> verified;
             for (const auto &entry : inventory) {
                 if (entry.route == Route::PersonalUndecided)
                     return Result::Blocked;
+                if (entry.route != Route::MachinePublic)
+                    continue;
+                QFile copy(path(entry.id));
+                if (!copy.open(QIODevice::ReadOnly))
+                    return Result::Blocked;
+                const auto certificate = SferaCertificate::parsePublicCertificate(copy.readAll());
+                if (copy.error() != QFile::NoError || !certificate || certificate->id != entry.id)
+                    return Result::Blocked;
+                verified.append(*certificate);
             }
             const auto beforeAudited = fixture.audit().size();
             const auto before = fixture.listCertificates();
@@ -1558,16 +1569,11 @@ private slots:
                 return Result::Failed;
             const auto existing = before.arguments().value(0).toStringList();
             QStringList created;
-            for (const auto &entry : inventory) {
-                if (entry.route != Route::MachinePublic)
-                    continue;
-                QFile copy(path(entry.id));
-                if (!copy.open(QIODevice::ReadOnly))
-                    return Result::Failed;
+            for (const auto &entry : verified) {
                 if (denySecond && entry.id == otherId)
                     fixture.authority().setDecision(Authority::Decision::Deny);
                 const auto importAudited = fixture.audit().size();
-                const auto imported = fixture.importDescriptor(copy.handle());
+                const auto imported = fixture.importCertificate(QStringLiteral("verified.der"), entry.der);
                 fixture.authority().setDecision(Authority::Decision::Allow);
                 const auto id = QString::fromLatin1(entry.id);
                 if (imported.type() == QDBusMessage::ErrorMessage) {
@@ -1603,6 +1609,15 @@ private slots:
         QCOMPARE(fixture.authority().checks().size(), checks);
         QCOMPARE(int(fixture.audit().size()), 1);
         inventory.last().route = Route::PersonalReimport;
+        for (const auto &badCopy : {clientPem, QByteArray()}) {
+            QVERIFY(writeFile(path(otherId), badCopy));
+            const auto result = migrate(false);
+            QCOMPARE(fixture.catalogIdentifiers(), QList<QByteArray>{otherId});
+            QVERIFY(result == Result::Blocked);
+            QCOMPARE(fixture.authority().checks().size(), checks);
+            QCOMPARE(int(fixture.audit().size()), 1);
+        }
+        QVERIFY(writeFile(path(otherId), otherPem));
         QVERIFY(migrate(true) == Result::RolledBack);
         QVERIFY(hasAuthorityCheck(fixture, deleteAction, 0));
         audited = fixture.audit().size();
