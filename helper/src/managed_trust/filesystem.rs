@@ -20,7 +20,7 @@ const OTHER_CERT: &[u8] = include_bytes!("../../tests/fixtures/client.pem");
 struct FixtureBackend {
     source: Directory,
     anchors: Directory,
-    effective: Directory,
+    outputs: [Directory; 2],
     journal: Journal,
     refresh_target: Option<String>,
     reject_refresh: bool,
@@ -34,8 +34,9 @@ impl FixtureBackend {
         let source = Directory::open(root, "source")?;
         let anchors = Directory::open(root, "anchors")?;
         let effective = Directory::open(root, "effective")?;
+        let secondary = Directory::open(root, "secondary")?;
         let state = Directory::open(root, "state")?;
-        let dirs = [&source, &anchors, &effective, &state];
+        let dirs = [&source, &anchors, &effective, &secondary, &state];
         for (index, dir) in dirs.iter().enumerate() {
             for other in &dirs[..index] {
                 if dir.same_as(other)? {
@@ -51,7 +52,7 @@ impl FixtureBackend {
         Ok(Self {
             source,
             anchors,
-            effective,
+            outputs: [effective, secondary],
             journal,
             refresh_target: None,
             reject_refresh: false,
@@ -114,12 +115,15 @@ impl Backend for FixtureBackend {
         self.refreshes += 1;
         let id = self.refresh_target.as_deref().ok_or(Error::Failed)?;
         let target = managed_name(id)?;
-        if let Some(existing) = self.effective.read(&target)? {
-            check_ca(id, &existing)?;
-        }
-        match self.anchors.read(&target)? {
-            Some(bytes) => self.effective.replace(&target, &bytes)?,
-            None => self.effective.remove(&target)?,
+        let anchor = self.anchors.read(&target)?;
+        for output in &self.outputs {
+            if let Some(existing) = output.read(&target)? {
+                check_ca(id, &existing)?;
+            }
+            match &anchor {
+                Some(bytes) => output.replace(&target, bytes)?,
+                None => output.remove(&target)?,
+            }
         }
         if std::mem::take(&mut self.reject_refresh) {
             return Err(Error::Failed);
@@ -134,7 +138,7 @@ impl Backend for FixtureBackend {
 
 fn fixture() -> (tempfile::TempDir, File) {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
-    for name in ["source", "anchors", "effective", "state"] {
+    for name in ["source", "anchors", "effective", "secondary", "state"] {
         fs::create_dir(dir.path().join(name)).unwrap();
     }
     let root = File::open(dir.path()).unwrap();
@@ -296,6 +300,56 @@ fn denied_output_write_blocks_new_changes_until_recovery() {
     assert!(!effective.try_exists().unwrap());
     assert_eq!(fs::read(&source).unwrap(), CA);
     fs::set_permissions(source.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn partial_removal_blocks_writes_until_both_outputs_recover_without_touching_foreign_links() {
+    let (dir, root) = fixture();
+    let primary = anchor_file(dir.path(), "effective");
+    let secondary = anchor_file(dir.path(), "secondary");
+    let output = secondary.parent().unwrap();
+    let independent = output.join("independent.pem");
+    let link = output.join("other.0");
+    let broken = output.join("missing.0");
+    fs::write(&independent, CA).unwrap();
+    symlink("independent.pem", &link).unwrap();
+    symlink("missing.pem", &broken).unwrap();
+    fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
+    let mut backend = FixtureBackend::open(&root, true).unwrap();
+    assert_eq!(transaction::set_trust(&mut backend, &change("add", true)), Ok(Outcome::Applied));
+    let previous = fs::read(anchor_file(dir.path(), "anchors")).unwrap();
+    assert_eq!(fs::read(&primary).unwrap(), previous);
+    assert_eq!(fs::read(&secondary).unwrap(), previous);
+
+    let remove = change("interrupted", false);
+    backend.prepare(&Pending {
+        change: remove.clone(),
+        previous_anchor: Some(previous.clone()),
+    }).unwrap();
+    fs::set_permissions(output, fs::Permissions::from_mode(0o500)).unwrap();
+    backend.replace_anchor(ID, None).unwrap();
+    assert!(backend.refresh_trust().is_err());
+    assert!(!primary.try_exists().unwrap());
+    assert_eq!(fs::read(&secondary).unwrap(), previous);
+    drop(backend);
+
+    let mut reopened = FixtureBackend::open(&root, false).unwrap();
+    let next = change("retry", false);
+    assert_eq!(transaction::set_trust(&mut reopened, &next), Err(Error::ServiceUnavailable));
+    assert_eq!(reopened.pending().unwrap().unwrap().change, remove);
+    assert_eq!(reopened.finished(&next.operation_id).unwrap(), None);
+    fs::set_permissions(output, fs::Permissions::from_mode(0o700)).unwrap();
+    transaction::recover(&mut reopened).unwrap();
+    assert_eq!(transaction::set_trust(&mut reopened, &remove), Err(Error::Failed));
+    for name in ["anchors", "effective", "secondary"] {
+        assert_eq!(fs::read(anchor_file(dir.path(), name)).unwrap(), previous);
+    }
+    assert_eq!(transaction::set_trust(&mut reopened, &next), Ok(Outcome::Applied));
+    assert!(!primary.try_exists().unwrap());
+    assert!(!secondary.try_exists().unwrap());
+    assert_eq!(fs::read_link(&link).unwrap(), Path::new("independent.pem"));
+    assert_eq!(fs::read(link).unwrap(), CA);
+    assert_eq!(fs::read_link(broken).unwrap(), Path::new("missing.pem"));
 }
 
 #[test]
