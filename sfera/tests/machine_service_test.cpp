@@ -1618,8 +1618,10 @@ private slots:
         QVERIFY(expectAudit(fixture, audited, reply, readAction, QString::fromLatin1(otherId),
                             "Read original after rollback", migrated));
 
-        for (int pass = 0; pass < 2; ++pass) {
-            QVERIFY(migrate(false) == Result::Complete);
+        for (const bool denySecond : {false, true, false}) {
+            const auto beforePass = fixture.audit().size();
+            QVERIFY(migrate(denySecond) == (denySecond ? Result::RolledBack : Result::Complete));
+            QCOMPARE(fixture.audit().size(), beforePass + 3);
             audited = fixture.audit().size();
             reply = fixture.listCertificates();
             QVERIFY(expectSuccess(reply, "as", "List migrated certificates"));
@@ -1641,8 +1643,8 @@ private slots:
             QVERIFY(copy.readAll() == it.value());
         }
         // The seed, the denied rollback pass with its two follow-up reads, and
-        // two complete passes of three migration calls and three reads each.
-        QCOMPARE(int(fixture.audit().size()), 1 + 4 + 2 + 2 * 6);
+        // three passes of three migration calls and three reads each.
+        QCOMPARE(int(fixture.audit().size()), 1 + 4 + 2 + 3 * 6);
         QVERIFY(checkAuthorityChecks(fixture));
     }
 };
