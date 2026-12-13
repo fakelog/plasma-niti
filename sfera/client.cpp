@@ -380,7 +380,11 @@ public:
         headingFont.setPointSizeF(headingFont.pointSizeF() * 1.4);
         headingFont.setBold(true);
         heading->setFont(headingFont);
-        layout->addWidget(heading);
+        auto *title = new QHBoxLayout;
+        title->addWidget(heading, 1);
+        m_compare = new QPushButton(text("&Compare Fingerprint…"), this);
+        title->addWidget(m_compare);
+        layout->addLayout(title);
         auto *description = new QLabel(
             text("Personal certificates do not change system trust. "
                  "Certificate export saves only the public certificate."), this);
@@ -427,6 +431,7 @@ public:
         statusRow->addWidget(m_cancel);
         layout->addLayout(statusRow);
 
+        connect(m_compare, &QPushButton::clicked, this, [this] { compareFingerprint(); });
         connect(m_import, &QPushButton::clicked, this, [this] { startImport(); });
         connect(m_refresh, &QPushButton::clicked, this, [this] { refresh(); });
         connect(m_sign, &QPushButton::clicked, this, [this] { signFile(); });
@@ -543,6 +548,7 @@ private:
     void updateActions()
     {
         const auto *selected = selection();
+        m_compare->setEnabled(!m_busy);
         m_refresh->setEnabled(!m_busy);
         m_import->setEnabled(!m_busy && supports(QLatin1StringView("import-pkcs12")) &&
                              m_bus.connectionCapabilities().testFlag(QDBusConnection::UnixFileDescriptorPassing));
@@ -774,6 +780,46 @@ private:
         openDialog(dialog, [dialog, done = std::move(done)](int result) {
             done(result == QDialog::Accepted ? dialog->selectedFiles().value(0) : QString{});
         });
+    }
+
+    void compareFingerprint()
+    {
+        auto *dialog = new QDialog(this);
+        dialog->setWindowTitle(text("Compare Certificate Fingerprints"));
+        auto *layout = new QVBoxLayout(dialog);
+        auto *guide = new QLabel(text("Keep the previous certificate. If you have the original PKCS#12 "
+                                      "file, import it in Sfera and select the certificate to compare. "
+                                      "Without the file, contact the issuer about a replacement. "
+                                      "Existing profiles are not updated automatically."), dialog);
+        guide->setWordWrap(true);
+        layout->addWidget(guide);
+        if (const auto *selected = selection()) {
+            auto *label = new QLabel(text("Previous certificate’s SHA-256 fingerprint:"), dialog);
+            auto *entry = new QLineEdit(dialog);
+            label->setBuddy(entry);
+            entry->setPlaceholderText(text("64 lowercase hex digits, optionally prefixed with sha256:"));
+            auto *result = new QLabel(dialog);
+            result->setWordWrap(true);
+            layout->addWidget(label);
+            layout->addWidget(entry);
+            layout->addWidget(result);
+            connect(entry, &QLineEdit::textChanged, dialog, [id = selected->id, result](const QString &value) {
+                const auto candidate = value.startsWith(u"sha256:") ? value : QStringLiteral("sha256:") + value;
+                if (value.isEmpty())
+                    result->clear();
+                else if (!SferaUi::isCanonicalId(candidate))
+                    result->setText(text("Invalid SHA-256 fingerprint. Enter 64 lowercase hex digits."));
+                else if (candidate != id)
+                    result->setText(text("The fingerprints differ. Keep the previous certificate and check your selection."));
+                else
+                    result->setText(text("The public certificates match. This does not verify the private key."));
+            });
+        }
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
+        connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+        layout->addWidget(buttons);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->open();
     }
 
     void promptPassword(const QDBusUnixFileDescriptor &container)
@@ -1175,6 +1221,7 @@ private:
         QStringLiteral("sfera-import-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
     std::optional<QDBusConnection> m_importBus;
     QList<Certificate> m_certificates;
+    QPushButton *m_compare;
     QPushButton *m_import;
     QPushButton *m_refresh;
     QPushButton *m_sign;

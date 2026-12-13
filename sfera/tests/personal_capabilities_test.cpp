@@ -253,6 +253,55 @@ private slots:
         QVERIFY(tab.remove->isEnabled());
     }
 
+    void comparePreviousCertificateLocally()
+    {
+        BrokerDouble broker;
+        QVERIFY(broker.start());
+        PersonalTab tab;
+        populate(broker, tab);
+        auto *compare = tab.button("&Compare Fingerprint…");
+        QVERIFY(compare && compare->isEnabled());
+        tab.table->clearSelection();
+        compare->click();
+        auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        QVERIFY(dialog);
+        const auto shows = [](QDialog *window, const QString &fragment) {
+            for (auto *label : window->findChildren<QLabel *>()) {
+                if (label->isVisible() && label->text().contains(fragment))
+                    return true;
+            }
+            return false;
+        };
+        QVERIFY(shows(dialog, "contact the issuer"));
+        QVERIFY(!dialog->findChild<QLineEdit *>());
+        dialog->reject();
+        tab.table->selectRow(0);
+        compare->click();
+        dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        QVERIFY(dialog);
+        auto *entry = dialog->findChild<QLineEdit *>();
+        QVERIFY(entry);
+        const auto id = fixtureFingerprint(der);
+        entry->setText(id);
+        QVERIFY(shows(dialog, "public certificates match"));
+        QVERIFY(shows(dialog, "does not verify the private key"));
+        entry->setText(id + u'\n');
+        QVERIFY(shows(dialog, "Invalid SHA-256"));
+        QVERIFY(!shows(dialog, "public certificates match"));
+        auto other = id;
+        other.back() = id.back() == u'0' ? u'1' : u'0';
+        entry->setText(other);
+        QVERIFY(shows(dialog, "fingerprints differ"));
+        entry->setText(id.mid(7));
+        QVERIFY(shows(dialog, "public certificates match"));
+        entry->clear();
+        QVERIFY(!shows(dialog, "public certificates match"));
+        dialog->reject();
+        QVERIFY(tab.details->toPlainText().contains(id));
+        QVERIFY(broker.barrier());
+        QCOMPARE(broker.calls.size(), 2);
+    }
+
     void cancelledDialogsDoNotCallBroker()
     {
         BrokerDouble broker;
@@ -271,7 +320,7 @@ private slots:
     void replacingOwnerRejectsDialog_data()
     {
         QTest::addColumn<QString>("operation");
-        for (auto operation : {"import", "sign", "delete"})
+        for (auto operation : {"import", "sign", "delete", "compare"})
             QTest::newRow(operation) << QString::fromLatin1(operation);
     }
 
@@ -286,6 +335,8 @@ private slots:
             QVERIFY(tab.askPassword("dialog.p12"));
         else if (operation == "sign")
             tab.sign->click();
+        else if (operation == "compare")
+            tab.button("&Compare Fingerprint…")->click();
         else
             tab.remove->click();
         QPointer<QWidget> dialog = QApplication::activeModalWidget();
