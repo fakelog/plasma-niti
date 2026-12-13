@@ -1,7 +1,7 @@
 mod journal;
 
 use std::fs::{self, File};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 
 use crate::{errors::Error, paths, trust::decode_anchor_pem};
@@ -255,6 +255,47 @@ fn failed_orphan_removal_restores_exact_bytes_and_persists_failure() {
     assert_eq!(transaction::set_trust(&mut reopened, &remove), Err(Error::Failed));
     assert_eq!(fs::read(anchor).unwrap(), previous);
     assert_eq!(fs::read(effective).unwrap(), previous);
+}
+
+#[test]
+fn denied_output_write_blocks_new_changes_until_recovery() {
+    let (dir, root) = fixture();
+    let source = anchor_file(dir.path(), "source");
+    let anchor = anchor_file(dir.path(), "anchors");
+    let effective = anchor_file(dir.path(), "effective");
+    fs::write(&source, CA).unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o400)).unwrap();
+    fs::set_permissions(source.parent().unwrap(), fs::Permissions::from_mode(0o500)).unwrap();
+    let mut backend = FixtureBackend::open(&root, true).unwrap();
+    assert_eq!(
+        transaction::set_trust(&mut backend, &change("add", true)),
+        Ok(Outcome::Applied)
+    );
+    let previous = fs::read(&effective).unwrap();
+    assert_eq!(fs::read(&anchor).unwrap(), previous);
+
+    let output = effective.parent().unwrap();
+    fs::set_permissions(output, fs::Permissions::from_mode(0o500)).unwrap();
+    let remove = change("remove", false);
+    assert_eq!(transaction::set_trust(&mut backend, &remove), Err(Error::ServiceUnavailable));
+    drop(backend);
+
+    let mut reopened = FixtureBackend::open(&root, false).unwrap();
+    let next = change("next", false);
+    assert_eq!(transaction::set_trust(&mut reopened, &next), Err(Error::ServiceUnavailable));
+    assert_eq!(reopened.pending().unwrap().unwrap().change, remove);
+    assert_eq!(reopened.finished(&next.operation_id).unwrap(), None);
+    assert_eq!(fs::read(&anchor).unwrap(), previous);
+    assert_eq!(fs::read(&effective).unwrap(), previous);
+
+    fs::set_permissions(output, fs::Permissions::from_mode(0o700)).unwrap();
+    transaction::recover(&mut reopened).unwrap();
+    assert_eq!(transaction::set_trust(&mut reopened, &remove), Err(Error::Failed));
+    assert_eq!(transaction::set_trust(&mut reopened, &next), Ok(Outcome::Applied));
+    assert!(!anchor.try_exists().unwrap());
+    assert!(!effective.try_exists().unwrap());
+    assert_eq!(fs::read(&source).unwrap(), CA);
+    fs::set_permissions(source.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]
