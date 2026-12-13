@@ -105,10 +105,9 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
   назначения не заменяются. Перед обновлением снимите предыдущую копию через
   `./uninstall.sh`. Скрипты рассчитаны на личные каталоги без записи для группы
   и остальных. `backend.py` — `+x`.
-- `install-system.sh` — собирает пакет `makepkg -f --nodeps` и подсказывает
-  `sudo pacman -U`. `--nodeps` означает: транзитивные зависимости не
-  проверяются при сборке — недостающие `makedepends` дадут ошибку только на
-  машине без них.
+- `install-system.sh` вызывает `makepkg -f` со штатной проверкой зависимостей.
+  При ошибке скрипт завершается до вывода инструкции `sudo pacman -U`.
+  Недостающие пакеты автоматически не устанавливаются.
 - `uninstall.sh` — снимает тот же ID `org.kde.plasma.networkmanagement`
   ([MED-68](https://linear.app/medusium/issue/MED-68)). Удаляет только файлы
   из манифеста после сверки содержимого и отменяет записанные изменения списков
@@ -155,19 +154,23 @@ live-polkit — отдельный `#[ignore]`-тест (12 действий, п
 
 ### 1.5 Зависимости (текущие, из `PKGBUILD`)
 
-Сборка: `git`, `cargo`, `qt6-base`, `kcmutils`, `kcoreaddons`, `ki18n`,
-`gettext` (M0; M1 фактически требует `cargo build --release --locked --workspace`
-и systemd/dbus/polkit файлы). Runtime: `libplasma`, `kcmutils`, `kirigami`, `kirigami-addons`, `python`,
-`p11-kit`, `openssl`, `polkit` (M1: демон/агент и 12 действий
-`org.niti.v1.policy` — polkit в `depends`). Опционально: `strongswan`,
-`networkmanager`, `systemd`, `iwd`, `wpa_supplicant`. `python`/`p11-kit` в
+`makedepends`: `git`, `cargo`, `gcc`, `qt6-base`, `qt6-declarative`,
+`kcmutils`, `kcoreaddons`, `ki18n`, `gettext`, `glib2-devel`.
+Состав `depends` и `optdepends` задаёт `PKGBUILD`. `python`/`p11-kit` в
 `depends` отражают текущий M0 Python-backend и p11-kit trust; M1-стек —
 Rust-first (демон/агент/SQLite) без Python в новом контуре, M0-контур остаётся
 до снятия звеньев (см. [TARGET.md](../architecture/TARGET.md)).
 
-Скрипты сборки KCM и переводов используют `moc`, `rcc`,
-`kcmdesktopfilegenerator`, `g++` и `msgfmt`. Сборка с `--nodeps` не подтверждает
-полноту `makedepends` ([MED-76](https://linear.app/medusium/issue/MED-76)).
+Все пять инструментов [MED-76](https://linear.app/medusium/issue/MED-76)
+обеспечены явными зависимостями сборки. Основание — списки файлов Arch Linux
+для x86_64, не результат сборки и не подтверждение для aarch64:
+
+| Путь | Пакет | Где нужен |
+|:--|:--|:--|
+| `/usr/bin/g++` | [gcc](https://archlinux.org/packages/core/x86_64/gcc/files/) | KCM, модуль QML, Sfera |
+| `/usr/lib/qt6/moc`, `/usr/lib/qt6/rcc` | [qt6-base](https://archlinux.org/packages/extra/x86_64/qt6-base/files/) | Оба KCM; `moc` также нужен модулю QML |
+| `/usr/lib/kf6/kcmdesktopfilegenerator` | [kcmutils](https://archlinux.org/packages/extra/x86_64/kcmutils/files/) | Генерация `.desktop` обоих KCM |
+| `/usr/bin/msgfmt` | [gettext](https://archlinux.org/packages/core/x86_64/gettext/files/) | Переводы в `build()`; в локальном overlay необязателен |
 
 ## 2. Раскладка: M1 (текущая — принята по локальным проверкам) и целевая (ТРЕБУЕТ РЕАЛИЗАЦИИ)
 
@@ -273,9 +276,9 @@ Polkit, tracing/journald, Qt6/QML/Kirigami для Plasma.
    M0-базис; workspace 188/0, live-polkit — отдельный `#[ignore]`-тест; тот же
    188/0 на чистом добавляемом
    снапшоте; ревью M1 закрыто (финальный approve, open findings нет) — M1 принят по локальным проверкам, §1.4).
-4. `makepkg -f --nodeps` в `install-system.sh` — локальное удобство с
-   пропуском проверки зависимостей, а не воспроизводимая сборка; `makepkg`
-   не запускался (M1-проверки — §1.4, [история приёмки](../README.md#linear)).
+4. [Проверка зависимостей makepkg](https://man.archlinux.org/man/makepkg.8.en)
+   не гарантирует воспроизводимость: `source` указывает на ветку `main`,
+   а не на проверенную локальную ревизию. `makepkg` не запускался.
 
 ## 4. Безопасность пакета
 

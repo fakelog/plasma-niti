@@ -81,17 +81,14 @@ compatibility,e2e}/`, QEMU) — направление, не текущая ре
 | niti-daemon (M1) | `cargo build --release --locked --workspace` (PKGBUILD `build()`) | `crates/niti-daemon/target/.../niti-daemon` → `/usr/lib/niti/niti-daemon` |
 | niti-system-agent (M1) | `cargo build --release --locked --workspace` | `/usr/lib/niti/niti-system-agent`; сервис `org.niti.SystemAgent1` |
 | Workspace-тесты (M1) | `cargo test --workspace --locked` | Исторически 188/0; тест с настоящим polkit помечен `#[ignore]` ([TESTING.md](TESTING.md)) |
-| Весь пакет (M0+M1 файлы) | `makepkg -f --nodeps` (см. `install-system.sh`) | `plasma-niti-*.pkg.tar.zst` — **не запускался** |
+| Весь пакет | `makepkg -f` (см. `install-system.sh`) | `plasma-niti-*.pkg.tar.zst` — **не запускался** |
 
 Локальный `./install.sh` требует уже установленный модуль `org.niti.qml`.
 Системный KCM он не собирает и не заменяет. Условия обновления и снятия
 пользовательской копии приведены в [правилах установки](PACKAGING.md#13-скрипты-установки).
 
-Зависимости сборки (из `PKGBUILD` `makedepends`): `git`, `cargo`,
-`qt6-base`, `kcmutils`, `kcoreaddons`, `ki18n`, `gettext`. Runtime `depends`:
-`libplasma`, `kcmutils`, `kirigami`, `kirigami-addons`, `python`, `p11-kit`,
-`openssl`. Опционально: `strongswan`, `networkmanager`, `systemd`, `iwd`,
-`wpa_supplicant`.
+Зависимости задаёт `PKGBUILD`. Пакеты, поставляющие инструменты сборки,
+перечислены в [описании пакета](PACKAGING.md#15-зависимости-текущие-из-pkgbuild).
 
 Условия, которые фактически требуются для сборки:
 

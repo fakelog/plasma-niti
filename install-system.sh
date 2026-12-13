@@ -6,7 +6,7 @@ PKG_NAME="plasma-niti"
 
 echo "==> Plasma Niti: building Arch Linux drop-in package..."
 cd "${SCRIPT_DIR}"
-makepkg -f --nodeps
+makepkg -f
 
 PKG_FILE=$(ls -t plasma-niti-*.pkg.tar* 2>/dev/null | head -n 1)
 
