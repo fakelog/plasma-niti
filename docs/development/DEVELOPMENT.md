@@ -163,11 +163,9 @@ AUR — шаг CI; корректность AUR-пакета тестами ре
 - Пакет `plasma-niti` через `makepkg`: polkit-файлы `polkit/*.policy`
   (M0 `org.kde.niti.helper.policy` 6 действий argv1 + M1 `org.niti.v1.policy`
   12 действий по операции) и systemd/dbus-юниты (`systemd/`, `dbus/`).
-  **Ограничение `source`:** `PKGBUILD` `source=("git+https://github.com/fakelog/plasma-niti.git#branch=main")` —
-  `makepkg` клонирует **удалённую ветку `main`**, а не правки рабочего дерева;
-  локальные незакоммиченные/не запушенные изменения в пакет не попадают
-  (подробнее `PACKAGING.md` §1.4–1.5). `makepkg` не запускался — воспроизводимый
-  выпуск требует тега/коммита в origin.
+  `makepkg` получает коммит из `source`, а не локальные изменения. Для сборки
+  выпуска используйте `plasma-niti-v${VERSION}.tar.gz` из вложений релиза
+  или стабильный AUR-пакет, а не checkout тега ([проверка ревизии](PACKAGING.md) §1.4).
 - `helper/PROTOCOL.md` — действующий внутренний контракт переходного M0-контура
   (stdin/stdout, один процесс на запрос, `pkexec`), база `niti-system-agent`
   (M1: обработчики как библиотека `niti_helper`; группы агента

@@ -76,6 +76,13 @@ if [[ -z "$FROM_REF" ]]; then
 fi
 
 generate() {
+  if [[ -n "$CURRENT_VERSION" ]]; then
+    printf 'For the release PKGBUILD, use the attached `plasma-niti-v%s.tar.gz`' "$CURRENT_VERSION"
+    if [[ "$MODE" == stable ]]; then
+      printf ' or the stable AUR package'
+    fi
+    printf '. The Git tag and automatic Source code archives contain the baseline recipe, not the release pin.\n\n'
+  fi
   if [[ -n "$FROM_REF" ]]; then
     echo "### Changes since $FROM_REF"
     COMMITS_RAW=$(git log "${FROM_REF}..${TO_REF}" --no-merges --format="%H%x09%s" || true)

@@ -35,6 +35,7 @@ jobs:
           python3 -B -m unittest discover -s tests -p test_backend_helper.py
           python3 -B -m unittest discover -s tests -p 'test_overlay*.py'
           python3 -B -m unittest discover -s tests -p test_package_removal.py
+          python3 -B -m unittest discover -s tests -p test_release_source.py
           node --test tests/polkit.test.mjs
 
       - name: Run workspace test suite

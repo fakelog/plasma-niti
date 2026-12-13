@@ -42,7 +42,7 @@ pkgbase = plasma-niti
 	provides = plasma-nm-networkd
 	conflicts = plasma-nm
 	replaces = plasma-nm-networkd
-	source = git+https://github.com/fakelog/plasma-niti.git#branch=main
+	source = git+https://github.com/fakelog/plasma-niti.git#commit=cb546ac63995d68a78615be33b62455c2103d191772d7e73d6e040ca26b9fbf7
 	sha256sums = SKIP
 
 pkgname = plasma-niti

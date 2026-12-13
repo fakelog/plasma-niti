@@ -38,6 +38,9 @@ jobs:
           VERSION="${BASE_VERSION}-staging.${COMMITS}"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
+      - name: Pin package source to the release commit
+        run: bash .github/scripts/pin-release-source.sh "${{ steps.version.outputs.version }}"
+
       - name: Create and Push Git Tag
         env:
           EMAIL: ${{ secrets.EMAIL }}
@@ -68,14 +71,8 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           RELEASE_FILENAME="plasma-niti-v${VERSION}.tar.gz"
-          tar --exclude-vcs \
-              --exclude="*.pkg.tar.zst" \
-              --exclude="pkg" \
-              --exclude=".upstream" \
-              --exclude="kcm/*.so" \
-              --exclude="kcm/moc_*" \
-              --exclude="kcm/qrc_*" \
-              -czvf "$RELEASE_FILENAME" .
+          set -o pipefail
+          git ls-files -z | tar -czf "$RELEASE_FILENAME" --null -T -
           echo "release_filename=$RELEASE_FILENAME" >> "$GITHUB_OUTPUT"
 
       - name: Upload Artifacts

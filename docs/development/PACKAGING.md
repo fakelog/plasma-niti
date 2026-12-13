@@ -35,8 +35,9 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
   `replaces=('plasma-nm-networkd')`. Установка пакета **заменяет** официальный
   `plasma-nm`; возврат — `sudo pacman -S plasma-nm` (транзакция снимет
   `plasma-niti` из-за `conflicts`).
-- Источник — `git+https://github.com/fakelog/plasma-niti.git#branch=main`,
-  `sha256sums=('SKIP')`.
+- `source` в `PKGBUILD` и `.SRCINFO` задаёт полный Git ID (`#commit=`).
+  Для загрузки этот коммит должен быть доступен в удалённом репозитории.
+  `sha256sums=('SKIP')` — отдельная контрольная сумма архива не проверяется.
 
 ### 1.2 Артефакты, которые ставит `package()`
 
@@ -125,15 +126,24 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
 (не CI, дерево ими не перепроверяется): helper 37/0 (M0-базис), workspace 188/0;
 live-polkit — отдельный `#[ignore]`-тест (12 действий, пропуск без песочницы), в
 прогон 188 не входит; тот же 188/0 на чистом добавляемом снапшоте.
-Пакет CI по-прежнему не собирает и `makepkg` не запускался: `release.yml` и
-`staging-release.yml` — только вручную (`workflow_dispatch`), тегируют версию из
-`PKGBUILD`, генерируют changelog, пакуют source tarball
-(`plasma-niti-v${VERSION}.tar.gz`, исключая `*.pkg.tar.zst`, `kcm/*.so`,
-`kcm/*.desktop`, `moc_*`, `qrc_*`) и публикуют GitHub Release/AUR
-(`.github/scripts/aur-release.sh`, контейнер `archlinux:latest`; `-staging.N` +
-`prerelease: true` у staging). Ни `cargo build --release --locked --workspace`,
-ни `makepkg` с проверкой зависимостей и установки в чистое окружение в CI нет —
-публикация архива не подтверждает сборку пакета.
+
+**Ревизия выпуска** ([MED-77](https://linear.app/medusium/issue/MED-77)).
+Перед тегированием `release.yml` и `staging-release.yml` запускают
+`bash .github/scripts/pin-release-source.sh "$VERSION"` (версия без `v`).
+Скрипт сверяет `HEAD` и существующий тег `v${VERSION}` с `GITHUB_SHA`.
+При совпадении он записывает SHA события в `PKGBUILD` и `.SRCINFO`.
+В архив попадают отслеживаемые файлы рабочего дерева, включая обновлённый
+рецепт и `.desktop` KCM, но не сгенерированные заметки. Стабильный workflow
+повторяет привязку перед передачей рецепта в AUR, где `aur-release.sh`
+заново генерирует `.SRCINFO`.
+
+Для сборки выпуска подходят **только** вложение `plasma-niti-v${VERSION}.tar.gz`
+и стабильный AUR-пакет. Изменения рецепта не коммитятся: в checkout тега
+и автоматических архивах GitHub «Source code» остаётся базовая ревизия.
+При сборке `prepare()` проверяет `HEAD` полученных исходников и отклоняет
+изменённое дерево, включая неотслеживаемые и игнорируемые файлы.
+Изолированная проверка выбора исходников без установки:
+`python3 -B -m unittest discover -s tests -p test_release_source.py`.
 
 Для [проверок Sfera](TESTING.md#14-первый-срез-sfera) задание `sfera` извлекает
 через `git archive` только каталог `sfera/` из ревизии события. После сборки
@@ -147,10 +157,6 @@ live-polkit — отдельный `#[ignore]`-тест (12 действий, п
 Эта проверка не собирает пакет `plasma-niti`,
 не устанавливает его, не активирует службы и не подтверждает фактические
 права доступа на установленной системе.
-
-`source` в `PKGBUILD` указывает на удалённую ветку `main`, а не на рабочее
-дерево. Для воспроизводимой сборки нужна фиксированная ревизия
-([MED-77](https://linear.app/medusium/issue/MED-77)).
 
 ### 1.5 Зависимости (текущие, из `PKGBUILD`)
 
@@ -277,8 +283,8 @@ Polkit, tracing/journald, Qt6/QML/Kirigami для Plasma.
    188/0 на чистом добавляемом
    снапшоте; ревью M1 закрыто (финальный approve, open findings нет) — M1 принят по локальным проверкам, §1.4).
 4. [Проверка зависимостей makepkg](https://man.archlinux.org/man/makepkg.8.en)
-   не гарантирует воспроизводимость: `source` указывает на ветку `main`,
-   а не на проверенную локальную ревизию. `makepkg` не запускался.
+   и фиксированный Git ID не гарантируют побитовую воспроизводимость пакета.
+   ID определяет содержимое исходников, но не удостоверяет издателя.
 
 ## 4. Безопасность пакета
 

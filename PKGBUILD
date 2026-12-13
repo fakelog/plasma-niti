@@ -48,8 +48,19 @@ provides=('plasma-nm' 'plasma-nm-networkd')
 conflicts=('plasma-nm')
 replaces=('plasma-nm-networkd')
 install="${pkgname}.install"
-source=("git+https://github.com/fakelog/plasma-niti.git#branch=main")
+_commit=cb546ac63995d68a78615be33b62455c2103d191772d7e73d6e040ca26b9fbf7
+source=("git+${url}.git#commit=${_commit}")
 sha256sums=('SKIP')
+
+prepare() {
+    cd "${pkgname}" || return 1
+    local state
+    state=$(git status --porcelain --untracked-files=all --ignored) || return 1
+    if [[ $(git rev-parse --verify HEAD) != "$_commit" || -n $state ]]; then
+        echo "Expected a clean source checkout at $_commit" >&2
+        return 1
+    fi
+}
 
 build() {
     cd "${pkgname}"
