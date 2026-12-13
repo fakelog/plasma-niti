@@ -50,6 +50,7 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
 | `niti-helper` (M0 контур; M1 база lib) | `/usr/lib/niti/niti-helper` | собирается из `helper/Cargo.toml` (bin + lib `niti_helper`) в `${srcdir}/target` |
 | `niti-daemon` (M1) | `/usr/lib/niti/niti-daemon` | `cargo build --release --locked --workspace`, `systemd/niti-daemon.service` → юнит; `dbus/org.niti.v1.service` + `dbus/org.niti.v1.conf` |
 | `niti-system-agent` (M1) | `/usr/lib/niti/niti-system-agent` | `systemd/niti-system-agent.service` → юнит; `dbus/org.niti.SystemAgent.service` + `dbus/org.niti.SystemAgent.conf` |
+| `niti-trust-store` (M3, только чтение) | `/usr/lib/niti/niti-trust-store`; `/usr/lib/systemd/system/niti-trust-store.service`; `/usr/share/dbus-1/system.d/org.niti.TrustStore1.conf`; `/usr/share/dbus-1/system-services/org.niti.TrustStore1.service` | Отдельный бинарник из `crates/niti-system-agent/Cargo.toml`. Учётная запись `niti-trust` объявлена в `/usr/lib/sysusers.d/niti.conf`. |
 | Перевод `tr` `.mo` | `/usr/share/locale/tr/LC_MESSAGES/plasma_applet_org.kde.plasma.networkmanagement.mo` | имя пакета `networkmanagement`, а не `networkd` |
 | Политика polkit M0 (переходная) | `/usr/share/polkit-1/actions/org.kde.niti.helper.policy` | actions `vpn`, `vpn.read`, `cert`, `cert.read`, `trust`, `trust.read` (argv1-группы helper) |
 | Политика polkit M1 (текущая граница API) | `/usr/share/polkit-1/actions/org.niti.v1.policy` | 12 действий `org.niti.v1.*` по операции; записи `auth_admin_keep`, чтения без polkit, `owner` `unix-user:niti`; проверка `crates/niti-daemon/tests/polkit_live.rs` (`#[ignore]`, без песочницы пропускается) |
@@ -79,6 +80,14 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
   `crates/niti-daemon/tests/polkit_live.rs` (12 действий, fail-closed) помечен
   `#[ignore]` и в обычном прогоне не выполняется. Совпадение файлов пакета
   тестом не проверяется — целевая проверка в §9.
+- **Trust Store (M3)**: для `org.niti.TrustStore1` задана активация через
+  `niti-trust-store.service` (`ExecStart=/usr/lib/niti/niti-trust-store`,
+  `User=niti-trust`, `Group=niti-trust`). Имя принадлежит `niti-trust`.
+  Политика шины разрешает демону `niti` только `ListManagedTrustCandidates`
+  на `/org/niti/TrustStore1`, интерфейс `org.niti.TrustStore1`. Исполнитель
+  отдельно сверяет UID отправителя с UID демона и отказывает при ошибке.
+  Это [чтение снимка](../api/PUBLIC_API.md#4-объекты-и-интерфейсы), а не
+  право записи доверия по [ADR 0009](../adr/0009-system-trust-store-provider.md).
 
 ### 1.3 Скрипты установки
 
