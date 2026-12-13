@@ -5,11 +5,14 @@ GUI := Qt6Widgets Qt6Network Qt6DBus
 KCM_INCLUDES := -I/usr/include/KF6/KCMUtils -I/usr/include/KF6/KCMUtilsCore -I/usr/include/KF6/KCoreAddons
 KCM_LIBS := -lKF6KCMUtils -lKF6KCMUtilsCore -lKF6CoreAddons
 BROKER := Qt6DBus openssl libsecret-1 gio-2.0
-TRUST_TEST := Qt6DBus Qt6Test
+DBUS_TEST := Qt6DBus Qt6Test
+MACHINE_CLIENT_TEST := $(DBUS_TEST) Qt6Widgets
+MACHINE_CLIENT_HEADERS := client_input.h machine_client.h machine_panel.h
+MACHINE_PANEL_TEST_HEADERS := tests/machine_test_panel.h tests/machine_test_bus.h $(MACHINE_CLIENT_HEADERS)
 CERT_TEST := Qt6Test openssl
 CATALOG_TEST := $(CERT_TEST) sqlite3
 MACHINE := Qt6DBus openssl sqlite3
-MACHINE_TEST := $(MACHINE) Qt6Test
+MACHINE_TEST := $(MACHINE) Qt6Test Qt6Widgets
 MACHINE_SOURCES := machine_service.cpp machine_authorization.cpp machine_catalog.cpp certificate.cpp
 MACHINE_HEADERS := machine_service.h machine_authorization.h auth.h machine_catalog.h certificate.h
 TEST_FIXTURES := $(abspath tests/fixtures)
@@ -27,16 +30,32 @@ $(OUT)/moc_broker.cpp: broker.h | $(OUT)
 $(OUT)/client.moc: client.cpp kcm_sfera.json | $(OUT)
 	$(MOC) $(KCM_INCLUDES) $(shell pkg-config --cflags $(GUI)) "$<" -o "$@"
 
-$(OUT)/kcm_sfera.so: client.cpp trust_client.h $(OUT)/client.moc
+$(OUT)/kcm_sfera.so: client.cpp trust_client.h $(MACHINE_CLIENT_HEADERS) $(OUT)/client.moc
 	$(CXX) $(FLAGS) -shared -pthread -I"$(OUT)" $(KCM_INCLUDES) $(shell pkg-config --cflags $(GUI)) \
 	    "$<" $(LDFLAGS) $(KCM_LIBS) $(shell pkg-config --libs $(GUI)) -o "$@"
 
 $(OUT)/trust_client_test.moc: tests/trust_client_test.cpp | $(OUT)
-	$(MOC) $(shell pkg-config --cflags $(TRUST_TEST)) "$<" -o "$@"
+	$(MOC) $(shell pkg-config --cflags $(DBUS_TEST)) "$<" -o "$@"
 
 $(OUT)/trust-client-test: tests/trust_client_test.cpp trust_client.h $(OUT)/trust_client_test.moc
-	$(CXX) $(FLAGS) -I"$(OUT)" $(shell pkg-config --cflags $(TRUST_TEST)) \
-	    "$<" $(LDFLAGS) $(shell pkg-config --libs $(TRUST_TEST)) -o "$@"
+	$(CXX) $(FLAGS) -I"$(OUT)" $(shell pkg-config --cflags $(DBUS_TEST)) \
+	    "$<" $(LDFLAGS) $(shell pkg-config --libs $(DBUS_TEST)) -o "$@"
+
+$(OUT)/personal_%_test.moc: tests/personal_%_test.cpp | $(OUT)
+	$(MOC) $(shell pkg-config --cflags $(GUI) Qt6Test) "$<" -o "$@"
+
+$(OUT)/personal-%-test: tests/personal_%_test.cpp tests/personal_test_bus.h tests/personal_test_panel.h $(OUT)/personal_%_test.moc client.cpp trust_client.h $(MACHINE_CLIENT_HEADERS) $(OUT)/client.moc
+	$(CXX) $(FLAGS) -pthread -I"$(OUT)" $(KCM_INCLUDES) $(shell pkg-config --cflags $(GUI) Qt6Test) \
+	    -DSFERA_TEST_FIXTURES='"$(TEST_FIXTURES)"' \
+	    "$<" $(LDFLAGS) $(KCM_LIBS) $(shell pkg-config --libs $(GUI) Qt6Test) -o "$@"
+
+$(OUT)/machine_client_test.moc: tests/machine_client_test.cpp | $(OUT)
+	$(MOC) $(shell pkg-config --cflags $(MACHINE_CLIENT_TEST)) "$<" -o "$@"
+
+$(OUT)/machine-client-test: tests/machine_client_test.cpp $(MACHINE_PANEL_TEST_HEADERS) $(OUT)/machine_client_test.moc
+	$(CXX) $(FLAGS) -I"$(OUT)" $(shell pkg-config --cflags $(MACHINE_CLIENT_TEST)) \
+	    -DSFERA_TEST_FIXTURES='"$(TEST_FIXTURES)"' \
+	    "$<" $(LDFLAGS) $(shell pkg-config --libs $(MACHINE_CLIENT_TEST)) -o "$@"
 
 $(OUT)/public_certificate_test.moc: tests/public_certificate_test.cpp | $(OUT)
 	$(MOC) $(shell pkg-config --cflags $(CERT_TEST)) "$<" -o "$@"
@@ -60,7 +79,7 @@ $(OUT)/moc_machine_service.cpp: machine_service.h | $(OUT)
 $(OUT)/machine_service_test.moc: tests/machine_service_test.cpp | $(OUT)
 	$(MOC) $(shell pkg-config --cflags $(MACHINE_TEST)) "$<" -o "$@"
 
-$(OUT)/machine-service-test: tests/machine_service_test.cpp $(MACHINE_SOURCES) $(MACHINE_HEADERS) $(OUT)/moc_machine_service.cpp $(OUT)/machine_service_test.moc
+$(OUT)/machine-service-test: tests/machine_service_test.cpp $(MACHINE_PANEL_TEST_HEADERS) $(MACHINE_SOURCES) $(MACHINE_HEADERS) $(OUT)/moc_machine_service.cpp $(OUT)/machine_service_test.moc
 	$(CXX) $(FLAGS) -I"$(OUT)" $(shell pkg-config --cflags $(MACHINE_TEST)) \
 	    -DSFERA_TEST_FIXTURES='"$(TEST_FIXTURES)"' \
 	    $(filter %.cpp,$^) $(LDFLAGS) $(shell pkg-config --libs $(MACHINE_TEST)) -o "$@"

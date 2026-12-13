@@ -1,7 +1,7 @@
 {
     "KPlugin": {
-        "Description": "Manage personal certificates and sign files",
-        "Description[ru]": "Управление личными сертификатами и подпись файлов",
+        "Description": "Manage personal and machine certificates, sign files, and view system trust",
+        "Description[ru]": "Управление личными и машинными сертификатами, подпись файлов и просмотр системного доверия",
         "Icon": "preferences-desktop-cryptography",
         "Name": "Sfera",
         "Name[ru]": "Сфера"

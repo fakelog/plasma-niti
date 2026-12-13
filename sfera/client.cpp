@@ -1,10 +1,11 @@
+#include "client_input.h"
+#include "machine_panel.h"
 #include "trust_client.h"
 
 #include <KCModule>
 #include <KPluginFactory>
 #include <QAccessible>
 #include <QByteArray>
-#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QDBusArgument>
@@ -39,7 +40,6 @@
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTemporaryFile>
-#include <QTimer>
 #include <QUuid>
 #include <QVBoxLayout>
 #include <algorithm>
@@ -52,34 +52,20 @@
 #include <pthread.h>
 #include <signal.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
 
+using SferaUi::text;
+
 namespace {
+
+using SferaUi::Fd;
+using SferaUi::MaxInput;
+using SferaUi::openInput;
 
 constexpr auto Service = "ru.medusa.sfera.Credentials1";
 constexpr auto ObjectPath = "/ru/medusa/sfera/Credentials1";
-constexpr qint64 MaxInput = 16 * 1024 * 1024;
 constexpr qsizetype MaxPassword = 4096;
-
-QString text(const char *value)
-{
-    return QCoreApplication::translate("Sfera", value);
-}
-
-class Fd {
-public:
-    explicit Fd(int value) : value(value) {}
-    ~Fd() { if (value >= 0) ::close(value); }
-    Fd(const Fd &) = delete;
-    Fd &operator=(const Fd &) = delete;
-    Fd(Fd &&other) noexcept : value(std::exchange(other.value, -1)) {}
-    int get() const { return value; }
-
-private:
-    int value;
-};
 
 void erase(QByteArray &bytes)
 {
@@ -241,21 +227,6 @@ private:
     QLabel &m_error;
 };
 
-std::optional<Fd> openInput(const QString &path, QString &error)
-{
-    Fd fd(::open(QFile::encodeName(path).constData(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY));
-    struct stat st {};
-    if (fd.get() < 0 || ::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode)) {
-        error = text("Select a readable, regular local file.");
-        return std::nullopt;
-    }
-    if (st.st_size > MaxInput) {
-        error = text("Select a file no larger than 16 MiB.");
-        return std::nullopt;
-    }
-    return fd;
-}
-
 QString publish(const QString &path, const QByteArray &bytes)
 {
     const QFileInfo target(path);
@@ -410,8 +381,8 @@ public:
         heading->setFont(headingFont);
         layout->addWidget(heading);
         auto *description = new QLabel(
-            text("Import a PKCS#12 identity or use a personal certificate to sign a file. "
-                 "Import does not change system trust."), this);
+            text("Personal certificates do not change system trust. "
+                 "Certificate export saves only the public certificate."), this);
         description->setWordWrap(true);
         layout->addWidget(description);
 
@@ -477,19 +448,13 @@ public:
             QDBusServiceWatcher::WatchForOwnerChange, this);
         connect(ownerWatcher, &QDBusServiceWatcher::serviceOwnerChanged, this,
             [this](const QString &, const QString &, const QString &newOwner) {
-                ++m_serviceOwnerGeneration;
-                m_serviceAbsent = newOwner.isEmpty();
-                m_deleteUnsupported = false;
-                if (m_status->text() == deleteUnsupportedMessage())
-                    m_status->clear();
-                updateActions();
+                serviceChanged(newOwner);
             });
 
         const bool canPassFd = m_bus.connectionCapabilities().testFlag(QDBusConnection::UnixFileDescriptorPassing);
         if (!canPassFd)
             m_import->setToolTip(text("Import requires file descriptor passing on the session bus."));
-        updateActions();
-        QTimer::singleShot(0, this, [this] { refresh(); });
+        refresh();
     }
 
     ~Panel() override
@@ -510,7 +475,7 @@ private:
     };
 
     enum class Phase { Idle, ResolvingOwner, AwaitingPassword, Beginning, Authorizing, PasswordSent, Cancelling, Finishing };
-    enum class ReplyMode { Default, Interactive, InteractiveExistingOwner };
+    enum class ReplyMode { Default, Interactive };
 
     QDBusPendingCallWatcher *request(const QDBusConnection &bus, const QString &destination,
                                      const QString &method, const QVariantList &args, ReplyMode mode)
@@ -519,29 +484,39 @@ private:
         message.setArguments(args);
         const bool interactive = mode != ReplyMode::Default;
         message.setInteractiveAuthorizationAllowed(interactive);
-        if (mode == ReplyMode::InteractiveExistingOwner)
+        if (destination.startsWith(u':'))
             message.setAutoStartService(false);
         // The broker bounds interactive authorization separately from the 60s password window.
         return new QDBusPendingCallWatcher(
             bus.asyncCall(message, interactive ? std::numeric_limits<int>::max() : -1), this);
     }
 
-    QDBusPendingCallWatcher *requestBusDaemon(const QString &method, const QVariantList &args)
+    template<typename Done>
+    void checkOwner(const QDBusConnection &bus, Done done)
     {
+        setStatus(text("Checking the Sfera certificate service…"), true);
         auto message = QDBusMessage::createMethodCall(
             QStringLiteral("org.freedesktop.DBus"), QStringLiteral("/org/freedesktop/DBus"),
-            QStringLiteral("org.freedesktop.DBus"), method);
-        message.setArguments(args);
-        return new QDBusPendingCallWatcher(m_importBus->asyncCall(message), this);
+            QStringLiteral("org.freedesktop.DBus"), QStringLiteral("GetNameOwner"));
+        message << QString::fromLatin1(Service);
+        await<QString>(new QDBusPendingCallWatcher(bus.asyncCall(message), this),
+            [this, done = std::move(done)](const auto &reply) {
+                if (reply.isError() || reply.value() != m_owner) {
+                    serviceChanged({});
+                    return;
+                }
+                done();
+            });
     }
 
     template<typename T, typename Done>
     void await(QDBusPendingCallWatcher *watcher, Done done)
     {
-        connect(watcher, &QDBusPendingCallWatcher::finished, this, [watcher, done = std::move(done)] {
-            const QDBusPendingReply<T> reply(*watcher);
+        connect(watcher, &QDBusPendingCallWatcher::finished, this,
+                [this, generation = m_generation, watcher, done = std::move(done)] {
             watcher->deleteLater();
-            done(reply);
+            if (generation == m_generation)
+                done(QDBusPendingReply<T>(*watcher));
         });
     }
 
@@ -561,17 +536,22 @@ private:
         return &m_certificates[row];
     }
 
+    bool supports(QLatin1StringView operation) const
+    {
+        return !m_owner.isEmpty() && m_bus.isConnected() && m_implemented.contains(operation);
+    }
+
     void updateActions()
     {
         const auto *selected = selection();
-        const bool connected = m_bus.isConnected();
         m_refresh->setEnabled(!m_busy);
-        m_import->setEnabled(!m_busy && connected && !m_serviceAbsent &&
+        m_import->setEnabled(!m_busy && supports(QLatin1StringView("import-pkcs12")) &&
                              m_bus.connectionCapabilities().testFlag(QDBusConnection::UnixFileDescriptorPassing));
-        m_sign->setEnabled(!m_busy && connected && selected &&
+        m_sign->setEnabled(!m_busy && supports(QLatin1StringView("sign")) && selected &&
                            !signatureFormat(selected->certificate.publicKey().algorithm()).isEmpty());
         m_export->setEnabled(!m_busy && selected);
-        m_delete->setEnabled(!m_busy && connected && !m_serviceAbsent && !m_deleteUnsupported && selected);
+        m_delete->setEnabled(!m_busy && supports(QLatin1StringView("delete")) &&
+                             m_owner != m_noDeleteOwner && selected);
         m_table->setEnabled(!m_busy);
         const bool waiting = m_pendingSign || m_pendingDelete;
         m_cancel->setText(waiting ? text("Stop &Waiting") : text("&Cancel Import"));
@@ -582,7 +562,10 @@ private:
     void setStatus(const QString &status, bool busy = false)
     {
         m_busy = busy;
-        m_status->setText(status);
+        m_status->setText(m_outcomeUnknown
+            ? text("The outcome of an earlier personal certificate change is unknown. "
+                   "Use Refresh to check the current list.\n%1").arg(status)
+            : status);
         updateActions();
     }
 
@@ -599,7 +582,8 @@ private:
             return;
         }
         const auto &cert = selected->certificate;
-        const auto format = signatureFormat(cert.publicKey().algorithm());
+        const auto format = supports(QLatin1StringView("sign"))
+            ? signatureFormat(cert.publicKey().algorithm()) : text("Signing is unavailable");
         m_details->setPlainText(
             text("Subject: %1\nIssuer: %2\nSerial number: %3\nValid from: %4\nValid until: %5\n"
                  "Certificate ID: %6\nSigning format: %7\nCertificate trust is not evaluated.")
@@ -609,14 +593,55 @@ private:
                      format.isEmpty() ? text("Unsupported public key type") : format));
     }
 
+    void clearSnapshot()
+    {
+        ++m_generation;
+        m_owner.clear();
+        m_implemented.clear();
+        m_table->setRowCount(0);
+        m_certificates.clear();
+        m_details->clear();
+    }
+
+    void serviceChanged(const QString &newOwner)
+    {
+        m_outcomeUnknown |= m_pendingDelete != nullptr || m_phase == Phase::Finishing;
+        clearSnapshot();
+        m_pendingSign = nullptr;
+        m_pendingDelete = nullptr;
+        closeImport();
+        for (auto *watcher : findChildren<QDBusPendingCallWatcher *>(Qt::FindDirectChildrenOnly))
+            watcher->deleteLater();
+        for (auto *dialog : findChildren<QDialog *>(Qt::FindDirectChildrenOnly))
+            dialog->reject();
+        const auto message = text("The Sfera certificate service changed. %1");
+        if (newOwner.isEmpty())
+            setStatus(message.arg(text("Refresh to check availability.")));
+        else
+            refresh({}, message);
+    }
+
+    static bool validCapabilities(const QVariantMap &fields)
+    {
+        const auto provider = fields.value(QStringLiteral("provider_id"));
+        const auto scope = fields.value(QStringLiteral("store_scope"));
+        const auto exports = fields.value(QStringLiteral("broker_exports_private_keys"));
+        const auto guaranteed = fields.value(QStringLiteral("non_extractable_guaranteed"));
+        return provider.metaType() == QMetaType::fromType<QString>() && !provider.toString().trimmed().isEmpty()
+            && scope.metaType() == QMetaType::fromType<QString>() && scope.toString() == QStringLiteral("user")
+            && fields.value(QStringLiteral("implemented")).metaType() == QMetaType::fromType<QStringList>()
+            && exports.metaType() == QMetaType::fromType<bool>() && !exports.toBool()
+            && guaranteed.metaType() == QMetaType::fromType<bool>()
+            && (provider.toString() != QStringLiteral("secret-service") || !guaranteed.toBool());
+    }
+
     void refresh(QString preferredId = {}, const QString &statusFormat = {})
     {
         if (preferredId.isEmpty()) {
             if (const auto *selected = selection())
                 preferredId = selected->id;
         }
-        m_table->setRowCount(0);
-        m_certificates.clear();
+        clearSnapshot();
         const auto status = [this, statusFormat](const QString &message, bool busy = false) {
             setStatus(statusFormat.isEmpty() ? message : statusFormat.arg(message), busy);
         };
@@ -624,19 +649,52 @@ private:
             status(text("The desktop session bus is unavailable."));
             return;
         }
-        status(text("Loading personal certificates…"), true);
-        auto *watcher = request(m_bus, Service, QStringLiteral("List"), {}, ReplyMode::Default);
+        status(text("Checking personal certificate capabilities…"), true);
+        call<QVariantMap>(m_bus, Service, QStringLiteral("GetCapabilities"), {},
+            [this, preferredId, status, reconcile = statusFormat.isEmpty()](const auto &reply) {
+                const auto message = reply.reply();
+                const bool legacy = reply.isError() &&
+                    reply.error().name() == QStringLiteral("org.freedesktop.DBus.Error.UnknownMethod");
+                if (reply.isError() && !legacy) {
+                    status(brokerError(reply.error()));
+                    return;
+                }
+                if (!message.service().startsWith(u':') ||
+                    (!legacy && (message.signature() != QStringLiteral("a{sv}") || !validCapabilities(reply.value())))) {
+                    status(text("The Sfera certificate service returned invalid capabilities."));
+                    return;
+                }
+                m_owner = message.service();
+                m_implemented = legacy
+                    ? QStringList{QStringLiteral("list"), QStringLiteral("import-pkcs12"),
+                                  QStringLiteral("sign"), QStringLiteral("delete")}
+                    : reply.value().value(QStringLiteral("implemented")).toStringList();
+                if (!supports(QLatin1StringView("list"))) {
+                    status(text("Listing personal certificates is unavailable."));
+                    return;
+                }
+                status(text("Loading personal certificates…"), true);
+                loadCertificates(preferredId, status, reconcile);
+            });
+    }
+
+    template<typename Status>
+    void loadCertificates(const QString &preferredId, Status status, bool reconcile)
+    {
+        auto *watcher = request(m_bus, m_owner, QStringLiteral("List"), {}, ReplyMode::Default);
         connect(watcher, &QDBusPendingCallWatcher::finished, this,
-            [this, watcher, preferredId, status] {
+            [this, generation = m_generation, watcher, preferredId, status, reconcile] {
                 const auto reply = watcher->reply();
                 watcher->deleteLater();
+                if (generation != m_generation)
+                    return;
                 if (reply.type() == QDBusMessage::ErrorMessage) {
                     const QDBusError error(reply);
-                    m_serviceAbsent = serviceAbsent(error);
+                    if (serviceAbsent(error))
+                        clearSnapshot();
                     status(brokerError(error));
                     return;
                 }
-                m_serviceAbsent = false;
                 const auto args = reply.arguments();
                 if (reply.type() != QDBusMessage::ReplyMessage || reply.signature() != QStringLiteral("aay") ||
                     args.size() != 1 || args.constFirst().metaType() != QMetaType::fromType<QDBusArgument>()) {
@@ -661,21 +719,25 @@ private:
                     if (id == preferredId)
                         m_table->selectRow(row);
                 }
+                if (reconcile && unreadable == 0)
+                    m_outcomeUnknown = false;
                 if (unreadable != 0)
                     status(text("Some certificate records could not be read."));
                 else if (certificates.isEmpty())
-                    status(text("No personal certificates. Import a .p12 or .pfx file to get started."));
+                    status(text("No personal certificates."));
                 else
-                    status(text("Select a certificate to sign a file, export the public certificate, or delete it."));
+                    status(text("Select a personal certificate to see its details."));
             });
     }
 
     template<typename Done>
     void openDialog(QDialog *dialog, Done done)
     {
-        connect(dialog, &QDialog::finished, this, [dialog, done = std::move(done)](int result) {
+        connect(dialog, &QDialog::finished, this,
+                [this, generation = m_generation, dialog, done = std::move(done)](int result) {
             dialog->deleteLater();
-            done(result);
+            if (generation == m_generation)
+                done(result);
         });
         dialog->open();
     }
@@ -729,15 +791,19 @@ private:
         });
         entry->setFocus();
         openDialog(dialog, [this, container](int result) {
-            if (result == QDialog::Accepted)
-                beginImport(container);
-            else
+            if (result == QDialog::Accepted) {
+                m_phase = Phase::ResolvingOwner;
+                checkOwner(*m_importBus, [this, container] { beginImport(container); });
+            } else {
                 endImport(text("Import cancelled."));
+            }
         });
     }
 
     void startImport()
     {
+        if (!m_import->isEnabled())
+            return;
         chooseFile(QFileDialog::AcceptOpen, text("Import PKCS#12"), {}, text("PKCS#12 files (*.p12 *.pfx)"),
                    [this](const QString &path) { importFile(path); });
     }
@@ -767,59 +833,16 @@ private:
             endImport(text("A session bus connection with file descriptor passing is required to import."));
             return;
         }
-        const auto serial = ++m_importSerial;
-        m_phase = Phase::ResolvingOwner;
-        setStatus(text("Connecting to the import service…"), true);
-        resolveImportOwner(serial, container, true);
-    }
-
-    void activateImportService(unsigned int serial, const QDBusUnixFileDescriptor &container)
-    {
-        await<quint32>(requestBusDaemon(QStringLiteral("StartServiceByName"), {QString::fromLatin1(Service), quint32(0)}),
-            [this, serial, container](const auto &reply) {
-                if (serial != m_importSerial || m_phase != Phase::ResolvingOwner)
-                    return;
-                if (reply.isError()) {
-                    m_serviceAbsent = serviceAbsent(reply.error());
-                    endImport(brokerError(reply.error()));
-                    return;
-                }
-                resolveImportOwner(serial, container, false);
-            });
-    }
-
-    void resolveImportOwner(unsigned int serial, const QDBusUnixFileDescriptor &container, bool activateIfMissing)
-    {
-        await<QString>(requestBusDaemon(QStringLiteral("GetNameOwner"), {QString::fromLatin1(Service)}),
-            [this, serial, container, activateIfMissing](const auto &reply) {
-                if (serial != m_importSerial || m_phase != Phase::ResolvingOwner)
-                    return;
-                if (reply.isError()) {
-                    if (activateIfMissing && nameHasNoOwner(reply.error())) {
-                        activateImportService(serial, container);
-                        return;
-                    }
-                    m_serviceAbsent = serviceAbsent(reply.error());
-                    endImport(brokerError(reply.error()));
-                    return;
-                }
-                m_importOwner = reply.value();
-                if (!m_importOwner.startsWith(u':')) {
-                    endImport(text("Could not identify the import service."));
-                    return;
-                }
-                promptPassword(container);
-            });
+        promptPassword(container);
     }
 
     void beginImport(const QDBusUnixFileDescriptor &container)
     {
         m_phase = Phase::Beginning;
         setStatus(text("Starting import…"), true);
-        call<QString>(*m_importBus, m_importOwner, QStringLiteral("BeginImport"),
+        call<QString>(*m_importBus, m_owner, QStringLiteral("BeginImport"),
                       {QVariant::fromValue(container)}, [this](const auto &reply) {
             if (reply.isError()) {
-                m_serviceAbsent = serviceAbsent(reply.error());
                 endImport(m_phase == Phase::Cancelling ? m_cancelStatus : brokerError(reply.error()));
                 return;
             }
@@ -840,12 +863,12 @@ private:
     {
         m_phase = Phase::Authorizing;
         setStatus(text("Waiting for import authorization…"), true);
-        auto *watcher = request(*m_importBus, m_importOwner, QStringLiteral("AuthorizeSecret"),
+        auto *watcher = request(*m_importBus, m_owner, QStringLiteral("AuthorizeSecret"),
                                 {m_operation, QStringLiteral("pkcs12_password")}, ReplyMode::Interactive);
-        const auto serial = m_importSerial;
-        connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, serial] {
+        const auto generation = m_generation;
+        connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, generation] {
             watcher->deleteLater();
-            if (serial != m_importSerial || m_phase != Phase::Authorizing)
+            if (generation != m_generation || m_phase != Phase::Authorizing)
                 return;
             const QDBusPendingReply<QDBusUnixFileDescriptor> reply(*watcher);
             if (reply.isError()) {
@@ -862,8 +885,8 @@ private:
             m_phase = Phase::PasswordSent;
         });
         // The pending reply can still own the channel. Finish only after that reply is released.
-        connect(watcher, &QObject::destroyed, this, [this, serial] {
-            if (serial == m_importSerial && m_phase == Phase::PasswordSent)
+        connect(watcher, &QObject::destroyed, this, [this, generation] {
+            if (generation == m_generation && m_phase == Phase::PasswordSent)
                 finishImport();
         });
     }
@@ -872,14 +895,15 @@ private:
     {
         m_phase = Phase::Finishing;
         setStatus(text("Completing import…"), true);
-        call<QString>(*m_importBus, m_importOwner, QStringLiteral("FinishImport"), {m_operation},
+        call<QString>(*m_importBus, m_owner, QStringLiteral("FinishImport"), {m_operation},
             [this](const auto &reply) {
                 if (reply.isError()) {
                     if (reply.error().type() == QDBusError::NoReply ||
                         reply.error().type() == QDBusError::Timeout ||
                         reply.error().type() == QDBusError::TimedOut ||
                         reply.error().type() == QDBusError::Disconnected) {
-                        cancelImport(text("Import outcome could not be confirmed. Refresh before retrying."));
+                        m_outcomeUnknown = true;
+                        cancelImport(text("Refresh before retrying the import."));
                     } else {
                         cancelImport(brokerError(reply.error()));
                     }
@@ -906,7 +930,7 @@ private:
 
     void sendCancel()
     {
-        call<void>(*m_importBus, m_importOwner, QStringLiteral("Cancel"), {m_operation},
+        call<void>(*m_importBus, m_owner, QStringLiteral("Cancel"), {m_operation},
                    [this](const auto &) { endImport(m_cancelStatus); });
     }
 
@@ -915,8 +939,8 @@ private:
         m_password.clear();
         m_phase = Phase::Idle;
         m_operation.clear();
-        m_importOwner.clear();
         if (m_importBus) {
+            ++m_generation;
             QDBusConnection::disconnectFromBus(m_importConnectionName);
             m_importBus.reset();
         }
@@ -931,20 +955,21 @@ private:
     void signFile()
     {
         const auto *selected = selection();
-        if (!selected)
+        if (!selected || !m_sign->isEnabled())
             return;
         const auto id = selected->id;
         const auto format = signatureFormat(selected->certificate.publicKey().algorithm());
         if (format.isEmpty())
             return;
         chooseFile(QFileDialog::AcceptOpen, text("Choose a File to Sign"), {}, {},
-                   [this, id, format](const QString &path) { signFile(path, id, format); });
+                   [this, id, format](const QString &path) {
+                       if (!path.isEmpty())
+                           checkOwner(m_bus, [this, path, id, format] { signFile(path, id, format); });
+                   });
     }
 
     void signFile(const QString &path, const QString &id, const QString &format)
     {
-        if (path.isEmpty())
-            return;
         QString error;
         auto input = openInput(path, error);
         if (!input) {
@@ -965,7 +990,7 @@ private:
             setStatus(text("Select a file no larger than 16 MiB."));
             return;
         }
-        auto *watcher = request(m_bus, Service, QStringLiteral("Sign"), {id, data}, ReplyMode::Interactive);
+        auto *watcher = request(m_bus, m_owner, QStringLiteral("Sign"), {id, data}, ReplyMode::Interactive);
         m_pendingSign = watcher;
         setStatus(text("Waiting for signing authorization and signature…"), true);
         await<QByteArray>(watcher, [this, watcher, path, format](const auto &reply) {
@@ -1020,10 +1045,9 @@ private:
     void confirmDelete()
     {
         const auto *selected = selection();
-        if (!selected)
+        if (!selected || !m_delete->isEnabled())
             return;
         const auto id = selected->id;
-        const auto ownerGeneration = m_serviceOwnerGeneration;
         auto *confirmation = new QMessageBox(QMessageBox::Warning, text("Delete Personal Certificate"),
             text("Permanently delete this personal certificate and its private key from Sfera?\n\n%1\n%2")
                 .arg(name(selected->certificate.subjectDisplayName()), id),
@@ -1034,25 +1058,22 @@ private:
         confirmation->setEscapeButton(QMessageBox::Cancel);
         m_busy = true;
         updateActions();
-        openDialog(confirmation, [this, confirmation, remove, id, ownerGeneration](int) {
+        openDialog(confirmation, [this, confirmation, remove, id](int) {
             if (confirmation->clickedButton() != remove) {
                 m_busy = false;
                 updateActions();
-            } else if (m_serviceAbsent || ownerGeneration != m_serviceOwnerGeneration) {
-                refresh(id, text("The Sfera service changed. No deletion request was sent. %1"));
             } else {
-                deleteCertificate(id);
+                checkOwner(m_bus, [this, id] { deleteCertificate(id); });
             }
         });
     }
 
     void deleteCertificate(const QString &id)
     {
-        const auto ownerGeneration = m_serviceOwnerGeneration;
-        auto *watcher = request(m_bus, Service, QStringLiteral("Delete"), {id}, ReplyMode::InteractiveExistingOwner);
+        auto *watcher = request(m_bus, m_owner, QStringLiteral("Delete"), {id}, ReplyMode::Interactive);
         m_pendingDelete = watcher;
         setStatus(text("Waiting for deletion authorization and result…"), true);
-        await<void>(watcher, [this, watcher, id, ownerGeneration](const auto &reply) {
+        await<void>(watcher, [this, watcher, id](const auto &reply) {
             if (m_pendingDelete != watcher)
                 return;
             m_pendingDelete = nullptr;
@@ -1063,7 +1084,7 @@ private:
             }
             const auto error = reply.isError() ? reply.error() : QDBusError(QDBusError::InvalidSignature, {});
             if (serviceAbsent(error))
-                m_serviceAbsent = true;
+                clearSnapshot();
             switch (error.type()) {
             case QDBusError::NoReply:
             case QDBusError::Timeout:
@@ -1071,14 +1092,11 @@ private:
             case QDBusError::Disconnected:
             case QDBusError::NoServer:
             case QDBusError::InvalidSignature:
-                refresh(id, text("Deletion outcome could not be confirmed. %1"));
+                m_outcomeUnknown = true;
+                refresh(id, text("Checking the list after deletion. %1"));
                 return;
             case QDBusError::UnknownMethod:
-                if (ownerGeneration != m_serviceOwnerGeneration) {
-                    setStatus({});
-                    return;
-                }
-                m_deleteUnsupported = true;
+                m_noDeleteOwner = m_owner;
                 setStatus(deleteUnsupportedMessage());
                 return;
             default:
@@ -1099,7 +1117,8 @@ private:
         auto *watcher = std::exchange(m_pendingDelete, nullptr);
         watcher->disconnect(this);
         watcher->deleteLater();
-        refresh({}, text("Stopped waiting. Deletion outcome could not be confirmed. %1"));
+        m_outcomeUnknown = true;
+        refresh({}, text("Stopped waiting for deletion. %1"));
     }
 
     template<typename Done>
@@ -1147,13 +1166,13 @@ private:
     QDBusPendingCallWatcher *m_pendingDelete = nullptr;
     Phase m_phase = Phase::Idle;
     bool m_busy = false;
-    bool m_serviceAbsent = false;
-    bool m_deleteUnsupported = false;
-    quint64 m_serviceOwnerGeneration = 0;
-    unsigned int m_importSerial = 0;
+    bool m_outcomeUnknown = false;
+    QString m_noDeleteOwner;
+    quint64 m_generation = 0;
+    QString m_owner;
+    QStringList m_implemented;
     PasswordBuffer m_password;
     QString m_operation;
-    QString m_importOwner;
     QString m_cancelStatus;
 };
 
@@ -1325,6 +1344,7 @@ public:
         layout->setContentsMargins(0, 0, 0, 0);
         auto *tabs = new QTabWidget(container);
         tabs->addTab(new Panel(tabs), text("Personal Certificates"));
+        tabs->addTab(new MachinePanel(tabs), text("Machine Certificates"));
         auto *trust = new TrustPanel(tabs);
         tabs->addTab(trust, text("System Trust"));
         connect(tabs, &QTabWidget::currentChanged, trust, [tabs, trust](int) {

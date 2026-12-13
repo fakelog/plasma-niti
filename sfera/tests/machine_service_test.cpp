@@ -1,6 +1,6 @@
 #include "machine_catalog.h"
 #include "machine_service.h"
-#include "machine_test_bus.h"
+#include "machine_test_panel.h"
 
 #include <QCryptographicHash>
 #include <QDBusArgument>
@@ -335,6 +335,7 @@ private:
 };
 
 // The authority, service and direct test client have separate connections.
+// The panel uses Qt's default systemBus connection on the same private bus.
 class Fixture {
 public:
     explicit Fixture(const QString &tag)
@@ -1045,6 +1046,71 @@ private slots:
         QCOMPARE(int(fixture.audit().size()), 4);
     }
 
+    void panelChangesCatalogOnlyAfterConfirmationAndAuthorization()
+    {
+        Fixture fixture(QStringLiteral("panel"));
+        QVERIFY(fixture.prepare());
+        QVERIFY(fixture.serve());
+        const auto sender = QDBusConnection::systemBus().baseService();
+        QVERIFY(sender.startsWith(QLatin1Char(':')) && sender != fixture.clientName());
+        const MachineCatalog catalog(fixture.metadataDirectory(), fixture.certificatesDirectory());
+        const auto id = QString::fromLatin1(clientId);
+        Tab tab;
+
+        // Each completed action on the same connection also accounts for any
+        // calls sent by an earlier cancelled dialog.
+        qsizetype calls = 0;
+        const auto completed = [&](const char *action, const QString &result, const QString &confirmed = {}) {
+            ++calls;
+            const auto &checks = fixture.authority().checks();
+            return checks.size() == calls && fixture.audit().size() == calls
+                && checks.last().action == QLatin1String(action) && checks.last().flags == 1
+                && expectAuditRecord(fixture, fixture.audit().last(), action, result, confirmed,
+                                     action, {clientDer}, sender);
+        };
+
+        QVERIFY(tab.chooseFile(false));
+        fixture.authority().setDecision(Authority::Decision::Deny);
+        QVERIFY(tab.chooseFile(true));
+        QTRY_VERIFY(tab.shows("denied"));
+        QVERIFY(completed(importAction, "Denied"));
+        QList<QByteArray> ids;
+        QCOMPARE(catalog.list({}, 128, ids), MachineCatalog::Error::None);
+        QVERIFY(ids.isEmpty());
+
+        fixture.authority().setDecision(Authority::Decision::Allow);
+        QVERIFY(tab.chooseFile(true));
+        QTRY_VERIFY(tab.shows(id));
+        QVERIFY(completed(importAction, "Success", id));
+        tab.first->click();
+        QTRY_COMPARE(tab.ids->count(), 1);
+        QCOMPARE(tab.ids->item(0)->text(), id);
+        QVERIFY(completed(readAction, "Success"));
+
+        tab.ids->setCurrentRow(0);
+        auto *box = tab.askToDelete();
+        QVERIFY(box);
+        box->button(QMessageBox::Cancel)->click();
+        fixture.authority().setDecision(Authority::Decision::Deny);
+        QVERIFY(tab.confirmDeletion(id));
+        QTRY_VERIFY(tab.shows("denied"));
+        QVERIFY(completed(deleteAction, "Denied"));
+        QByteArray der;
+        QCOMPARE(catalog.get(clientId, der), MachineCatalog::Error::None);
+        QCOMPARE(der, clientDer);
+
+        fixture.authority().setDecision(Authority::Decision::Allow);
+        QVERIFY(tab.confirmDeletion(id));
+        QTRY_VERIFY(tab.shows("deleted"));
+        QVERIFY(completed(deleteAction, "Success", id));
+        tab.first->click();
+        QTRY_VERIFY(tab.shows("empty"));
+        QCOMPARE(tab.ids->count(), 0);
+        QVERIFY(completed(readAction, "Success"));
+        QCOMPARE(catalog.get(clientId, der), MachineCatalog::Error::NotFound);
+        QVERIFY(checkAuthorityChecks(fixture, sender));
+    }
+
     void authorizedImportReadsBackAndKeepsOneIdentifier()
     {
         Fixture fixture(QStringLiteral("import"));
@@ -1249,12 +1315,33 @@ private slots:
                      qPrintable(name));
         }
 
+        const auto privateRoot = QString::fromLocal8Bit(qgetenv("SFERA_MACHINE_TEST_DIR"));
+        QVERIFY(!privateRoot.isEmpty());
+        const QList<std::pair<QString, const char *>> refusedMaterial{
+            {QStringLiteral("machine-service.key"), "ImportCertificate of a refused private key"},
+            {QStringLiteral("machine-service.p12"), "ImportCertificate of a refused container"},
+        };
+        for (const auto &[name, what] : refusedMaterial) {
+            const auto path = privateRoot + QLatin1Char('/') + name;
+            const int descriptor = openPath(path, O_RDONLY | O_NOFOLLOW);
+            QVERIFY(descriptor >= 0);
+            const auto closeDescriptor = qScopeGuard([&] { ::close(descriptor); });
+            struct ::stat status;
+            QVERIFY(::fstat(descriptor, &status) == 0);
+            QVERIFY(S_ISREG(status.st_mode));
+            QVERIFY(status.st_size > 0);
+            const auto materialAudited = fixture.audit().size();
+            const auto materialReply = fixture.importDescriptor(descriptor);
+            QVERIFY(expectError(materialReply, "InvalidCertificate", what));
+            QVERIFY(expectAudit(fixture, materialAudited, materialReply, importAction, QString(), what));
+        }
+
         QVERIFY(fixture.storedCertificateFiles().isEmpty());
         QVERIFY(!QFileInfo::exists(fixture.metadataDirectory() + QStringLiteral("/catalog.sqlite3")));
-        QCOMPARE(int(fixture.audit().size()), int(rejected.size()));
+        QCOMPARE(int(fixture.audit().size()), int(rejected.size() + 2));
         // CheckAuthorization still ran for each refused import, and it ran
         // before the payload was validated.
-        QCOMPARE(int(fixture.authority().checks().size()), int(rejected.size()));
+        QCOMPARE(int(fixture.authority().checks().size()), int(rejected.size() + 2));
         QVERIFY(checkAuthorityChecks(fixture));
 
         const auto audited = fixture.audit().size();
@@ -1560,5 +1647,13 @@ private slots:
     }
 };
 
-QTEST_GUILESS_MAIN(MachineServiceTest)
+int main(int argc, char **argv)
+{
+    if (!validMachinePanelEnvironment())
+        return 1;
+    QApplication app(argc, argv);
+    MachineServiceTest test;
+    return QTest::qExec(&test, argc, argv);
+}
+
 #include "machine_service_test.moc"

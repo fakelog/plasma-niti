@@ -6,14 +6,14 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "e2e" / "harness"))
-from fixtures import private_environment
+from fixtures import make_keypair, private_environment
 
 
 def interrupted(signum, _frame):
     raise SystemExit(128 + signum)
 
 
-def run(test):
+def run(test, mode=None):
     with tempfile.TemporaryDirectory(prefix="sfera-machine-bus.", dir="/tmp") as directory:
         root = Path(directory)
         address = f"unix:path={root / 'bus'}"
@@ -55,15 +55,22 @@ def run(test):
                 reported = bus.stdout.readline().rstrip("\n")
                 if reported.partition(",guid=")[0] != address:
                     raise RuntimeError("private test bus reported an unexpected address")
-                return subprocess.run([test], env=env, check=False).returncode
+                if mode is None:
+                    make_keypair(directory, "machine-service", "rsa")
+                return subprocess.run([test], cwd=root, env=env, check=False).returncode
             finally:
                 bus.terminate()
                 bus.wait()
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: run-machine-service-test.py /path/to/machine-service-test")
+    mode = None
+    arguments = sys.argv[1:]
+    if arguments and arguments[0] == "--client":
+        mode = arguments[0]
+        arguments = arguments[1:]
+    if len(arguments) != 1 or arguments[0].startswith("-"):
+        raise SystemExit("usage: run-machine-service-test.py [--client] /path/to/test-binary")
     signal.signal(signal.SIGHUP, interrupted)
     signal.signal(signal.SIGTERM, interrupted)
-    raise SystemExit(run(str(Path(sys.argv[1]).resolve(strict=True))))
+    raise SystemExit(run(str(Path(arguments[0]).resolve(strict=True)), mode=mode))
