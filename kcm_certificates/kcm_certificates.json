@@ -5,8 +5,8 @@
                 "Name": "Plasma Niti Contributors"
             }
         ],
-        "Description": "Import certificates and manage which CAs the system trusts",
-        "Description[tr]": "Sertifika içe aktarın ve sistemin hangi CA'lara güvendiğini yönetin",
+        "Description": "Manage certificates and trust using the transitional Niti helper",
+        "Description[tr]": "Niti yardımcısı ile sertifikaları ve güven ayarlarını yönetin",
         "Icon": "preferences-security",
         "Name": "Certificates & Trust",
         "Name[tr]": "Sertifikalar ve Güven",

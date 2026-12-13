@@ -7,11 +7,9 @@
 //! `org.freedesktop.DBus.GetConnectionUnixUser`, must equal the configured
 //! daemon UID. Everything else is denied by default.
 //!
-//! Only `vpn`, `vpn-read`, `cert-read` and `trust-read` are exposed; credential
-//! and trust writes arrive with the Credential Framework (M3).
-//!
-//! Secrets never cross this interface: `eap_secret`, `password`, `content_b64`
-//! and private key material are rejected before a handler runs (ADR 0005).
+//! M2 reuses the M1 agent boundary (vpn, vpn-read, cert-read and trust-read).
+//! Physical links remain with the existing unprivileged provider adapters.
+//! The agent rejects secret fields before dispatch (ADR 0005).
 
 use std::error::Error;
 
