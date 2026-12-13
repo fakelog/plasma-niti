@@ -117,18 +117,35 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
   Проверка на фикстурах: `python3 -B -m unittest discover -s tests -p 'test_overlay*.py'`.
   Вызовы удаления подменены; это не проверка установленной системы или Plasma.
 
-### 1.4 CI не собирает и не тестирует пакет
+<a id="14-ci-не-собирает-и-не-тестирует-пакет"></a>
+
+### 1.4 Проверки перед выпуском
 
 Тестовый workflow (`.github/workflows/test.yml`) содержит задания `helper`,
-`workspace` и `sfera` на `push`, `pull_request` и `workflow_dispatch`.
+`workspace` и `sfera` на `push`, `pull_request`, `workflow_dispatch` и `workflow_call`.
 Результат CI для конкретной ревизии отслеживается в
 [MED-73](https://linear.app/medusium/issue/MED-73). Локальные результаты — **историческая запись**
 (не CI, дерево ими не перепроверяется): helper 37/0 (M0-базис), workspace 188/0;
 live-polkit — отдельный `#[ignore]`-тест (12 действий, пропуск без песочницы), в
 прогон 188 не входит; тот же 188/0 на чистом добавляемом снапшоте.
 
+**Условия публикации** ([MED-75](https://linear.app/medusium/issue/MED-75)).
+`staging-release.yml` вызывает `release.yml` с `staging=true`. В обоих
+режимах ручной запуск по умолчанию выполняет проверки без публикации.
+`publish=true` разрешает создать тег и GitHub Release только после успеха
+`checks` (весь `test.yml`), `build` (архив исходников) и `package` (сборка
+этого архива). В заметки попадают SHA и ссылка на прогон. Только stable
+обновляет AUR.
+
+`package` подготавливает зависимости в одноразовом контейнере Arch,
+сверяет `.SRCINFO` с рецептом и SHA события и запускает `makepkg` без
+root и без установки собранного пакета. `build()` в `PKGBUILD` включает
+`cargo build --release --locked --workspace`, KCM и модуль QML.
+Для получения Git-исходников и зависимостей Cargo нужна сеть или кэш.
+Локальные проверки на фикстурах не подтверждают сборку в GitHub Actions.
+
 **Ревизия выпуска** ([MED-77](https://linear.app/medusium/issue/MED-77)).
-Перед тегированием `release.yml` и `staging-release.yml` запускают
+При подготовке архива и перед публикацией `release.yml` запускает
 `bash .github/scripts/pin-release-source.sh "$VERSION"` (версия без `v`).
 Скрипт сверяет `HEAD` и существующий тег `v${VERSION}` с `GITHUB_SHA`.
 При совпадении он записывает SHA события в `PKGBUILD` и `.SRCINFO`.
@@ -264,11 +281,10 @@ Polkit, tracing/journald, Qt6/QML/Kirigami для Plasma.
    `systemd/{niti-daemon,niti-system-agent}.service` + `niti.conf`,
    `dbus/org.niti.v1.{conf,service}`, `dbus/org.nifi.SystemAgent.conf` +
    `.service`, `polkit/org.niti.v1.policy` (12 действий) + переходная
-   `polkit/org.kde.niti.helper.policy`. Доказательство того, что пакет
-   собирается (`makepkg`) и юниты/сервисы/конфы корректно устанавливаются —
-   не выполнялось: `test.yml` не подтверждает сборку пакета (`makepkg` не
-   запускался) и не проверяет установку — результаты CI в
-   [MED-73](https://linear.app/medusium/issue/MED-73), запуск и исключения в TESTING §1. «Ни одного
+   `polkit/org.kde.niti.helper.policy`. Задание `package` в `release.yml`
+   требует сборку, но не проверяет установку юнитов, служб и конфигурации.
+   Результат `test.yml` в [MED-73](https://linear.app/medusium/issue/MED-73)
+   не включает эту сборку (см. [тестирование](TESTING.md) §1). «Ни одного
    `.service`/`dbus/`/`systemd/` в дереве» — больше неверно (M1); верно для
    целевой раскладки `/etc/niti`, `/var/lib/niti/{profiles,credentials,
    migrations}`, `/run/niti/providers`, `/usr/share/niti` — их нет.

@@ -1,57 +1,58 @@
 name: Release
 
 permissions:
-  contents: write
+  contents: read
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the verified release and update AUR
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      publish:
+        type: boolean
+        default: false
+      staging:
+        type: boolean
+        required: true
 
 jobs:
+  checks:
+    uses: ./.github/workflows/test.yml
+
   build:
     runs-on: ubuntu-latest
+    env:
+      CHANNEL: ${{ inputs.staging && 'staging' || 'stable' }}
     outputs:
       version: ${{ steps.version.outputs.version }}
       release_filename: ${{ steps.package.outputs.release_filename }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - name: Check out the event commit with tags
+        run: |
+          git clone --no-checkout "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" .
+          git switch --detach "$GITHUB_SHA"
 
       - name: Set Version
         id: version
         run: |
-          VERSION=$(grep -oP '^pkgver=\K[0-9]+\.[0-9]+\.[0-9]+' PKGBUILD)
-          if [ -z "$VERSION" ]; then
-            echo "Error: Version not found in PKGBUILD"
-            exit 1
+          VERSION=$(grep -oP '^pkgver=\K[0-9]+\.[0-9]+\.[0-9]+$' PKGBUILD)
+          if [[ $CHANNEL == staging ]]; then
+            stable=$(git describe --tags --abbrev=0 --exclude='*-*' HEAD 2>/dev/null || true)
+            VERSION="${VERSION}-staging.$(git rev-list --count "${stable:+$stable..}HEAD")"
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Pin package source to the release commit
         run: bash .github/scripts/pin-release-source.sh "${{ steps.version.outputs.version }}"
 
-      - name: Create and Push Git Tag
-        env:
-          EMAIL: ${{ secrets.EMAIL }}
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          git config user.name "fakelog"
-          git config user.email "${EMAIL:-fakelog@users.noreply.github.com}"
-          git remote set-url origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
-
-          TAG="v${VERSION}"
-          if git rev-parse "$TAG" >/dev/null 2>&1; then
-            echo "Tag $TAG already exists, skipping."
-          else
-            git tag "$TAG"
-            git push origin "$TAG"
-          fi
-
       - name: Generate Changelog
         run: |
           bash .github/scripts/generate-changelog.sh \
-            --mode stable \
+            --mode "$CHANNEL" \
             --version "${{ steps.version.outputs.version }}" \
             --output release_notes.md
 
@@ -69,38 +70,91 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: plasma-niti-release-assets
+          if-no-files-found: error
           path: |
             ${{ steps.package.outputs.release_filename }}
             release_notes.md
 
-  publish:
-    runs-on: ubuntu-latest
+  package:
     needs: build
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         with:
-          fetch-depth: 0
+          name: plasma-niti-release-assets
 
-      - name: Pin AUR source to the release commit
-        run: bash .github/scripts/pin-release-source.sh "${{ needs.build.outputs.version }}"
+      - name: Build the release package without installing it
+        shell: bash
+        env:
+          ARCHIVE: ${{ needs.build.outputs.release_filename }}
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d /tmp/niti-package.XXXXXXXX)
+          chown nobody "$work"
+          runuser -u nobody -- tar -xz -C "$work" < "$ARCHIVE"
+          cd "$work"
+          mapfile -t deps < <(awk '$1 == "depends" || $1 == "makedepends" {print $3}' .SRCINFO)
+          pacman -Syu --needed --noconfirm rust "${deps[@]}"
+          runuser -u nobody -- env HOME="$work" GITHUB_SHA="$GITHUB_SHA" bash .github/scripts/check-release-package.sh
+
+  publish:
+    needs:
+      - checks
+      - build
+      - package
+    if: inputs.publish
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Recheck the release tag and pin the AUR recipe
+        id: source
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          git clone --no-checkout "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" .
+          git switch --detach "$GITHUB_SHA"
+          bash .github/scripts/pin-release-source.sh "$VERSION"
+          if ! git show-ref --verify --quiet "refs/tags/v$VERSION"; then
+            echo "create_tag=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Download Artifacts
         uses: actions/download-artifact@v4
         with:
           name: plasma-niti-release-assets
 
+      - name: Link the successful release checks
+        run: |
+          printf '\n[Helper, workspace, isolated Sfera tests and Arch package build](%s/%s/actions/runs/%s) for `%s`.\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_SHA" >> release_notes.md
+
+      - name: Reserve the verified tag without overwriting concurrent releases
+        if: steps.source.outputs.create_tag == 'true'
+        uses: actions/github-script@v7
+        env:
+          TAG: v${{ needs.build.outputs.version }}
+        with:
+          script: |
+            await github.rest.git.createRef({
+              ...context.repo, ref: `refs/tags/${process.env.TAG}`, sha: context.sha
+            })
+
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.build.outputs.version }}
+          target_commitish: ${{ github.sha }}
           name: v${{ needs.build.outputs.version }}
           body_path: release_notes.md
-          prerelease: false
+          prerelease: ${{ inputs.staging || false }}
+          fail_on_unmatched_files: true
           files: |
             ${{ needs.build.outputs.release_filename }}
 
       - name: Update AUR Package
+        if: ${{ !inputs.staging }}
         uses: docker://archlinux:latest
         env:
           EMAIL: ${{ secrets.EMAIL }}

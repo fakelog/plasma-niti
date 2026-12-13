@@ -118,15 +118,11 @@ compatibility,e2e}/`, QEMU) — направление, не текущая ре
 - M1: `cargo test --workspace --locked`. История прогона и текущее покрытие
   на приватной шине различаются; см. [TESTING.md](TESTING.md).
 
-CI: `.github/workflows/test.yml` содержит задания `helper`, `workspace`
-и `sfera` на `push`, `pull_request` и `workflow_dispatch`. Результат для
-конкретного SHA фиксируется в [MED-73](https://linear.app/medusium/issue/MED-73).
-Оба workflow выпуска (`release.yml`, `staging-release.yml`)
-по-прежнему запускаются только вручную (`workflow_dispatch`) и выполняют лишь
-сборку тарбола, тег и публикацию GitHub Release/AUR; ни `cargo build --release
---locked --workspace`, ни `makepkg` с проверкой зависимостей, ни сборки KCM в
-них нет (см. `TESTING.md` §1.2). В `release.yml`/`staging-release.yml` публикация
-AUR — шаг CI; корректность AUR-пакета тестами репозитория не проверяется.
+CI: `.github/workflows/test.yml` запускает `helper`, `workspace` и `sfera`
+на `push`, `pull_request`, `workflow_dispatch` и по вызову из workflow выпуска.
+Результат конкретной ревизии — [MED-73](https://linear.app/medusium/issue/MED-73).
+Stable и staging по умолчанию только проверяют выпуск. Для публикации нужен
+явный `publish=true` и успешные [проверки релиза](PACKAGING.md#14-проверки-перед-выпуском).
 
 ### 1.4 Синхронизация с upstream
 
