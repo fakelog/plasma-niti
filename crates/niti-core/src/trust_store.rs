@@ -51,14 +51,7 @@ impl TryFrom<TrustReceiptWire> for TrustReceipt {
         {
             return Err(ApiError::ServiceUnavailable);
         }
-        let outcome = match outcome_str.as_str() {
-            "Applied" => TrustOutcome::Applied,
-            "Unchanged" => TrustOutcome::Unchanged,
-            "NotFound" => TrustOutcome::NotFound,
-            "RolledBack" => TrustOutcome::RolledBack,
-            "NotApplied" => TrustOutcome::NotApplied,
-            _ => return Err(ApiError::ServiceUnavailable),
-        };
+        let outcome = outcome_str.try_into()?;
         Ok(Self {
             operation_id,
             credential_id,

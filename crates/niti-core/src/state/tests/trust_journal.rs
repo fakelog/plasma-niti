@@ -2,6 +2,7 @@ use super::*;
 use crate::trust_store::TrustReceipt;
 use niti_helper::errors::Error as HelperError;
 use niti_helper::managed_trust::transaction::{Change, Finished, Outcome};
+use rusqlite::params;
 
 const ID: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -313,4 +314,50 @@ async fn not_applied_is_persisted_distinct_from_rollback_across_reopen() {
         Err(ApiError::Conflict)
     );
     assert!(manager.drain_events(0).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn corrupted_completed_result_object_is_rejected_after_reopen() {
+    let (manager, dir) = create_test_manager().await;
+    let noop = request("no-op", false);
+    reserve(&manager, &noop).await;
+    manager
+        .finish_trust(&noop, TrustOutcome::Unchanged)
+        .await
+        .unwrap();
+    manager
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE operations SET result = ? WHERE id = ?",
+            params![r#"{"Applied":null}"#, noop.operation_id().as_str()],
+        )
+        .unwrap();
+    let before = manager.latest_event_id().await.unwrap();
+    drop(manager);
+
+    let manager = StateManager::new(Some(get_temp_path(&dir))).await.unwrap();
+    assert_eq!(
+        manager.begin_trust(&noop, false).await,
+        Err(ApiError::ServiceUnavailable)
+    );
+    assert_eq!(
+        manager.finish_trust(&noop, TrustOutcome::Unchanged).await,
+        Err(ApiError::ServiceUnavailable)
+    );
+
+    let (status, result): (String, String) = manager
+        .conn
+        .lock()
+        .await
+        .query_row(
+            "SELECT status, result FROM operations WHERE id = ?",
+            [noop.operation_id().as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(status, "completed");
+    assert_eq!(result, r#"{"Applied":null}"#);
+    assert!(manager.drain_events(before).await.unwrap().is_empty());
 }

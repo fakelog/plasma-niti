@@ -59,6 +59,7 @@ pub enum TrustAdmission {
 
 /// Only definitive executor answers. Transport loss leaves the reservation open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub enum TrustOutcome {
     Applied,
     Unchanged,
@@ -67,6 +68,21 @@ pub enum TrustOutcome {
     /// Negative durable fence from a persisted executor answer (`Ok(NotApplied)`),
     /// distinct from the stored `Err(Failed)` rollback replay.
     NotApplied,
+}
+
+impl TryFrom<String> for TrustOutcome {
+    type Error = ApiError;
+
+    fn try_from(name: String) -> Result<Self> {
+        match name.as_str() {
+            "Applied" => Ok(Self::Applied),
+            "Unchanged" => Ok(Self::Unchanged),
+            "NotFound" => Ok(Self::NotFound),
+            "RolledBack" => Ok(Self::RolledBack),
+            "NotApplied" => Ok(Self::NotApplied),
+            _ => Err(ApiError::ServiceUnavailable),
+        }
+    }
 }
 
 impl TrustOutcome {
