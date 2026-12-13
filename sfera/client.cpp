@@ -49,6 +49,7 @@
 #include <fcntl.h>
 #include <limits>
 #include <optional>
+#include "service_owner.h"
 #include <pthread.h>
 #include <signal.h>
 #include <string.h>
@@ -495,13 +496,11 @@ private:
     void checkOwner(const QDBusConnection &bus, Done done)
     {
         setStatus(text("Checking the Sfera certificate service…"), true);
-        auto message = QDBusMessage::createMethodCall(
-            QStringLiteral("org.freedesktop.DBus"), QStringLiteral("/org/freedesktop/DBus"),
-            QStringLiteral("org.freedesktop.DBus"), QStringLiteral("GetNameOwner"));
-        message << QString::fromLatin1(Service);
-        await<QString>(new QDBusPendingCallWatcher(bus.asyncCall(message), this),
-            [this, done = std::move(done)](const auto &reply) {
-                if (reply.isError() || reply.value() != m_owner) {
+        SferaUi::resolveOwner(this, bus, QString::fromLatin1(Service), false,
+            [this, generation = m_generation, done = std::move(done)](const QString &owner) {
+                if (generation != m_generation)
+                    return;
+                if (owner.isEmpty() || owner != m_owner) {
                     serviceChanged({});
                     return;
                 }
@@ -650,8 +649,23 @@ private:
             return;
         }
         status(text("Checking personal certificate capabilities…"), true);
-        call<QVariantMap>(m_bus, Service, QStringLiteral("GetCapabilities"), {},
-            [this, preferredId, status, reconcile = statusFormat.isEmpty()](const auto &reply) {
+        SferaUi::resolveOwner(this, m_bus, QString::fromLatin1(Service), true,
+            [this, generation = m_generation, preferredId, status, reconcile = statusFormat.isEmpty()](const QString &owner) {
+                if (generation != m_generation)
+                    return;
+                if (owner.isEmpty()) {
+                    status(text("The Sfera certificate service is unavailable."));
+                    return;
+                }
+                discover(owner, preferredId, status, reconcile);
+            });
+    }
+
+    template<typename Status>
+    void discover(const QString &owner, const QString &preferredId, Status status, bool reconcile)
+    {
+        call<QVariantMap>(m_bus, owner, QStringLiteral("GetCapabilities"), {},
+            [this, owner, preferredId, status, reconcile](const auto &reply) {
                 const auto message = reply.reply();
                 const bool legacy = reply.isError() &&
                     reply.error().name() == QStringLiteral("org.freedesktop.DBus.Error.UnknownMethod");
@@ -659,12 +673,12 @@ private:
                     status(brokerError(reply.error()));
                     return;
                 }
-                if (!message.service().startsWith(u':') ||
+                if ((!message.service().isEmpty() && message.service() != owner) ||
                     (!legacy && (message.signature() != QStringLiteral("a{sv}") || !validCapabilities(reply.value())))) {
                     status(text("The Sfera certificate service returned invalid capabilities."));
                     return;
                 }
-                m_owner = message.service();
+                m_owner = owner;
                 m_implemented = legacy
                     ? QStringList{QStringLiteral("list"), QStringLiteral("import-pkcs12"),
                                   QStringLiteral("sign"), QStringLiteral("delete")}

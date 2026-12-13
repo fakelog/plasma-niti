@@ -94,8 +94,8 @@ def run(root, capabilities, panel, broker):
             with observed_calls(harness.address) as calls:
                 subprocess.run([panel, name], cwd=root, env=env, check=True)
             cases.require(("List", owner) in calls, f"{name}: no owner-bound listing")
-            cases.require(all(destination == owner for member, destination in calls
-                              if member != "GetCapabilities"), f"{name}: unpinned broker call")
+            cases.require(all(destination == owner for _, destination in calls),
+                          f"{name}: unpinned broker call")
             actions = [member for member, _ in calls if member in ("BeginImport", "Sign", "Delete")]
             cases.require(actions == ([expected[action]] if action else []),
                           f"{name}: unexpected broker request")

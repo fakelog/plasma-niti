@@ -1,5 +1,7 @@
 #pragma once
 
+#include "service_owner.h"
+
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusPendingCall>
@@ -36,7 +38,7 @@ public:
         if (!done)
             return;
         if (limit < 1 || limit > maxPageSize || owner.isEmpty() != after.isEmpty()
-            || (!owner.isEmpty() && (!isUniqueOwner(owner) || !isCanonicalId(after)))) {
+            || (!owner.isEmpty() && (!SferaUi::isUniqueOwner(owner) || !isCanonicalId(after)))) {
             QMetaObject::invokeMethod(this,
                 [done = std::move(done)] { done(Error::InvalidInput, QStringList(), QString()); },
                 Qt::QueuedConnection);
@@ -90,35 +92,14 @@ public:
 
     void resolveOwner(bool activate, std::function<void(QString)> done)
     {
-        auto message = busRequest(QStringLiteral("GetNameOwner"));
-        auto *watcher = new QDBusPendingCallWatcher(m_bus.asyncCall(message), this);
-        connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, activate, done] {
-            const QDBusPendingReply<QString> owner(*watcher);
-            watcher->deleteLater();
-            if (activate && owner.isError()
-                && owner.error().name() == QStringLiteral("org.freedesktop.DBus.Error.NameHasNoOwner")) {
-                auto start = busRequest(QStringLiteral("StartServiceByName"));
-                start << quint32(0);
-                auto *pending = new QDBusPendingCallWatcher(m_bus.asyncCall(start), this);
-                connect(pending, &QDBusPendingCallWatcher::finished, this, [this, pending, done] {
-                    const QDBusPendingReply<quint32> result(*pending);
-                    pending->deleteLater();
-                    if (result.isError())
-                        done({});
-                    else
-                        resolveOwner(false, done);
-                });
-                return;
-            }
-            done(!owner.isError() && isUniqueOwner(owner.value()) ? owner.value() : QString());
-        });
+        SferaUi::resolveOwner(this, m_bus, QString::fromLatin1(serviceName), activate, std::move(done));
     }
 
     void remove(const QString &owner, const QString &id, std::function<void(Error)> done)
     {
         if (!done)
             return;
-        if (!isUniqueOwner(owner) || !isCanonicalId(id)) {
+        if (!SferaUi::isUniqueOwner(owner) || !isCanonicalId(id)) {
             QMetaObject::invokeMethod(this, [done = std::move(done)] { done(Error::InvalidInput); },
                                       Qt::QueuedConnection);
             return;
@@ -138,25 +119,12 @@ private:
     static constexpr auto objectPath = "/ru/medusa/sfera/MachineCertificates1";
     static constexpr auto interfaceName = "ru.medusa.sfera.MachineCertificates1";
     static constexpr quint32 maxPageSize = 128;
-    static QDBusMessage busRequest(const QString &method)
-    {
-        auto message = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.DBus"),
-            QStringLiteral("/org/freedesktop/DBus"), QStringLiteral("org.freedesktop.DBus"), method);
-        message << QString::fromLatin1(serviceName);
-        return message;
-    }
     // The service may hold an interactive polkit decision for this long before it
     // settles the call, so the default D-Bus deadline would abandon a reply that is
     // still coming. The margin covers its sender checks, catalog I/O and delivery.
     static constexpr int authorizationTimeoutMs = 120'000;
     static constexpr int serviceMarginMs = 120'000;
     static constexpr int callTimeoutMs = authorizationTimeoutMs + serviceMarginMs;
-
-    static bool isUniqueOwner(const QString &name)
-    {
-        static const QRegularExpression pattern(QStringLiteral("\\A:[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)+\\z"));
-        return name.size() <= 255 && pattern.match(name).hasMatch();
-    }
 
     static bool isCanonicalId(const QString &id)
     {
