@@ -125,6 +125,19 @@ live-polkit — отдельный `#[ignore]`-тест (12 действий, п
 ни `makepkg` с проверкой зависимостей и установки в чистое окружение в CI нет —
 публикация архива не подтверждает сборку пакета.
 
+Для [проверок Sfera](TESTING.md#14-первый-срез-sfera) задание `sfera` извлекает
+через `git archive` только каталог `sfera/` из ревизии события. После сборки
+`make install` раскладывает файлы во временный `DESTDIR`. Скрипт
+`sfera/tests/verify_packaged_tree.py <destdir> <build_dir>` проверяет состав
+дерева, режим `0755` у родительских каталогов внутри `DESTDIR`, пути, типы
+и режимы файлов, сравнивает бинарники с результатом сборки,
+а метаданные — с исходниками. Проверяются и сами декларации прав и владельцев
+([границы проверки](../../sfera/tests/CATALOG_ACCESS.md)). В `DESTDIR`
+попадает штатный сервис на C++, а не вариант с Rust-каталогом.
+Эта проверка не собирает пакет `plasma-niti`,
+не устанавливает его, не активирует службы и не подтверждает фактические
+права доступа на установленной системе.
+
 `source` в `PKGBUILD` указывает на удалённую ветку `main`, а не на рабочее
 дерево. Для воспроизводимой сборки нужна фиксированная ревизия
 ([MED-77](https://linear.app/medusium/issue/MED-77)).
@@ -156,8 +169,8 @@ Rust-first (демон/агент/SQLite) без Python в новом конту
 `polkit/org.niti.v1.policy` (12 действий) + переходная `polkit/org.kde.niti.helper.policy`,
 `crates/*/Cargo.toml` workspace (сборка `cargo build --release --locked --workspace`,
 тесты `cargo test --workspace --locked` 188/0 — исторический локальный прогон,
-live-polkit — отдельный `#[ignore]`-тест;
-GitHub Actions/makepkg не запускались — §1.4). Целевая раскладка ниже — что
+live-polkit — отдельный `#[ignore]`-тест; проверка Sfera в `DESTDIR` не
+заменяет сборку и установку пакета — §1.4). Целевая раскладка ниже — что
 осталось реализовать (M2+/M3+/M5/M6/M9/M10), не описание существующих файлов.
 
 ```
@@ -233,7 +246,9 @@ Polkit, tracing/journald, Qt6/QML/Kirigami для Plasma.
    `.service`, `polkit/org.niti.v1.policy` (12 действий) + переходная
    `polkit/org.kde.niti.helper.policy`. Доказательство того, что пакет
    собирается (`makepkg`) и юниты/сервисы/конфы корректно устанавливаются —
-   не выполнялось: `makepkg` и GitHub Actions не запускались. «Ни одного
+   не выполнялось: `test.yml` не подтверждает сборку пакета (`makepkg` не
+   запускался) и не проверяет установку — результаты CI в
+   [MED-73](https://linear.app/medusium/issue/MED-73), запуск и исключения в TESTING §1. «Ни одного
    `.service`/`dbus/`/`systemd/` в дереве» — больше неверно (M1); верно для
    целевой раскладки `/etc/niti`, `/var/lib/niti/{profiles,credentials,
    migrations}`, `/run/niti/providers`, `/usr/share/niti` — их нет.

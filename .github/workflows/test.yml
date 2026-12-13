@@ -42,32 +42,81 @@ jobs:
     container: archlinux:base-devel
     steps:
       - name: Install build and test dependencies
-        run: pacman -Syu --noconfirm --needed git qt6-base openssl sqlite libsecret glib2-devel dbus python-dbus python-gobject
+        run: pacman -Syu --noconfirm --needed git make gcc pkgconf qt6-base kcmutils kcoreaddons openssl sqlite libsecret glib2-devel dbus python python-dbus python-gobject rust
 
       - name: Checkout
-        env:
-          CHECKOUT_SHA: ${{ github.sha }}
         run: |
+          set -euo pipefail
           source_dir=$(mktemp -d /tmp/sfera-source.XXXXXXXX)
-          git init --object-format=sha256 "$source_dir"
-          git -C "$source_dir" fetch --no-tags --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$CHECKOUT_SHA"
-          git -C "$source_dir" checkout --detach "$CHECKOUT_SHA"
+          repo_dir=$(mktemp -d /tmp/sfera-archive.XXXXXXXX)
+          git init --object-format=sha256 "$repo_dir"
+          git -C "$repo_dir" remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C "$repo_dir" fetch --no-tags --depth=1 origin "${{ github.sha }}"
+          git -C "$repo_dir" archive --format=tar "${{ github.sha }}" sfera | tar -x -C "$source_dir"
+          if [ -n "$(find "$source_dir" -mindepth 1 -maxdepth 1 ! -name sfera -print -quit)" ]; then
+            echo "::error::checkout did not isolate the top-level sfera source subtree" >&2
+            exit 1
+          fi
           printf 'SFERA_SOURCE=%s\n' "$source_dir" >> "$GITHUB_ENV"
+
+      - name: Build Sfera KCM, services and tests
+        run: |
+          set -euo pipefail
+          build_dir=$(mktemp -d /tmp/sfera-build.XXXXXXXX)
+          cargo_home=$(mktemp -d /tmp/sfera-cargo-home.XXXXXXXX)
+          export CARGO_HOME="$cargo_home"
+          cd "$SFERA_SOURCE"
+          make -C sfera OUT="$build_dir" all
+          make -C sfera OUT="$build_dir" \
+            "$build_dir/public-certificate-test" "$build_dir/machine-catalog-test" \
+            "$build_dir/machine-service-test" "$build_dir/machine-client-test" \
+            "$build_dir/trust-client-test" "$build_dir/personal-capabilities-test" \
+            "$build_dir/personal-client-test"
+          make -C sfera OUT="$build_dir" \
+            "$build_dir/sfera-machine-certificates-rust" "$build_dir/machine-catalog-rust-test" \
+            "$build_dir/machine-catalog-compat-test" "$build_dir/machine-service-rust-test"
+          printf 'SFERA_BUILD=%s\n' "$build_dir" >> "$GITHUB_ENV"
 
       - name: Test Sfera public certificate formats and catalog
         run: |
-          build_dir=$(mktemp -d /tmp/sfera-certificate-test.XXXXXXXX)
+          set -euo pipefail
           cd "$SFERA_SOURCE"
-          make -C sfera OUT="$build_dir" "$build_dir/public-certificate-test" "$build_dir/machine-catalog-test"
-          "$build_dir/public-certificate-test"
-          "$build_dir/machine-catalog-test"
+          "$SFERA_BUILD/public-certificate-test"
+          "$SFERA_BUILD/machine-catalog-test"
+          "$SFERA_BUILD/machine-catalog-rust-test"
+          "$SFERA_BUILD/machine-catalog-compat-test"
 
-      - name: Test Sfera machine certificate D-Bus contract
+      - name: Test Sfera machine certificate D-Bus service and client
         run: |
-          build_dir=$(mktemp -d /tmp/sfera-machine-service-test.XXXXXXXX)
+          set -euo pipefail
           cd "$SFERA_SOURCE"
-          make -C sfera OUT="$build_dir" "$build_dir/sfera-machine-certificates" "$build_dir/machine-service-test"
-          python3 -B sfera/tests/run-machine-service-test.py "$build_dir/machine-service-test"
+          python3 -B sfera/tests/run-machine-service-test.py "$SFERA_BUILD/machine-service-test"
+          python3 -B sfera/tests/run-machine-service-test.py "$SFERA_BUILD/machine-service-rust-test"
+          python3 -B sfera/tests/run-machine-service-test.py --client "$SFERA_BUILD/machine-client-test"
 
-      - name: Run Sfera contract tests
-        run: "$SFERA_SOURCE/sfera/tests/e2e/run-e2e.sh"
+      - name: Test Sfera personal panel on the private bus
+        run: |
+          set -euo pipefail
+          cd "$SFERA_SOURCE"
+          python3 -B sfera/tests/run-personal-client-test.py "$SFERA_BUILD/personal-capabilities-test" "$SFERA_BUILD/personal-client-test" "$SFERA_BUILD/sfera-broker"
+
+      - name: Test Sfera trust client against the private-bus Niti stub
+        run: |
+          set -euo pipefail
+          cd "$SFERA_SOURCE"
+          python3 -B sfera/tests/run-machine-service-test.py --trust "$SFERA_BUILD/trust-client-test"
+
+      - name: Run Sfera broker contract tests
+        run: |
+          set -euo pipefail
+          cd "$SFERA_SOURCE"
+          BROKER="$SFERA_BUILD/sfera-broker" sfera/tests/e2e/run-e2e.sh --no-build
+
+      - name: Verify packaged Sfera deliverables in a temporary DESTDIR
+        run: |
+          set -euo pipefail
+          destdir=$(mktemp -d /tmp/sfera-destdir.XXXXXXXX)
+          cd "$SFERA_SOURCE"
+          make -C sfera OUT="$SFERA_BUILD" DESTDIR="$destdir" install
+          python3 -B sfera/tests/verify_packaged_tree.py "$destdir" "$SFERA_BUILD"
+          python3 -B sfera/tests/test_verify_packaged_tree.py

@@ -28,6 +28,7 @@ def run(test, mode=None):
     <allow receive_sender="*"/>
     <allow own="ru.medusa.sfera.MachineCertificates1"/>
     <allow own="org.freedesktop.PolicyKit1"/>
+    <allow own="org.niti.v1"/>
   </policy>
 </busconfig>
 """,
@@ -39,10 +40,19 @@ def run(test, mode=None):
         env.update(
             XDG_RUNTIME_DIR=str(runtime),
             QT_QPA_PLATFORM="offscreen",
-            SFERA_MACHINE_TEST_DIR=directory,
-            DBUS_SYSTEM_BUS_ADDRESS=address,
-            DBUS_SESSION_BUS_ADDRESS=f"unix:path={root / 'no-session-bus'}",
         )
+        if mode == "--trust":
+            env.update(
+                SFERA_TRUST_TEST_DIR=directory,
+                DBUS_SYSTEM_BUS_ADDRESS=address,
+                DBUS_SESSION_BUS_ADDRESS=address,
+            )
+        else:
+            env.update(
+                SFERA_MACHINE_TEST_DIR=directory,
+                DBUS_SYSTEM_BUS_ADDRESS=address,
+                DBUS_SESSION_BUS_ADDRESS=f"unix:path={root / 'no-session-bus'}",
+            )
         with subprocess.Popen(
             ["dbus-daemon", f"--config-file={config}", "--nofork", "--print-address=1"],
             env=env,
@@ -66,11 +76,11 @@ def run(test, mode=None):
 if __name__ == "__main__":
     mode = None
     arguments = sys.argv[1:]
-    if arguments and arguments[0] == "--client":
+    if arguments and arguments[0] in ("--trust", "--client"):
         mode = arguments[0]
         arguments = arguments[1:]
     if len(arguments) != 1 or arguments[0].startswith("-"):
-        raise SystemExit("usage: run-machine-service-test.py [--client] /path/to/test-binary")
+        raise SystemExit("usage: run-machine-service-test.py [--trust|--client] /path/to/test-binary")
     signal.signal(signal.SIGHUP, interrupted)
     signal.signal(signal.SIGTERM, interrupted)
     raise SystemExit(run(str(Path(arguments[0]).resolve(strict=True)), mode=mode))
