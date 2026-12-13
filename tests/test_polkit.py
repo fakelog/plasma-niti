@@ -1,4 +1,5 @@
 """Polkit action XML contract: helper contour and org.niti.v1, parsed locally."""
+import json
 import unittest
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -8,28 +9,7 @@ HELPER_XML = ROOT / "polkit" / "org.kde.niti.helper.policy"
 V1_XML = ROOT / "polkit" / "org.niti.v1.policy"
 
 HELPER_BIN = "/usr/lib/niti/niti-helper"
-HELPER_ROWS = {
-    "org.kde.niti.vpn": ("vpn", "auth_admin_keep"),
-    "org.kde.niti.vpn.read": ("vpn-read", "yes"),
-    "org.kde.niti.cert": ("cert", "auth_admin_keep"),
-    "org.kde.niti.cert.read": ("cert-read", "yes"),
-    "org.kde.niti.trust": ("trust", "auth_admin_keep"),
-    "org.kde.niti.trust.read": ("trust-read", "yes"),
-}
-V1_ROWS = {
-    "org.niti.v1.connection.connect": "auth_admin_keep",
-    "org.niti.v1.connection.disconnect": "auth_admin_keep",
-    "org.niti.v1.connection.cancel": "auth_admin_keep",
-    "org.niti.v1.profile.save": "auth_admin_keep",
-    "org.niti.v1.profile.delete": "auth_admin_keep",
-    "org.niti.v1.profile.connect": "auth_admin_keep",
-    "org.niti.v1.profile.disconnect": "auth_admin_keep",
-    "org.niti.v1.credential.import": "auth_admin_keep",
-    "org.niti.v1.credential.delete": "auth_admin_keep",
-    "org.niti.v1.credential.trust": "auth_admin_keep",
-    "org.niti.v1.secret.authorize": "auth_admin_keep",
-    "org.niti.v1.policy.set": "auth_admin_keep",
-}
+ACTIONS = json.loads(Path(__file__).with_name("polkit-actions.json").read_text(encoding="utf-8"))
 BASE_DEFAULTS = [("allow_any", "no"), ("allow_inactive", "no")]
 
 def _items(path):
@@ -49,17 +29,19 @@ def _annotates(action):
 class Contract(unittest.TestCase):
     def test_helper(self):
         actions = _items(HELPER_XML)
-        self.assertEqual(sorted(a.get("id") for a in actions), sorted(HELPER_ROWS))
+        groups = ACTIONS["helper"]
+        self.assertEqual(sorted(a.get("id") for a in actions), sorted(groups))
+        self.assertEqual(len({row["argv1"] for row in groups.values()}), len(groups))
         for action in actions:
-            argv1, active = HELPER_ROWS[action.get("id")]
-            self.assertEqual(_defaults(action), sorted(BASE_DEFAULTS + [("allow_active", active)]))
+            row = groups[action.get("id")]
+            self.assertEqual(_defaults(action), sorted(BASE_DEFAULTS + [("allow_active", row["active"])]))
             self.assertEqual(_annotates(action), sorted([
                 ("org.freedesktop.policykit.exec.path", HELPER_BIN),
-                ("org.freedesktop.policykit.exec.argv1", argv1)]))
+                ("org.freedesktop.policykit.exec.argv1", row["argv1"])]))
 
     def test_v1(self):
         actions = _items(V1_XML)
-        self.assertEqual(sorted(a.get("id") for a in actions), sorted(V1_ROWS))
+        self.assertEqual(sorted(a.get("id") for a in actions), sorted(ACTIONS["v1"]))
         for action in actions:
             self.assertEqual(_defaults(action), sorted(BASE_DEFAULTS + [("allow_active", "auth_admin_keep")]))
             self.assertEqual(_annotates(action), [("org.freedesktop.policykit.owner", "unix-user:niti")])

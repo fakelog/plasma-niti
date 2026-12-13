@@ -51,6 +51,18 @@ fn absent_credential_id() -> String {
     format!("sha256:{}", "d".repeat(64))
 }
 
+#[derive(serde::Deserialize)]
+struct SharedActions {
+    v1: Vec<String>,
+}
+
+fn v1_actions() -> Vec<String> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/polkit-actions.json");
+    let shared: SharedActions =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    shared.v1
+}
+
 fn sentinels() -> Vec<String> {
     vec![
         ABSENT_PROFILE_ID.into(),
@@ -409,32 +421,25 @@ async fn denied_protected_methods_answer_auth_required_and_audit_one_denial_each
     assert!(fixture.state.list_profiles().await.unwrap().is_empty());
 
     let authority_calls = authority.calls();
-    let expected_actions: &[&str] = &[
-        "org.niti.v1.connection.connect",
-        "org.niti.v1.connection.disconnect",
-        "org.niti.v1.connection.cancel",
-        "org.niti.v1.profile.save",
-        "org.niti.v1.profile.delete",
-        "org.niti.v1.profile.connect",
-        "org.niti.v1.profile.disconnect",
-        "org.niti.v1.credential.import",
-        "org.niti.v1.credential.delete",
-        TRUST_ACTION,
-        TRUST_ACTION,
-        "org.niti.v1.secret.authorize",
-        "org.niti.v1.policy.set",
-    ];
-    assert_eq!(
-        authority_calls.len(),
-        expected_actions.len(),
-        "the authority must be asked exactly once for every denied call, with no extras"
-    );
-    for (call, expected_action) in authority_calls.iter().zip(expected_actions.iter()) {
+    for call in &authority_calls {
         assert_eq!(call.0.as_str(), fixture.daemon_name.as_str(), "every authority query must name the original bus sender");
-        assert_eq!(call.1.as_str(), *expected_action, "every denial must name the action actually asked for, in call order");
         assert_eq!(call.2.as_str(), "system-bus-name", "every authority query must carry the system-bus-name subject kind");
         assert_eq!(call.3.as_str(), identity.0.as_str(), "every authority query must carry the original client bus name as the subject name");
     }
+
+    let shared = v1_actions();
+    let observed: Vec<&str> = authority_calls.iter().map(|call| call.1.as_str()).collect();
+    let mut expected: Vec<&str> = Vec::new();
+    for action in &shared {
+        expected.push(action.as_str());
+        if action == TRUST_ACTION {
+            expected.push(action.as_str());
+        }
+    }
+    assert_eq!(
+        observed, expected,
+        "each denied call must ask the authority for its own shared v1 action, in call order, with both SetTrust directions"
+    );
 }
 
 #[tokio::test]

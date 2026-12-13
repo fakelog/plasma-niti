@@ -1,0 +1,36 @@
+{
+  "v1": [
+    "org.niti.v1.connection.connect",
+    "org.niti.v1.connection.disconnect",
+    "org.niti.v1.connection.cancel",
+    "org.niti.v1.profile.save",
+    "org.niti.v1.profile.delete",
+    "org.niti.v1.profile.connect",
+    "org.niti.v1.profile.disconnect",
+    "org.niti.v1.credential.import",
+    "org.niti.v1.credential.delete",
+    "org.niti.v1.credential.trust",
+    "org.niti.v1.secret.authorize",
+    "org.niti.v1.policy.set"
+  ],
+  "helper": {
+    "org.kde.niti.vpn": {
+      "argv1": "vpn",
+      "active": "auth_admin_keep",
+      "protected": ["save", "delete", "connect", "disconnect", "diagnostics"]
+    },
+    "org.kde.niti.vpn.read": {"argv1": "vpn-read", "active": "yes", "protected": []},
+    "org.kde.niti.cert": {
+      "argv1": "cert",
+      "active": "auth_admin_keep",
+      "protected": ["import", "delete"]
+    },
+    "org.kde.niti.cert.read": {"argv1": "cert-read", "active": "yes", "protected": []},
+    "org.kde.niti.trust": {
+      "argv1": "trust",
+      "active": "auth_admin_keep",
+      "protected": ["add", "remove"]
+    },
+    "org.kde.niti.trust.read": {"argv1": "trust-read", "active": "yes", "protected": []}
+  }
+}
