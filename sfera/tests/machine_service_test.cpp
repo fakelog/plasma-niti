@@ -1,5 +1,6 @@
 #include "machine_catalog.h"
 #include "machine_service.h"
+#include "machine_test_bus.h"
 
 #include <QCryptographicHash>
 #include <QDBusArgument>
@@ -21,7 +22,6 @@
 #include <QJsonValue>
 #include <QMap>
 #include <QPointer>
-#include <QRegularExpression>
 #include <QScopeGuard>
 #include <QStringList>
 #include <QTemporaryDir>
@@ -79,27 +79,6 @@ constexpr auto authorityXml = R"xml(<node>
   </interface>
 </node>
 )xml";
-
-// Only an explicitly supplied per-run directory and the system-bus address of
-// the socket inside it are accepted; there is no ambient bus fallback.
-QString privateAddress()
-{
-    const auto dir = qEnvironmentVariable("SFERA_MACHINE_TEST_DIR");
-    const auto address = qEnvironmentVariable("DBUS_SYSTEM_BUS_ADDRESS");
-    if (!QRegularExpression("\\A/tmp/[A-Za-z0-9._/-]+\\z").match(dir).hasMatch()
-        || QDir::cleanPath(dir) != dir || QFileInfo(dir).canonicalFilePath() != dir)
-        return {};
-    const auto socket = dir + "/bus";
-    const auto prefix = "unix:path=" + socket;
-    const auto suffix = address.mid(prefix.size());
-    struct stat status {};
-    if (::lstat(QFile::encodeName(socket).constData(), &status) != 0 || !S_ISSOCK(status.st_mode)
-        || !address.startsWith(prefix)
-        || (!suffix.isEmpty()
-            && !QRegularExpression("\\A,guid=[0-9a-fA-F]{32}\\z").match(suffix).hasMatch()))
-        return {};
-    return address;
-}
 
 QFileDevice::Permissions privatePermissions()
 {
@@ -355,9 +334,7 @@ private:
     bool m_finished = false;
 };
 
-// One private bus, three connections: the authority double owns the polkit name
-// on its own connection, the service talks to it over the second, and the test
-// calls from its own so the service sees a different verified unique sender.
+// The authority, service and direct test client have separate connections.
 class Fixture {
 public:
     explicit Fixture(const QString &tag)
@@ -627,6 +604,11 @@ private:
     // takes from the verified message credentials rather than from arguments.
     bool checkAuthorityChecks(Fixture &fixture) const
     {
+        return checkAuthorityChecks(fixture, fixture.clientName());
+    }
+
+    bool checkAuthorityChecks(Fixture &fixture, const QString &sender) const
+    {
         if (!fixture.authority().unexpected().isEmpty()) {
             qWarning("the authority received an unexpected call: %s",
                      qPrintable(fixture.authority().unexpected().join(QLatin1Char(','))));
@@ -649,10 +631,8 @@ private:
                          qPrintable(check.subjectKind));
                 return false;
             }
-            if (check.subjectDetails.value(QStringLiteral("name")).toString()
-                != fixture.clientName()) {
-                qWarning("subject is not the verified unique sender %s",
-                         qPrintable(fixture.clientName()));
+            if (check.subjectDetails.value(QStringLiteral("name")).toString() != sender) {
+                qWarning("subject is not the verified unique sender %s", qPrintable(sender));
                 return false;
             }
             if (check.action != QLatin1String(readAction)
@@ -673,51 +653,133 @@ private:
         return true;
     }
 
-    // The audit boundary carries only the documented fields, and neither a path
-    // nor certificate bytes ever reach it.
-    bool checkAuditHygiene(const Fixture &fixture) const
+    // A record names the action of the requested method, the verified caller and
+    // its UID, an unset session id, the outcome the caller was given and, only
+    // once the service confirmed it, the identifier. Nothing else crosses the
+    // boundary, and a failure message never repeats what a record carried.
+    bool expectAuditRecord(const Fixture &fixture, const QJsonObject &record, const char *action,
+                           const QString &result, const QString &credentialId, const char *what,
+                           const QList<QByteArray> &certificates, const QString &expectedSender) const
     {
-        const auto forbidden = fixture.forbiddenAuditFragments({caDer, clientDer});
         const QStringList allowedKeys{
             QStringLiteral("action"), QStringLiteral("uid"), QStringLiteral("sender"),
-            QStringLiteral("result"), QStringLiteral("credential_id"), QStringLiteral("session_id"),
+            QStringLiteral("result"), QStringLiteral("session_id"), QStringLiteral("credential_id"),
         };
-        for (const auto &record : fixture.audit()) {
-            for (const auto &required : allowedKeys.mid(0, 4)) {
-                if (!record.contains(required)) {
-                    qWarning("an audit record is missing the %s field", qPrintable(required));
-                    return false;
-                }
-            }
-            for (const auto &key : record.keys()) {
-                if (!allowedKeys.contains(key)) {
-                    qWarning("unexpected audit field %s", qPrintable(key));
-                    return false;
-                }
-            }
-            const auto uid = record.value(QStringLiteral("uid"));
-            if (!uid.isNull() && uid.toInteger(-1) != static_cast<qint64>(::geteuid())) {
-                qWarning("audit uid is neither null nor the verified uid");
+        const QStringList requiredKeys{
+            QStringLiteral("action"), QStringLiteral("uid"), QStringLiteral("sender"),
+            QStringLiteral("result"), QStringLiteral("session_id"),
+        };
+        for (const auto &key : requiredKeys) {
+            if (!record.contains(key)) {
+                qWarning("the audit record of %s is missing a documented field", what);
                 return false;
             }
-            if (record.value(QStringLiteral("sender")).toString() != fixture.clientName()) {
-                qWarning("audit sender is not the verified unique caller name");
+        }
+        for (const auto &key : record.keys()) {
+            if (!allowedKeys.contains(key)) {
+                qWarning("the audit record of %s carries a field outside the documented set", what);
                 return false;
             }
-            const auto text = QString::fromUtf8(QJsonDocument(record).toJson(QJsonDocument::Compact));
-            for (const auto &fragment : forbidden) {
-                if (!fragment.isEmpty() && text.contains(fragment, Qt::CaseInsensitive)) {
-                    qWarning("an audit record carries a path or certificate payload");
-                    return false;
-                }
+        }
+        const auto recordedAction = record.value(QStringLiteral("action"));
+        if (!recordedAction.isString() || recordedAction.toString() != QString::fromLatin1(action)) {
+            qWarning("the audit record of %s does not name the action of the requested method", what);
+            return false;
+        }
+        const auto recordedResult = record.value(QStringLiteral("result"));
+        if (!recordedResult.isString() || recordedResult.toString() != result) {
+            qWarning("the audit record of %s does not report the outcome the caller received", what);
+            return false;
+        }
+        const auto sender = record.value(QStringLiteral("sender"));
+        if (!sender.isString() || sender.toString() != expectedSender) {
+            qWarning("the audit record of %s does not name the verified caller", what);
+            return false;
+        }
+        const auto uid = record.value(QStringLiteral("uid"));
+        if (uid.isNull() || uid.isUndefined() || uid.isBool() || uid.isString() || uid.isArray()
+            || uid.isObject() || uid.toDouble(-1) != static_cast<double>(::geteuid())) {
+            qWarning("the audit record of %s does not carry the verified caller UID", what);
+            return false;
+        }
+        if (!record.value(QStringLiteral("session_id")).isNull()) {
+            qWarning("the audit record of %s reports a session id", what);
+            return false;
+        }
+        if (credentialId.isEmpty()) {
+            if (record.contains(QStringLiteral("credential_id"))) {
+                qWarning("the audit record of %s carries an identifier nothing confirmed", what);
+                return false;
+            }
+        } else {
+            const auto confirmed = record.value(QStringLiteral("credential_id"));
+            if (!confirmed.isString() || confirmed.toString() != credentialId) {
+                qWarning("the audit record of %s does not carry the confirmed identifier", what);
+                return false;
+            }
+        }
+        const auto text = QString::fromUtf8(QJsonDocument(record).toJson(QJsonDocument::Compact));
+        for (const auto &fragment : fixture.forbiddenAuditFragments(certificates)) {
+            if (!fragment.isEmpty() && text.contains(fragment, Qt::CaseInsensitive)) {
+                qWarning("the audit record of %s carries a path or certificate payload", what);
+                return false;
             }
         }
         return true;
     }
 
-    QString auditResult(const QJsonObject &record) const
+    // Exactly one record per relevant call, already present when the caller holds
+    // the reply: the expected outcome comes from that reply, not from the service.
+    bool expectAudit(const Fixture &fixture, qsizetype before, const QDBusMessage &reply,
+                     const char *action, const QString &credentialId, const char *what,
+                     const QList<QByteArray> &certificates) const
     {
-        return record.value(QStringLiteral("result")).toString();
+        const auto &audit = fixture.audit();
+        if (audit.size() != before + 1) {
+            qWarning("%s did not leave exactly one audit record", what);
+            return false;
+        }
+        QString result = QStringLiteral("Success");
+        if (reply.type() == QDBusMessage::ErrorMessage) {
+            const auto name = reply.errorName();
+            const auto prefix = QString::fromLatin1(errorPrefix);
+            if (!name.startsWith(prefix) || name.size() == prefix.size()) {
+                qWarning("%s failed outside the Sfera error contract", what);
+                return false;
+            }
+            result = name.mid(prefix.size());
+        } else if (reply.type() != QDBusMessage::ReplyMessage) {
+            qWarning("%s received no reply", what);
+            return false;
+        }
+        return expectAuditRecord(fixture, audit.last(), action, result, credentialId, what,
+                                 certificates, fixture.clientName());
+    }
+
+    bool expectAudit(const Fixture &fixture, qsizetype before, const QDBusMessage &reply,
+                     const char *action, const QString &credentialId, const char *what) const
+    {
+        return expectAudit(fixture, before, reply, action, credentialId, what, {caDer, clientDer});
+    }
+
+    bool expectNoAudit(Fixture &fixture, qsizetype audited, qsizetype authorized,
+                       const QDBusMessage &reply, const char *what) const
+    {
+        if (reply.type() != QDBusMessage::ErrorMessage
+            || reply.errorName().startsWith(QLatin1String(errorPrefix))) {
+            qWarning("%s was not refused as an endpoint outside this interface", what);
+            return false;
+        }
+        if (fixture.audit().size() != audited) {
+            qWarning("%s left an audit record", what);
+            return false;
+        }
+        if (fixture.authority().checks().size() != authorized
+            || !fixture.authority().unexpected().isEmpty()) {
+            qWarning("%s reached the authorization boundary", what);
+            return false;
+        }
+        return true;
     }
 
     QByteArray caPem;
@@ -783,39 +845,62 @@ private slots:
         QVERIFY(owner.isValid());
         QCOMPARE(owner.value(), fixture.serverName());
 
+        qsizetype audited = fixture.audit().size();
         auto reply = fixture.listCertificates();
         QVERIFY(expectSuccess(reply, "as", "ListCertificates on an empty catalog"));
         QVERIFY(reply.arguments().value(0).toStringList().isEmpty());
+        QVERIFY(expectAudit(fixture, audited, reply, readAction, QString(),
+                            "ListCertificates on an empty catalog"));
+        audited = fixture.audit().size();
 
         reply = fixture.importCertificate(QStringLiteral("certificate.pem"), clientPem);
         QVERIFY(expectSuccess(reply, "s", "ImportCertificate"));
         QCOMPARE(reply.arguments().value(0).toString(), QString::fromLatin1(clientId));
+        QVERIFY(expectAudit(fixture, audited, reply, importAction, QString::fromLatin1(clientId),
+                            "ImportCertificate"));
+        audited = fixture.audit().size();
+
+        const auto signAuthorized = fixture.authority().checks().size();
+        const auto signCall = fixture.call(QStringLiteral("Sign"),
+                                           QVariantList{QString::fromLatin1(clientId), clientDer});
+        QVERIFY(expectNoAudit(fixture, audited, signAuthorized, signCall,
+                              "a call of an unknown member"));
+        QCOMPARE(signCall.errorName(),
+                 QStringLiteral("org.freedesktop.DBus.Error.UnknownMethod"));
 
         reply = fixture.getCertificate(QString::fromLatin1(clientId));
         QVERIFY(expectSuccess(reply, "ay", "GetCertificate"));
         QCOMPARE(reply.arguments().value(0).toByteArray(), clientDer);
+        QVERIFY(expectAudit(fixture, audited, reply, readAction, QString::fromLatin1(clientId),
+                            "GetCertificate"));
+        audited = fixture.audit().size();
 
         reply = fixture.deleteCertificate(QString::fromLatin1(clientId));
         QVERIFY(expectSuccess(reply, "", "DeleteCertificate"));
         QVERIFY(reply.arguments().isEmpty());
+        QVERIFY(expectAudit(fixture, audited, reply, deleteAction, QString::fromLatin1(clientId),
+                            "DeleteCertificate"));
+        audited = fixture.audit().size();
 
         // The personal interface and a neighbouring path belong to no slice of
-        // this service: they are D-Bus errors, never empty successful replies.
+        // this service: they are D-Bus errors, never empty successful replies,
+        // and neither reaches the authorization or the audit boundary.
+        const auto authorized = fixture.authority().checks().size();
         const auto personal = fixture.callNothing(QString::fromLatin1(servicePath),
                                                   QString::fromLatin1(personalInterface),
                                                   QStringLiteral("List"));
-        QCOMPARE(personal.type(), QDBusMessage::ErrorMessage);
-        QVERIFY(!personal.errorName().startsWith(QLatin1String(errorPrefix)));
+        QVERIFY(expectNoAudit(fixture, audited, authorized, personal,
+                              "a call on the personal interface"));
         const auto otherPath = fixture.callAt(QStringLiteral("/ru/medusa/sfera/Absent"),
                                               QString::fromLatin1(serviceInterface),
                                               QStringLiteral("ListCertificates"),
                                               QVariantList{QString(), QVariant(128u)});
-        QCOMPARE(otherPath.type(), QDBusMessage::ErrorMessage);
-        QVERIFY(!otherPath.errorName().startsWith(QLatin1String(errorPrefix)));
+        QVERIFY(expectNoAudit(fixture, audited, authorized, otherPath,
+                              "a call on a neighbouring path"));
 
-        QVERIFY(!fixture.audit().isEmpty());
+        QCOMPARE(int(fixture.audit().size()), 4);
+        QCOMPARE(int(fixture.authority().checks().size()), 4);
         QVERIFY(checkAuthorityChecks(fixture));
-        QVERIFY(checkAuditHygiene(fixture));
     }
 
     void deniesBeforeTouchingUnprovisionedCatalog()
@@ -830,27 +915,38 @@ private slots:
         QVERIFY(descriptor >= 0);
         const auto close = qScopeGuard([&] { ::close(descriptor); });
 
-        QVERIFY(expectError(fixture.listCertificates(), "Denied", "denied ListCertificates"));
-        QVERIFY(expectError(fixture.getCertificate(QString::fromLatin1(clientId)), "Denied",
+        qsizetype audited = fixture.audit().size();
+        auto reply = fixture.listCertificates();
+        QVERIFY(expectError(reply, "Denied", "denied ListCertificates"));
+        QVERIFY(expectAudit(fixture, audited, reply, readAction, QString(),
+                            "denied ListCertificates"));
+        audited = fixture.audit().size();
+        reply = fixture.getCertificate(QString::fromLatin1(clientId));
+        QVERIFY(expectError(reply, "Denied", "denied GetCertificate"));
+        QVERIFY(expectAudit(fixture, audited, reply, readAction, QString(),
                             "denied GetCertificate"));
-        QVERIFY(expectError(fixture.deleteCertificate(QString::fromLatin1(clientId)), "Denied",
+        audited = fixture.audit().size();
+        reply = fixture.deleteCertificate(QString::fromLatin1(clientId));
+        QVERIFY(expectError(reply, "Denied", "denied DeleteCertificate"));
+        QVERIFY(expectAudit(fixture, audited, reply, deleteAction, QString(),
                             "denied DeleteCertificate"));
-        QVERIFY(expectError(fixture.importDescriptor(descriptor), "Denied",
+        audited = fixture.audit().size();
+        reply = fixture.importDescriptor(descriptor);
+        QVERIFY(expectError(reply, "Denied", "denied ImportCertificate"));
+        QVERIFY(expectAudit(fixture, audited, reply, importAction, QString(),
                             "denied ImportCertificate"));
 
         QVERIFY(!QFileInfo::exists(fixture.metadataDirectory()));
         QVERIFY(!QFileInfo::exists(fixture.certificatesDirectory()));
         QCOMPARE(int(fixture.audit().size()), 4);
-        for (const auto &record : fixture.audit()) {
-            QCOMPARE(auditResult(record), QStringLiteral("Denied"));
-            QVERIFY(!record.contains(QStringLiteral("credential_id")));
-        }
-        QVERIFY(checkAuditHygiene(fixture));
 
         // Authorization comes first: with it granted, the same call reaches the
         // unprovisioned catalog and reports it as unavailable.
         fixture.authority().setDecision(Authority::Decision::Allow);
-        QVERIFY(expectError(fixture.listCertificates(), "StorageUnavailable",
+        audited = fixture.audit().size();
+        reply = fixture.listCertificates();
+        QVERIFY(expectError(reply, "StorageUnavailable", "ListCertificates without a catalog"));
+        QVERIFY(expectAudit(fixture, audited, reply, readAction, QString(),
                             "ListCertificates without a catalog"));
         QVERIFY(!QFileInfo::exists(fixture.metadataDirectory()));
         QVERIFY(!QFileInfo::exists(fixture.certificatesDirectory()));
@@ -862,15 +958,30 @@ private slots:
         QVERIFY(fixture.prepare());
         QVERIFY(fixture.serve());
 
-        QVERIFY(expectSuccess(fixture.listCertificates(), "as", "ListCertificates"));
-        QVERIFY(expectSuccess(fixture.listCertificates(QString(), 128, true), "as",
-                              "interactive ListCertificates"));
-        QVERIFY(expectSuccess(fixture.importCertificate(QStringLiteral("client.pem"), clientPem),
-                              "s", "ImportCertificate"));
-        QVERIFY(expectSuccess(fixture.getCertificate(QString::fromLatin1(clientId)), "ay",
-                              "GetCertificate"));
-        QVERIFY(expectSuccess(fixture.deleteCertificate(QString::fromLatin1(clientId)), "",
-                              "DeleteCertificate"));
+        qsizetype audited = fixture.audit().size();
+        auto reply = fixture.listCertificates();
+        QVERIFY(expectSuccess(reply, "as", "ListCertificates"));
+        QVERIFY(expectAudit(fixture, audited, reply, readAction, QString(), "ListCertificates"));
+        audited = fixture.audit().size();
+        reply = fixture.listCertificates(QString(), 128, true);
+        QVERIFY(expectSuccess(reply, "as", "interactive ListCertificates"));
+        QVERIFY(expectAudit(fixture, audited, reply, readAction, QString(),
+                            "interactive ListCertificates"));
+        audited = fixture.audit().size();
+        reply = fixture.importCertificate(QStringLiteral("client.pem"), clientPem);
+        QVERIFY(expectSuccess(reply, "s", "ImportCertificate"));
+        QVERIFY(expectAudit(fixture, audited, reply, importAction, QString::fromLatin1(clientId),
+                            "ImportCertificate"));
+        audited = fixture.audit().size();
+        reply = fixture.getCertificate(QString::fromLatin1(clientId));
+        QVERIFY(expectSuccess(reply, "ay", "GetCertificate"));
+        QVERIFY(expectAudit(fixture, audited, reply, readAction, QString::fromLatin1(clientId),
+                            "GetCertificate"));
+        audited = fixture.audit().size();
+        reply = fixture.deleteCertificate(QString::fromLatin1(clientId));
+        QVERIFY(expectSuccess(reply, "", "DeleteCertificate"));
+        QVERIFY(expectAudit(fixture, audited, reply, deleteAction, QString::fromLatin1(clientId),
+                            "DeleteCertificate"));
 
         QCOMPARE(int(fixture.authority().checks().size()), 5);
         QVERIFY(checkAuthorityChecks(fixture));
@@ -890,14 +1001,6 @@ private slots:
         QCOMPARE(readChecks, 3);
 
         QCOMPARE(int(fixture.audit().size()), 5);
-        QCOMPARE(auditResult(fixture.audit().at(0)), QStringLiteral("Success"));
-        QCOMPARE(fixture.audit().at(0).value(QStringLiteral("action")).toString(),
-                 QString::fromLatin1(readAction));
-        QCOMPARE(fixture.audit().at(2).value(QStringLiteral("action")).toString(),
-                 QString::fromLatin1(importAction));
-        QCOMPARE(fixture.audit().at(4).value(QStringLiteral("action")).toString(),
-                 QString::fromLatin1(deleteAction));
-        QVERIFY(checkAuditHygiene(fixture));
     }
 
     void refusesRefusingMalformedAndAbsentAuthority()
@@ -906,31 +1009,40 @@ private slots:
         QVERIFY(fixture.prepare());
         QVERIFY(fixture.serve());
 
+        // A refusing, failing, malformed or absent authority is one denial each:
+        // the outcome is the caller's, and no identifier was ever confirmed.
+        qsizetype audited = fixture.audit().size();
         fixture.authority().setDecision(Authority::Decision::Deny);
-        QVERIFY(expectError(fixture.importCertificate(QStringLiteral("denied.pem"), clientPem),
-                            "Denied", "ImportCertificate with a refusing authority"));
+        auto reply = fixture.importCertificate(QStringLiteral("denied.pem"), clientPem);
+        QVERIFY(expectError(reply, "Denied", "ImportCertificate with a refusing authority"));
+        QVERIFY(expectAudit(fixture, audited, reply, importAction, QString(),
+                            "ImportCertificate with a refusing authority"));
+        audited = fixture.audit().size();
 
         fixture.authority().setDecision(Authority::Decision::Failure);
-        QVERIFY(expectError(fixture.listCertificates(), "Denied",
+        reply = fixture.listCertificates();
+        QVERIFY(expectError(reply, "Denied", "ListCertificates with a failing authority"));
+        QVERIFY(expectAudit(fixture, audited, reply, readAction, QString(),
                             "ListCertificates with a failing authority"));
+        audited = fixture.audit().size();
 
         fixture.authority().setDecision(Authority::Decision::Malformed);
-        QVERIFY(expectError(fixture.getCertificate(QString::fromLatin1(clientId)), "Denied",
+        reply = fixture.getCertificate(QString::fromLatin1(clientId));
+        QVERIFY(expectError(reply, "Denied", "GetCertificate with a malformed authority reply"));
+        QVERIFY(expectAudit(fixture, audited, reply, readAction, QString(),
                             "GetCertificate with a malformed authority reply"));
+        audited = fixture.audit().size();
 
         fixture.authority().setDecision(Authority::Decision::Allow);
         fixture.dropAuthority();
-        QVERIFY(expectError(fixture.deleteCertificate(QString::fromLatin1(clientId)), "Denied",
+        reply = fixture.deleteCertificate(QString::fromLatin1(clientId));
+        QVERIFY(expectError(reply, "Denied", "DeleteCertificate without an authority"));
+        QVERIFY(expectAudit(fixture, audited, reply, deleteAction, QString(),
                             "DeleteCertificate without an authority"));
 
         QVERIFY(fixture.storedCertificateFiles().isEmpty());
         QVERIFY(!QFileInfo::exists(fixture.metadataDirectory() + QStringLiteral("/catalog.sqlite3")));
         QCOMPARE(int(fixture.audit().size()), 4);
-        for (const auto &record : fixture.audit()) {
-            QCOMPARE(auditResult(record), QStringLiteral("Denied"));
-            QVERIFY(!record.contains(QStringLiteral("credential_id")));
-        }
-        QVERIFY(checkAuditHygiene(fixture));
     }
 
     void authorizedImportReadsBackAndKeepsOneIdentifier()
@@ -939,33 +1051,53 @@ private slots:
         QVERIFY(fixture.prepare());
         QVERIFY(fixture.serve());
 
+        qsizetype audited = fixture.audit().size();
         auto reply = fixture.importCertificate(QStringLiteral("client.pem"), clientPem);
         QVERIFY(expectSuccess(reply, "s", "ImportCertificate from PEM"));
         QCOMPARE(reply.arguments().value(0).toString(), QString::fromLatin1(clientId));
+        QVERIFY(expectAudit(fixture, audited, reply, importAction, QString::fromLatin1(clientId),
+                            "ImportCertificate from PEM"));
+        audited = fixture.audit().size();
 
         // The same certificate as DER is the same record, not a second one.
         reply = fixture.importCertificate(QStringLiteral("client.der"), clientDer);
         QVERIFY(expectSuccess(reply, "s", "ImportCertificate from DER"));
         QCOMPARE(reply.arguments().value(0).toString(), QString::fromLatin1(clientId));
+        // A repeated import without a change is still Success, and it still
+        // names the identifier the service confirmed for it.
+        QVERIFY(expectAudit(fixture, audited, reply, importAction, QString::fromLatin1(clientId),
+                            "ImportCertificate from DER"));
+        audited = fixture.audit().size();
 
         // Whitespace around the PEM block is allowed.
         reply = fixture.importCertificate(QStringLiteral("padded.pem"),
                                           QByteArrayLiteral("\n ") + clientPem + QByteArrayLiteral(" \n"));
         QVERIFY(expectSuccess(reply, "s", "ImportCertificate with surrounding whitespace"));
         QCOMPARE(reply.arguments().value(0).toString(), QString::fromLatin1(clientId));
+        QVERIFY(expectAudit(fixture, audited, reply, importAction, QString::fromLatin1(clientId),
+                            "ImportCertificate with surrounding whitespace"));
+        audited = fixture.audit().size();
 
         reply = fixture.getCertificate(QString::fromLatin1(clientId));
         QVERIFY(expectSuccess(reply, "ay", "GetCertificate"));
         QCOMPARE(reply.arguments().value(0).toByteArray(), clientDer);
+        QVERIFY(expectAudit(fixture, audited, reply, readAction, QString::fromLatin1(clientId),
+                            "GetCertificate"));
+        audited = fixture.audit().size();
 
         reply = fixture.listCertificates();
         QVERIFY(expectSuccess(reply, "as", "ListCertificates"));
         QCOMPARE(reply.arguments().value(0).toStringList(),
                  QStringList{QString::fromLatin1(clientId)});
+        // A page confirms no single identifier, so its record carries none.
+        QVERIFY(expectAudit(fixture, audited, reply, readAction, QString(), "ListCertificates"));
+        audited = fixture.audit().size();
 
         reply = fixture.listCertificates(QString::fromLatin1(clientId));
         QVERIFY(expectSuccess(reply, "as", "ListCertificates after the last identifier"));
         QVERIFY(reply.arguments().value(0).toStringList().isEmpty());
+        QVERIFY(expectAudit(fixture, audited, reply, readAction, QString(),
+                            "ListCertificates after the last identifier"));
 
         QCOMPARE(fixture.catalogIdentifiers(), QList<QByteArray>{clientId});
         // One canonical file is stored; neither input name is kept.
@@ -975,13 +1107,7 @@ private slots:
         QVERIFY(!fixture.storedCertificateFiles().contains(QStringLiteral("padded.pem")));
 
         QCOMPARE(int(fixture.audit().size()), 6);
-        for (const auto &record : fixture.audit())
-            QCOMPARE(auditResult(record), QStringLiteral("Success"));
-        QCOMPARE(fixture.audit().at(0).value(QStringLiteral("credential_id")).toString(),
-                 QString::fromLatin1(clientId));
-        QVERIFY(!fixture.audit().at(5).contains(QStringLiteral("credential_id")));
         QVERIFY(checkAuthorityChecks(fixture));
-        QVERIFY(checkAuditHygiene(fixture));
     }
 
     void readsRegularDescriptorFromZeroWithoutMovingOffset()
@@ -997,9 +1123,13 @@ private slots:
         const auto close = qScopeGuard([&] { ::close(descriptor); });
         QVERIFY(::lseek(descriptor, 3, SEEK_SET) == 3);
 
+        qsizetype audited = fixture.audit().size();
         const auto reply = fixture.importDescriptor(descriptor);
         QVERIFY(expectSuccess(reply, "s", "ImportCertificate from a shifted descriptor"));
         QCOMPARE(reply.arguments().value(0).toString(), QString::fromLatin1(clientId));
+        QVERIFY(expectAudit(fixture, audited, reply, importAction, QString::fromLatin1(clientId),
+                            "ImportCertificate from a shifted descriptor"));
+        audited = fixture.audit().size();
         // The service read from offset zero, which is why the caller's shared
         // file description still points where it did.
         QVERIFY(::lseek(descriptor, 0, SEEK_CUR) == 3);
@@ -1007,6 +1137,8 @@ private slots:
         const auto fetched = fixture.getCertificate(QString::fromLatin1(clientId));
         QVERIFY(expectSuccess(fetched, "ay", "GetCertificate"));
         QCOMPARE(fetched.arguments().value(0).toByteArray(), clientDer);
+        QVERIFY(expectAudit(fixture, audited, fetched, readAction, QString::fromLatin1(clientId),
+                            "GetCertificate after a shifted descriptor"));
         QVERIFY(!fixture.storedCertificateFiles().contains(QStringLiteral("offset.pem")));
     }
 
@@ -1019,32 +1151,46 @@ private slots:
         const int directory = openPath(fixture.path(), O_RDONLY | O_DIRECTORY);
         QVERIFY(directory >= 0);
         const auto closeDirectory = qScopeGuard([&] { ::close(directory); });
-        QVERIFY(expectError(fixture.importDescriptor(directory), "InvalidInput",
+        qsizetype audited = fixture.audit().size();
+        auto reply = fixture.importDescriptor(directory);
+        QVERIFY(expectError(reply, "InvalidInput", "ImportCertificate from a directory"));
+        QVERIFY(expectAudit(fixture, audited, reply, importAction, QString(),
                             "ImportCertificate from a directory"));
+        audited = fixture.audit().size();
 
         const auto fifoPath = fixture.path() + QStringLiteral("/fifo");
         QCOMPARE(::mkfifo(QFile::encodeName(fifoPath).constData(), 0600), 0);
         const int fifo = openPath(fifoPath, O_RDONLY | O_NONBLOCK);
         QVERIFY(fifo >= 0);
         const auto closeFifo = qScopeGuard([&] { ::close(fifo); });
-        QVERIFY(expectError(fixture.importDescriptor(fifo), "InvalidInput",
+        reply = fixture.importDescriptor(fifo);
+        QVERIFY(expectError(reply, "InvalidInput", "ImportCertificate from a FIFO"));
+        QVERIFY(expectAudit(fixture, audited, reply, importAction, QString(),
                             "ImportCertificate from a FIFO"));
+        audited = fixture.audit().size();
 
         const auto writeOnlyPath = fixture.path() + QStringLiteral("/write-only.pem");
         QVERIFY(writeFile(writeOnlyPath, clientPem));
         const int writeOnly = openPath(writeOnlyPath, O_WRONLY);
         QVERIFY(writeOnly >= 0);
         const auto closeWriteOnly = qScopeGuard([&] { ::close(writeOnly); });
-        QVERIFY(expectError(fixture.importDescriptor(writeOnly), "InvalidInput",
+        reply = fixture.importDescriptor(writeOnly);
+        QVERIFY(expectError(reply, "InvalidInput",
                             "ImportCertificate from a write-only descriptor"));
+        QVERIFY(expectAudit(fixture, audited, reply, importAction, QString(),
+                            "ImportCertificate from a write-only descriptor"));
+        audited = fixture.audit().size();
 
         const auto oversizedPath = fixture.path() + QStringLiteral("/oversized.bin");
         const int oversized = openPath(oversizedPath, O_RDWR | O_CREAT);
         QVERIFY(oversized >= 0);
         const auto closeOversized = qScopeGuard([&] { ::close(oversized); });
         QCOMPARE(::ftruncate(oversized, maxImportSize + 1), 0);
-        QVERIFY(expectError(fixture.importDescriptor(oversized), "InvalidInput",
+        reply = fixture.importDescriptor(oversized);
+        QVERIFY(expectError(reply, "InvalidInput", "ImportCertificate over the 16 MiB limit"));
+        QVERIFY(expectAudit(fixture, audited, reply, importAction, QString(),
                             "ImportCertificate over the 16 MiB limit"));
+        audited = fixture.audit().size();
 
         // Access mode 3 is Linux's reserved metadata-only mode: the descriptor
         // opens, but no read is possible, which is invalid input rather than a
@@ -1058,20 +1204,21 @@ private slots:
         char byte = 0;
         QVERIFY(::read(metadataOnly, &byte, 1) == -1);
         QCOMPARE(errno, EBADF);
-        QVERIFY(expectError(fixture.importDescriptor(metadataOnly), "InvalidInput",
+        reply = fixture.importDescriptor(metadataOnly);
+        QVERIFY(expectError(reply, "InvalidInput",
                             "ImportCertificate from a metadata-only descriptor"));
+        QVERIFY(expectAudit(fixture, audited, reply, importAction, QString(),
+                            "ImportCertificate from a metadata-only descriptor"));
+        audited = fixture.audit().size();
 
         QVERIFY(fixture.storedCertificateFiles().isEmpty());
         QCOMPARE(int(fixture.audit().size()), 5);
-        for (const auto &record : fixture.audit()) {
-            QCOMPARE(auditResult(record), QStringLiteral("InvalidInput"));
-            QVERIFY(!record.contains(QStringLiteral("credential_id")));
-        }
-        QVERIFY(checkAuditHygiene(fixture));
 
         // Nothing was stored, so a valid certificate still imports afterwards.
-        QVERIFY(expectSuccess(fixture.importCertificate(QStringLiteral("client.pem"), clientPem),
-                              "s", "ImportCertificate after refused descriptors"));
+        reply = fixture.importCertificate(QStringLiteral("client.pem"), clientPem);
+        QVERIFY(expectSuccess(reply, "s", "ImportCertificate after refused descriptors"));
+        QVERIFY(expectAudit(fixture, audited, reply, importAction, QString::fromLatin1(clientId),
+                            "ImportCertificate after refused descriptors"));
         QCOMPARE(fixture.catalogIdentifiers(), QList<QByteArray>{clientId});
     }
 
@@ -1094,27 +1241,27 @@ private slots:
             {QStringLiteral("garbage.bin"), QByteArrayLiteral("\x30\x82\x01\x00garbage")},
         };
         for (const auto &[name, contents] : rejected) {
+            const auto audited = fixture.audit().size();
             const auto reply = fixture.importCertificate(name, contents);
-            QVERIFY2(expectError(reply, "InvalidCertificate",
-                                 qPrintable(QStringLiteral("ImportCertificate of ") + name)),
+            const auto what = QStringLiteral("ImportCertificate of ") + name;
+            QVERIFY2(expectError(reply, "InvalidCertificate", qPrintable(what)), qPrintable(name));
+            QVERIFY2(expectAudit(fixture, audited, reply, importAction, QString(), qPrintable(what)),
                      qPrintable(name));
         }
 
         QVERIFY(fixture.storedCertificateFiles().isEmpty());
         QVERIFY(!QFileInfo::exists(fixture.metadataDirectory() + QStringLiteral("/catalog.sqlite3")));
         QCOMPARE(int(fixture.audit().size()), int(rejected.size()));
-        for (const auto &record : fixture.audit()) {
-            QCOMPARE(auditResult(record), QStringLiteral("InvalidCertificate"));
-            QVERIFY(!record.contains(QStringLiteral("credential_id")));
-        }
-        QVERIFY(checkAuditHygiene(fixture));
         // CheckAuthorization still ran for each refused import, and it ran
         // before the payload was validated.
         QCOMPARE(int(fixture.authority().checks().size()), int(rejected.size()));
         QVERIFY(checkAuthorityChecks(fixture));
 
+        const auto audited = fixture.audit().size();
         const auto reply = fixture.importCertificate(QStringLiteral("client.pem"), clientPem);
         QVERIFY(expectSuccess(reply, "s", "ImportCertificate after refused payloads"));
+        QVERIFY(expectAudit(fixture, audited, reply, importAction, QString::fromLatin1(clientId),
+                            "ImportCertificate after refused payloads"));
         QCOMPARE(fixture.catalogIdentifiers(), QList<QByteArray>{clientId});
     }
 
@@ -1123,8 +1270,12 @@ private slots:
         Fixture fixture(QStringLiteral("arguments"));
         QVERIFY(fixture.prepare());
         QVERIFY(fixture.serve());
-        QVERIFY(expectSuccess(fixture.importCertificate(QStringLiteral("ca.pem"), caPem), "s",
-                              "ImportCertificate"));
+        qsizetype audited = fixture.audit().size();
+        auto reply = fixture.importCertificate(QStringLiteral("ca.pem"), caPem);
+        QVERIFY(expectSuccess(reply, "s", "ImportCertificate"));
+        QVERIFY(expectAudit(fixture, audited, reply, importAction, QString::fromLatin1(caId),
+                            "ImportCertificate"));
+        audited = fixture.audit().size();
 
         const auto missing = QStringLiteral("sha256:") + QString(64, '0');
         QStringList malformed{
@@ -1138,58 +1289,78 @@ private slots:
             QLatin1Char(' ') + QString::fromLatin1(caId),
             QStringLiteral("sha1:") + QString(64, 'a'),
         };
+        // A refused argument is still one audited call, and the identifier the
+        // caller sent is never echoed back as a confirmed one.
         for (const auto &id : malformed) {
-            QVERIFY2(expectError(fixture.getCertificate(id), "InvalidInput",
+            reply = fixture.getCertificate(id);
+            QVERIFY2(expectError(reply, "InvalidInput",
                                  "GetCertificate with a malformed identifier"),
                      qPrintable(id));
-            QVERIFY2(expectError(fixture.deleteCertificate(id), "InvalidInput",
+            QVERIFY2(expectAudit(fixture, audited, reply, readAction, QString(),
+                                 "GetCertificate with a malformed identifier"),
+                     qPrintable(id));
+            audited = fixture.audit().size();
+            reply = fixture.deleteCertificate(id);
+            QVERIFY2(expectError(reply, "InvalidInput",
                                  "DeleteCertificate with a malformed identifier"),
                      qPrintable(id));
-            QVERIFY2(expectError(fixture.listCertificates(id), "InvalidInput",
+            QVERIFY2(expectAudit(fixture, audited, reply, deleteAction, QString(),
+                                 "DeleteCertificate with a malformed identifier"),
+                     qPrintable(id));
+            audited = fixture.audit().size();
+            reply = fixture.listCertificates(id);
+            QVERIFY2(expectError(reply, "InvalidInput",
                                  "ListCertificates with a malformed boundary"),
                      qPrintable(id));
+            QVERIFY2(expectAudit(fixture, audited, reply, readAction, QString(),
+                                 "ListCertificates with a malformed boundary"),
+                     qPrintable(id));
+            audited = fixture.audit().size();
         }
 
-        QVERIFY(expectError(fixture.getCertificate(missing), "NotFound",
+        reply = fixture.getCertificate(missing);
+        QVERIFY(expectError(reply, "NotFound", "GetCertificate of a missing identifier"));
+        QVERIFY(expectAudit(fixture, audited, reply, readAction, QString(),
                             "GetCertificate of a missing identifier"));
-        QVERIFY(expectError(fixture.deleteCertificate(missing), "NotFound",
+        audited = fixture.audit().size();
+        reply = fixture.deleteCertificate(missing);
+        QVERIFY(expectError(reply, "NotFound", "DeleteCertificate of a missing identifier"));
+        QVERIFY(expectAudit(fixture, audited, reply, deleteAction, QString(),
                             "DeleteCertificate of a missing identifier"));
+        audited = fixture.audit().size();
 
         // A valid boundary after every record is an empty page, not an error.
-        auto reply = fixture.listCertificates(QStringLiteral("sha256:") + QString(64, 'f'));
+        reply = fixture.listCertificates(QStringLiteral("sha256:") + QString(64, 'f'));
         QVERIFY(expectSuccess(reply, "as", "ListCertificates from a boundary past the end"));
         QVERIFY(reply.arguments().value(0).toStringList().isEmpty());
+        QVERIFY(expectAudit(fixture, audited, reply, readAction, QString(),
+                            "ListCertificates from a boundary past the end"));
+        audited = fixture.audit().size();
 
         for (const uint limit : {0u, 129u, 1000u, 0xffffffffu}) {
-            QVERIFY2(expectError(fixture.listCertificates(QString(), limit), "InvalidInput",
+            reply = fixture.listCertificates(QString(), limit);
+            QVERIFY2(expectError(reply, "InvalidInput",
                                  "ListCertificates with an out-of-range limit"),
                      qPrintable(QString::number(limit)));
+            QVERIFY2(expectAudit(fixture, audited, reply, readAction, QString(),
+                                 "ListCertificates with an out-of-range limit"),
+                     qPrintable(QString::number(limit)));
+            audited = fixture.audit().size();
         }
         for (const uint limit : {1u, 128u}) {
             reply = fixture.listCertificates(QString(), limit);
             QVERIFY(expectSuccess(reply, "as", "ListCertificates with an allowed limit"));
             QCOMPARE(reply.arguments().value(0).toStringList(),
                      QStringList{QString::fromLatin1(caId)});
+            QVERIFY(expectAudit(fixture, audited, reply, readAction, QString(),
+                                "ListCertificates with an allowed limit"));
+            audited = fixture.audit().size();
         }
 
         QCOMPARE(fixture.catalogIdentifiers(), QList<QByteArray>{caId});
-        // Only the import confirms a credential id to the audit trail; reads,
-        // listings and refusals carry no identifier.
-        for (const auto &record : fixture.audit()) {
-            const auto result = auditResult(record);
-            QVERIFY2(result == QStringLiteral("Success") || result == QStringLiteral("InvalidInput")
-                         || result == QStringLiteral("NotFound"),
-                     qPrintable(result));
-            const auto action = record.value(QStringLiteral("action")).toString();
-            if (result == QStringLiteral("Success")
-                && action == QLatin1String(importAction)) {
-                QCOMPARE(record.value(QStringLiteral("credential_id")).toString(),
-                         QString::fromLatin1(caId));
-            } else {
-                QVERIFY(!record.contains(QStringLiteral("credential_id")));
-            }
-        }
-        QVERIFY(checkAuditHygiene(fixture));
+        // The import, three calls per malformed identifier, the two misses, the
+        // boundary past the end and six limit calls.
+        QCOMPARE(int(fixture.audit().size()), int(1 + 3 * malformed.size() + 9));
     }
 
     void deletesOneCertificateAndReportsTheMissingOne()
@@ -1197,33 +1368,195 @@ private slots:
         Fixture fixture(QStringLiteral("delete"));
         QVERIFY(fixture.prepare());
         QVERIFY(fixture.serve());
-        QVERIFY(expectSuccess(fixture.importCertificate(QStringLiteral("ca.pem"), caPem), "s",
-                              "ImportCertificate ca"));
-        QVERIFY(expectSuccess(fixture.importCertificate(QStringLiteral("client.pem"), clientPem),
-                              "s", "ImportCertificate client"));
+        qsizetype audited = fixture.audit().size();
+        auto reply = fixture.importCertificate(QStringLiteral("ca.pem"), caPem);
+        QVERIFY(expectSuccess(reply, "s", "ImportCertificate ca"));
+        QVERIFY(expectAudit(fixture, audited, reply, importAction, QString::fromLatin1(caId),
+                            "ImportCertificate ca"));
+        audited = fixture.audit().size();
+        reply = fixture.importCertificate(QStringLiteral("client.pem"), clientPem);
+        QVERIFY(expectSuccess(reply, "s", "ImportCertificate client"));
+        QVERIFY(expectAudit(fixture, audited, reply, importAction, QString::fromLatin1(clientId),
+                            "ImportCertificate client"));
+        audited = fixture.audit().size();
 
-        auto reply = fixture.listCertificates();
+        reply = fixture.listCertificates();
         QVERIFY(expectSuccess(reply, "as", "ListCertificates before deletion"));
         QCOMPARE(reply.arguments().value(0).toStringList(), sortedIdentifiers({caId, clientId}));
+        QVERIFY(expectAudit(fixture, audited, reply, readAction, QString(),
+                            "ListCertificates before deletion"));
+        audited = fixture.audit().size();
 
         reply = fixture.deleteCertificate(QString::fromLatin1(caId));
         QVERIFY(expectSuccess(reply, "", "DeleteCertificate"));
         QVERIFY(reply.arguments().isEmpty());
-        QVERIFY(expectError(fixture.getCertificate(QString::fromLatin1(caId)), "NotFound",
+        QVERIFY(expectAudit(fixture, audited, reply, deleteAction, QString::fromLatin1(caId),
+                            "DeleteCertificate"));
+        audited = fixture.audit().size();
+        reply = fixture.getCertificate(QString::fromLatin1(caId));
+        QVERIFY(expectError(reply, "NotFound", "GetCertificate after deletion"));
+        // The id the caller asked for was not confirmed, so it is not recorded.
+        QVERIFY(expectAudit(fixture, audited, reply, readAction, QString(),
                             "GetCertificate after deletion"));
-        QVERIFY(expectError(fixture.deleteCertificate(QString::fromLatin1(caId)), "NotFound",
+        audited = fixture.audit().size();
+        reply = fixture.deleteCertificate(QString::fromLatin1(caId));
+        QVERIFY(expectError(reply, "NotFound", "repeated DeleteCertificate"));
+        QVERIFY(expectAudit(fixture, audited, reply, deleteAction, QString(),
                             "repeated DeleteCertificate"));
+        audited = fixture.audit().size();
 
         reply = fixture.getCertificate(QString::fromLatin1(clientId));
         QVERIFY(expectSuccess(reply, "ay", "GetCertificate of the remaining certificate"));
         QCOMPARE(reply.arguments().value(0).toByteArray(), clientDer);
+        QVERIFY(expectAudit(fixture, audited, reply, readAction, QString::fromLatin1(clientId),
+                            "GetCertificate of the remaining certificate"));
+        audited = fixture.audit().size();
 
         reply = fixture.listCertificates();
         QVERIFY(expectSuccess(reply, "as", "ListCertificates after deletion"));
         QCOMPARE(reply.arguments().value(0).toStringList(), QStringList{QString::fromLatin1(clientId)});
+        QVERIFY(expectAudit(fixture, audited, reply, readAction, QString(),
+                            "ListCertificates after deletion"));
         QCOMPARE(fixture.catalogIdentifiers(), QList<QByteArray>{clientId});
         QCOMPARE(int(fixture.storedCertificateFiles().size()), 1);
-        QVERIFY(checkAuditHygiene(fixture));
+        QCOMPARE(int(fixture.audit().size()), 8);
+    }
+
+    void migrationRehearsalSyntheticCopies()
+    {
+        QTemporaryDir source(QStringLiteral("/tmp/sfera-migration-source-XXXXXX"));
+        QVERIFY(source.isValid());
+        const auto otherPem = readFixture(QStringLiteral("non-signing-ca.pem"));
+        const auto otherDer = derFromPem(otherPem);
+        QVERIFY(!otherDer.isEmpty());
+        const auto otherId = catalogId(otherDer);
+        const QMap<QByteArray, QByteArray> copies{
+            {caId, caPem}, {otherId, otherPem}, {clientId, clientPem}};
+        QCOMPARE(copies.size(), 3);
+        const auto path = [&](const QByteArray &id) {
+            return source.filePath(QStringLiteral("niti-%1.pem").arg(QString::fromLatin1(id.mid(7))));
+        };
+        for (auto it = copies.cbegin(); it != copies.cend(); ++it)
+            QVERIFY(writeFile(path(it.key()), it.value()));
+
+        enum class Route { MachinePublic, PersonalUndecided, PersonalReimport };
+        struct Entry {
+            QByteArray id;
+            Route route;
+        };
+        QList<Entry> inventory{{caId, Route::MachinePublic}, {otherId, Route::MachinePublic},
+                               {clientId, Route::PersonalUndecided}};
+        Fixture fixture(QStringLiteral("migration"));
+        QVERIFY(fixture.prepare());
+        QVERIFY(fixture.serve());
+        const QList<QByteArray> migrated{caDer, clientDer, otherDer};
+        qsizetype audited = fixture.audit().size();
+        auto reply = fixture.importCertificate(QStringLiteral("existing.pem"), otherPem);
+        QVERIFY(expectSuccess(reply, "s", "Seed existing machine certificate"));
+        QCOMPARE(reply.arguments().value(0).toString(), QString::fromLatin1(otherId));
+        QVERIFY(expectAudit(fixture, audited, reply, importAction, QString::fromLatin1(otherId),
+                            "Seed existing machine certificate", migrated));
+
+        enum class Result { Blocked, RolledBack, Complete, Failed };
+        const auto migrate = [&](bool denySecond) {
+            for (const auto &entry : inventory) {
+                if (entry.route == Route::PersonalUndecided)
+                    return Result::Blocked;
+            }
+            const auto beforeAudited = fixture.audit().size();
+            const auto before = fixture.listCertificates();
+            if (!expectSuccess(before, "as", "Read destination before migration")
+                || !expectAudit(fixture, beforeAudited, before, readAction, QString(),
+                                "Read destination before migration", migrated))
+                return Result::Failed;
+            const auto existing = before.arguments().value(0).toStringList();
+            QStringList created;
+            for (const auto &entry : inventory) {
+                if (entry.route != Route::MachinePublic)
+                    continue;
+                QFile copy(path(entry.id));
+                if (!copy.open(QIODevice::ReadOnly))
+                    return Result::Failed;
+                if (denySecond && entry.id == otherId)
+                    fixture.authority().setDecision(Authority::Decision::Deny);
+                const auto importAudited = fixture.audit().size();
+                const auto imported = fixture.importDescriptor(copy.handle());
+                fixture.authority().setDecision(Authority::Decision::Allow);
+                const auto id = QString::fromLatin1(entry.id);
+                if (imported.type() == QDBusMessage::ErrorMessage) {
+                    if (!expectError(imported, "Denied", "Migration denied")
+                        || !expectAudit(fixture, importAudited, imported, importAction, QString(),
+                                        "Migration denied", migrated))
+                        return Result::Failed;
+                    for (const auto &createdId : created) {
+                        const auto undoAudited = fixture.audit().size();
+                        const auto undone = fixture.deleteCertificate(createdId);
+                        if (!expectSuccess(undone, "", "Undo new import")
+                            || !expectAudit(fixture, undoAudited, undone, deleteAction, createdId,
+                                            "Undo new import", migrated))
+                            return Result::Failed;
+                    }
+                    return Result::RolledBack;
+                }
+                // A replay of an identifier that already exists is still one
+                // successful call, and it confirms that same identifier again.
+                if (!expectSuccess(imported, "s", "Migrate public certificate")
+                    || imported.arguments().value(0).toString() != id
+                    || !expectAudit(fixture, importAudited, imported, importAction, id,
+                                    "Migrate public certificate", migrated))
+                    return Result::Failed;
+                if (!existing.contains(id))
+                    created.append(id);
+            }
+            return Result::Complete;
+        };
+
+        const auto checks = fixture.authority().checks().size();
+        QVERIFY(migrate(false) == Result::Blocked);
+        QCOMPARE(fixture.authority().checks().size(), checks);
+        QCOMPARE(int(fixture.audit().size()), 1);
+        inventory.last().route = Route::PersonalReimport;
+        QVERIFY(migrate(true) == Result::RolledBack);
+        QVERIFY(hasAuthorityCheck(fixture, deleteAction, 0));
+        audited = fixture.audit().size();
+        reply = fixture.listCertificates();
+        QVERIFY(expectSuccess(reply, "as", "List after rollback"));
+        QCOMPARE(reply.arguments().value(0).toStringList(), sortedIdentifiers({otherId}));
+        QVERIFY(expectAudit(fixture, audited, reply, readAction, QString(), "List after rollback",
+                            migrated));
+        audited = fixture.audit().size();
+        reply = fixture.getCertificate(QString::fromLatin1(otherId));
+        QVERIFY(expectSuccess(reply, "ay", "Read original after rollback"));
+        QVERIFY(reply.arguments().value(0).toByteArray() == otherDer);
+        QVERIFY(expectAudit(fixture, audited, reply, readAction, QString::fromLatin1(otherId),
+                            "Read original after rollback", migrated));
+
+        for (int pass = 0; pass < 2; ++pass) {
+            QVERIFY(migrate(false) == Result::Complete);
+            audited = fixture.audit().size();
+            reply = fixture.listCertificates();
+            QVERIFY(expectSuccess(reply, "as", "List migrated certificates"));
+            QCOMPARE(reply.arguments().value(0).toStringList(), sortedIdentifiers({caId, otherId}));
+            QVERIFY(expectAudit(fixture, audited, reply, readAction, QString(),
+                                "List migrated certificates", migrated));
+            for (const auto &id : {caId, otherId}) {
+                audited = fixture.audit().size();
+                reply = fixture.getCertificate(QString::fromLatin1(id));
+                QVERIFY(expectSuccess(reply, "ay", "Read migrated certificate"));
+                QVERIFY(reply.arguments().value(0).toByteArray() == derFromPem(copies.value(id)));
+                QVERIFY(expectAudit(fixture, audited, reply, readAction, QString::fromLatin1(id),
+                                    "Read migrated certificate", migrated));
+            }
+        }
+        for (auto it = copies.cbegin(); it != copies.cend(); ++it) {
+            QFile copy(path(it.key()));
+            QVERIFY(copy.open(QIODevice::ReadOnly));
+            QVERIFY(copy.readAll() == it.value());
+        }
+        // The seed, the denied rollback pass with its two follow-up reads, and
+        // two complete passes of three migration calls and three reads each.
+        QCOMPARE(int(fixture.audit().size()), 1 + 4 + 2 + 2 * 6);
+        QVERIFY(checkAuthorityChecks(fixture));
     }
 };
 
