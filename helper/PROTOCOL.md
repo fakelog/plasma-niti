@@ -236,7 +236,7 @@ PEM сертификата, затем выполняется `update-ca-trust e
 | `cert-read` | `list` | `yes` |
 | `cert` | `import`, `delete` | `auth_admin_keep` |
 | `trust-read` | `list` | `yes` |
-| `trust` | `add`, `remove` | `auth_admin_keep` |
+| `trust` | `add`, `remove` | `auth_admin` |
 
 Polkit авторизует **группу argv1**, а не отдельный `action`: например, `save`,
 `delete`, `connect`, `disconnect` и `diagnostics` разделяют действие
@@ -246,7 +246,8 @@ Polkit авторизует **группу argv1**, а не отдельный `
 
 Для всех шести действий `allow_any=no` и `allow_inactive=no`. Записывающие
 группы дополнительно принимают чтение: `vpn` — `list` и `status`, `cert` и
-`trust` — `list`. При прямом вызове такие запросы требуют `auth_admin_keep`;
+`trust` — `list`. При прямом вызове действует политика соответствующей группы.
+Для `trust` подтверждение администратора не сохраняется между вызовами.
 `backend.py` использует отдельные группы `*-read`, доступные активной сессии
 без запроса пароля. Закрытые ключи командами чтения не возвращаются.
 

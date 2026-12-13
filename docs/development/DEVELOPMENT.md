@@ -239,12 +239,13 @@ SHA-1 цели из имени патча. Изменения между дер�
 - **Идентификаторы.** Профиль: `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`; сертификат:
   `sha256:` + 64 hex. Это проверяется и в `paths.rs`, и в `profile.rs`.
 - **Права polkit.** M0-контур (переходный): группы `vpn-read`, `cert-read`,
-  `trust-read` — `allow_active=yes`; записывающие группы `vpn`, `cert`, `trust` —
+  `trust-read` — `allow_active=yes`; `trust` — `auth_admin`, `vpn` и `cert` —
   `auth_admin_keep`; список — `helper/PROTOCOL.md` и
   `polkit/org.kde.niti.helper.policy`. M1 (текущий слой для API): 12 действий
   `polkit/org.niti.v1.policy` по операции (`org.niti.v1.{connection.{connect,
   disconnect,cancel},profile.{save,delete,connect,disconnect},credential.{import,
-  delete,trust},secret.authorize,policy.set}`), записи `auth_admin_keep`, чтения
+  delete,trust},secret.authorize,policy.set}`), `credential.trust` — `auth_admin`,
+  остальные записи — `auth_admin_keep`, чтения
   без polkit, `owner`-аннотация `unix-user:niti`; проверка
   `crates/niti-daemon/src/authorization.rs` + live `polkit_live.rs` (12 действий,
   fail-closed). Отдельное JS-правило `10-plasma-niti.rules` для read-действий не

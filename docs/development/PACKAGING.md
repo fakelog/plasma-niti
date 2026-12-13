@@ -54,7 +54,7 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
 | `niti-trust-store` (M3, только чтение) | `/usr/lib/niti/niti-trust-store`; `/usr/lib/systemd/system/niti-trust-store.service`; `/usr/share/dbus-1/system.d/org.niti.TrustStore1.conf`; `/usr/share/dbus-1/system-services/org.niti.TrustStore1.service` | Отдельный бинарник из `crates/niti-system-agent/Cargo.toml`. Учётная запись `niti-trust` объявлена в `/usr/lib/sysusers.d/niti.conf`. |
 | Перевод `tr` `.mo` | `/usr/share/locale/tr/LC_MESSAGES/plasma_applet_org.kde.plasma.networkmanagement.mo` | имя пакета `networkmanagement`; `plasma_applet_org.kde.plasma.networkd.mo` — только alias перевода, не ID установки/удаления |
 | Политика polkit M0 (переходная) | `/usr/share/polkit-1/actions/org.kde.niti.helper.policy` | actions `vpn`, `vpn.read`, `cert`, `cert.read`, `trust`, `trust.read` (argv1-группы helper) |
-| Политика polkit M1 (текущая граница API) | `/usr/share/polkit-1/actions/org.niti.v1.policy` | 12 действий `org.niti.v1.*` по операции; записи `auth_admin_keep`, чтения без polkit, `owner` `unix-user:niti`; проверка `crates/niti-daemon/tests/polkit_live.rs` (`#[ignore]`, без песочницы пропускается) |
+| Политика polkit M1 (текущая граница API) | `/usr/share/polkit-1/actions/org.niti.v1.policy` | 12 действий `org.niti.v1.*` по операции; `credential.trust` — `auth_admin`, остальные записи — `auth_admin_keep`, чтения без polkit, `owner` `unix-user:niti`; проверка `crates/niti-daemon/tests/polkit_live.rs` (`#[ignore]`, без песочницы пропускается) |
 | Правила polkit | `/usr/share/polkit-1/rules.d/10-plasma-niti.rules` | беспарольный доступ `wheel`/`sudo` к отдельным действиям systemd и NetworkManager (не действия helper/демона) |
 | systemd-юниты M1 | `/usr/lib/systemd/system/niti-daemon.service`, `/usr/lib/systemd/system/niti-system-agent.service` | `Type=dbus`, `BusName=org.niti.v1` / `org.niti.SystemAgent`, `User=niti` (демон), `StateDirectory=niti/state`; `sysusers.d/niti.conf` (пользователь/группа `niti`) |
 | D-Bus M1 | `/usr/share/dbus-1/system.d/org.niti.v1.conf`, `org.niti.SystemAgent.conf`; `/usr/share/dbus-1/system-services/org.niti.v1.service`, `org.niti.SystemAgent.service` | политика: daemon владеет `org.niti.v1`, клиенты могут вызывать; агент владеет `org.niti.SystemAgent` |
@@ -358,15 +358,16 @@ Polkit, tracing/journald, Qt6/QML/Kirigami для Plasma.
 принятая (локальные проверки; ревью M1 закрыто) — `polkit/org.niti.v1.policy`, `crates/niti-daemon/src/authorization.rs`,
 `crates/niti-system-agent/src/service.rs`, live-тест `crates/niti-daemon/tests/polkit_live.rs`.
 
-- **Авторизация M0 (переходная)**: одна политика polkit на `argv1` — чтение
-  `auth_admin`/`yes` (`vpn.read`/`cert.read`/`trust.read` — `allow_active=yes`),
-  запись `auth_admin_keep`. `10-plasma-niti.rules` сопоставляет полные
+- **Авторизация M0 (переходная)**: одна политика polkit на `argv1` —
+  `vpn.read`/`cert.read`/`trust.read` — `allow_active=yes`, `trust` —
+  `auth_admin`, `vpn` и `cert` — `auth_admin_keep`. `10-plasma-niti.rules` сопоставляет полные
   идентификаторы действий, для `manage-units` — также юнит и операцию.
   Изменение профилей NetworkManager и включение юнитов в автозагрузку
   остаются за штатной политикой. Снятие границы helper — ворота M5
   ([условия перехода](../architecture/CURRENT.md#transition)).
 - **Авторизация M1 (текущая для API)**: polkit по операции — 12 действий
-  `org.niti.v1.*` (`polkit/org.niti.v1.policy`: записи `auth_admin_keep`,
+  `org.niti.v1.*` (`polkit/org.niti.v1.policy`: `credential.trust` —
+  `auth_admin`, остальные записи — `auth_admin_keep`,
   чтения без polkit, `owner`-аннотация `unix-user:niti` — демон авторизует
   вызовы как `User=niti` из `systemd/niti-daemon.service`); неизвестное действие
   fail-closed (live-тест 12 действий, `#[ignore]`: в обычном прогоне не

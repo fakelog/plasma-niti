@@ -32,7 +32,7 @@
     "org.kde.niti.cert.read": {"argv1": "cert-read", "active": "yes", "protected": []},
     "org.kde.niti.trust": {
       "argv1": "trust",
-      "active": "auth_admin_keep",
+      "active": "auth_admin",
       "protected": ["add", "remove"]
     },
     "org.kde.niti.trust.read": {"argv1": "trust-read", "active": "yes", "protected": []}

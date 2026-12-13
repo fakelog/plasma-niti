@@ -68,7 +68,8 @@ flowchart TD
 2. **Public API ↔ daemon**: polkit-авторизация каждой чувствительной операции
    (не по группе argv1). Обход границы через другое звено запрещён. **M1 —
    текущее**: 12 действий `org.niti.v1.*` по операции в
-   `polkit/org.niti.v1.policy` (write — `auth_admin_keep`, чтения без polkit),
+   `polkit/org.niti.v1.policy` (`credential.trust` — `auth_admin` без
+   сохранения, остальные write — `auth_admin_keep`, чтения без polkit),
    проверка `zbus_polkit` в `crates/niti-daemon/src/authorization.rs`;
    отказ проверяется изолированно, без реального `polkitd`
    ([TESTING.md](../development/TESTING.md#23-d-bus-контрактные-тесты)).
@@ -110,7 +111,8 @@ flowchart TD
 Граница привилегий для переходных операций helper — `pkexec /usr/lib/niti/niti-helper <group>`
 с гранулярностью по **группе argv1** (`vpn`, `vpn-read`, `cert`, `cert-read`,
 `trust`, `trust-read`), чтение групп `*-read` — `allow_active=yes`; запись групп
-`vpn`/`cert`/`trust` — `auth_admin_keep` (политика
+`vpn`/`cert` — `auth_admin_keep`, группы `trust` — `auth_admin` (подтверждение
+администратора не сохраняется между вызовами) (политика
 `/usr/share/polkit-1/actions/org.kde.niti.helper.policy`,
 `helper/PROTOCOL.md` «Права»; ссылка, не копия). Секрет не пишется в
 stdout/stderr/журнал/argv (подтверждено `helper/src/vpn.rs`, `backend.py`):
@@ -152,8 +154,10 @@ flowchart TD
   `Authorizer::system` + `MockAuthorization` для тестов). 12 действий в
   `polkit/org.niti.v1.policy`: `connection.{connect,disconnect,cancel}`,
   `profile.{save,delete,connect,disconnect}`, `credential.{import,delete,trust}`,
-  `secret.authorize`, `policy.set`. Записи — `allow_active=auth_admin_keep`,
-  чтения (`ListLinks/GetLink/GetCapabilities/GetConnectionState/ListProfiles/
+  `secret.authorize`, `policy.set`. `credential.trust` —
+  `allow_active=auth_admin` (подтверждение администратора не сохраняется
+  между вызовами), остальные записи — `auth_admin_keep`, чтения
+  (`ListLinks/GetLink/GetCapabilities/GetConnectionState/ListProfiles/
   GetProfile/GetPolicy/GetEntries`) polkit не проверяют. `owner`-аннотация
   `unix-user:niti` позволяет непривилегированному демону спрашивать polkit о
   вызывающих. Live-проверка: `crates/niti-daemon/tests/polkit_live.rs` —

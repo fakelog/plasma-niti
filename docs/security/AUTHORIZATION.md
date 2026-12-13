@@ -58,8 +58,10 @@ flowchart TD
 
 ### 1.2 Действующая polkit-политика API
 
-В `polkit/org.niti.v1.policy` 12 действий M1. Для всех
-`allow_active=auth_admin_keep`, `allow_any=no`, `allow_inactive=no`.
+В `polkit/org.niti.v1.policy` 12 действий M1: у одиннадцати
+`allow_active=auth_admin_keep`, у `org.niti.v1.credential.trust` —
+`auth_admin` (подтверждение администратора на каждый вызов, не сохраняется
+между вызовами); `allow_any=no`, `allow_inactive=no`.
 Клиент M2 вызывает действия `profile.save`, `profile.delete`,
 `profile.connect` и `profile.disconnect`. Чтение через `ListLinks`,
 `ListProfiles` и `ListCredentials` не требует отдельного действия polkit.
@@ -82,15 +84,17 @@ polkit. То же для `cert` (`import`/`delete`) и `trust` (`add`/`remove`).
    авторизация на группу; выбор `action` внутри группы не авторизуется
    отдельно (это диспетчеризация Rust, а не polkit). Граница API делает это
    по-другому — §1.2.
-2. `allow_active yes` — только у трёх `*-read` групп. Записывающие группы —
-   `auth_admin_keep`. `allow_any`/`allow_inactive` — `no` везде.
+2. `allow_active yes` — только у трёх `*-read` групп. Записывающие группы
+   `vpn` и `cert` — `auth_admin_keep`, `trust` — `auth_admin` (подтверждение
+   администратора на каждый вызов). `allow_any`/`allow_inactive` — `no` везде.
 3. Каждая аннотация несёт `org.freedesktop.policykit.exec.path` и
    `org.freedesktop.policykit.exec.argv1` — pkexec сверяет бинарник и первый
    аргумент с действием. Без совпадения авторизация не проходит.
 4. Записывающие группы дополнительно принимают собственные read-действия при
-   прямом вызове (`vpn` — `list`/`status`, `cert`/`trust` — `list`) и тогда
-   требуют `auth_admin_keep`; `backend.py` использует отдельные `*-read`
-   группы, доступные активной сессии без пароля. Ключи командами чтения не
+   прямом вызове (`vpn` — `list`/`status`, `cert` — `list`) и тогда требуют
+   `auth_admin_keep`; `trust` при прямом вызове (`list`) требует `auth_admin`;
+   `backend.py` использует отдельные `*-read` группы, доступные активной сессии
+   без пароля. Ключи командами чтения не
    возвращаются. Таблица — в `helper/PROTOCOL.md` (действующая, не расходится).
 5. `vpn::handle_read` допускает только `list` и `status`. Диагностика
    проходит через группу `vpn` с `auth_admin_keep` в `backend.py`.
@@ -222,10 +226,11 @@ polkit. То же для `cert` (`import`/`delete`) и `trust` (`add`/`remove`).
 
 - `polkit/org.niti.v1.policy` содержит 12 действий с уровнями из §1.2.
   У них нет `exec.path` или `exec.argv1`.
-- `polkit/org.kde.niti.helper.policy`: ровно шесть действий; у трёх write —
-  `auth_admin_keep`, у трёх read — `allow_active yes`; `allow_any`/
-  `allow_inactive` = `no` везде; каждое действие несёт `exec.path` и `argv1`;
-  записей `network`/`network-read`/`vpn-diagnostics` нет.
+- `polkit/org.kde.niti.helper.policy`: ровно шесть действий; у двух write
+  (`vpn`, `cert`) — `auth_admin_keep`, у `trust` — `auth_admin`; у трёх read —
+  `allow_active yes`; `allow_any`/`allow_inactive` = `no` везде; каждое действие
+  несёт `exec.path` и `argv1`; записей `network`/`network-read`/`vpn-diagnostics`
+  нет.
 - `tests/polkit.test.mjs` исполняет `10-plasma-niti.rules` на фикстурах
   ролей и действий. `tests/test_polkit.py` сверяет команды `service_action`
   на заглушке с юнитом и операциями из общей фикстуры `tests/polkit-actions.json`.

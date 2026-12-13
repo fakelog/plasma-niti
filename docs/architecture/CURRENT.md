@@ -130,7 +130,9 @@ flowchart TD
   `profile.delete`, `profile.connect`, `profile.disconnect`,
   `credential.import`, `credential.delete`, `credential.trust`,
   `secret.authorize`, `policy.set`. Все write-действия —
-  `allow_active=auth_admin_keep`; методы чтения (`ListLinks`, `GetLink`,
+  `allow_active=auth_admin_keep`, кроме `credential.trust` —
+  `auth_admin` (подтверждение администратора не сохраняется между
+  вызовами); методы чтения (`ListLinks`, `GetLink`,
   `GetCapabilities`, `GetConnectionState`, `ListProfiles`, `GetProfile`,
   `GetPolicy`, `GetEntries`) polkit **не** авторизуются.
   `<annotate key="org.freedesktop.policykit.owner">unix-user:niti</annotate>`
@@ -345,8 +347,9 @@ JSON. Никакого демона, никакого D-Bus, никакого с
 
 Граница привилегий в M0-пути: pkexec-гранулярность по **группе** (`argv1`).
 Группы чтения `vpn-read`, `cert-read`, `trust-read` имеют `allow_active=yes`
-(доступны активной сессии без пароля); записывающие группы `vpn`, `cert`,
-`trust` требуют `auth_admin_keep`. Полный список — в
+(доступны активной сессии без пароля); записывающие группы `vpn` и `cert`
+требуют `auth_admin_keep`, группа `trust` — `auth_admin` (подтверждение
+администратора не сохраняется между вызовами). Полный список — в
 [`helper/PROTOCOL.md`](../../helper/PROTOCOL.md) и
 [модели авторизации](../security/AUTHORIZATION.md). Это текущая, а не целевая
 модель авторизации **переходного M0-пути**. Текущая (M1) граница для D-Bus API
@@ -362,8 +365,10 @@ UID демона, а не pkexec-группой (§2.1.5). `helper/PROTOCOL.md` 
 
 - **M1 (текущая граница D-Bus API)**: `polkit/org.niti.v1.policy` — 12 действий
   `org.niti.v1.{connection.{connect,disconnect,cancel},profile.{save,delete,connect,disconnect},credential.{import,delete,trust},secret.authorize,policy.set}`,
-  по одному на чувствительную операцию демона (не по группе); write —
-  `auth_admin_keep`, чтения не авторизуются; `owner`-аннотация `unix-user:niti`.
+  по одному на чувствительную операцию демона (не по группе);
+  `credential.trust` — `auth_admin` (подтверждение администратора не
+  сохраняется между вызовами), остальные write — `auth_admin_keep`, чтения
+  не авторизуются; `owner`-аннотация `unix-user:niti`.
   Демон — непривилегированный пользователь `niti` (systemd-юнит), проверка —
   `zbus_polkit` в `crates/niti-daemon/src/authorization.rs`. Live-проверка:
   `crates/niti-daemon/tests/polkit_live.rs` (12 действий, fail-closed).
@@ -374,8 +379,9 @@ UID демона, а не pkexec-группой (§2.1.5). `helper/PROTOCOL.md` 
   Для `manage-units` должны совпасть и юнит `systemd-networkd.service`,
   и операция. Правило не заменяет проверку владельца интерфейса.
 - VPN/cert/trust операции идут через `pkexec`: чтение групп `*-read` —
-  `allow_active=yes` (без пароля в активной сессии), запись групп `vpn`/`cert`/`trust` —
-  `auth_admin_keep`.
+  `allow_active=yes` (без пароля в активной сессии), запись групп `vpn`/`cert` —
+  `auth_admin_keep`, группы `trust` — `auth_admin` (подтверждение администратора
+  не сохраняется между вызовами).
 
 ## 7. Чего в текущем устройстве НЕТ (важно для разделения статусов)
 

@@ -88,8 +88,10 @@
   действие выбирается по `argv1` из шести действующих polkit-действий
   (`org.kde.niti.{vpn,vpn-read,cert,cert-read,trust,trust-read}`), каждое с
   `exec.path` и `exec.argv1`. Чтения (`vpn-read`/`cert-read`/`trust-read`) —
-  `allow_active=yes` (любая активная сессия, без пароля), записи —
-  `auth_admin_keep`; `allow_any`/`allow_inactive=no` везде. Чтение закрытых
+  `allow_active=yes` (любая активная сессия, без пароля); записи групп
+  `vpn`/`cert` — `auth_admin_keep`, группы `trust` — `auth_admin` (подтверждение
+  администратора не сохраняется между вызовами); `allow_any`/`allow_inactive=no`
+  везде. Чтение закрытых
   ключей и профилей в действующей установке доступно root-процессу helper
   (каталоги `/etc/swanctl/x509`, `/etc/swanctl/private` недоступны
   пользователю): листинги возвращают метаданные, не материал ключей, и
@@ -138,7 +140,8 @@ stdout = {"ok": true, "data": {...}} | {"ok": false, "error": "...", "detail": "
 Группа выбирается из фиксированного набора `HELPER_GROUPS`
 (`vpn`, `vpn-read`, `cert`, `cert-read`, `trust`, `trust-read`); неизвестная
 группа — `ValueError` до вызова. Действующие права шести действий
-(`allow_active=yes` у `*-read`, `auth_admin_keep` у записей) —
+(`allow_active=yes` у `*-read`, `auth_admin_keep` у записей `vpn`/`cert`,
+`auth_admin` у `trust` без сохранения между вызовами) —
 `security/AUTHORIZATION.md` §1.2; живой источник таблицы — `helper/PROTOCOL.md`
 (ссылка, не копия). Закрытые ключи командами чтения не возвращаются. Целевая модель авторизации —
 polkit на каждой чувствительной операции границы API (ADR 0004), не свойство
