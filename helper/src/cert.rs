@@ -210,12 +210,23 @@ fn import(request: &Request) -> Reply {
         ca: Path::new(paths::X509CA),
         private: Path::new(paths::PRIVATE),
     };
-    let certs = match import_into(request, &dirs, extract_pkcs12) {
+    import_with(request, &dirs, extract_pkcs12, || {
+        let _ = crate::swanctl::run(&["--load-creds", "--noprompt"]);
+        private_key_ids()
+    })
+}
+
+fn import_with(
+    request: &Request,
+    dirs: &ImportDirs<'_>,
+    extract: impl FnOnce(&[u8], &str) -> Result<Vec<u8>, Error>,
+    reload_and_list_keys: impl FnOnce() -> Vec<String>,
+) -> Reply {
+    let certs = match import_into(request, dirs, extract) {
         Ok(certs) => certs,
         Err(reply) => return reply,
     };
-    let _ = crate::swanctl::run(&["--load-creds", "--noprompt"]);
-    let key_ids = private_key_ids();
+    let key_ids = reload_and_list_keys();
     let confirmed = confirmed_entries(certs, &key_ids);
     Reply::ok(json!({ "imported": confirmed }))
 }

@@ -23,7 +23,8 @@ fn rejected(request: &Request) -> Reply {
         personal: &root.path().join("x509"),
         private: &root.path().join("private"),
     };
-    let reply = import_into(request, &dirs, no_extraction).err().expect("invalid input");
+    let reply = import_with(request, &dirs, no_extraction, || panic!("reload after refusal"));
+    assert!(!reply.ok && reply.data.is_none());
     assert_eq!(reply.error, Some("invalid_arg"));
     assert!(fs::read_dir(root.path()).unwrap().next().is_none());
     reply
@@ -38,10 +39,16 @@ fn complete_der_and_pem_import_by_content_even_with_pfx_names() {
         private: &root.path().join("private"),
     };
     let der = STANDARD.decode(first_block(CA_PEM, "CERTIFICATE").unwrap()).unwrap();
-    let ca = import_into(&request("ca.p12", &der), &dirs, no_extraction).unwrap();
+    let mut reloaded = false;
+    let ca = import_with(&request("ca.p12", &der), &dirs, no_extraction, || {
+        assert!(dirs.ca.join(CA_FILE).is_file());
+        reloaded = true;
+        Vec::new()
+    });
+    assert!(reloaded && ca.ok);
     let client = import_into(&request("client.pfx", CLIENT_PEM.as_bytes()), &dirs, no_extraction)
         .unwrap();
-    assert_eq!(ca[0].cert.id, CA_ID);
+    assert_eq!(ca.data.unwrap()["imported"][0]["id"], CA_ID);
     assert_eq!(client[0].cert.id, CLIENT_ID);
     assert_eq!(read_cert(&dirs.ca.join(CA_FILE)).unwrap().id, CA_ID);
     assert_eq!(read_cert(&dirs.personal.join(CLIENT_FILE)).unwrap().id, CLIENT_ID);
@@ -163,7 +170,27 @@ fn invalid_key_inside_a_pkcs8_envelope_prevents_certificate_publication() {
         "{CA_PEM}\n-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----",
         STANDARD.encode(invalid)
     );
-    rejected(&request("bundle.pem", bundle.as_bytes()));
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let dirs = ImportDirs {
+        ca: &root.path().join("x509ca"),
+        personal: &root.path().join("x509"),
+        private: &root.path().join("private"),
+    };
+    fs::create_dir(dirs.personal).unwrap();
+    let prior = dirs.personal.join(CLIENT_FILE);
+    fs::write(&prior, CLIENT_PEM).unwrap();
+    let input = request("fixture-late-key.pem", bundle.as_bytes());
+    let reply = import_with(&input, &dirs, no_extraction, || panic!("reload after invalid key"));
+    assert!(!reply.ok && reply.data.is_none());
+    assert_eq!(reply.error, Some("invalid_arg"));
+    let output = serde_json::to_string(&reply).unwrap();
+    for marker in ["fixture-late-key.pem", "BEGIN CERTIFICATE", "BEGIN PRIVATE KEY",
+                   &STANDARD.encode(invalid), input.payload["content_b64"].as_str().unwrap()] {
+        assert!(!output.contains(marker), "invalid key request leaked into reply");
+    }
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(dirs.personal).unwrap().count(), 1);
+    assert!(fs::read(prior).unwrap() == CLIENT_PEM.as_bytes());
 }
 
 #[test]
