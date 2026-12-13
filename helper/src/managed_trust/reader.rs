@@ -7,9 +7,40 @@ use crate::{errors::Error, paths};
 
 use super::{directory::Directory, inventory, ManagedCandidate};
 
+/// Fixed provider input for verified CAs; Niti never writes into this tree.
+const PROVIDER_CANDIDATES: &str = "/etc/niti/providers.d/trust-store/candidates";
+
+#[derive(Clone, Copy)]
+enum Source {
+    Legacy,
+    Provider,
+    Anchors,
+}
+
+impl Source {
+    fn path(self) -> &'static str {
+        match self {
+            Source::Legacy => paths::X509CA,
+            Source::Provider => PROVIDER_CANDIDATES,
+            Source::Anchors => paths::TRUST_ANCHORS,
+        }
+    }
+}
+
 /// Reads the legacy Niti CA namespaces; this does not query effective trust
 /// or grant authority to change a matching anchor.
 pub fn read_system_inventory() -> Result<Vec<ManagedCandidate>, Error> {
+    read_inventory(Source::Legacy)
+}
+
+/// Reads verified CAs from the provider candidate tree only: no legacy, Sfera
+/// or VPN path is consulted, and this entry does not query effective trust or
+/// grant authority to change a matching anchor.
+pub fn read_provider_inventory() -> Result<Vec<ManagedCandidate>, Error> {
+    read_inventory(Source::Provider)
+}
+
+fn read_inventory(source: Source) -> Result<Vec<ManagedCandidate>, Error> {
     let root = fs::open(
         "/",
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -19,31 +50,34 @@ pub fn read_system_inventory() -> Result<Vec<ManagedCandidate>, Error> {
     if fs::fstat(&root).map_err(|_| Error::ServiceUnavailable)?.st_uid != 0 {
         return Err(Error::ServiceUnavailable);
     }
-    read_from_root(root)
+    read_from_root(root, source)
 }
 
-fn read_from_root(root: OwnedFd) -> Result<Vec<ManagedCandidate>, Error> {
-    let source_dir = match open_directory(&root, paths::X509CA) {
+fn read_from_root(root: OwnedFd, source: Source) -> Result<Vec<ManagedCandidate>, Error> {
+    let source_dir = match open_directory(&root, source.path()) {
         Ok(dir) => Some(dir),
         Err(Error::NotFound) => None,
         Err(_) => return Err(Error::ServiceUnavailable),
     };
     let anchor_dir =
-        open_directory(&root, paths::TRUST_ANCHORS).map_err(|_| Error::ServiceUnavailable)?;
-    read_directories(source_dir.as_ref(), &anchor_dir)
+        open_directory(&root, Source::Anchors.path()).map_err(|_| Error::ServiceUnavailable)?;
+    read_directories(source, source_dir.as_ref(), &anchor_dir)
 }
 
 fn read_directories(
+    source: Source,
     source_dir: Option<&Directory>,
     anchor_dir: &Directory,
 ) -> Result<Vec<ManagedCandidate>, Error> {
-    if let Some(source) = source_dir {
-        if source.same_as(anchor_dir)? {
+    let sources = if let Some(dir) = source_dir {
+        if dir.same_as(anchor_dir)? {
             return Err(Error::ServiceUnavailable);
         }
-    }
-    let sources = source_dir.map(scan).transpose()?.unwrap_or_default();
-    let anchors = scan(anchor_dir)?;
+        scan(dir, source)?
+    } else {
+        Vec::new()
+    };
+    let anchors = scan(anchor_dir, Source::Anchors)?;
     fn borrowed((id, bytes): &(String, Vec<u8>)) -> (&str, &[u8]) {
         (id, bytes)
     }
@@ -66,9 +100,18 @@ fn open_directory(root: &impl AsFd, path: &str) -> Result<Directory, Error> {
     current.ok_or(Error::InvalidArg)
 }
 
-fn scan(directory: &Directory) -> Result<Vec<(String, Vec<u8>)>, Error> {
+fn scan(directory: &Directory, source: Source) -> Result<Vec<(String, Vec<u8>)>, Error> {
+    let names = directory.names().map_err(|_| Error::ServiceUnavailable)?;
+    read_entries(directory, source, names)
+}
+
+fn read_entries(
+    directory: &Directory,
+    source: Source,
+    names: Vec<String>,
+) -> Result<Vec<(String, Vec<u8>)>, Error> {
     let mut entries = Vec::new();
-    for name in directory.names().map_err(|_| Error::ServiceUnavailable)? {
+    for name in names {
         let Some(hex) = name.strip_prefix("niti-").and_then(|name| name.strip_suffix(".pem")) else {
             continue;
         };
@@ -76,11 +119,11 @@ fn scan(directory: &Directory) -> Result<Vec<(String, Vec<u8>)>, Error> {
         if paths::check_cert_id(&id).is_err() || hex.bytes().any(|byte| byte.is_ascii_uppercase()) {
             continue;
         }
-        let bytes = directory
-            .read(&name)
-            .map_err(|_| Error::ServiceUnavailable)?
-            .ok_or(Error::ServiceUnavailable)?;
-        entries.push((id, bytes));
+        match directory.read(&name) {
+            Ok(Some(bytes)) => entries.push((id, bytes)),
+            Ok(None) | Err(Error::NotFound) if matches!(source, Source::Provider) => continue,
+            _ => return Err(Error::ServiceUnavailable),
+        }
     }
     Ok(entries)
 }
@@ -91,10 +134,19 @@ mod tests {
 
     use super::*;
 
+    use crate::trust::decode_anchor_pem;
+
     const CA: &[u8] = include_bytes!("../../tests/fixtures/ca.pem");
     const ID: &str = "sha256:1fdc8ae486e5de0d35de46ef47d4c3490b4b593c2bc44907fc9d03afb248870a";
     const MANAGED: &str =
         "niti-1fdc8ae486e5de0d35de46ef47d4c3490b4b593c2bc44907fc9d03afb248870a.pem";
+    const ORPHAN: &str =
+        "niti-65bbd9869b08ea0b4d8002e161f1586b986976721045e81a91d98fbcb01ae9e8.pem";
+    // Contractual locations, written out independently of the reader constant.
+    const CANDIDATES: &str = "/etc/niti/providers.d/trust-store/candidates";
+    const SFERA_CERTIFICATES: &str = "/var/lib/niti/credentials/certificates/sfera";
+    const SFERA_LEAF: &str =
+        "1fdc8ae486e5de0d35de46ef47d4c3490b4b593c2bc44907fc9d03afb248870a.der";
 
     struct Fixture(tempfile::TempDir);
 
@@ -110,7 +162,20 @@ mod tests {
         }
 
         fn read(&self) -> Result<Vec<ManagedCandidate>, Error> {
-            read_from_root(fs::File::open(self.0.path()).unwrap().into())
+            read_from_root(fs::File::open(self.0.path()).unwrap().into(), Source::Legacy)
+        }
+
+        fn read_provider(&self) -> Result<Vec<ManagedCandidate>, Error> {
+            read_from_root(fs::File::open(self.0.path()).unwrap().into(), Source::Provider)
+        }
+
+        /// Mirrors the Sfera machine catalog leaf layout: `<hex>.der` holding
+        /// the public DER, plus a managed PEM name as bait for a PEM fallback.
+        fn sfera_catalog(&self) {
+            let catalog = self.at(SFERA_CERTIFICATES);
+            fs::create_dir_all(&catalog).unwrap();
+            fs::write(catalog.join(SFERA_LEAF), decode_anchor_pem(CA).unwrap()).unwrap();
+            fs::write(catalog.join(MANAGED), CA).unwrap();
         }
     }
 
@@ -158,8 +223,76 @@ mod tests {
         let source = open_directory(&root, paths::TRUST_ANCHORS).unwrap();
         let anchor = open_directory(&root, paths::TRUST_ANCHORS).unwrap();
         assert_eq!(
-            read_directories(Some(&source), &anchor),
+            read_directories(Source::Provider, Some(&source), &anchor),
             Err(Error::ServiceUnavailable)
         );
+    }
+
+    #[test]
+    fn only_provider_candidates_may_disappear_between_listing_and_reading() {
+        let fixture = Fixture::new();
+        let candidates = fixture.at(CANDIDATES);
+        fs::create_dir_all(&candidates).unwrap();
+        fs::write(candidates.join(MANAGED), CA).unwrap();
+        let root = fs::File::open(fixture.0.path()).unwrap();
+        let directory = open_directory(&root, CANDIDATES).unwrap();
+        let names = directory.names().unwrap();
+        fs::remove_file(candidates.join(MANAGED)).unwrap();
+        for source in [Source::Legacy, Source::Anchors] {
+            assert_eq!(
+                read_entries(&directory, source, names.clone()),
+                Err(Error::ServiceUnavailable)
+            );
+        }
+        assert!(read_entries(&directory, Source::Provider, names).unwrap().is_empty());
+    }
+
+    #[test]
+    fn provider_source_never_falls_back_to_the_legacy_directory() {
+        let fixture = Fixture::new();
+        let legacy = fixture.at(paths::X509CA);
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join(MANAGED), CA).unwrap();
+        assert_eq!(fixture.read_provider().unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn provider_source_ignores_the_sfera_machine_catalog() {
+        let fixture = Fixture::new();
+        fixture.sfera_catalog();
+        assert_eq!(fixture.read_provider().unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn provider_source_supplies_verified_ca_and_retains_orphan() {
+        let fixture = Fixture::new();
+        fixture.sfera_catalog();
+        let candidates = fixture.at(CANDIDATES);
+        fs::create_dir_all(&candidates).unwrap();
+        fs::write(candidates.join(MANAGED), CA).unwrap();
+        let rows = fixture.read_provider().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].credential_id, ID);
+        assert!(rows[0].source_available && !rows[0].managed_anchor);
+        fs::write(fixture.at(paths::TRUST_ANCHORS).join(MANAGED), CA).unwrap();
+        let rows = fixture.read_provider().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].credential_id, ID);
+        assert!(rows[0].source_available && rows[0].managed_anchor);
+        fs::remove_file(candidates.join(MANAGED)).unwrap();
+        let rows = fixture.read_provider().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].credential_id, ID);
+        assert!(!rows[0].source_available && rows[0].managed_anchor);
+    }
+
+    #[test]
+    fn provider_snapshot_is_unavailable_on_an_unsafe_entry() {
+        let fixture = Fixture::new();
+        let candidates = fixture.at(CANDIDATES);
+        fs::create_dir_all(&candidates).unwrap();
+        fs::write(candidates.join(MANAGED), CA).unwrap();
+        symlink(fixture.at("/ca.pem"), candidates.join(ORPHAN)).unwrap();
+        assert_eq!(fixture.read_provider(), Err(Error::ServiceUnavailable));
     }
 }

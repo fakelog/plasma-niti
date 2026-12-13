@@ -84,7 +84,11 @@ impl Directory {
             Err(Errno::NOENT) => return Ok(None),
             Err(_) => return Err(Error::Failed),
         };
-        self.managed(&entry)?;
+        self.read_inspected(name, &entry).map(Some)
+    }
+
+    fn read_inspected(&self, name: &str, entry: &Stat) -> Result<Vec<u8>, Error> {
+        self.managed(entry)?;
         // O_NONBLOCK keeps a swapped-in FIFO from blocking the open; the
         // descriptor is then re-checked against the entry that was inspected.
         let file = match fs::openat(
@@ -94,14 +98,15 @@ impl Directory {
             Mode::empty(),
         ) {
             Ok(file) => file,
+            Err(Errno::NOENT) => return Err(Error::NotFound),
             Err(_) => return Err(Error::Failed),
         };
         let opened = fs::fstat(&file).map_err(|_| Error::Failed)?;
         self.managed(&opened)?;
-        if !same_inode(&entry, &opened) {
+        if !same_inode(entry, &opened) {
             return Err(Error::Conflict);
         }
-        read_bytes(&file).map(Some)
+        read_bytes(&file)
     }
 
     pub(super) fn names(&self) -> Result<Vec<String>, Error> {
@@ -333,6 +338,17 @@ mod tests {
         let pinned = std_fs::symlink_metadata(fixture.path("pinned.pem")).expect("pinned");
         assert!(pinned.file_type().is_symlink());
         assert_eq!(std_fs::read_dir(fixture.managed()).expect("entries").count(), 4);
+    }
+
+    #[test]
+    fn removal_after_inspection_is_distinct_from_an_unreadable_file() {
+        let fixture = Fixture::new();
+        let dir = fixture.open("managed");
+        let name = "candidate.pem";
+        std_fs::write(fixture.path(name), b"candidate").unwrap();
+        let entry = fs::statat(&dir.dir, name, AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        std_fs::remove_file(fixture.path(name)).unwrap();
+        assert_eq!(dir.read_inspected(name, &entry), Err(Error::NotFound));
     }
 
     #[test]

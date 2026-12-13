@@ -9,7 +9,7 @@ mod directory;
 mod reader;
 pub mod transaction;
 
-pub use reader::read_system_inventory;
+pub use reader::{read_provider_inventory, read_system_inventory};
 
 #[cfg(test)]
 mod filesystem;
