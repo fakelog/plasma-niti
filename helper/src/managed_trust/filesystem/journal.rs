@@ -102,7 +102,7 @@ impl Journal {
             }
             None => matches!(
                 &finished.outcome,
-                Ok(Outcome::Unchanged) | Err(Error::NotFound)
+                Ok(Outcome::Unchanged) | Ok(Outcome::NotApplied) | Err(Error::NotFound)
             ),
         };
         if !recordable {
@@ -159,6 +159,7 @@ fn outcome_code(outcome: &Result<Outcome, Error>) -> Result<&'static str, Error>
     match outcome {
         Ok(Outcome::Applied) => Ok("applied"),
         Ok(Outcome::Unchanged) => Ok("unchanged"),
+        Ok(Outcome::NotApplied) => Ok("not_applied"),
         Err(Error::NotFound) => Ok("not_found"),
         Err(Error::Failed) => Ok("failed"),
         Err(_) => Err(Error::InvalidArg),
@@ -234,16 +235,7 @@ struct FinishedRow {
     operation_id: String,
     credential_id: String,
     trusted: bool,
-    outcome: OutcomeRow,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum OutcomeRow {
-    Applied,
-    Unchanged,
-    NotFound,
-    Failed,
+    outcome: String,
 }
 
 fn nullable<'de, T: Deserialize<'de>, D: Deserializer<'de>>(input: D) -> Result<Option<T>, D::Error> {
@@ -294,11 +286,13 @@ fn decode(image: &[u8]) -> Result<State, Error> {
             trusted: row.trusted,
         };
         validate_change(&change).map_err(|_| Error::ServiceUnavailable)?;
-        let outcome = match row.outcome {
-            OutcomeRow::Applied => Ok(Outcome::Applied),
-            OutcomeRow::Unchanged => Ok(Outcome::Unchanged),
-            OutcomeRow::NotFound => Err(Error::NotFound),
-            OutcomeRow::Failed => Err(Error::Failed),
+        let outcome = match row.outcome.as_str() {
+            "applied" => Ok(Outcome::Applied),
+            "unchanged" => Ok(Outcome::Unchanged),
+            "not_applied" => Ok(Outcome::NotApplied),
+            "not_found" => Err(Error::NotFound),
+            "failed" => Err(Error::Failed),
+            _ => return Err(Error::ServiceUnavailable),
         };
         if finished
             .insert(change.operation_id.clone(), Finished { change, outcome })
@@ -727,6 +721,15 @@ mod tests {
             ),
             image_of(
                 Value::Null,
+                json!([{
+                    "operation_id": "x",
+                    "credential_id": ID,
+                    "trusted": true,
+                    "outcome": {"not_applied": null},
+                }]),
+            ),
+            image_of(
+                Value::Null,
                 json!([terminal_json("x", &uppercase, true, "applied")]),
             ),
             image_of(
@@ -755,6 +758,7 @@ mod tests {
         let accepted_states = [
             image_of(pending_json("op", ID, true, Value::Null), json!([])),
             accepted,
+            image_of(Value::Null, json!([terminal_json("done", ID, true, "not_applied")])),
         ];
         for state in accepted_states {
             write_image(&dir, &state);
@@ -775,5 +779,73 @@ mod tests {
             Some(CA)
         );
         assert!(journal.finished("done").unwrap().is_none());
+    }
+
+    #[test]
+    fn not_applied_is_rejected_when_a_pending_record_exists() {
+        let (dir, root) = fixture();
+        let journal = Journal::initialize(state_directory(&root)).unwrap();
+        let pending = Pending {
+            change: change("not-applied", true),
+            previous_anchor: None,
+        };
+        journal.prepare(&pending).unwrap();
+        let before = fs::read(image_path(&dir)).unwrap();
+        assert_eq!(
+            journal.finish(&finished(&pending.change, Ok(Outcome::NotApplied))),
+            Err(Error::Conflict)
+        );
+        assert_eq!(journal.pending().unwrap(), Some(pending));
+        assert!(journal.finished("not-applied").unwrap().is_none());
+        assert_eq!(fs::read(image_path(&dir)).unwrap(), before);
+    }
+
+    #[test]
+    fn not_applied_is_recorded_only_without_pending_and_is_exactly_idempotent() {
+        let (_dir, root) = fixture();
+        let journal = Journal::initialize(state_directory(&root)).unwrap();
+        let recorded_change = change("not-applied", true);
+        let terminal = finished(&recorded_change, Ok(Outcome::NotApplied));
+        assert_eq!(journal.finish(&terminal), Ok(()));
+        assert!(journal.pending().unwrap().is_none());
+        assert_eq!(journal.finish(&terminal), Ok(()));
+        assert_eq!(
+            journal.finish(&finished(&change("not-applied", false), Ok(Outcome::NotApplied))),
+            Err(Error::Conflict)
+        );
+        let stored = journal.finished("not-applied").unwrap().unwrap();
+        assert_eq!(stored.change, recorded_change);
+        assert_eq!(stored.outcome, Ok(Outcome::NotApplied));
+    }
+
+    #[test]
+    fn not_applied_survives_reopen_and_blocks_later_prepare_under_that_token() {
+        let (dir, root) = fixture();
+        {
+            let journal = Journal::initialize(state_directory(&root)).unwrap();
+            assert_eq!(
+                journal.finish(&finished(&change("not-applied", true), Ok(Outcome::NotApplied))),
+                Ok(())
+            );
+        }
+        let reopened = Journal::open(state_directory(&root)).unwrap();
+        assert!(reopened.pending().unwrap().is_none());
+        let terminal = reopened.finished("not-applied").unwrap().unwrap();
+        assert_eq!(terminal.change, change("not-applied", true));
+        assert_eq!(terminal.outcome, Ok(Outcome::NotApplied));
+        assert!(fs::read_to_string(image_path(&dir)).unwrap().contains("not_applied"));
+        assert_eq!(
+            reopened.prepare(&Pending {
+                change: change("not-applied", true),
+                previous_anchor: None,
+            }),
+            Err(Error::Conflict)
+        );
+        let later = Pending {
+            change: change("later", true),
+            previous_anchor: None,
+        };
+        assert_eq!(reopened.prepare(&later), Ok(()));
+        assert_eq!(reopened.pending().unwrap(), Some(later));
     }
 }

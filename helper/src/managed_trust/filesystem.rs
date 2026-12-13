@@ -24,6 +24,7 @@ struct FixtureBackend {
     journal: Journal,
     refresh_target: Option<String>,
     reject_refresh: bool,
+    refreshes: usize,
     _root_lock: Directory,
 }
 
@@ -54,6 +55,7 @@ impl FixtureBackend {
             journal,
             refresh_target: None,
             reject_refresh: false,
+            refreshes: 0,
             _root_lock: root_lock,
         })
     }
@@ -109,6 +111,7 @@ impl Backend for FixtureBackend {
     }
 
     fn refresh_trust(&mut self) -> Result<(), Error> {
+        self.refreshes += 1;
         let id = self.refresh_target.as_deref().ok_or(Error::Failed)?;
         let target = managed_name(id)?;
         if let Some(existing) = self.effective.read(&target)? {
@@ -319,4 +322,108 @@ fn replacing_state_directory_does_not_allow_another_writer() {
     assert!(fs::read_dir(&state).unwrap().next().is_none());
     drop(backend);
     assert!(FixtureBackend::open(&root, true).is_ok());
+}
+
+#[test]
+fn fence_late_dispatch_mismatch_new_token_serialized() {
+    let (dir, root) = fixture();
+    fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
+    let add = change("fence", true);
+    let mismatched = change("fence", false);
+    let other = change("other", true);
+
+    let mut backend = FixtureBackend::open(&root, true).unwrap();
+    let finished = transaction::resolve(&mut backend, &add).unwrap();
+    assert_eq!(finished.outcome, Ok(Outcome::NotApplied));
+
+    assert_eq!(FixtureBackend::open(&root, false).err(), Some(Error::ServiceUnavailable));
+
+    assert_eq!(transaction::set_trust(&mut backend, &add), Err(Error::Failed));
+    assert_eq!(transaction::resolve(&mut backend, &mismatched), Err(Error::Conflict));
+    assert_eq!(
+        fs::read(anchor_file(dir.path(), "effective")).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert_eq!(fs::read(anchor_file(dir.path(), "anchors")).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+
+    drop(backend);
+    let mut reopened = FixtureBackend::open(&root, false).unwrap();
+    assert_eq!(transaction::set_trust(&mut reopened, &add), Err(Error::Failed));
+    assert_eq!(transaction::set_trust(&mut reopened, &other), Ok(Outcome::Applied));
+    assert_eq!(fs::read(anchor_file(dir.path(), "effective")).unwrap(), CA);
+}
+
+#[test]
+fn committed_receipt_replays_exact_applied_zero_refresh_on_resolve() {
+    let (dir, root) = fixture();
+    fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
+    let add = change("committed", true);
+
+    let mut backend = FixtureBackend::open(&root, true).unwrap();
+    assert_eq!(transaction::set_trust(&mut backend, &add), Ok(Outcome::Applied));
+    let journal_before = fs::read(dir.path().join("state").join("journal.json")).unwrap();
+    drop(backend);
+
+    let mut reopened = FixtureBackend::open(&root, false).unwrap();
+    let finished = transaction::resolve(&mut reopened, &add).unwrap();
+    assert_eq!(finished.outcome, Ok(Outcome::Applied));
+    assert_eq!(reopened.refreshes, 0);
+    assert_eq!(fs::read(anchor_file(dir.path(), "effective")).unwrap(), CA);
+
+    let journal_after = fs::read(dir.path().join("state").join("journal.json")).unwrap();
+    assert_eq!(journal_before, journal_after);
+}
+
+#[test]
+fn interrupted_removal_resolve_returns_stored_failed_after_compensation() {
+    let (dir, root) = fixture();
+    fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
+    let previous = [CA, b"\n"].concat();
+    fs::write(anchor_file(dir.path(), "anchors"), &previous).unwrap();
+    fs::write(anchor_file(dir.path(), "effective"), &previous).unwrap();
+
+    let mut backend = FixtureBackend::open(&root, true).unwrap();
+    let remove = change("remove", false);
+    backend
+        .prepare(&Pending {
+            change: remove.clone(),
+            previous_anchor: Some(previous.clone()),
+        })
+        .unwrap();
+    backend.replace_anchor(ID, None).unwrap();
+    backend.refresh_trust().unwrap();
+    for path in ["anchors", "effective"] {
+        assert_eq!(
+            fs::read(anchor_file(dir.path(), path)).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+    drop(backend);
+
+    let mut reopened = FixtureBackend::open(&root, false).unwrap();
+    let finished = transaction::resolve(&mut reopened, &remove).unwrap();
+    assert_eq!(finished.outcome, Err(Error::Failed));
+    assert_eq!(fs::read(anchor_file(dir.path(), "anchors")).unwrap(), previous);
+    assert_eq!(fs::read(anchor_file(dir.path(), "effective")).unwrap(), previous);
+}
+
+#[test]
+fn resolve_unavailable_journal_fails_closed_no_second_writer_while_locked() {
+    let (dir, root) = fixture();
+    fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
+    let missing = change("missing-journal", true);
+
+    let mut backend = FixtureBackend::open(&root, true).unwrap();
+    let journal = dir.path().join("state").join("journal.json");
+    fs::remove_file(&journal).unwrap();
+    assert_eq!(
+        transaction::resolve(&mut backend, &missing),
+        Err(Error::ServiceUnavailable)
+    );
+    assert_eq!(backend.refreshes, 0);
+    assert_eq!(FixtureBackend::open(&root, true).err(), Some(Error::ServiceUnavailable));
+    drop(backend);
+
+    assert_eq!(FixtureBackend::open(&root, false).err(), Some(Error::ServiceUnavailable));
+    assert!(!journal.try_exists().unwrap());
 }

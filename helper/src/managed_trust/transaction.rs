@@ -31,9 +31,10 @@ pub struct Pending {
 pub enum Outcome {
     Applied,
     Unchanged,
+    NotApplied,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finished {
     pub change: Change,
     pub outcome: Result<Outcome, Error>,
@@ -59,7 +60,10 @@ pub fn set_trust(backend: &mut impl Backend, change: &Change) -> Result<Outcome,
     change.validate()?;
     if let Some(finished) = available(backend.finished(&change.operation_id))? {
         return if finished.change == *change {
-            finished.outcome
+            match finished.outcome {
+                Ok(Outcome::NotApplied) => Err(Error::Failed),
+                other => other,
+            }
         } else {
             Err(Error::Conflict)
         };
@@ -117,6 +121,34 @@ pub fn recover(backend: &mut impl Backend) -> Result<(), Error> {
         restore(backend, &pending)?;
     }
     Ok(())
+}
+
+/// Resolve under the sole-writer lock. Compensation records `Failed`; only
+/// an absent request can be fenced as `NotApplied` against late dispatch.
+pub fn resolve(backend: &mut impl Backend, change: &Change) -> Result<Finished, Error> {
+    change.validate()?;
+
+    if let Some(finished) = available(backend.finished(&change.operation_id))? {
+        if finished.change != *change {
+            return Err(Error::Conflict);
+        }
+        return Ok(finished);
+    }
+
+    if let Some(pending) = available(backend.pending())? {
+        if pending.change != *change {
+            return Err(Error::Conflict);
+        }
+        restore(backend, &pending)?;
+        return available(backend.finished(&change.operation_id))?.ok_or(Error::ServiceUnavailable);
+    }
+
+    let finished = Finished {
+        change: change.clone(),
+        outcome: Ok(Outcome::NotApplied),
+    };
+    available(backend.finish(&finished))?;
+    Ok(finished)
 }
 
 fn restore(backend: &mut impl Backend, pending: &Pending) -> Result<(), Error> {
@@ -361,5 +393,67 @@ mod tests {
             set_trust(&mut store, &change("next", true)),
             Err(Error::ServiceUnavailable)
         );
+    }
+
+    #[test]
+    fn resolve_finished_conflict_on_mismatch() {
+        let mut store = Store {
+            source: Some(CA.to_vec()),
+            ..Store::default()
+        };
+        let add = change("op1", true);
+        assert_eq!(set_trust(&mut store, &add), Ok(Outcome::Applied));
+        let other = Change {
+            credential_id: "sha256:65bbd9869b08ea0b4d8002e161f1586b986976721045e81a91d98fbcb01ae9e8".into(),
+            ..add.clone()
+        };
+        assert_eq!(resolve(&mut store, &change("op1", false)), Err(Error::Conflict));
+        assert_eq!(resolve(&mut store, &other), Err(Error::Conflict));
+        assert_eq!(resolve(&mut store, &add).unwrap().outcome, Ok(Outcome::Applied));
+    }
+
+    #[test]
+    fn resolve_pending_recover_returns_saved_failed_receipt() {
+        let remove = change("op1", false);
+        let mut store = Store {
+            pending: Some(Pending {
+                change: remove.clone(),
+                previous_anchor: Some(CA.to_vec()),
+            }),
+            ..Store::default()
+        };
+        let result = resolve(&mut store, &remove).unwrap();
+        assert_eq!(result.outcome, Err(Error::Failed));
+        assert_eq!(store.anchor.as_deref(), Some(CA));
+        assert_eq!(store.effective.as_deref(), Some(CA));
+        assert_eq!(resolve(&mut store, &remove), Ok(result));
+        assert_eq!(set_trust(&mut store, &remove), Err(Error::Failed));
+        assert_eq!(store.refreshes, 1);
+    }
+
+    #[test]
+    fn resolve_no_record_fence_not_applied() {
+        let mut store = Store::default();
+        let result = resolve(&mut store, &change("op1", true)).unwrap();
+        assert_eq!(result.outcome, Ok(Outcome::NotApplied));
+        assert_eq!(set_trust(&mut store, &change("op1", true)), Err(Error::Failed));
+    }
+
+    #[test]
+    fn resolve_conflict_other_pending_and_reject_finish() {
+        let mut store = Store {
+            pending: Some(Pending {
+                change: change("other", true),
+                previous_anchor: None,
+            }),
+            ..Store::default()
+        };
+        assert_eq!(resolve(&mut store, &change("op1", true)), Err(Error::Conflict));
+
+        let mut store2 = Store {
+            reject_finish: true,
+            ..Store::default()
+        };
+        assert_eq!(resolve(&mut store2, &change("op1", true)), Err(Error::ServiceUnavailable));
     }
 }
