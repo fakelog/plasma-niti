@@ -697,7 +697,6 @@ HELPER_HELPER_MISSING = (
 HELPER_PKEXEC_MISSING = "pkexec недоступен, привилегированные операции невозможны."
 
 HELPER_CODE_MAP = {
-    "denied": "auth_required",
     "invalid_request": "failed",
     "invalid_arg": "invalid_arg",
     "not_found": "not_found",
@@ -772,21 +771,19 @@ def run_helper(group, action, payload=None, timeout=HELPER_TIMEOUT):
     if not isinstance(reply, dict):
         if res.returncode in (126, 127):
             return helper_error("auth_required", group)
-        if res.returncode != 0:
-            return helper_error("failed", group, res.stderr.strip() or None)
         return helper_error("failed", group, "Некорректный ответ helper.")
 
-    if reply.get("ok") is True:
+    if reply.get("ok") is True and "error" not in reply and "detail" not in reply:
         data = reply.get("data")
         if isinstance(data, dict):
             return {"ok": True, "data": data}
-        return helper_error("failed", group, "Некорректный ответ helper.")
 
-    if reply.get("ok") is False and isinstance(reply.get("error"), str):
-        error = reply.get("error")
-        code = HELPER_CODE_MAP.get(error, "failed")
-        detail = reply.get("detail")
-        result = helper_error(code, group, detail if isinstance(detail, str) and detail else None)
+    error = reply.get("error")
+    detail = reply.get("detail")
+    if (reply.get("ok") is False and "data" not in reply
+            and isinstance(error, str) and error in HELPER_CODE_MAP and isinstance(detail, str)):
+        code = HELPER_CODE_MAP[error]
+        result = helper_error(code, group, detail)
         if code == "not_installed":
             _helper_state["skip"] = result["detail"]
         return result

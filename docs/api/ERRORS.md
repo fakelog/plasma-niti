@@ -64,12 +64,9 @@
 Действующий каталог кодов M0-контура (`helper/PROTOCOL.md`) — единый живой
 источник переходного контура
 ([`helper/PROTOCOL.md`](../../helper/PROTOCOL.md); CURRENT.md §2 ссылку даёт,
-коды здесь не повторяются; `denied` в действующей политике не встречается —
-polkit-граница приходит из демона/`backend.py` как `auth_required`, строка
-таблицы ниже). `backend.py` (`{"error": "Unknown command ..."}`,
-`HELPER_CODE_MAP`: `denied`→`auth_required`) — внутренняя нормализация
-переходного M0-диспетчера, не отдельный код helper, здесь лишь источник строки
-маппинга. M1 (текущее): маппинг реализован на границе D-Bus API демоном —
+коды здесь не повторяются). Отказ `pkexec` происходит до запуска helper.
+Строка `denied` в JSON не является кодом helper и не подтверждает отказ
+авторизации. M1 (текущее): маппинг реализован на границе D-Bus API демоном —
 `NitiError` (`crates/niti-daemon/src/authorization.rs`: `org.niti.error.*` +
 детали для человека, без секретов), `StateManager`/`ApiError` ядра
 (`crates/niti-core/src/error.rs`); правило ниже — контракт переходного контура
@@ -77,7 +74,7 @@ polkit-граница приходит из демона/`backend.py` как `au
 
 | Текущий код | Целевое имя | Примечание |
 |:--|:--|:--|
-| `auth_required` (диспетчер: `pkexec` отказ/returncode 126/127, `backend.py` `HELPER_CODE_MAP`) | `org.niti.error.AuthRequired` | polkit-граница действующей установки (`allow_active=yes` только у `*-read`); без деталей (какой операции, какой результат) |
+| `auth_required` (диспетчер: `pkexec` 126/127 без JSON-объекта) | `org.niti.error.AuthRequired` | polkit-граница действующей установки (`allow_active=yes` только у `*-read`); без деталей (какой операции, какой результат) |
 | `invalid_request` | `org.niti.error.InvalidRequest` | тело не JSON/не объект |
 | `invalid_arg` | `org.niti.error.InvalidArg` | id не по regex §3 PUBLIC_API; имя поля допустимо, значение — нет |
 | `not_found` | `org.niti.error.NotFound` | id/линк не существует |

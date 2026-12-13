@@ -37,6 +37,11 @@ pkexec /usr/lib/niti/niti-helper <group>
 Коды ошибок самого helper: `invalid_request`, `invalid_arg`, `not_found`,
 `conflict`, `not_installed`, `service_unavailable`, `failed`. Отказ polkit
 происходит до запуска helper и обрабатывается `backend.py` как `auth_required`.
+Если в stdout нет JSON-объекта, `backend.py` возвращает `failed`, кроме
+отказов `pkexec` с кодами 126 и 127. Поток stderr не служит источником
+пользовательского `detail`. Успех с полями ошибки, ошибка с `data`,
+неизвестный код и ошибка без строкового `detail` считаются некорректными
+ответами: `failed` без передачи текста ответа и без кэширования.
 
 Правила, которые helper обязан соблюдать:
 

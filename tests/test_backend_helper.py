@@ -88,24 +88,37 @@ class RunHelperEnvelope(unittest.TestCase):
             self.assertIsInstance(result["detail"], str)
             self.assertNotIn("AAEC", json.dumps(result))
 
+    def test_failed_process_without_json_does_not_expose_stderr(self):
+        with FakeBoundary(code=1, out="incomplete {", err=SENTINEL):
+            result = backend.certs_list()
+        self.assertEqual((result["ok"], result["error"]), (False, "failed"))
+        self.assertNotIn(SENTINEL, json.dumps(result))
+
     def test_malformed_envelopes_are_generic_failed(self):
         shapes = ({"ok": True}, {"ok": True, "data": None}, {"ok": True, "data": "x"},
                   {"ok": True, "data": [{"id": "sha256:ab"}]}, {"ok": False, "error": ["not_found"]},
                   {"ok": False, "error": {"code": "not_found"}, "detail": SENTINEL},
+                  {"ok": False, "error": "not_installed", "detail": []},
+                  {"ok": False, "error": "not_installed"},
+                  {"ok": False, "error": "unexpected", "detail": SENTINEL},
+                  {"ok": False, "error": "denied", "detail": SENTINEL},
+                  {"ok": True, "data": {}, "error": "failed", "detail": SENTINEL},
+                  {"ok": False, "error": "not_installed", "detail": SENTINEL, "data": {}},
                   {"ok": 1, "error": "not_installed"}, {"ok": "yes", "data": {}}, {"error": "failed"})
         valid = {"ok": True, "data": {"anchors": []}}
         for shape in shapes:
-            backend.reset_helper_state()
-            with FakeBoundary(out=json.dumps(shape)) as b:
-                result = backend.certs_list()
-                b.runner.out = json.dumps(valid)
-                second = backend.trust_list()
-            self.assertEqual((result["ok"], result["error"]), (False, "failed"))
-            self.assertIsInstance(result["detail"], str)
-            self.assertNotIn(SENTINEL, json.dumps(result))
-            self.assertNotIn(json.dumps(shape), json.dumps(result))
-            self.assertEqual(second, {"anchors": []})
-            self.assertEqual(len(b.runner.calls), 2)
+            with self.subTest(shape=shape):
+                backend.reset_helper_state()
+                with FakeBoundary(out=json.dumps(shape)) as b:
+                    result = backend.certs_list()
+                    b.runner.out = json.dumps(valid)
+                    second = backend.trust_list()
+                self.assertEqual((result.get("ok"), result.get("error")), (False, "failed"))
+                self.assertIsInstance(result["detail"], str)
+                self.assertNotIn(SENTINEL, json.dumps(result))
+                self.assertNotIn(json.dumps(shape), json.dumps(result))
+                self.assertEqual(second, {"anchors": []})
+                self.assertEqual(len(b.runner.calls), 2)
 
     def test_cert_id_fullmatch_routes_dispatch_and_reject_trailing_lf(self):
         mixed_hex = "sha256:" + "aB" * 32
