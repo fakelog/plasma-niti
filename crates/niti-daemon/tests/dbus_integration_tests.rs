@@ -1,7 +1,9 @@
 //! Real D-Bus integration tests for niti-daemon
 //! Uses private session bus, subscribes to signals, tests exact contract
 
-use std::io::{BufRead, BufReader};
+#[path = "common/private_bus.rs"]
+mod private_bus;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +16,7 @@ use niti_daemon::{
     authorization::Authorizer, connection::ConnectionApi, events::EventPublisher,
     profile::ProfileApi,
 };
-use zbus::{connection::Builder, object_server::SignalEmitter, zvariant::OwnedVariant};
+use zbus::{connection::Builder, object_server::SignalEmitter, zvariant::OwnedVariant, DBusError};
 
 // Mock agent proxy for controllable test behavior
 struct MockAgentProxy {
@@ -80,60 +82,13 @@ impl niti_core::SystemAgentProxy for MockAgentProxy {
     }
 }
 
-// Private bus helper - starts dbus-daemon and reads address from stdout
-struct BusGuard {
-    child: std::process::Child,
-    dir: tempfile::TempDir,
-}
-
-impl Drop for BusGuard {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        // TempDir automatically cleans up on drop
-    }
-}
-
-async fn start_private_bus() -> (zbus::Connection, BusGuard) {
-    let dir = tempfile::tempdir().expect("create temp dir");
-    let socket = dir.path().join("bus");
-    let address = format!("unix:path={}", socket.display());
-
-    let mut child = std::process::Command::new("dbus-daemon")
-        .args(["--session", "--nofork", "--print-address", "--address"])
-        .arg(&address)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("dbus-daemon starts");
-
-    // Read address from stdout (printed by --print-address)
-    let stdout = child.stdout.take().expect("stdout");
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .expect("read address from dbus-daemon");
-    let actual_address = line.trim();
-
-    // Wait for socket to appear
-    let started = std::time::Instant::now();
-    while !socket.exists() {
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "dbus-daemon did not create {}",
-            socket.display()
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-
-    let connection = Builder::address(actual_address)
+async fn start_private_bus() -> (zbus::Connection, private_bus::PrivateBus) {
+    let bus = private_bus::PrivateBus::start();
+    let connection = Builder::address(bus.address().as_str())
         .build()
         .await
         .expect("connect");
-
-    let guard = BusGuard { child, dir };
-    (connection, guard)
+    (connection, bus)
 }
 
 fn make_test_profile(id: &str, name: &str) -> Profile {
@@ -1246,18 +1201,12 @@ async fn test_full_lifecycle_each_transition_exactly_once() {
 #[tokio::test]
 async fn test_authorization_denied_org_niti_error_authrequired() {
     let (connection, _guard) = start_private_bus().await;
+    let state_dir = tempfile::tempdir().unwrap();
 
     let state = Arc::new(
-        StateManager::new(Some(
-            tempfile::tempdir()
-                .unwrap()
-                .path()
-                .to_str()
-                .unwrap()
-                .to_string(),
-        ))
-        .await
-        .unwrap(),
+        StateManager::new(Some(state_dir.path().to_str().unwrap().to_string()))
+            .await
+            .unwrap(),
     );
     let api = Arc::new(DaemonApi::new(state));
     let authorizer = Authorizer::mock(false); // Always deny
@@ -1390,29 +1339,26 @@ async fn test_authorization_denied_org_niti_error_authrequired() {
         "SaveProfile should fail with authorization denied"
     );
     let err = result.unwrap_err();
-    assert!(
-        err.to_string().contains("AuthRequired")
-            || err.to_string().contains("org.niti.error.AuthRequired"),
-        "Error should be AuthRequired, got: {}",
-        err
-    );
+    match err {
+        zbus::Error::MethodError(name, _, _) => {
+            assert_eq!(name.as_str(), "org.niti.error.AuthRequired");
+        }
+        zbus::Error::FDO(fdo_err) => {
+            assert_eq!(fdo_err.name().as_str(), "org.niti.error.AuthRequired");
+        }
+        other => panic!("expected org.niti.error.AuthRequired, got {other:?}"),
+    }
 }
 
 #[tokio::test]
 async fn test_unknown_method_org_freedesktop_dbus_error_unknownmethod() {
     let (connection, _guard) = start_private_bus().await;
+    let state_dir = tempfile::tempdir().unwrap();
 
     let state = Arc::new(
-        StateManager::new(Some(
-            tempfile::tempdir()
-                .unwrap()
-                .path()
-                .to_str()
-                .unwrap()
-                .to_string(),
-        ))
-        .await
-        .unwrap(),
+        StateManager::new(Some(state_dir.path().to_str().unwrap().to_string()))
+            .await
+            .unwrap(),
     );
     let api = Arc::new(DaemonApi::new(state));
     let authorizer = Authorizer::mock(true);
@@ -1472,13 +1418,46 @@ async fn test_unknown_method_org_freedesktop_dbus_error_unknownmethod() {
 
     assert!(result.is_err(), "Unknown method should fail");
     let err = result.unwrap_err();
-    assert!(
-        err.to_string().contains("UnknownMethod")
-            || err
-                .to_string()
-                .contains("org.freedesktop.DBus.Error.UnknownMethod"),
-        "Error should be UnknownMethod, got: {}",
-        err
+    match err {
+        zbus::Error::MethodError(name, _, _) => {
+            assert_eq!(name.as_str(), "org.freedesktop.DBus.Error.UnknownMethod");
+        }
+        zbus::Error::FDO(fdo_err) => {
+            assert_eq!(
+                fdo_err.name().as_str(),
+                "org.freedesktop.DBus.Error.UnknownMethod"
+            );
+        }
+        other => panic!("expected org.freedesktop.DBus.Error.UnknownMethod, got {other:?}"),
+    }
+
+    let version_proxy = zbus::Proxy::new(
+        &connection,
+        "org.niti.v1",
+        "/org/niti/v1",
+        "org.niti.v1.Connection",
+    )
+    .await
+    .unwrap();
+    let version_reply = version_proxy
+        .call_method("GetVersion", &())
+        .await
+        .unwrap();
+    let version: std::collections::HashMap<String, OwnedVariant> = version_reply
+        .body()
+        .deserialize()
+        .unwrap();
+    assert_eq!(
+        version["api"].downcast_ref::<&str>().unwrap(),
+        "org.niti.v1"
+    );
+    assert_eq!(
+        version["milestone"].downcast_ref::<&str>().unwrap(),
+        "M1"
+    );
+    assert_eq!(
+        version["provider_contract"].downcast_ref::<&str>().unwrap(),
+        "org.niti.provider.v1"
     );
 }
 

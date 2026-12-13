@@ -469,19 +469,6 @@ async fn test_signal_emission_no_secrets() {
 }
 
 #[tokio::test]
-async fn test_get_version_structure() {
-    let version_info = serde_json::json!({
-        "api": "org.niti.v1",
-        "milestone": "M1",
-        "provider_contract": "org.niti.provider.v1"
-    });
-
-    assert_eq!(version_info.get("api").unwrap(), "org.niti.v1");
-    assert_eq!(version_info.get("milestone").unwrap(), "M1");
-    assert!(version_info.get("provider_contract").is_some());
-}
-
-#[tokio::test]
 async fn test_get_capabilities_declared_vs_implemented() {
     let caps = serde_json::json!({
         "declared": {
