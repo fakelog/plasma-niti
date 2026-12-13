@@ -1,4 +1,8 @@
 {
+  "networkd": {
+    "unit": "systemd-networkd.service",
+    "verbs": ["start", "stop", "restart"]
+  },
   "v1": [
     "org.niti.v1.connection.connect",
     "org.niti.v1.connection.disconnect",

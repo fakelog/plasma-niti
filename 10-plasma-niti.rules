@@ -1,32 +1,23 @@
-/*
- * Passwordless link state changes, DHCP renewal, DNS cache flushes and
- * Wi-Fi control for members of the wheel/sudo group.
- *
- * Only the network actions Plasma Niti performs are opened up. Unit
- * management is limited to network-related units: a blanket
- * org.freedesktop.systemd1.manage-units grant would be equivalent to root,
- * because any unit can start an arbitrary executable.
- */
-
 polkit.addRule(function(action, subject) {
     if (!subject.isInGroup("wheel") && !subject.isInGroup("sudo")) {
         return polkit.Result.NOT_HANDLED;
     }
 
-    if (action.id.indexOf("org.freedesktop.network1.") === 0 ||
-        action.id.indexOf("org.freedesktop.resolve1.") === 0 ||
-        action.id.indexOf("org.freedesktop.iwd.") === 0 ||
-        action.id.indexOf("org.freedesktop.NetworkManager.") === 0) {
+    if (action.id === "org.freedesktop.network1.manage-links" ||
+        action.id === "org.freedesktop.network1.reconfigure" ||
+        action.id === "org.freedesktop.network1.renew" ||
+        action.id === "org.freedesktop.network1.reload" ||
+        action.id === "org.freedesktop.resolve1.flush-caches" ||
+        action.id === "org.freedesktop.NetworkManager.network-control" ||
+        action.id === "org.freedesktop.NetworkManager.wifi.scan" ||
+        action.id === "org.freedesktop.NetworkManager.enable-disable-wifi") {
         return polkit.Result.YES;
     }
 
-    if (action.id === "org.freedesktop.systemd1.manage-units") {
-        var unit = action.lookup("unit");
-        if (unit === "systemd-networkd.service" ||
-            unit === "systemd-resolved.service" ||
-            unit === "iwd.service" ||
-            unit === "NetworkManager.service" ||
-            unit === "strongswan.service") {
+    if (action.id === "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("unit") === "systemd-networkd.service") {
+        var verb = action.lookup("verb");
+        if (verb === "start" || verb === "stop" || verb === "restart") {
             return polkit.Result.YES;
         }
     }

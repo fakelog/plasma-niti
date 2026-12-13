@@ -10,21 +10,37 @@ const actions = JSON.parse(readFileSync(new URL("./polkit-actions.json", import.
 
 const FAMILIES = ["org.freedesktop.network1.", "org.freedesktop.resolve1.",
   "org.freedesktop.iwd.", "org.freedesktop.NetworkManager."];
-const FAMILY_PROBES = FAMILIES.map((p) => p + "fixture-operation");
 const MANAGE = "org.freedesktop.systemd1.manage-units";
-const UNITS = ["systemd-networkd.service", "systemd-resolved.service",
-  "iwd.service", "NetworkManager.service", "strongswan.service"];
-const NETD = "systemd-networkd.service";
+const {unit: NETD, verbs} = actions.networkd;
+const NETWORK = [
+  "org.freedesktop.network1.manage-links", "org.freedesktop.network1.renew",
+  "org.freedesktop.network1.reconfigure", "org.freedesktop.network1.reload",
+  "org.freedesktop.resolve1.flush-caches",
+  "org.freedesktop.NetworkManager.network-control", "org.freedesktop.NetworkManager.wifi.scan",
+  "org.freedesktop.NetworkManager.enable-disable-wifi",
+];
+const GRANTS = [...NETWORK.map((id) => [id]), ...verbs.map((verb) => [MANAGE, NETD, verb])];
 const NO_GRANT = [
   ...actions.v1.concat(Object.keys(actions.helper)).map((id) => [id]),
+  ...FAMILIES.map((prefix) => [prefix + "fixture-operation"]),
+  ...NETWORK.map((id) => [id + ".extra"]),
+  ["org.freedesktop.network1.forcerenew"], ["org.freedesktop.network1.set-dns-servers"],
+  ["org.freedesktop.resolve1.dump-cache"], ["org.freedesktop.resolve1.set-dns-servers"],
+  ["org.freedesktop.NetworkManager.settings.modify.system"], ["org.freedesktop.NetworkManager.settings.modify.own"],
+  ["org.freedesktop.NetworkManager.enable-disable-network"], ["org.freedesktop.NetworkManager.reload"],
   ["org.freedesktop.network1"], ["org.freedesktop.network1x.link"], ["org.freedesktop.iwd"],
   ["org.freedesktop.iwdx.agent"], ["org.freedesktop.resolve1"], ["org.freedesktop.resolve1x"],
   ["org.freedesktop.NetworkManager"], ["org.freedesktop.NetworkManagerX.settings"],
   ["org.freedesktop.UPower.Device"], ["org.freedesktop.Accounts.User"], ["net.connman.iwd.agent"],
   ["org.example.test"],
-  [MANAGE, "dbus.service"], [MANAGE, "niti-daemon.service"], [MANAGE, "systemd-networkd-wait-online.service"],
-  [MANAGE, "systemd-networkd.service "], [MANAGE, "Systemd-networkd.service"], [MANAGE, undefined],
-  ["org.freedesktop.systemd1.get-unit", NETD],
+  ...["systemd-resolved.service", "iwd.service", "NetworkManager.service", "strongswan.service",
+    "dbus.service", "niti-daemon.service", "systemd-networkd-wait-online.service",
+    "systemd-networkd.service ", "Systemd-networkd.service", undefined]
+    .flatMap((unit) => [undefined, ...verbs].map((verb) => [MANAGE, unit, verb])),
+  ...[undefined, "", "reload", "enable", "disable", "set-property", "restart "]
+    .map((verb) => [MANAGE, NETD, verb]),
+  ["org.freedesktop.systemd1.get-unit", NETD, "start"],
+  ["org.freedesktop.systemd1.manage-unit-files", NETD, "enable"],
 ];
 
 const polkit = { Result: { YES: "YES", NO: "NO", NOT_HANDLED: "NOT_HANDLED" } };
@@ -32,8 +48,8 @@ const rules = [];
 polkit.addRule = (fn) => rules.push(fn);
 vm.runInNewContext(RULES, { polkit });
 
-const evaluate = (groups, id, unit) => {
-  const action = { id, lookup(k) { return k === "unit" ? unit : undefined; } };
+const evaluate = (groups, id, unit, verb) => {
+  const action = { id, lookup(k) { return {unit, verb}[k]; } };
   const subject = { isInGroup(g) { return groups.includes(g); } };
   for (const rule of rules) {
     const r = rule(action, subject);
@@ -42,22 +58,24 @@ const evaluate = (groups, id, unit) => {
   return polkit.Result.NOT_HANDLED;
 };
 
-test("ordinary users get NOT_HANDLED for suffixed family probes, all five documented units and every negative case", () => {
-  const cases = FAMILY_PROBES.map((id) => [id]).concat(UNITS.map((u) => [MANAGE, u]), NO_GRANT);
-  for (const [id, unit] of cases) assert.equal(evaluate([], id, unit), polkit.Result.NOT_HANDLED, `ordinary: ${id} ${unit ?? ""}`);
+test("ordinary users get no passwordless grants", () => {
+  for (const args of GRANTS.concat(NO_GRANT)) {
+    assert.equal(evaluate([], ...args), polkit.Result.NOT_HANDLED, args.join(" "));
+  }
 });
 
-test("wheel/sudo members: only the required manage-units grant is pinned; documented families and transitional units may narrow, nothing else grants", () => {
+test("wheel and sudo can perform the selected provider and networkd operations", () => {
   for (const groups of [["wheel"], ["sudo"], ["wheel", "sudo"]]) {
-    assert.equal(evaluate(groups, MANAGE, NETD), polkit.Result.YES);
-    for (const id of FAMILY_PROBES) {
-      const r = evaluate(groups, id, undefined);
-      assert.ok(r === polkit.Result.YES || r === polkit.Result.NOT_HANDLED, `${groups}: ${id} returned ${r}`);
+    for (const args of GRANTS) {
+      assert.equal(evaluate(groups, ...args), polkit.Result.YES, `${groups}: ${args.join(" ")}`);
     }
-    for (const u of UNITS) {
-      const r = evaluate(groups, MANAGE, u);
-      assert.ok(r === polkit.Result.YES || r === polkit.Result.NOT_HANDLED, u);
+  }
+});
+
+test("other actions, units and verbs are left to the normal policy", () => {
+  for (const groups of [["wheel"], ["sudo"], ["wheel", "sudo"]]) {
+    for (const args of NO_GRANT) {
+      assert.equal(evaluate(groups, ...args), polkit.Result.NOT_HANDLED, `${groups}: ${args.join(" ")}`);
     }
-    for (const [id, unit] of NO_GRANT) assert.equal(evaluate(groups, id, unit), polkit.Result.NOT_HANDLED, `${groups}: ${id} ${unit ?? ""}`);
   }
 });

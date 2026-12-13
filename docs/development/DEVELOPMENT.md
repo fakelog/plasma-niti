@@ -221,9 +221,10 @@ Stable и staging по умолчанию только проверяют вып
   без polkit, `owner`-аннотация `unix-user:niti`; проверка
   `crates/niti-daemon/src/authorization.rs` + live `polkit_live.rs` (12 действий,
   fail-closed). Отдельное JS-правило `10-plasma-niti.rules` для read-действий не
-  требуется (их `allow_active` уже задан политиками); JS-правило открывает только
-  сетевые действия systemd/NetworkManager/iwd и управление 5 сетевыми юнитами —
-  не действия helper/демона.
+  требуется (их `allow_active` уже задан политиками); JS-правило охватывает
+  только отдельные сетевые действия systemd и NetworkManager. Управление
+  юнитами ограничено операциями `start`, `stop`, `restart` для
+  `systemd-networkd.service`. Действия helper и демона не разрешаются этим правилом.
 
 ## 4. Rust workspace: текущее состояние (M1)
 
