@@ -28,6 +28,12 @@ jobs:
           git clone --no-tags --single-branch --branch "${{ github.event.pull_request.head.ref || github.ref_name }}" "https://github.com/${{ github.event.pull_request.head.repo.full_name || github.repository }}.git" .
           git checkout "${{ github.event.pull_request.head.sha || github.sha }}"
 
+      - name: Run policy tests
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s tests -p test_polkit.py
+          node --test tests/polkit.test.mjs
+
       - name: Run workspace test suite
         run: cargo test --locked --workspace
 
