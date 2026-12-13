@@ -365,6 +365,7 @@ fn assert_denied<T: std::fmt::Debug>(result: Result<T, zbus::Error>) {
     match result {
         Ok(value) => panic!("a denied method answered with {value:?}"),
         Err(zbus::Error::MethodError(name, _, _)) => assert_eq!(name.as_str(), DENIED),
+        Err(zbus::Error::FDO(error)) => assert_eq!(zbus::DBusError::name(error.as_ref()).as_str(), DENIED),
         Err(other) => panic!("expected AccessDenied, got {other:?}"),
     }
 }
