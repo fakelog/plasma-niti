@@ -1,9 +1,11 @@
 """run_helper envelope parsing driven through public routes on a fake process boundary.
 
-subprocess.run is a fixed answer table; backend.os.environ is swapped for an
-empty dict per case, so the real environment is never read or mutated.
+subprocess.run is a fixed answer table; backend.os.environ is replaced by a
+fixture dict per case, so the real environment is never read or mutated.
 """
+import base64
 import contextlib
+import io
 import json
 import subprocess
 import sys
@@ -22,7 +24,7 @@ class FakeRunner:
         self.code, self.out, self.err, self.calls = code, out, err, []
 
     def __call__(self, cmd, timeout=10, input=None, capture_output=None, text=None, env=None):
-        self.calls.append({"cmd": list(cmd), "input": input})
+        self.calls.append({"cmd": list(cmd), "input": input, "env": env})
         return subprocess.CompletedProcess(cmd, self.code, self.out, self.err)
 
 
@@ -58,6 +60,32 @@ class RunHelperEnvelope(unittest.TestCase):
         self.assertEqual((body["action"], body["payload"]["filename"], body["payload"]["content_b64"]),
                          ("import", "fixture.pem", "AAEC"))
         self.assertNotIn("password", body["payload"])
+
+    def test_save_and_import_forward_marker_only_in_helper_stdin(self):
+        profile = {"id": "lab", "name": "Lab", "auth": "eap-tls", "gateway": "vpn.example.org",
+                   "server_id": "vpn.example.org", "ca_id": "sha256:" + "ab" * 32,
+                   "cert_id": "sha256:" + "cd" * 32, "eap_id": "lab@example.org"}
+        certificate = {"filename": "fixture.p12", "content_b64": "AAEC", "kind": "auto"}
+        cases = (
+            ("vpn_save", profile, "vpn", "save", "eap_secret", {"id": "assigned"}),
+            ("cert_import", certificate, "cert", "import", "password", {"imported": []}),
+        )
+        for command, payload, group, action, field, data in cases:
+            with self.subTest(command=command), FakeBoundary(out=json.dumps({"ok": True, "data": data})) as b:
+                backend.os.environ["NITI_SECRET_B64"] = base64.b64encode(SENTINEL.encode()).decode()
+                output = io.StringIO()
+                diagnostics = io.StringIO()
+                with patch.object(sys, "argv", ["backend.py", command]), \
+                        patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                        contextlib.redirect_stdout(output), contextlib.redirect_stderr(diagnostics):
+                    backend.main()
+                self.assertEqual(diagnostics.getvalue(), "")
+                self.assertEqual(json.loads(output.getvalue()), {"ok": True, **data})
+                call, = b.runner.calls
+                self.assertEqual(call["cmd"], ["pkexec", "/usr/lib/niti/niti-helper", group])
+                self.assertEqual(call["env"], {})
+                self.assertEqual(json.loads(call["input"]),
+                                 {"action": action, "payload": {**payload, field: SENTINEL}})
 
     def test_valid_success_routes_map_input_and_reply(self):
         cases = (
