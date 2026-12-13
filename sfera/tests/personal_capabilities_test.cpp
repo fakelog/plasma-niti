@@ -1,9 +1,13 @@
 #include "personal_test_panel.h"
 
 #include <QDBusMetaType>
+#include <QDBusUnixFileDescriptor>
 #include <QDBusVirtualObject>
+#include <QCryptographicHash>
 #include <QPointer>
 #include <QSignalSpy>
+
+#include <unistd.h>
 
 namespace {
 constexpr auto credentials = "ru.medusa.sfera.Credentials1";
@@ -72,6 +76,24 @@ public:
     QDBusConnection bus;
     QList<QDBusMessage> calls;
 };
+
+QVariant channelReply()
+{
+    int ends[2];
+    if (::pipe(ends) != 0)
+        return {};
+    const QVariant value = QVariant::fromValue(QDBusUnixFileDescriptor(ends[1]));
+    ::close(ends[0]);
+    ::close(ends[1]);
+    return value;
+}
+
+QString fixtureFingerprint(const QByteArray &der)
+{
+    const auto cert = QSslCertificate(der, QSsl::Der);
+    return QStringLiteral("sha256:") +
+        QString::fromLatin1(cert.digest(QCryptographicHash::Sha256).toHex());
+}
 }
 
 class PersonalCapabilitiesTest : public QObject {
@@ -305,6 +327,51 @@ private slots:
         tab.refreshButton->click();
         populate(second, tab, 3);
         QVERIFY(!tab.shows("outcome of an earlier"));
+    }
+
+    void ownerChangeDuringImportRecoversWithoutRetrying()
+    {
+        BrokerDouble first, second;
+        QVERIFY(first.start());
+        PersonalTab tab;
+        QTRY_VERIFY(first.received(1, "GetCapabilities"));
+        QVERIFY(first.reply(capabilities()));
+        QTRY_VERIFY(first.received(2, "List"));
+        QVERIFY(first.reply(QVariant::fromValue(QList<QByteArray>{})));
+        QTRY_VERIFY(tab.add->isEnabled());
+        auto *buttons = tab.askPassword("dialog.p12");
+        QVERIFY(buttons);
+        buttons->button(QDialogButtonBox::Ok)->click();
+        QTRY_VERIFY(first.received(3, "BeginImport"));
+        QVERIFY(first.reply(QStringLiteral("fixture-operation")));
+        QTRY_VERIFY(first.received(4, "AuthorizeSecret"));
+        {
+            const auto channel = channelReply();
+            QVERIFY(channel.isValid());
+            QVERIFY(first.reply(channel));
+        }
+        QTRY_VERIFY(first.received(5, "FinishImport"));
+        QVERIFY(first.bus.unregisterService(credentials));
+        QVERIFY(second.start());
+        populate(second, tab);
+        const auto fingerprint = fixtureFingerprint(der);
+        QTRY_VERIFY(tab.details->toPlainText().contains(fingerprint));
+        QVERIFY(tab.shows("outcome of an earlier"));
+        tab.refreshButton->click();
+        QTRY_VERIFY(second.received(3, "GetCapabilities"));
+        QVERIFY(second.reply(capabilities()));
+        QTRY_VERIFY(second.received(4, "List"));
+        QVERIFY(second.fail(QStringLiteral("org.freedesktop.DBus.Error.AccessDenied")));
+        QTRY_VERIFY(tab.refreshButton->isEnabled());
+        QVERIFY(tab.shows("outcome of an earlier"));
+        tab.refreshButton->click();
+        populate(second, tab, 5);
+        QTRY_VERIFY(tab.details->toPlainText().contains(fingerprint));
+        QVERIFY(!tab.shows("outcome of an earlier"));
+        QVERIFY(first.barrier());
+        QVERIFY(second.barrier());
+        QCOMPARE(first.calls.size(), 5);
+        QCOMPARE(second.calls.size(), 6);
     }
 };
 
