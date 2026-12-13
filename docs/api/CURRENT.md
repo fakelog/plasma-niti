@@ -43,7 +43,7 @@
 | `vpn_disconnect` | `profile_id` | завершение соединения | `vpn_disconnect` |
 | `vpn_diagnostics` | `profile_id` | последние записи журнала | `vpn_diagnostics` |
 | `certs_list` | — | `cert-read list` | `certs_list` |
-| `cert_import` | stdin JSON | импорт PKCS#12/PEM; типичный DER ошибочно направляется в PKCS#12 — открытое ограничение | `cert_import` |
+| `cert_import` | stdin JSON | helper различает X.509 DER, PEM и PKCS#12 по содержимому, а не по расширению; зашифрованный PEM отклоняет до записи | `cert_import` |
 | `cert_delete` | `cert_id` | удаление по `sha256:...` | `cert_delete` |
 | `trust_list` | — | `trust-read list` | `trust_list` |
 | `trust_add` / `trust_remove` | `cert_id` | доверие p11-kit | `trust_add`/`trust_remove` |
