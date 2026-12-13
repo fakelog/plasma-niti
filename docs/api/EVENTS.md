@@ -105,7 +105,7 @@ error=<имя из ERRORS.md §2>)` без секретов (§6). Никако�
 | `ProfileChanged` | `{profile_id, change, operation_id}` | да (save/delete применено) |
 | `CredentialChanged` | `{credential_id, change, operation_id}` | да (import/delete/trust применено) |
 | `PolicyChanged` | `{scope, operation_id}` | да (policy применено) |
-| `CapabilitiesChanged` | `{provider_id, declared, implemented}` | **нет** в M1: сигнал объявлен с сигнатурой `a{sv}`, но `EventPublisher::emit_event` его не публикует; публикация зависит от реестра провайдеров ([MED-16](https://linear.app/medusium/issue/MED-16), PUBLIC_API §5) |
+| `CapabilitiesChanged` | `{provider_id, declared, implemented, change, available}` (§3.4) | **нет** в M1: сигнал объявлен с сигнатурой `a{sv}`, но `EventPublisher::emit_event` его не публикует; публикация зависит от реестра провайдеров ([MED-16](https://linear.app/medusium/issue/MED-16), PUBLIC_API §5) |
 | `Validating` / `PreparingCredentials` / `StartingProvider` / `Connecting` / `ApplyingNetworkPolicy` / `Connected` / `Disconnected` | — | **нет** — не сигналы. `Disconnected` — значение `state`; `cancelled`/`failed` — значения `reason` у `ConnectionStateChanged`. Именованные **фильтры подписки** клиента на `ConnectionStateChanged` (значение `state`/`reason`), публикуются как события никогда (§3.1/§7.3). |
 
 3.1. `state` в `ConnectionStateChanged` — одно из значений §2.1. `reason` —
@@ -127,6 +127,22 @@ payload). Именованные фильтры §3 не сигналы и не 
 сигналов удалены. Клиент, желающий «только вход в PreparingCredentials»,
 подписывается на `ConnectionStateChanged` и фильтрует по `state ==
 "PreparingCredentials"` (имя фильтра стабильно как строковое значение, §7.3).
+
+3.4. **Изменение возможностей сетевого провайдера (целевое).** После
+фиксации изменения видимой записи в [снимке провайдеров](PUBLIC_API.md#5-discovery-возможностей)
+демон публикует один `CapabilitiesChanged` для её `provider_id` (`s`).
+`change` (`s`) принимает `registered`, `updated` или `removed`.
+При регистрации и обновлении `declared`, `implemented` и `available`
+совпадают по типу и значению с полями новой записи. Потеря готовности —
+`updated`, не удаление. При `removed` оба словаря пусты, `available=false`.
+Отказ и обновление без изменения видимых данных события не создают.
+
+Сигнал не заменяет снимок. При его получении клиент инвалидирует старые
+возможности и заново запрашивает `GetCapabilities` у текущего владельца
+имени. При потере или смене владельца клиент немедленно отбрасывает и уже
+принятый снимок. До успешного discovery у нового владельца операции
+провайдера недоступны. Ответ, запрошенный до инвалидации или смены владельца,
+не должен восстановить устаревшие возможности. После разрыва действует §5.
 
 ## 4. Отмена и операции
 
