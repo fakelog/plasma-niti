@@ -376,20 +376,33 @@ fn assert_denied<T: std::fmt::Debug>(result: Result<T, zbus::Error>) {
 /// written.
 #[tokio::test]
 async fn every_store_method_denies_a_mismatched_uid_on_the_private_bus() {
-    let bus = PrivateBus::start();
+    let uid = nix::unistd::Uid::current().as_raw();
+    check_store_access(PrivateBus::start(), uid ^ 1, false).await;
+}
+
+#[tokio::test]
+async fn packaged_bus_policy_only_allows_the_daemon_to_list_candidates() {
+    let uid = nix::unistd::Uid::current().as_raw();
+    // dbus-daemon drops policy blocks for unknown UIDs, even on a private bus.
+    let other = if uid == 0 { "nobody" } else { "root" };
+    let caller = uid.to_string();
+    for can_list in [true, false] {
+        let daemon = if can_list { caller.as_str() } else { other };
+        let policy = include_str!("../../../dbus/org.niti.TrustStore1.conf")
+            .replace("user=\"niti\"", &format!("user=\"{daemon}\""))
+            .replace("user=\"niti-trust\"", &format!("user=\"{other}\""));
+        // The backend accepts the caller so only the bus can deny these calls.
+        check_store_access(PrivateBus::start_with_policy(Some(&policy)), uid, can_list).await;
+    }
+}
+
+async fn check_store_access(bus: PrivateBus, accepted_uid: u32, can_list: bool) {
     let address = bus.address();
     let store_conn = connect(&address).await;
     let client_conn = connect(&address).await;
 
-    let bus_proxy = DBusProxy::new(&client_conn).await.expect("the bus proxy binds");
-    let sender = client_conn.unique_name().expect("the client connection is named").to_owned();
-    let client_uid = bus_proxy
-        .get_connection_unix_user(sender.into())
-        .await
-        .expect("the client uid resolves");
-
     let backend = Arc::new(Mutex::new(SyntheticBackend::new()));
-    let store = TestTrustStore::new(client_uid ^ 1, backend.clone());
+    let store = TestTrustStore::new(accepted_uid, backend.clone());
     store_conn
         .object_server()
         .at(OBJECT_PATH, store)
@@ -402,11 +415,16 @@ async fn every_store_method_denies_a_mismatched_uid_on_the_private_bus() {
         .expect("the store proxy binds");
 
     assert_denied(store_proxy.call::<_, _, bool>("IsReady", &()).await);
-    assert_denied(
-        store_proxy
-            .call::<_, _, Vec<TrustCandidateRow>>("ListManagedTrustCandidates", &())
-            .await,
-    );
+    let candidates = store_proxy
+        .call::<_, _, Vec<TrustCandidateRow>>("ListManagedTrustCandidates", &())
+        .await;
+    if can_list {
+        let rows = candidates.expect("the daemon can read the snapshot");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, CA_ID);
+    } else {
+        assert_denied(candidates);
+    }
     assert_denied(
         store_proxy
             .call::<_, _, TrustReceiptWire>("ApplyTrust", &("denied-op", CA_ID, true))

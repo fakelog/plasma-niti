@@ -22,15 +22,25 @@ pub(crate) struct PrivateBus {
 impl PrivateBus {
     /// Start a new private D-Bus daemon.
     pub(crate) fn start() -> Self {
+        Self::start_with_policy(None)
+    }
+
+    pub(crate) fn start_with_policy(policy: Option<&str>) -> Self {
         let dir = TempDir::new_in("/tmp").unwrap();
         let config = dir.path().join("bus.conf");
+        let include = if let Some(xml) = policy {
+            fs::write(dir.path().join("policy.conf"), xml).unwrap();
+            "<include>policy.conf</include>"
+        } else {
+            ""
+        };
         fs::write(
             &config,
             format!(
                 "<busconfig><type>session</type><listen>unix:path={}/bus</listen>\
                  <auth>EXTERNAL</auth><policy context=\"default\">\
                  <allow user=\"*\"/><allow own=\"*\"/><allow send_destination=\"*\"/>\
-                 <allow receive_sender=\"*\"/></policy></busconfig>",
+                 <allow receive_sender=\"*\"/></policy>{include}</busconfig>",
                 dir.path().display()
             ),
         )
