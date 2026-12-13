@@ -11,6 +11,9 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+mod trust;
+pub use trust::{TrustAdmission, TrustOutcome, TrustRequest};
+
 /// Helper to validate control characters in swanctl fields
 fn has_control_chars(s: &str) -> bool {
     s.chars()
@@ -1573,6 +1576,27 @@ impl StateManager {
         Ok(())
     }
 
+    fn credential_replay(
+        tx: &Transaction<'_>,
+        operation_id: &OperationId,
+        kind: &str,
+        id: &CredentialId,
+    ) -> Result<bool> {
+        match tx
+            .query_row(
+                "SELECT operation_kind = ? AND target_id = ? FROM operations WHERE id = ?",
+                params![kind, id.as_str(), operation_id.as_str()],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?
+        {
+            None => Ok(false),
+            Some(true) => Ok(true),
+            Some(false) => Err(ApiError::Conflict),
+        }
+    }
+
     /// Credential operations
     pub async fn save_credential(
         &self,
@@ -1587,32 +1611,8 @@ impl StateManager {
         let mut conn = self.conn.lock().await;
         let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
 
-        // Check idempotency
-        let existing: Option<String> = tx
-            .query_row(
-                "SELECT id FROM operations WHERE id = ?",
-                params![operation_id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|_| ApiError::Failed)?;
-
-        if let Some(_) = existing {
-            let existing_target: Option<String> = tx
-                .query_row(
-                    "SELECT target_id FROM operations WHERE id = ?",
-                    params![operation_id.as_str()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|_| ApiError::Failed)?;
-
-            if existing_target.as_deref() == Some(cred.id.as_str()) {
-                tx.commit().map_err(|_| ApiError::Failed)?;
-                return Ok(());
-            } else {
-                return Err(ApiError::Conflict);
-            }
+        if Self::credential_replay(&tx, operation_id, "import_credential", &cred.id)? {
+            return Ok(());
         }
 
         tx.execute(
@@ -1687,31 +1687,8 @@ impl StateManager {
         let mut conn = self.conn.lock().await;
         let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
 
-        let existing: Option<String> = tx
-            .query_row(
-                "SELECT id FROM operations WHERE id = ?",
-                params![operation_id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|_| ApiError::Failed)?;
-
-        if let Some(_) = existing {
-            let existing_target: Option<String> = tx
-                .query_row(
-                    "SELECT target_id FROM operations WHERE id = ?",
-                    params![operation_id.as_str()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|_| ApiError::Failed)?;
-
-            if existing_target.as_deref() == Some(id.as_str()) {
-                tx.commit().map_err(|_| ApiError::Failed)?;
-                return Ok(());
-            } else {
-                return Err(ApiError::Conflict);
-            }
+        if Self::credential_replay(&tx, operation_id, "delete_credential", id)? {
+            return Ok(());
         }
 
         let exists: bool = tx
@@ -1754,100 +1731,11 @@ impl StateManager {
 
     pub async fn set_trust(
         &self,
-        id: &CredentialId,
-        trusted: bool,
-        operation_id: &OperationId,
+        _id: &CredentialId,
+        _trusted: bool,
+        _operation_id: &OperationId,
     ) -> Result<()> {
-        // H7: Validate CredentialId format
-        CredentialId::is_valid(id.as_str())
-            .then(|| ())
-            .ok_or(ApiError::InvalidArg)?;
-
-        let mut conn = self.conn.lock().await;
-        let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
-
-        let existing: Option<String> = tx
-            .query_row(
-                "SELECT id FROM operations WHERE id = ?",
-                params![operation_id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|_| ApiError::Failed)?;
-
-        if let Some(_) = existing {
-            let existing_target: Option<String> = tx
-                .query_row(
-                    "SELECT target_id FROM operations WHERE id = ?",
-                    params![operation_id.as_str()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|_| ApiError::Failed)?;
-
-            if existing_target.as_deref() == Some(id.as_str()) {
-                tx.commit().map_err(|_| ApiError::Failed)?;
-                return Ok(());
-            } else {
-                return Err(ApiError::Conflict);
-            }
-        }
-
-        let exists: bool = tx
-            .query_row(
-                "SELECT 1 FROM credentials WHERE id = ?",
-                params![id.as_str()],
-                |_| Ok(true),
-            )
-            .optional()
-            .map_err(|_| ApiError::Failed)?
-            .is_some();
-
-        if !exists {
-            return Err(ApiError::NotFound);
-        }
-
-        if trusted {
-            tx.execute(
-                "INSERT OR IGNORE INTO trust_anchors (credential_id, added_at) VALUES (?, datetime('now'))",
-                params![id.as_str()],
-            )
-            .map_err(|_| ApiError::Failed)?;
-        } else {
-            tx.execute(
-                "DELETE FROM trust_anchors WHERE credential_id = ?",
-                params![id.as_str()],
-            )
-            .map_err(|_| ApiError::Failed)?;
-        }
-
-        tx.execute(
-            "INSERT INTO operations (id, operation_kind, target_type, target_id, payload, status)
-             VALUES (?, 'trust', 'credential', ?, ?, 'completed')",
-            params![
-                operation_id.as_str(),
-                id.as_str(),
-                serde_json::json!({"trusted": trusted}).to_string(),
-            ],
-        )
-        .map_err(|_| ApiError::Failed)?;
-
-        self.record_event(
-            &tx,
-            "CredentialChanged",
-            &CredentialChange {
-                credential_id: id.clone(),
-                change: if trusted {
-                    CredentialChangeType::TrustAdded
-                } else {
-                    CredentialChangeType::TrustRemoved
-                },
-                operation_id: operation_id.clone(),
-            },
-        )?;
-
-        tx.commit().map_err(|_| ApiError::Failed)?;
-        Ok(())
+        Err(ApiError::NotInstalled)
     }
 
     fn valid_transition(from: ConnectionState, to: ConnectionState) -> bool {
@@ -1910,6 +1798,8 @@ impl HasOperationId for StateChange {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    mod trust_journal;
 
     async fn create_test_manager() -> (StateManager, tempfile::TempDir) {
         let dir = tempdir().unwrap();
@@ -3802,14 +3692,8 @@ mod tests {
         assert!(profile.validate().is_ok());
     }
 
-    // H7: save_credential validates CredentialId
-    #[tokio::test]
-    async fn save_credential_validates_credential_id() {
-        let (manager, _dir) = create_test_manager().await;
-        let op_id = OperationId::new();
-
-        // Valid CredentialId should work
-        let cred = crate::types::CredentialMetadata {
+    fn fixture_credential() -> crate::types::CredentialMetadata {
+        crate::types::CredentialMetadata {
             id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
             kind: "x509".to_string(),
             subject: "CN=test".to_string(),
@@ -3822,7 +3706,14 @@ mod tests {
             eku: vec![],
             has_private_key: false,
             is_ca: false,
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn save_credential_validates_credential_id() {
+        let (manager, _dir) = create_test_manager().await;
+        let op_id = OperationId::new();
+        let cred = fixture_credential();
         let result = manager.save_credential(&cred, &op_id).await;
         assert!(result.is_ok());
     }

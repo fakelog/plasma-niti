@@ -184,7 +184,7 @@ impl DaemonApi {
         Ok(op_id)
     }
 
-    /// Set trust anchor
+    /// The legacy call has neither an authorized UID nor an executor receipt.
     pub async fn set_trust(
         &self,
         id: &CredentialId,

@@ -418,7 +418,9 @@ pub struct CredentialChange {
 pub enum CredentialChangeType {
     Imported,
     Deleted,
+    #[serde(rename = "trust_added", alias = "trustadded")]
     TrustAdded,
+    #[serde(rename = "trust_removed", alias = "trustremoved")]
     TrustRemoved,
 }
 
