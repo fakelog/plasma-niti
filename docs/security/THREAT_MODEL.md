@@ -35,7 +35,7 @@
 | PKCS#12 контейнер при импорте | `niti-helper` | контейнер файлом **не пишется** (байты контейнера — анонимный memfd → `/proc/<pid>/fd/<fd>` для OpenSSL); на диск попадают только извлечённые записи `x509`/`x509ca` (`0644`) и `private` (`0600`) | **секрет** — остаются извлечённые софт-ключи (открытое отклонение K-3, [KEY_MANAGEMENT.md §2.3/§2.4](KEY_MANAGEMENT.md), не «изоляция ключа»); прежние данные не перезаписываются (идентичный файл переиспользуется, расхождение → `Conflict`), откат при ошибке импорта — в том же процессе, без атомарности при краше |
 | Якоря системного доверия | `niti-helper` | `/etc/ca-certificates/trust-source/anchors/niti-<sha256>.pem`, `0644` + `update-ca-trust extract` | публичные, но изменение — привилегированная операция (`auth_admin_keep`); `trust list` возвращает id как `pkcs11:` URI (пространство имён хранилища p11-kit), `trust add/remove` принимают `sha256:` id и управляют **только** Niti-собственными якорями (`niti-<sha256>.pem`, `cert::find_by_id`, не чужие файлы) |
 | Пользовательские секреты (Wi-Fi PSK, пароль ключа) | сессия пользователя | Secret Service (`ksecretd`, `org.freedesktop.secrets`), схема `org.kde.niti.Secret` | **секрет** |
-| Секрет в полёте (пароль ключа/профиля при `save`/`import`) | QML/C++ фронтенд → `backend.py` | **переходное**: env `NITI_SECRET_B64` процесса `backend.py` **плюс** транзиентный argv `/bin/sh -c` (QML: `NITI_SECRET_B64=... exec backend.py`), stdin — профиль/секрет JSON | **секрет**, переходное (см. §4 п.1; точная экспозиция — THREAT_MODEL §2/§3 I-2) |
+| Секрет в пути | Сетевой клиент или Certificates & Trust KCM | Wi-Fi через stdin, пароль импорта через окружение Python | секрет |
 | Управление `systemd`-юнитами сети | `backend.py` через `systemctl`/`networkctl` (polkit rule) | системный слой | привилегированная операция |
 | Сетевое состояние/конфигурация интерфейсов | `backend.py` (nmctl/networkctl/iwctl/wpa_cli) | системный слой | целостность/доступность |
 | Метаданные сертификатов и профилей (листинги) | `niti-helper` read-группы → `backend.py` → UI | stdout JSON | публичные; **не** должны содержать секретов (проверено: `eap_secret` вырезается из листинга, `has_secrets` — только факт наличия) |
@@ -60,18 +60,20 @@ graph LR
   subgraph S["Системный слой"]
     SW["strongSwan / swanctl, /etc/swanctl"]
     SD["systemd: networkd/resolved/iwd/NetworkManager/strongswan"]
-    NET["network1 / resolve1 / iwd / NetworkManager polkit actions"]
+    NET["network1 / resolve1 / NetworkManager; systemd1.manage-units: unit + verb"]
     FS["/etc/ca-certificates/trust-source/anchors"]
   end
-  UI -->|env NITI_SECRET_B64 + transient /bin/sh argv| BE
-  UI -->|stdin JSON: профиль/секрет| BE
+  UI -->|"Wi-Fi через stdin, пароль импорта через env"| BE
+  UI -->|"Профили Niti без секретов"| D["niti-daemon"]
+  D -->|"UID демона"| A["niti-system-agent"]
+  D -->|"UID демона (read-only, org.niti.TrustStore1)"| TS["niti-trust-store"]
   BE -->|"pkexec + argv1, тело в stdin"| H
   BE -->|"Secret Service API"| SS
   H -->|"write: /etc/swanctl, update-ca-trust, swanctl --initiate/--terminate"| SW
   H -->|"journalctl -u strongswan (diagnostics)"| S
-  BE -->|"systemctl/networkctl/nmcli/iwctl (polkit rule)"| SD
+  BE -->|"systemctl/networkctl/nmcli/iwctl"| SD
   P -.->|"polkit: org.kde.niti.* action keyed by argv1 group, allow_active"| H
-  S -.->|"polkit rule 10-plasma-niti: wheel/sudo, passwordless, narrow unit list"| NET
+  S -.->|"polkit rule 10-plasma-niti: wheel/sudo, passwordless, exact actions"| NET
 ```
 
 **Акторы**
@@ -80,16 +82,17 @@ graph LR
 |:--|:--|:--|
 | Активная пользовательская сессия (любой UID в сессии) | непривилегированный | читать профили/сертификаты/якоря (`*-read` actions: `allow_active yes`); вызывать `backend.py` как свой процесс |
 | Пользователь с административным подтверждением | непривилегированный + `auth_admin_keep` | `vpn`/`cert`/`trust` записи через `pkexec` |
-| Член `wheel`/`sudo` | непривилегированный, но rule даёт `YES` без пароля | `org.freedesktop.network1.*`, `org.freedesktop.resolve1.*`, `org.freedesktop.iwd.*`, `org.freedesktop.NetworkManager.*`; `org.freedesktop.systemd1.manage-units` только для `systemd-networkd.service`, `systemd-resolved.service`, `iwd.service`, `NetworkManager.service`, `strongswan.service` |
+| Член `wheel`/`sudo` | UID пользователя | [Сетевые действия без пароля](AUTHORIZATION.md#14-идентичность-вызывающего) доступны любому процессу члена группы, не только клиенту Niti |
 | `niti-helper` | root (через `pkexec`) | писать `/etc/swanctl/*`, `/etc/ca-certificates/...`, запускать `swanctl`/`openssl`/`trust`/`update-ca-trust`/`journalctl`, читать `/etc/swanctl/private` для сравнения публичных половин |
 | `backend.py` | UID сессии | читать Secret Service пользователя, порождать `pkexec`, держать декодированный секрет в памяти, писать временные `0600` файлы для `nmcli passwd-file` |
+| `niti-trust-store` (`org.niti.TrustStore1`) | `User=niti-trust` (systemd), `NoNewPrivileges`, пустой `CapabilityBoundingSet` | read-only: только `ListManagedTrustCandidates`; принимает вызовы только с UID демона `niti` (ADR 0009), не пишет якоря и не раскрывает материал ключей |
 | Внешние провайдеры (strongSwan, systemd, NM, iwd) | системные службы | исполняют операции; **не** получают секретов в argv (проверено: `openssl pkcs12 -passin stdin`, `iwctl` stdin, `nmcli ... passwd-file`) |
 
 **Границы доверия (проверено и целевое)**
 
-1. Для операций переходного helper `backend.py` вызывает `run_helper`
-   (один процесс `pkexec` на запрос). Отдельная граница D-Bus API — проверка
-   действия polkit в `niti-daemon` ([AUTHORIZATION.md](AUTHORIZATION.md) §2).
+1. Сетевые клиенты обращаются к `org.niti.v1` и подписываются на события.
+   У переходных операций сохраняется отдельный маршрут через `backend.py`.
+   Авторизация обоих путей приведена в [AUTHORIZATION.md](AUTHORIZATION.md).
 2. `niti-helper` не принимает пути от клиента: путь вычисляется из
    проверенного идентификатора (`paths.rs`: `check_id` —
    `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`, `check_cert_id` — `sha256:` + 64 hex).
@@ -97,17 +100,14 @@ graph LR
 3. Секрет не попадает в argv helper (тело — stdin), не печатается в stdout/stderr
    (ответы не содержат `eap_secret`; `redact()` в backend подменяет `***`),
    не передаётся в окружение helper (`run_helper` вычищает `NITI_SECRET_B64`
-   из env порождённого процесса). **Переходная экспозиция фронтенд→backend**
-   (не соответствие целевому запрету): QML формы `NITI_SECRET_B64=... exec ...`
-   секрет виден в argv `/bin/sh -c` транзиентно, пока shell жив до `exec`
-   (комментарий в `main.qml`), и в env `backend.py`; C++ KCM кладёт в env
-   процесса (`QProcessEnvironment`). Условие вывода — §4 п.1 / KEY_MANAGEMENT K-1.
-4. Целевая граница (ТРЕБОВАНИЕ, не реализовано): непривилегированный
-   координатор `niti-daemon` (D-Bus, polkit на каждой операции) →
-   `niti-system-agent` (привилегированные сетевые операции) →
-   Credential Broker (контролируемое использование ключей) → системные службы.
-   Существующий `niti-helper` — **основа** привилегированного компонента, а не
-   финальная форма (ADR 0004).
+   из env порождённого процесса). Пароль Wi-Fi передаётся в stdin.
+   Для пароля импорта сертификатов сохраняется риск §4 п.1.
+4. Демон M1 проверяет действия polkit и вызывает системный агент.
+   Чтения кандидатов доверия обслуживает отдельный read-only сервис
+   `org.niti.TrustStore1` (`niti-trust-store`, только UID демона, ADR 0009);
+   запись доверия (`Credential.SetTrust`) остаётся `NotInstalled`, пока
+   выделенный исполнитель записи не связан. Разделение сетевого провайдера
+   и Credential Broker остаётся целевым (ADR 0004).
 
 ## 3. STRIDE: конкретные угрозы и контроли
 
@@ -131,7 +131,7 @@ graph LR
 | T-2 | Изменение системного доверия (`trust add/remove`) | **[Т]** `trust` → `auth_admin_keep`; `add` копирует только из хранилища Niti (`cert::find_by_id` — SHA-256 id → путь внутри `/etc/swanctl`), не принимает содержимое от клиента; `update-ca-trust extract` при ошибке откатывает копию файла. **[П]** откат не атомарен для уже перестроенного якоря при частичном сбое между `write_anchor` и `update_ca_trust` (файл удаляется, перестроение trust-store не откатывается) | Т + П |
 | T-3 | Запись вне каталога профилей через `remote_ts`/`dns`/`gateway` | **[Т]** `Profile::validate`: `server_id` обязателен (проверка подлинности сервера не отключается), `ca_id` обязателен и проверяется как `sha256:64hex`, `auth` только `cert`/`eap-tls`, `mode` только `full`/`split`, id через `check_id`. Свободные строки не используются как пути. | Т |
 | T-4 | Подмена тела запроса между backend и helper (stdin) | **[Т]** канал stdin принадлежит процессу `pkexec`-ребёнка; атакующий того же UID не может вклиниться в уже открытый pipe. **[П]** нет подписи/целостности тела — доверяем каналу ОС и тому, что атакующий с тем же UID уже эквивалентен пользователю (см. S-4) | Т + П |
-| T-5 | Изменение сети/юнитов без подтверждения | **[Т]** правило `10-plasma-niti.rules` даёт `YES` без пароля **только** членам `wheel`/`sudo` и только: префиксы `org.freedesktop.network1.`, `org.freedesktop.resolve1.`, `org.freedesktop.iwd.`, `org.freedesktop.NetworkManager.` и `manage-units` с точным списком из пяти юнитов (`systemd-networkd.service`, `systemd-resolved.service`, `iwd.service`, `NetworkManager.service`, `strongswan.service`). Всё прочее — `NOT_HANDLED` (идёт в обычный polkit-путь). Комментарий в файле прямо фиксирует причину: blanket `manage-units` = root, т.к. любой юнит запускает произвольный исполняемый файл. **[П]** префиксные совпадения широкие (любое действие `org.freedesktop.network1.*`, включая будущие/неизвестные действия этого префикса, открывается без пароля для wheel/sudo) | Т + П |
+| T-5 | Изменение сети без подтверждения | **[Т]** `10-plasma-niti.rules` проверяет полные имена действий, поэтому новые действия с тем же префиксом не получают разрешения автоматически. **[П]** `manage-links` не ограничен выбранным интерфейсом | Т + П |
 
 ### 3.3 Repudiation (отказ от действия)
 
@@ -144,8 +144,8 @@ graph LR
 
 | # | Угроза | Контроль / риск | Статус |
 |:--|:--|:--|:--|
-| I-1 | Секрет в argv (виден в `/proc/<pid>/cmdline`) | **[Т]** helper получает тело только в stdin; `main.rs` читает `args().nth(1)` — только группа; `openssl pkcs12 -passin stdin` (не argv), `iwctl ... connect` через `input_data` (комментарий в коде: `-P` положил бы пароль в cmdline), `nmcli ... passwd-file` (пароль в `0600` temp-файле, файл удаляется после). **[П]** фронтенд доносит секрет до `backend.py` **через окружение** `NITI_SECRET_B64` — это переходное исключение из целевого запрета, см. §4 | Т + П |
-| I-2 | Секрет в окружении процесса (цель: запрет) | **[П]** `NITI_SECRET_B64` живёт в окружении `backend.py` (QML: `NITI_SECRET_B64=... exec backend.py` — строка видна в cmdline shell, пока shell жив; документировано в `main.qml` и обходится `exec`, заменяющим shell; KCM C++: `QProcessEnvironment::insert` — секрет в окружении python-процесса, `/proc/<pid>/environ` доступен владельцу UID). `run_helper` вычищает переменную из env helper-процесса — до helper окружение не доходит. **Условие вывода**: транспорт секрета через D-Bus/выделенный fd/Secret Service, а не env (ADR 0005) | П → Ц |
+| I-1 | Секрет в argv | Сетевой клиент запускает Python напрямую. Пароль Wi-Fi передаётся через stdin. Адаптер использует stdin для iwctl и временный passwd-file для nmcli | Т |
+| I-2 | Секрет в окружении | Импорт сертификатов использует `NITI_SECRET_B64`. `run_helper` фильтрует окружение дочернего процесса | П → Ц |
 | I-3 | Секрет в stdout/stderr/журнале | **[Т]** PROTOCOL-правило: ни один секрет не пишется в stdout/stderr/журнал/argv; ответы листинга не содержат `eap_secret` (`profile.rs`: `skip_serializing_if` для `eap_secret`, тест `listed_profiles_carry_their_full_settings` — `eap_secret is None`); `redact(text, *secrets)` подменяет `***` в сообщениях об ошибках `nmcli`/`iwctl`. **[П]** полнота redaction не исчерпывающая: `NITI_SECRET_B64` base64 в журналах сессии (если сессионный журнал включён) не вычищается; helper не фильтрует stderr `openssl`/`swanctl` на случай, если инструмент эхо-выведет секрет (не проверено) | Т + П |
 | I-4 | Раскрытие закрытых ключей листингом | **[Т]** `cert list` возвращает только метаданные. `list` и `import` сравнивают хэши DER `SubjectPublicKeyInfo` для личных и CA-сертификатов. Совпадение публичных частей не доказывает пригодность закрытого ключа; различие кодировок может скрыть соответствие. См. [KEY_MANAGEMENT.md §2.2–2.4](KEY_MANAGEMENT.md). | Т |
 | I-5 | `diagnostics` возвращает журнал strongSwan пользователю | **[Т]** `journalctl -u strongswan.service -n N -o json --no-pager` от root, парсится и возвращается как JSON; `lines` ограничен 1..2000. **[П]** если strongSwan логирует секреты/пароли (зависит от его конфигурации, не проверено), helper вернёт их непривилегированному вызывающему. Требование проверки: strongSwan не должен логировать секреты; отдельной фильтрации в helper нет | Т + П |
@@ -164,8 +164,8 @@ graph LR
 | # | Угроза | Контроль / риск | Статус |
 |:--|:--|:--|:--|
 | E-1 | Пользователь → root через helper | **[Т]** единственный вход — `pkexec /usr/lib/niti/niti-helper <группа из фиксированного списка>`, тело stdin; диспетчер не исполняет команды из payload, только `swanctl`/`openssl`/`trust`/`update-ca-trust`/`journalctl` с аргументами, производными от проверенных id/строк; id ограничен алфавитом, не содержит `/`. **[П]** helper всё же root-процесс «на все операции»: нет разделения сетевых и ключевых привилегий (это и есть причина целевого разделения daemon/agent/broker) | Т + П |
-| E-2 | `manage-units` → root через произвольный юнит | **[Т]** правило прямо ограничивает список пятью сетевыми юнитами; blanket-грант осознанно отклонён (комментарий в `10-plasma-niti.rules`). `backend.service_action` ходит только в `systemd-networkd` через `systemctl`/`networkctl reload`. **[П]** список юнитов захардкожен в двух местах (правило + код) и не сверяется автоматически | Т + П |
-| E-3 | `nmcli radio wifi` / сетевые переключения без root | **[Т]** `wifi_radio` отказывается для не-NetworkManager бэкенда (не гадает); `nmcli radio` не требует root (комментарий). **[П]** правило открывает все действия `org.freedesktop.NetworkManager.*` префиксом — включает неизвестные будущие действия без пароля для wheel/sudo | Т + П |
+| E-2 | Управление произвольным юнитом через `manage-units` | **[Т]** Без совпадения юнита и операции правило возвращает `NOT_HANDLED`. **[П]** Остановка `systemd-networkd.service` затрагивает службу целиком | Т + П |
+| E-3 | Управление другими подключениями через NetworkManager | **[Т]** Правило не разрешает изменение профилей. **[П]** `network-control` не ограничен одним подключением, а переключение Wi-Fi действует глобально | Т + П |
 
 ### 3.7 Импорт сертификатов: ограничения переходного helper
 
@@ -193,24 +193,9 @@ K-3) отдельны и не реализованы.
 аудит операций с сертификатами — TARGET.md §3.5/§8 и §12). Пункт без условия
 вывода недопустим.
 
-1. **`NITI_SECRET_B64` в окружении и транзиентном argv `/bin/sh -c` (I-2, I-1).**
-   Секрет из фронтенда в `backend.py` доставляется (а) env-переменной процесса
-   `backend.py` и (б) **транзиентно в argv shell**: QML строит команду для
-   `/bin/sh -c` как `NITI_SECRET_B64=<секрет> exec backend.py ...` — вся строка
-   видна в argv этого shell, пока shell жив до `exec` (комментарий в
-   `main.qml`); `exec` лишь заменяет shell потомком, не убирает строку из
-   argv до замены. C++ KCM кладёт секрет в env процесса (не argv), но env —
-   копия `QProcessEnvironment`, которая не обнуляется. Целевое требование —
-   запрет секретов в argv, окружении и журналах. **Контроль сейчас**: env не
-   передаётся helper (`run_helper` фильтрует `NITI_SECRET_B64`), не логируется
-   (`load_secret` «never logs it»), обнуление `QByteArray` выполнено только в
-   `kcm_certificates.cpp` (`secretB64.fill('\0')`); `kcm/kcm.cpp` — лишь
-   `QString::clear()` без перезаписи. Полного контроля над транзиентным argv
-   shell нет (это экспозиция, не контроль). **Условие вывода**: перенос
-   транспорта на путь, не являющийся argv/env/journal (D-Bus-контракт с
-   отдельным секретным каналом или Secret Service/`systemd credentials` —
-   ADR 0005, M4). До вывода — переходное исключение в любом аудите, никогда
-   «соответствие запрету».
+1. **Пароль импорта в окружении (I-2)**. В Certificates & Trust KCM
+   остаётся `NITI_SECRET_B64`. Условие вывода — отдельный канал
+   вне argv, окружения и журнала (K-1, ADR 0005, M4).
 2. **Один root-helper вместо разделения daemon/agent/broker (E-1).**
    `niti-helper` пишет `/etc/swanctl`, читает private-ключи (публичную половину),
    запускает `swanctl --initiate/--terminate`, `update-ca-trust`, `journalctl`.
@@ -224,10 +209,12 @@ K-3) отдельны и не реализованы.
    документе не дублируется). **Условие вывода**: явное per-operation
    решение в целевом D-Bus API (ADR 0002), какие чтения без пароля и почему;
    у переходного helper разрешение по-прежнему задаётся для группы argv1.
-4. **Широкие префиксные grants правила `10-plasma-niti.rules` (T-5, E-3).**
-   **Условие вывода**: узкий список действий (не префиксов) и/или отдельная
-   polkit-роль «niti-network-operator», привязанная к действиям, которые
-   реально вызывает `backend.py`; сверка списка действий код↔правило.
+4. **Сетевые права группы без привязки к клиенту (T-5, E-2, E-3).**
+   [Явный перечень действий](AUTHORIZATION.md#14-идентичность-вызывающего)
+   ограничивает операции, но не привязывает их к выбранному интерфейсу
+   или подключению NetworkManager. **Условие вывода**:
+   после перехода на авторизацию операций API убрать прямые разрешения
+   переходного клиента и проверить, что они больше не выдаются.
 5. **Неполный аудит привилегированных операций (R-1).** Вывод демона в stderr
    не обеспечивает хранение. **Условие вывода**: на границе авторизации нужен
    журнал с вызывающим, операцией, идентификатором объекта и результатом.
@@ -267,8 +254,9 @@ K-3) отдельны и не реализованы.
   `org.kde.niti.trust.read` — `allow_active yes`; `allow_any`/`allow_inactive`
   = `no` везде; каждое действие несёт `exec.path` и `argv1`. Таблица прав в
   `helper/PROTOCOL.md` — действующая (шесть групп argv1), не расходится.
-- `10-plasma-niti.rules`: правило ограничено `wheel`/`sudo`; четыре префикса;
-  `manage-units` — пять юнитов; остальное `NOT_HANDLED`.
+- `tests/polkit.test.mjs` проверяет разрешения и `NOT_HANDLED` на фикстурах.
+  `tests/test_polkit.py` сверяет юнит и операции с вызовами `service_action`
+  на заглушке. Это не проверка итогового решения системного polkit.
 - `helper/src/main.rs`: argv[1] — только группа из шести фиксированных
   значений; тело — stdin JSON; ответ — stdout JSON; один процесс на запрос.
 - `helper/src/paths.rs`: `check_id` (алфавит `[A-Za-z0-9._-]`, первый символ
@@ -290,14 +278,9 @@ K-3) отдельны и не реализованы.
 - `package/contents/scripts/backend.py`: `run_helper` — единственный путь к
   helper, фильтрует `NITI_SECRET_B64` из env; `write_secret_file` — `0600`
   temp, unlink после; `redact()`; `load_secret` не логирует.
-- `kcm_certificates/kcm_certificates.cpp`: `secretB64.fill('\0'); secretB64.clear();`
-  после установки (единственное настоящее обнуление в UI-процессах).
-  `kcm/kcm.cpp` — `secret.clear()` (`QString::clear()` не перезаписывает буфер),
-  копия `QProcessEnvironment env` не обнуляется ни в одном KCM. Транзиентный
-  argv QML `/bin/sh -c` не очищается ни одним путём (экспозиция перехода, K-1).
-- `package/contents/ui/main.qml`: форма `NITI_SECRET_B64=... exec backend.py`
-  + stdin-тело через heredoc с уникальным разделителем (JSON — одна строка,
-  коллизия с разделителем невозможна).
+- `package/plugin/niticlient.cpp` удаляет `NITI_SECRET_B64` из окружения
+  Python. Копии строк в памяти Qt могут сохраняться.
+- `kcm_certificates/kcm_certificates.cpp` использует старый канал импорта.
 
 Запись исхода вызова в `niti-daemon` не подтверждает ведение постоянного
 журнала операций с сертификатами. Аппаратные ключи и изоляция провайдеров
