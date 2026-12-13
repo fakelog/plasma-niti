@@ -58,14 +58,27 @@ def configure_tray(text, plugin_id):
         if lines:
             lines_by_header.setdefault(lines[0], lines)
     targets = _tray_targets(lines_by_header)
+    # A stale containment reference must not enable the legacy list fallback.
+    legacy = not targets
+    for target in targets.copy():
+        parent = target.removesuffix("[General]")
+        if _plugin(lines_by_header.get(parent, ())) not in ("", SYSTRAY, "org.kde.plasma.private.systemtray"):
+            targets.remove(target)
     for i, section in enumerate(sections):
         lines = section.splitlines()
-        if not lines or not GENERAL.fullmatch(lines[0]):
+        if not lines:
+            continue
+        group = lines[0] + "[General]"
+        if group in targets and group not in lines_by_header and "[Applets]" not in lines[0]:
+            if not section.endswith("\n"):
+                sections[i] += "\n"
+            sections.insert(i + 1, group + "\n")
+        if not GENERAL.fullmatch(lines[0]):
             continue
         keys = {line.partition("=")[0]: j for j, line in enumerate(lines) if "=" in line}
         # A detected systray owns only its own containment; without one, the older
         # layout is recognised by its two item lists.
-        if lines[0] not in targets and (targets or not {"knownItems", "extraItems"} <= keys.keys()):
+        if lines[0] not in targets and (not legacy or not {"knownItems", "extraItems"} <= keys.keys()):
             continue
         for key in LISTS:
             if key not in keys:

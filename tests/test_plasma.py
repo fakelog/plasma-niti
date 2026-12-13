@@ -66,6 +66,40 @@ class PlasmaCompatibility(unittest.TestCase):
         self.assertNotIn("org.kde.plasma.digitalclock," + PLUGIN, result)
         self.assertEqual(result.count(PLUGIN), 3)
 
+    def test_missing_containment_general_group_is_created_idempotently(self):
+        fixture = (
+            "[Containments][1][General]\nplugin=org.kde.panel\n"
+            "[Containments][2][Applets][3]\nplugin=org.kde.plasma.systemtray\n"
+            "[Containments][2][Applets][3][Configuration]\nSystrayContainmentId=7\n"
+            "[Containments][7]\nplugin=org.kde.plasma.private.systemtray\n"
+            "[Containments][1][Applets][9][General]\nshownItems=org.kde.plasma.digitalclock"
+        )
+        result = configure_tray(fixture, PLUGIN)
+        group = (f"[Containments][7][General]\nshownItems={PLUGIN}\n"
+                 f"extraItems={PLUGIN}\nknownItems={PLUGIN}\n")
+        self.assertIn(group, result)
+        self.assertEqual(result.replace(group, "", 1), fixture)
+        self.assertEqual(configure_tray(result, PLUGIN), result)
+
+    def test_stale_containment_reference_leaves_unrelated_containment_unchanged(self):
+        reference = (
+            "[Containments][2][Applets][3]\nplugin=org.kde.plasma.systemtray\n"
+            "[Containments][2][Applets][3][Configuration]\nSystrayContainmentId=99\n")
+        panel = "[Containments][99]\nplugin=org.kde.panel\n"
+        for other in ("", panel, panel + "[Containments][99][General]\nknownItems=clock\nextraItems=clock"):
+            with self.subTest(other=other):
+                self.assertEqual(configure_tray(reference + other, PLUGIN), reference + other)
+
+    def test_missing_group_creation_when_parent_is_last_section_without_trailing_newline(self):
+        fixture = (
+            "[Containments][2][Applets][3]\nplugin=org.kde.plasma.systemtray\n"
+            "[Containments][2][Applets][3][Configuration]\nSystrayContainmentId=7\n"
+            "[Containments][7]\nlastScreen=1")
+        result = configure_tray(fixture, PLUGIN)
+        self.assertEqual(result, fixture + f"\n[Containments][7][General]\nshownItems={PLUGIN}\n"
+                         f"extraItems={PLUGIN}\nknownItems={PLUGIN}\n")
+        self.assertEqual(configure_tray(result, PLUGIN), result)
+
     def test_other_containments_keep_their_items(self):
         fixture = ("[Containments][4][General]\nplugin=org.kde.panel\nshownItems=org.kde.plasma.digitalclock\n")
         self.assertEqual(configure_tray(fixture, PLUGIN), fixture)
