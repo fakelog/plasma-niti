@@ -1,4 +1,5 @@
 use crate::error::{ApiError, Result};
+use crate::providers::ProviderRegistry;
 use crate::state::StateManager;
 use crate::types::{
     AdvanceResult, CommittedEvent, ConnectResult, ConnectionState, CredentialId,
@@ -12,16 +13,25 @@ use std::sync::Arc;
 /// This is the internal API used by niti-daemon (not the public D-Bus API)
 pub struct DaemonApi {
     state: Arc<StateManager>,
+    providers: ProviderRegistry,
 }
 
 impl DaemonApi {
     pub fn new(state: Arc<StateManager>) -> Self {
-        Self { state }
+        Self {
+            state,
+            providers: ProviderRegistry::default(),
+        }
     }
 
     /// Get reference to StateManager for direct access
     pub fn state(&self) -> &Arc<StateManager> {
         &self.state
+    }
+
+    /// Get reference to ProviderRegistry
+    pub fn providers(&self) -> &ProviderRegistry {
+        &self.providers
     }
 
     /// List all profiles

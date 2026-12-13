@@ -44,8 +44,8 @@ State Manager / Connection Manager (ADR 0008). Провайдеры не пуб�
 собственную клиентскую поверхность; их поверхность — Versioned Provider API
 (внутренний, ADR 0003), не этот раздел. M1: `GetCapabilities` различает
 `declared` (vpn-profile + connect/disconnect/save/delete/list/get + lifecycle
-states) и `implemented` (что реально в State Manager); реестр провайдеров и
-контракты движков — целевые (M5/M9).
+states) и `implemented` (что реально в State Manager). После M1 добавлен
+отдельный снимок внутреннего реестра (§5.5), без регистрации внешних движков.
 
 ## 2. Версионирование
 
@@ -132,7 +132,7 @@ ADR 0008). Дополнительные объекты не вводятся б�
 | `Connection` | `GetVersion()` | чтение | нет | `{api: "org.niti.v1", milestone: "M1"|"unstable", provider_contract: string}` |
 | `Connection` | `ListLinks()` | чтение | нет | `[{link_name, type, state, carrier, ...}]` |
 | `Connection` | `GetLink(link_name)` | чтение | нет | состояние линка (query, §6) |
-| `Connection` | `GetCapabilities()` | чтение | нет | `{declared: {...}, implemented: {...}}`; целевое дополнение `providers` (§5) |
+| `Connection` | `GetCapabilities()` | чтение | нет | `{declared: {...}, implemented: {...}}`; после M1 также `providers` (§5) |
 | `Connection` | `ConnectLink(link_name, operation_id?)` | запись | connect | `{operation_id}` — клиентский токен (§3.4) обязателен для идемпотентности (§7), сервер создаёт его, если не передан |
 | `Connection` | `DisconnectLink(link_name, operation_id?)` | запись | disconnect | `{operation_id}` |
 | `Connection` | `CancelOperation(operation_id)` | запись | cancel | `{accepted: bool}` (§6.3) — `operation_id` живой операции; неизвестный/завершённый → `{accepted:false}`, не ошибка |
@@ -394,7 +394,7 @@ lifecycle, которые провайдер реально реализует (
 способность им управлять. Регистрация или удаление сетевого провайдера
 не меняет смысл этих полей и не добавляет методы профиля.
 
-5.5. **Снимок сетевых провайдеров — целевое расширение
+5.5. **Снимок сетевых провайдеров — расширение
 [MED-15](https://linear.app/medusium/issue/MED-15), в M1 отсутствует.**
 Необязательное поле `providers` типа `a{sa{sv}}` содержит по одной записи
 на непрозрачный `provider_id` (§3.3). Нет поля — этот снимок не поддержан;

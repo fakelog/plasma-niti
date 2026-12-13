@@ -1,6 +1,8 @@
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use niti_core::{
+    providers::{Capabilities, ProviderSnapshot, PROVIDER_CONTRACT},
     AgentClient, ApiError, ConnectionState, DaemonApi, DisconnectReason, Link, OperationId,
     ProfileId,
 };
@@ -14,6 +16,48 @@ use crate::{
     authorization::{error, Authorizer, NitiResult as Result},
     events::EventPublisher,
 };
+
+fn string_array<'a>(values: impl Iterator<Item = &'a String>) -> OwnedVariant {
+    let str_sig = Signature::from_bytes(b"s").unwrap();
+    let mut array = Array::new(&str_sig);
+    for value in values {
+        array
+            .append(Variant::from(Str::from(value.as_str())))
+            .unwrap();
+    }
+    OwnedVariant::try_from(array).unwrap()
+}
+
+fn capabilities_dict(capabilities: &Capabilities) -> Result<OwnedVariant> {
+    let mut links = HashMap::new();
+    for (link_type, link) in capabilities {
+        links.insert(
+            link_type.clone(),
+            dictionary([
+                ("operations", string_array(link.operations.iter())),
+                ("lifecycle", string_array(link.lifecycle.iter())),
+            ]),
+        );
+    }
+    OwnedVariant::try_from(links).map_err(|_| error(ApiError::ServiceUnavailable))
+}
+
+fn providers_dict(snapshot: BTreeMap<String, ProviderSnapshot>) -> Result<OwnedVariant> {
+    let mut providers = HashMap::new();
+    for (provider_id, provider) in snapshot {
+        providers.insert(
+            provider_id,
+            dictionary([
+                ("provider_contract", text(PROVIDER_CONTRACT)),
+                ("minor", OwnedVariant::from(provider.minor)),
+                ("available", crate::api::boolean(provider.available)),
+                ("declared", capabilities_dict(&provider.declared)?),
+                ("implemented", capabilities_dict(&provider.implemented)?),
+            ]),
+        );
+    }
+    OwnedVariant::try_from(providers).map_err(|_| error(ApiError::ServiceUnavailable))
+}
 
 #[derive(Clone)]
 pub struct ConnectionApi {
@@ -32,7 +76,7 @@ impl ConnectionApi {
         dictionary([
             ("api", text("org.niti.v1")),
             ("milestone", text(self.milestone.clone())),
-            ("provider_contract", text("org.niti.provider.v1")),
+            ("provider_contract", text(PROVIDER_CONTRACT)),
         ])
     }
 
@@ -208,9 +252,16 @@ impl ConnectionApi {
             ("profiles", implemented_profiles_owned),
             ("lifecycle", implemented_lifecycle_owned),
         ]);
+        let providers = self
+            .api
+            .providers()
+            .snapshot()
+            .map_err(|_| error(ApiError::ServiceUnavailable))?;
+
         Ok(dictionary([
             ("declared", OwnedVariant::try_from(declared).unwrap()),
             ("implemented", OwnedVariant::try_from(implemented).unwrap()),
+            ("providers", providers_dict(providers)?),
         ]))
     }
 

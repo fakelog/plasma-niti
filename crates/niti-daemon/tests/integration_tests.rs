@@ -468,28 +468,10 @@ async fn test_signal_emission_no_secrets() {
     assert!(!dict.contains_key("content_b64"));
 }
 
-#[tokio::test]
-async fn test_get_capabilities_declared_vs_implemented() {
-    let caps = serde_json::json!({
-        "declared": {
-            "links": [],
-            "profiles": ["connect", "disconnect"],
-            "lifecycle": ["Validating", "PreparingCredentials", "StartingProvider", "Connecting", "ApplyingNetworkPolicy", "Connected", "Disconnected"]
-        },
-        "implemented": {
-            "links": [],
-            "profiles": ["connect", "disconnect"],
-            "lifecycle": ["Validating", "PreparingCredentials", "StartingProvider", "Connecting", "ApplyingNetworkPolicy", "Connected", "Disconnected"]
-        }
-    });
-
-    let declared = caps.get("declared").unwrap();
-    let implemented = caps.get("implemented").unwrap();
-
-    assert!(declared.is_object());
-    assert!(implemented.is_object());
-    assert_eq!(declared, implemented);
-}
+#[path = "common/private_bus.rs"]
+mod private_bus;
+#[path = "integration_tests/providers.rs"]
+mod providers;
 
 #[tokio::test]
 async fn test_state_persistence() {

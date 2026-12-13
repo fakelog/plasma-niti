@@ -1,6 +1,7 @@
 pub mod api;
 pub mod client;
 pub mod error;
+pub mod providers;
 pub mod state;
 pub mod trust_store;
 pub mod types;
