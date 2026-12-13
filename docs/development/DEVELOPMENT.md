@@ -74,7 +74,7 @@ compatibility,e2e}/`, QEMU) — направление, не текущая ре
 
 | Компонент | Команда | Артефакт |
 |---|---|---|
-| Переводы (только `tr`) | `./build-translations.sh` (`msgfmt po/tr.po`) | `package/contents/locale/tr/LC_MESSAGES/*.mo` + копия для `networkd` ID + `~/.local/share/locale/tr/...` |
+| Переводы (только `tr`) | `./build-translations.sh` (`msgfmt po/tr.po`) | только `package/contents/locale/tr/LC_MESSAGES/plasma_applet_org.kde.plasma.networkmanagement.mo` + alias `…networkd.mo` (alias перевода, не ID); домашние `~/.local/share/locale/tr/LC_MESSAGES/`-копии обеих `.mo` ставит `install.sh` при наличии `msgfmt` |
 | KCM Networkmanagement | `kcm/build-kcm.sh` | `kcm/kcm_networkmanagement.so`, `kcm_networkmanagement.desktop` (генерируется `kcmdesktopfilegenerator` из `*.json`) |
 | KCM Certificates | `kcm_certificates/build-kcm.sh` | `kcm_certificates.so`, `kcm_certificates.desktop` |
 | Привилегированный helper (M0 бинарник + M1 библиотека) | `cargo build --release --locked --manifest-path helper/Cargo.toml` | `helper/target/release/niti-helper`; `helper/target/release/libniti_helper*.rlib` |
@@ -83,10 +83,9 @@ compatibility,e2e}/`, QEMU) — направление, не текущая ре
 | Workspace-тесты (M1) | `cargo test --workspace --locked` | Исторически 188/0; тест с настоящим polkit помечен `#[ignore]` ([TESTING.md](TESTING.md)) |
 | Весь пакет (M0+M1 файлы) | `makepkg -f --nodeps` (см. `install-system.sh`) | `plasma-niti-*.pkg.tar.zst` — **не запускался** |
 
-Минимальная локальная установка без пакета: `./install.sh` (пользовательский
-plasmoid в `~/.local/share/plasma/plasmoids/org.kde.plasma.networkmanagement`,
-KCM — в домашний `applications`; при доступном беспарольном sudo KCM ставится
-системно в `/usr/lib/qt6/plugins/plasma/kcms/systemsettings/`).
+Локальный `./install.sh` требует уже установленный модуль `org.niti.qml`.
+Системный KCM он не собирает и не заменяет. Условия обновления и снятия
+пользовательской копии приведены в [правилах установки](PACKAGING.md#13-скрипты-установки).
 
 Зависимости сборки (из `PKGBUILD` `makedepends`): `git`, `cargo`,
 `qt6-base`, `kcmutils`, `kcoreaddons`, `ki18n`, `gettext`. Runtime `depends`:
@@ -161,7 +160,9 @@ AUR — шаг CI; корректность AUR-пакета тестами ре
   (PKGBUILD `build()`) → `niti-daemon`/`niti-system-agent`/`niti-helper`;
   `cargo test --workspace --locked` — команда для изолированных проверок
   [TESTING.md](TESTING.md), не свидетельство нового прогона.
-- Сборка двух KCM и переводов, локальная установка через `install.sh`.
+- Сборка двух KCM и переводов; локальный overlay через `install.sh` (только
+  пользовательские пути, без `sudo`; `networkd` — alias перевода, не ID
+  установки или удаления; манифест `~/.local/state/plasma-niti/overlay-v1.json`).
 - Пакет `plasma-niti` через `makepkg`: polkit-файлы `polkit/*.policy`
   (M0 `org.kde.niti.helper.policy` 6 действий argv1 + M1 `org.niti.v1.policy`
   12 действий по операции) и systemd/dbus-юниты (`systemd/`, `dbus/`).
@@ -280,16 +281,19 @@ tokio 1.53, zbus 6.6). `Cargo.lock` версионируется в корне (
 
 - Plasma 6, Qt6/KF6 (KCM собираются с `-I/usr/include/qt6`, `KF6/KCMUtils*`,
   `libplasma`, `kcmutils`, `kirigami`, `kirigami-addons`).
-- Plasmoid регистрируется как `org.kde.plasma.networkmanagement` и его alias
-  `org.kde.plasma.networkd` (копия `.mo`; `uninstall.sh` работает с `networkd`
-  ID и восстанавливает `networkmanagement` в конфиге трея).
+- Plasmoid регистрируется как `org.kde.plasma.networkmanagement`; копия `.mo`
+  под именем `plasma_applet_org.kde.plasma.networkd.mo` — только alias перевода,
+  не отдельный ID: `install.sh`/`uninstall.sh` работают с одним ID
+  `org.kde.plasma.networkmanagement` ([MED-68](https://linear.app/medusium/issue/MED-68)).
 - `conflicts=('plasma-nm')`, `provides=('plasma-nm' 'plasma-nm-networkd')`,
   `replaces=('plasma-nm-networkd')`: пакет — drop-in замена `plasma-nm`.
 - Plasma кэширует QML аплета в памяти: после установки нужен
   `plasmashell --replace &` (README + `plasma-niti.install`).
 - `install.sh` правит `~/.config/plasma-org.kde.plasma.desktop-appletsrc`
-  (секции `extraItems`/`knownItems`/`shownItems`), т.е. поведение зависит от
-  наличия этого файла Plasma 6.
+  (секции `extraItems`/`knownItems`/`shownItems`) и записывает изменения списков
+  трея в `~/.local/state/plasma-niti/overlay-v1.json`; `uninstall.sh` откатывает
+  только записанные изменения списков (прочие правки трея сохраняются), т.е.
+  поведение зависит от наличия этого файла Plasma 6.
 - Апплет и Network & VPN KCM используют D-Bus для операций демона.
   `backend.py` остаётся для переходных операций до проверки их замены.
 - Никаких ограничений по версиям Plasma/Qt в коде не закодировано (нет

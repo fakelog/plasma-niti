@@ -51,7 +51,7 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
 | `niti-daemon` (M1) | `/usr/lib/niti/niti-daemon` | `cargo build --release --locked --workspace`, `systemd/niti-daemon.service` → юнит; `dbus/org.niti.v1.service` + `dbus/org.niti.v1.conf` |
 | `niti-system-agent` (M1) | `/usr/lib/niti/niti-system-agent` | `systemd/niti-system-agent.service` → юнит; `dbus/org.niti.SystemAgent.service` + `dbus/org.niti.SystemAgent.conf` |
 | `niti-trust-store` (M3, только чтение) | `/usr/lib/niti/niti-trust-store`; `/usr/lib/systemd/system/niti-trust-store.service`; `/usr/share/dbus-1/system.d/org.niti.TrustStore1.conf`; `/usr/share/dbus-1/system-services/org.niti.TrustStore1.service` | Отдельный бинарник из `crates/niti-system-agent/Cargo.toml`. Учётная запись `niti-trust` объявлена в `/usr/lib/sysusers.d/niti.conf`. |
-| Перевод `tr` `.mo` | `/usr/share/locale/tr/LC_MESSAGES/plasma_applet_org.kde.plasma.networkmanagement.mo` | имя пакета `networkmanagement`, а не `networkd` |
+| Перевод `tr` `.mo` | `/usr/share/locale/tr/LC_MESSAGES/plasma_applet_org.kde.plasma.networkmanagement.mo` | имя пакета `networkmanagement`; `plasma_applet_org.kde.plasma.networkd.mo` — только alias перевода, не ID установки/удаления |
 | Политика polkit M0 (переходная) | `/usr/share/polkit-1/actions/org.kde.niti.helper.policy` | actions `vpn`, `vpn.read`, `cert`, `cert.read`, `trust`, `trust.read` (argv1-группы helper) |
 | Политика polkit M1 (текущая граница API) | `/usr/share/polkit-1/actions/org.niti.v1.policy` | 12 действий `org.niti.v1.*` по операции; записи `auth_admin_keep`, чтения без polkit, `owner` `unix-user:niti`; проверка `crates/niti-daemon/tests/polkit_live.rs` (`#[ignore]`, без песочницы пропускается) |
 | Правила polkit | `/usr/share/polkit-1/rules.d/10-plasma-niti.rules` | беспарольный доступ к сетевым действиям systemd/NetworkManager/iwd для `wheel`/`sudo` (не действия helper/демона) |
@@ -91,20 +91,31 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
 
 ### 1.3 Скрипты установки
 
-- `install.sh` — **пользовательская** установка plasmoid в
-  `~/.local/share/plasma/plasmoids/org.kde.plasma.networkmanagement`, KCM.desktop
-  в `~/.local/share/applications/`; при доступном беспарольном sudo KCM `.so`
-  ставится системно. Правит `plasma-org.kde.plasma.desktop-appletsrc`
-  (`extraItems`/`knownItems`/`shownItems`). `backend.py` — `+x`.
+- `install.sh` — локальный **overlay**, только пользовательские пути, без `sudo`
+  и системных записей (root-запуск отклоняется: нужен непривилегированный
+  пользователь с абсолютным `$HOME`). Требует упакованный модуль `org.niti.qml`
+  (`/usr/lib/qt6/qml/org/niti/qml/{qmldir,libnitiqmlplugin.so}` — иначе отказ до
+  записи файлов). Копирует апплет в `~/.local/share/plasma/plasmoids/org.kde.plasma.networkmanagement`
+  и готовый файл `kcm_networkmanagement.desktop` в `~/.local/share/applications/`.
+  Сам KCM не собирает и не устанавливает. При наличии `msgfmt` копирует оба
+  перевода в `~/.local/share/locale/tr/LC_MESSAGES/`. Правки
+  `plasma-org.kde.plasma.desktop-appletsrc` (`extraItems`/`knownItems`/`shownItems`)
+  и список файлов с контрольными суммами записываются в приватный манифест
+  `~/.local/state/plasma-niti/overlay-v1.json` (режим `0600`). Существующие
+  назначения не заменяются. Перед обновлением снимите предыдущую копию через
+  `./uninstall.sh`. Скрипты рассчитаны на личные каталоги без записи для группы
+  и остальных. `backend.py` — `+x`.
 - `install-system.sh` — собирает пакет `makepkg -f --nodeps` и подсказывает
   `sudo pacman -U`. `--nodeps` означает: транзитивные зависимости не
   проверяются при сборке — недостающие `makedepends` дадут ошибку только на
   машине без них.
-- `uninstall.sh` — снимает `org.kde.plasma.networkd` (не `networkmanagement`!),
-  чистит `~/.local/share/locale/*/LC_MESSAGES/*.mo` и правит конфиг обратно на
-  `plasma-nm`. **Несоответствие ID**: `install.sh` ставит
-  `org.kde.plasma.networkmanagement`, а `uninstall.sh` удаляет
-  `org.kde.plasma.networkd` ([MED-68](https://linear.app/medusium/issue/MED-68)).
+- `uninstall.sh` — снимает тот же ID `org.kde.plasma.networkmanagement`
+  ([MED-68](https://linear.app/medusium/issue/MED-68)). Удаляет только файлы
+  из манифеста после сверки содержимого и отменяет записанные изменения списков
+  трея. При изменении файла или подмене пути симлинком снятие блокируется.
+  Старые установки без манифеста требуют ручной проверки.
+  Проверка на фикстурах: `python3 -B -m unittest discover -s tests -p 'test_overlay*.py'`.
+  Вызовы удаления подменены; это не проверка установленной системы или Plasma.
 
 ### 1.4 CI не собирает и не тестирует пакет
 
@@ -323,9 +334,8 @@ GNOME Keyring) и System Secrets (systemd credentials/TPM) без извлече
   `-staging.N` от последнего стабильного тега.
 - `plasma-niti.install`: `post_install`/`post_upgrade` только печатают
   инструкцию перезапустить `plasma-plasmashell.service`.
-- `uninstall.sh` — пользовательский деинсталлятор plasmoid
-  (`org.kde.plasma.networkd`), чистит `.mo` и возвращает `plasma-nm` в конфиг
-  трея. Системный пакет удаляется `pacman -R plasma-niti`.
+- `uninstall.sh` снимает только [пользовательский апплет](#13-скрипты-установки).
+  Системный пакет удаляется `pacman -R plasma-niti`.
 
 Целевое (требует реализации; M1-файлы уже ставятся `PKGBUILD`, но процедуры
 снятия не существует): uninstall целевого пакета обязан снимать systemd-юниты
@@ -342,11 +352,9 @@ GNOME Keyring) и System Secrets (systemd credentials/TPM) без извлече
 ## 6. Совместимость с Plasma (текущие ограничения)
 
 - Плазмоид регистрируется под ID `org.kde.plasma.networkmanagement`
-  (`package/metadata.json`, `install.sh`), переводы — под тем же именем; в
-  `build-translations.sh` и `PKGBUILD` `networkmanagement.mo` дополнительно
-  копируется как `networkd.mo` (alias для legacy networkd ID).
-- `uninstall.sh` оперирует ID `org.kde.plasma.networkd` — **расхождение ID
-  между install и uninstall** (см. §7).
+  (`package/metadata.json`, `install.sh`/`uninstall.sh`), переводы — под тем же
+  именем; `networkmanagement.mo` дополнительно копируется как `networkd.mo`
+  (alias перевода, а не ID установки/удаления).
 - Плазма кэширует QML в памяти: после установки/снятия нужен
   `plasmashell --replace &` (README, `install.sh`, `uninstall.sh`).
 - `conflicts=('plasma-nm')`: одновременно `plasma-niti` и официальный
@@ -389,7 +397,7 @@ GNOME Keyring) и System Secrets (systemd credentials/TPM) без извлече
 сверьте `pkgver`/`pkgrel` с `.SRCINFO`, `source` и `sha256sums` с исходниками,
 путь polkit `/usr/lib/niti/niti-helper` с деревом пакета, а `argv1` в политике
 с группами в `main.rs`. При изменении строк пересоберите переводы
-через `./build-translations.sh`.
+через `./build-translations.sh` (только в `package/contents/locale`).
 
 ## 9. Проверки пакетирования по этапам (будущие изолированные)
 

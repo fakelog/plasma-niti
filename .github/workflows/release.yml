@@ -63,7 +63,6 @@ jobs:
               --exclude="pkg" \
               --exclude=".upstream" \
               --exclude="kcm/*.so" \
-              --exclude="kcm/*.desktop" \
               --exclude="kcm/moc_*" \
               --exclude="kcm/qrc_*" \
               -czvf "$RELEASE_FILENAME" .
