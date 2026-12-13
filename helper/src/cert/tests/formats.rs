@@ -62,37 +62,37 @@ fn tlv(tag: u8, body: Vec<u8>) -> Vec<u8> {
     encoded
 }
 
-fn certificate_only_pfx() -> Vec<u8> {
-    fn tagged(oid: &[u8], value: Vec<u8>) -> Vec<u8> {
-        tlv(0x30, [oid.to_vec(), tlv(0xa0, value)].concat())
-    }
-    fn data(value: Vec<u8>) -> Vec<u8> {
-        tagged(b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x07\x01", tlv(0x04, value))
-    }
-    let der = STANDARD.decode(first_block(CLIENT_PEM, "CERTIFICATE").unwrap()).unwrap();
-    let cert = tagged(b"\x06\x0a\x2a\x86\x48\x86\xf7\x0d\x01\x09\x16\x01", tlv(0x04, der));
-    let bag = tagged(b"\x06\x0b\x2a\x86\x48\x86\xf7\x0d\x01\x0c\x0a\x01\x03", cert);
-    let safe = tlv(0x30, data(tlv(0x30, bag)));
-    tlv(0x30, [vec![2, 1, 3], data(safe)].concat())
+fn certificate_only_pfx(options: &[&str]) -> Vec<u8> {
+    let output = Command::new("openssl")
+        .args(["pkcs12", "-export", "-nokeys", "-in", "tests/fixtures/client.pem"])
+        .args(["-passout", "stdin"])
+        .args(options)
+        .stdin(anonymous_input(b"\n").unwrap())
+        .output()
+        .expect("openssl pkcs12");
+    assert!(output.status.success(), "certificate-only PFX export failed");
+    output.stdout
 }
 
 #[test]
 fn binary_and_armored_pfx_reach_extraction_as_a_complete_container() {
-    let pfx = certificate_only_pfx();
-    let armor = format!("-----BEGIN PKCS12-----\n{}\n-----END PKCS12-----", STANDARD.encode(&pfx));
-    for bytes in [pfx.as_slice(), armor.as_bytes()] {
-        let root = tempfile::tempdir_in("/tmp").unwrap();
-        let dirs = ImportDirs {
-            ca: &root.path().join("x509ca"),
-            personal: &root.path().join("x509"),
-            private: &root.path().join("private"),
-        };
-        let imported = import_into(&request("client.der", bytes), &dirs, |input, _| {
-            assert_eq!(input, pfx.as_slice());
-            Ok(CLIENT_PEM.as_bytes().to_vec())
-        })
-        .unwrap();
-        assert_eq!(imported[0].cert.id, CLIENT_ID);
+    for options in [&[][..], &["-nomac", "-certpbe", "NONE"]] {
+        let pfx = certificate_only_pfx(options);
+        let armor = format!("-----BEGIN PKCS12-----\n{}\n-----END PKCS12-----", STANDARD.encode(&pfx));
+        for bytes in [pfx.as_slice(), armor.as_bytes()] {
+            let root = tempfile::tempdir_in("/tmp").unwrap();
+            let dirs = ImportDirs {
+                ca: &root.path().join("x509ca"),
+                personal: &root.path().join("x509"),
+                private: &root.path().join("private"),
+            };
+            let imported = import_into(&request("client.der", bytes), &dirs, |input, _| {
+                assert!(input == pfx.as_slice(), "PFX altered before extraction");
+                Ok(CLIENT_PEM.as_bytes().to_vec())
+            })
+            .unwrap();
+            assert_eq!(imported[0].cert.id, CLIENT_ID);
+        }
     }
 }
 
