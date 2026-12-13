@@ -96,6 +96,13 @@ def run(root, capabilities, panel, broker):
             cases.require(("List", owner) in calls, f"{name}: no owner-bound listing")
             cases.require(all(destination == owner for _, destination in calls),
                           f"{name}: unpinned broker call")
+            if name == "exportPublicCertificate":
+                cases.require([member for member, _ in calls] == ["GetCapabilities", "List"],
+                              "public export requested more than discovery and listing")
+                exported = Path(root, "exported.pem").read_bytes()
+                certificate = Path(identity["certificate"]).read_bytes()
+                cases.require(exported.split() == certificate.split(),
+                              "export is not solely the selected public PEM certificate")
             actions = [member for member, _ in calls if member in ("BeginImport", "Sign", "Delete")]
             cases.require(actions == ([expected[action]] if action else []),
                           f"{name}: unexpected broker request")
@@ -113,6 +120,7 @@ def run(root, capabilities, panel, broker):
         exercise("cancelImport", None, None, False)
         exercise("denyImport", cases.IMPORT_ACTION, "deny", False)
         exercise("importIdentity", cases.IMPORT_ACTION, "allow", True)
+        exercise("exportPublicCertificate", None, None, True)
         exercise("cancelDelete", None, None, True)
         exercise("denyDelete", cases.DELETE_ACTION, "deny", True)
         exercise("signFile", cases.SIGN_ACTION, "allow", True)

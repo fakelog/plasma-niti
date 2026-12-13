@@ -30,6 +30,17 @@ private slots:
         QTRY_VERIFY(tab.selected() && tab.add->isEnabled());
     }
 
+    void exportPublicCertificate()
+    {
+        PersonalTab tab;
+        QTRY_COMPARE(tab.table->rowCount(), 1);
+        tab.table->selectRow(0);
+        QVERIFY(tab.selected());
+        QVERIFY(tab.exportPublic && tab.exportPublic->isEnabled());
+        tab.exportPublic->click();
+        QVERIFY(tab.choose("exported.pem"));
+    }
+
     void signFile()
     {
         PersonalTab tab;
