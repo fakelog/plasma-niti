@@ -341,6 +341,39 @@ async fn only_confirmed_rollback_is_terminal_and_replay_does_not_reapply() {
 }
 
 #[tokio::test]
+async fn startup_unblocks_after_matching_rollback_without_reapplying_or_emitting() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let store = Arc::new(FixtureStore::default());
+    store.rollback();
+    store.lose_reply();
+    {
+        let before = Fixture::start(&dir, &store).await;
+        let api = before.proxy(OBJECT_PATH).await;
+        assert_eq!(set(&api, ID, true, "lost").await.unwrap_err(), UNAVAILABLE);
+    }
+    store.confirm();
+    store.mismatch();
+    {
+        let uncertain = Fixture::start(&dir, &store).await;
+        uncertain.blocked().await;
+        assert!(uncertain.state.drain_events(0).await.unwrap().is_empty());
+    }
+
+    let recovered = Fixture::start(&dir, &store).await;
+    let api = recovered.proxy(OBJECT_PATH).await;
+    let rows: Vec<Dictionary> = api.call("ListManagedTrustCandidates", &()).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0]["managed_anchor"].downcast_ref::<bool>().unwrap());
+    assert_eq!(set(&api, ID, true, "lost").await.unwrap_err(), "org.niti.error.Failed");
+    assert!(recovered.state.drain_events(0).await.unwrap().is_empty());
+    assert_eq!(store.writes(), 1);
+    assert_eq!(store.lookups(), 2);
+    assert_eq!(store.resolutions(), 0);
+    assert_eq!(set(&api, ID, true, "next").await.unwrap(), "next");
+    assert!(store.anchored());
+}
+
+#[tokio::test]
 async fn lost_reply_with_empty_token_reconciles_on_startup_via_outcome_lookup() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let store = Arc::new(FixtureStore::default());
