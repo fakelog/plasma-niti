@@ -4,6 +4,7 @@
 #include <QDBusMessage>
 #include <QDBusPendingCall>
 #include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
 #include <QDBusUnixFileDescriptor>
 #include <QMetaObject>
 #include <QMetaType>
@@ -17,7 +18,7 @@
 #include <utility>
 
 // Client of the machine-wide public certificate catalog. Every method is one
-// explicit user action: it sends a single call, never repeats it, never falls
+// explicit user action: it sends a single catalog call, never repeats it, never falls
 // back to another store and keeps no timer, watcher or standing authorization.
 class MachineClient : public QObject {
 public:
@@ -41,20 +42,27 @@ public:
                 Qt::QueuedConnection);
             return;
         }
-        // Only the first page may activate a new instance.
-        const QString destination = owner.isEmpty() ? QString::fromLatin1(serviceName) : owner;
-        QVariantList arguments;
-        arguments << QVariant(after) << QVariant::fromValue(limit);
-        watch(request(destination, QStringLiteral("ListCertificates"), arguments), false,
-              [done = std::move(done), after, limit](Error error, const QDBusMessage &reply) {
-                  QStringList ids;
-                  if (error == Error::None && !parsePage(reply, after, limit, ids))
-                      error = Error::Unavailable;
-                  done(error, ids, error == Error::None ? reply.service() : QString());
-              });
+        auto send = [this, after, limit, done = std::move(done)](const QString &destination) {
+            if (destination.isEmpty()) {
+                done(Error::Unavailable, {}, {});
+                return;
+            }
+            watch(request(destination, QStringLiteral("ListCertificates"), {after, limit}), false,
+                  [done, after, limit, destination](Error error, const QDBusMessage &reply) {
+                      QStringList ids;
+                      if (error == Error::None && !parsePage(reply, after, limit, ids))
+                          error = Error::Unavailable;
+                      done(error, ids, error == Error::None ? destination : QString());
+                  });
+        };
+        if (owner.isEmpty())
+            resolveOwner(true, std::move(send));
+        else
+            send(owner);
     }
 
-    void importCertificate(const QDBusUnixFileDescriptor &fd, std::function<void(Error, QString)> done)
+    void importCertificate(const QDBusUnixFileDescriptor &fd, std::function<void(Error, QString)> done,
+                           std::function<void()> dispatched = {})
     {
         if (!done)
             return;
@@ -63,17 +71,47 @@ public:
                                       Qt::QueuedConnection);
             return;
         }
-        QVariantList arguments;
-        arguments << QVariant::fromValue(fd);
-        watch(request(QString::fromLatin1(serviceName), QStringLiteral("ImportCertificate"), arguments), true,
-              [done = std::move(done)](Error error, const QDBusMessage &reply) {
-                  QString id;
-                  if (error == Error::None && !parseId(reply, id)) {
-                      id.clear();
-                      error = Error::OutcomeUnknown;
-                  }
-                  done(error, error == Error::None ? id : QString());
-              });
+        resolveOwner(true, [this, fd, done = std::move(done), dispatched](const QString &owner) {
+            if (owner.isEmpty()) {
+                done(Error::Unavailable, {});
+                return;
+            }
+            const bool sent = watch(request(owner, QStringLiteral("ImportCertificate"), {QVariant::fromValue(fd)}), true,
+                  [done](Error error, const QDBusMessage &reply) {
+                      QString id;
+                      if (error == Error::None && !parseId(reply, id))
+                          error = Error::OutcomeUnknown;
+                      done(error, error == Error::None ? id : QString());
+                  });
+            if (sent && dispatched)
+                dispatched();
+        });
+    }
+
+    void resolveOwner(bool activate, std::function<void(QString)> done)
+    {
+        auto message = busRequest(QStringLiteral("GetNameOwner"));
+        auto *watcher = new QDBusPendingCallWatcher(m_bus.asyncCall(message), this);
+        connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, activate, done] {
+            const QDBusPendingReply<QString> owner(*watcher);
+            watcher->deleteLater();
+            if (activate && owner.isError()
+                && owner.error().name() == QStringLiteral("org.freedesktop.DBus.Error.NameHasNoOwner")) {
+                auto start = busRequest(QStringLiteral("StartServiceByName"));
+                start << quint32(0);
+                auto *pending = new QDBusPendingCallWatcher(m_bus.asyncCall(start), this);
+                connect(pending, &QDBusPendingCallWatcher::finished, this, [this, pending, done] {
+                    const QDBusPendingReply<quint32> result(*pending);
+                    pending->deleteLater();
+                    if (result.isError())
+                        done({});
+                    else
+                        resolveOwner(false, done);
+                });
+                return;
+            }
+            done(!owner.isError() && isUniqueOwner(owner.value()) ? owner.value() : QString());
+        });
     }
 
     void remove(const QString &owner, const QString &id, std::function<void(Error)> done)
@@ -100,6 +138,13 @@ private:
     static constexpr auto objectPath = "/ru/medusa/sfera/MachineCertificates1";
     static constexpr auto interfaceName = "ru.medusa.sfera.MachineCertificates1";
     static constexpr quint32 maxPageSize = 128;
+    static QDBusMessage busRequest(const QString &method)
+    {
+        auto message = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.DBus"),
+            QStringLiteral("/org/freedesktop/DBus"), QStringLiteral("org.freedesktop.DBus"), method);
+        message << QString::fromLatin1(serviceName);
+        return message;
+    }
     // The service may hold an interactive polkit decision for this long before it
     // settles the call, so the default D-Bus deadline would abandon a reply that is
     // still coming. The margin covers its sender checks, catalog I/O and delivery.
@@ -223,14 +268,14 @@ private:
     // Reports the outcome exactly once, asynchronously, and only while this object
     // lives. No reply, a lost connection, an expired deadline or a reply that does
     // not match the contract leave a write unresolved.
-    void watch(const QDBusMessage &message, bool write, std::function<void(Error, const QDBusMessage &)> done)
+    bool watch(const QDBusMessage &message, bool write, std::function<void(Error, const QDBusMessage &)> done)
     {
         if (!m_bus.isConnected()) {
             // Nothing was sent, so the outcome is known even for a write.
             QMetaObject::invokeMethod(
                 this, [done = std::move(done)] { done(Error::Unavailable, QDBusMessage()); },
                 Qt::QueuedConnection);
-            return;
+            return false;
         }
         auto *watcher = new QDBusPendingCallWatcher(m_bus.asyncCall(message, callTimeoutMs), this);
         connect(watcher, &QDBusPendingCallWatcher::finished, this,
@@ -241,12 +286,14 @@ private:
                     if (reply.type() == QDBusMessage::ErrorMessage) {
                         if (!serviceError(reply.errorName(), error) && !busError(reply.errorName(), error))
                             error = write ? Error::OutcomeUnknown : Error::Unavailable;
-                    } else if (reply.type() != QDBusMessage::ReplyMessage || !isUniqueOwner(reply.service())
-                               || (destination != QLatin1String(serviceName) && reply.service() != destination)) {
+                    // Qt can omit the sender on pending replies. Each request targets a unique owner.
+                    } else if (reply.type() != QDBusMessage::ReplyMessage
+                               || (!reply.service().isEmpty() && reply.service() != destination)) {
                         error = write ? Error::OutcomeUnknown : Error::Unavailable;
                     }
                     done(error, reply);
                 });
+        return true;
     }
 
     const QDBusConnection m_bus;

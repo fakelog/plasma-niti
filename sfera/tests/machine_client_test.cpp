@@ -267,6 +267,21 @@ private slots:
         QCOMPARE(*result, Error::OutcomeUnknown);
     }
 
+    void absentCatalogDoesNotLeaveImportUnconfirmed()
+    {
+        MachineClient client(QDBusConnection::systemBus());
+        QFile file(clientPemPath());
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        std::optional<MachineClient::Error> result;
+        bool dispatched = false;
+        client.importCertificate(QDBusUnixFileDescriptor(file.handle()),
+            [&](MachineClient::Error error, const QString &) { result = error; },
+            [&] { dispatched = true; });
+        QTRY_VERIFY(result.has_value());
+        QCOMPARE(*result, MachineClient::Error::Unavailable);
+        QVERIFY(!dispatched);
+    }
+
     void distinguishesFailureToStartFromUnconfirmedImport()
     {
         using Error = MachineClient::Error;

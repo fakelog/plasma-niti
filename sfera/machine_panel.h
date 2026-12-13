@@ -5,9 +5,6 @@
 
 #include <QAccessible>
 #include <QDBusConnection>
-#include <QDBusMessage>
-#include <QDBusPendingCallWatcher>
-#include <QDBusPendingReply>
 #include <QDBusServiceWatcher>
 #include <QDBusUnixFileDescriptor>
 #include <QFileDialog>
@@ -71,7 +68,7 @@ public:
 
 private:
     using Error = MachineClient::Error;
-    enum class Phase { Idle, Reading, Choosing, Confirming, Writing };
+    enum class Phase { Idle, Reading, Choosing, ResolvingImport, Confirming, Writing };
     static constexpr int PageSize = 128;
     static constexpr auto ServiceName = "ru.medusa.sfera.MachineCertificates1";
 
@@ -90,6 +87,8 @@ private:
                     return;
                 const auto phase = m_phase;
                 ++m_generation;
+                delete m_client;
+                m_client = new MachineClient(QDBusConnection::systemBus(), this);
                 if (phase != Phase::Choosing)
                     m_phase = Phase::Idle;
                 invalidatePage();
@@ -169,21 +168,6 @@ private:
         m_ids->clear();
     }
 
-    template<typename Done>
-    void resolveServiceOwner(Done done)
-    {
-        auto message = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.DBus"),
-            QStringLiteral("/org/freedesktop/DBus"), QStringLiteral("org.freedesktop.DBus"),
-            QStringLiteral("GetNameOwner"));
-        message << QString::fromLatin1(ServiceName);
-        auto *watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(message), this);
-        connect(watcher, &QDBusPendingCallWatcher::finished, this, [watcher, done = std::move(done)] {
-            const QDBusPendingReply<QString> reply(*watcher);
-            watcher->deleteLater();
-            done(reply.isError() ? QString{} : reply.value());
-        });
-    }
-
     void readPage(QString owner, QString after)
     {
         connectClient();
@@ -236,13 +220,13 @@ private:
                 return;
             }
             connectClient();
-            m_phase = Phase::Writing;
+            m_phase = Phase::ResolvingImport;
             setStatus(text("Waiting for machine certificate import authorization and result…"));
             m_client->importCertificate(QDBusUnixFileDescriptor(fd->get()),
                 [this, generation = m_generation](Error error, QString id) {
                     if (generation == m_generation)
                         finishWrite(error, text("Machine certificate imported: %1. Use First Page to read the catalog again.").arg(id));
-                });
+                }, [this] { m_phase = Phase::Writing; });
         });
         dialog->open();
     }
@@ -274,7 +258,7 @@ private:
                 return;
             }
             setStatus(text("Checking the machine certificate service before deletion…"));
-            resolveServiceOwner([this, id, generation, expectedOwner = m_pageOwner](const QString &owner) {
+            m_client->resolveOwner(false, [this, id, generation, expectedOwner = m_pageOwner](const QString &owner) {
                 if (generation != m_generation)
                     return;
                 if (owner.isEmpty() || owner != expectedOwner) {
