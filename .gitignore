@@ -7,6 +7,14 @@ kcm/moc_*.cpp
 kcm/qrc_*.cpp
 kcm/*.so
 kcm/*.desktop
+kcm_certificates/*.so
+kcm_certificates/*.desktop
+kcm_certificates/moc_*.cpp
+kcm_certificates/qrc_*.cpp
+/*.src.tar.gz
+/plasma-niti-v*.tar.gz
+package/plugin/build/
+/.serena/
 .upstream/
 plasma-niti/
 target/
