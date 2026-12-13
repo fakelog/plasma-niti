@@ -911,7 +911,7 @@ private:
         setStatus(text("Completing import…"), true);
         call<QString>(*m_importBus, m_owner, QStringLiteral("FinishImport"), {m_operation},
             [this](const auto &reply) {
-                if (reply.isError()) {
+                if (reply.isError() && reply.error().type() != QDBusError::InvalidSignature) {
                     if (reply.error().type() == QDBusError::NoReply ||
                         reply.error().type() == QDBusError::Timeout ||
                         reply.error().type() == QDBusError::TimedOut ||
@@ -923,8 +923,16 @@ private:
                     }
                     return;
                 }
+                const auto message = reply.reply();
+                QString id;
+                if ((!message.service().isEmpty() && message.service() != m_owner)
+                    || !SferaUi::parseCredentialId(message, id)) {
+                    m_outcomeUnknown = true;
+                    endImport(text("The service returned an invalid import result."));
+                    return;
+                }
                 closeImport();
-                refresh(reply.value(), text("Import succeeded. %1"));
+                refresh(id, text("Import succeeded. %1"));
             });
     }
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "client_input.h"
 #include "service_owner.h"
 
 #include <QDBusConnection>
@@ -11,7 +12,6 @@
 #include <QMetaObject>
 #include <QMetaType>
 #include <QObject>
-#include <QRegularExpression>
 #include <QString>
 #include <QStringList>
 #include <QVariant>
@@ -38,7 +38,7 @@ public:
         if (!done)
             return;
         if (limit < 1 || limit > maxPageSize || owner.isEmpty() != after.isEmpty()
-            || (!owner.isEmpty() && (!SferaUi::isUniqueOwner(owner) || !isCanonicalId(after)))) {
+            || (!owner.isEmpty() && (!SferaUi::isUniqueOwner(owner) || !SferaUi::isCanonicalId(after)))) {
             QMetaObject::invokeMethod(this,
                 [done = std::move(done)] { done(Error::InvalidInput, QStringList(), QString()); },
                 Qt::QueuedConnection);
@@ -81,7 +81,7 @@ public:
             const bool sent = watch(request(owner, QStringLiteral("ImportCertificate"), {QVariant::fromValue(fd)}), true,
                   [done](Error error, const QDBusMessage &reply) {
                       QString id;
-                      if (error == Error::None && !parseId(reply, id))
+                      if (error == Error::None && !SferaUi::parseCredentialId(reply, id))
                           error = Error::OutcomeUnknown;
                       done(error, error == Error::None ? id : QString());
                   });
@@ -99,7 +99,7 @@ public:
     {
         if (!done)
             return;
-        if (!SferaUi::isUniqueOwner(owner) || !isCanonicalId(id)) {
+        if (!SferaUi::isUniqueOwner(owner) || !SferaUi::isCanonicalId(id)) {
             QMetaObject::invokeMethod(this, [done = std::move(done)] { done(Error::InvalidInput); },
                                       Qt::QueuedConnection);
             return;
@@ -126,12 +126,6 @@ private:
     static constexpr int serviceMarginMs = 120'000;
     static constexpr int callTimeoutMs = authorizationTimeoutMs + serviceMarginMs;
 
-    static bool isCanonicalId(const QString &id)
-    {
-        static const QRegularExpression pattern(QStringLiteral("\\Asha256:[0-9a-f]{64}\\z"));
-        return pattern.match(id).hasMatch();
-    }
-
     static bool parsePage(const QDBusMessage &reply, const QString &after, quint32 limit, QStringList &ids)
     {
         if (reply.signature() != QStringLiteral("as"))
@@ -144,7 +138,7 @@ private:
             return false;
         for (qsizetype index = 0; index < page.size(); ++index) {
             const QString &id = page.at(index);
-            if (!isCanonicalId(id))
+            if (!SferaUi::isCanonicalId(id))
                 return false;
             if (index > 0 && QString::compare(page.at(index - 1), id) >= 0)
                 return false;
@@ -152,20 +146,6 @@ private:
                 return false;
         }
         ids = page;
-        return true;
-    }
-
-    static bool parseId(const QDBusMessage &reply, QString &id)
-    {
-        if (reply.signature() != QStringLiteral("s"))
-            return false;
-        const QVariantList arguments = reply.arguments();
-        if (arguments.size() != 1 || arguments.constFirst().metaType() != QMetaType::fromType<QString>())
-            return false;
-        const QString value = arguments.constFirst().toString();
-        if (!isCanonicalId(value))
-            return false;
-        id = value;
         return true;
     }
 

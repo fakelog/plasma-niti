@@ -62,14 +62,15 @@ def run(root, capabilities, panel, broker):
         with observed_calls(harness.address) as calls:
             subprocess.run([capabilities], cwd=root, env=env, check=True)
         sensitive = ("BeginImport", "AuthorizeSecret", "FinishImport", "Cancel")
-        import_calls = [(member, destination) for member, destination in calls
-                        if member in sensitive]
-        cases.require([member for member, _ in import_calls] ==
-                      ["BeginImport", "AuthorizeSecret", "FinishImport"],
-                      "unexpected sensitive request sequence in the capabilities lane")
-        owners = {destination for _, destination in import_calls}
-        cases.require(len(owners) == 1 and next(iter(owners)).startswith(":"),
-                      "import sequence must reach a single unique owner")
+        imports = {}
+        for member, destination in calls:
+            if member in sensitive:
+                imports.setdefault(destination, []).append(member)
+        # One canonical reply, four malformed replies and one change of owner.
+        cases.require(len(imports) == 6 and all(
+            owner.startswith(":") and sequence == ["BeginImport", "AuthorizeSecret", "FinishImport"]
+            for owner, sequence in imports.items()),
+            "each import must reach one unique owner once, without retry or cancellation")
         cases.require(any(member == "List" for member, _ in calls), "missing panel traffic")
         cases.require(all(member in ("GetCapabilities", "List", "Delete") for member, _ in calls
                           if member not in sensitive),

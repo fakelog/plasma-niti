@@ -111,6 +111,27 @@ class PersonalCapabilitiesTest : public QObject {
         tab.table->selectRow(0);
     }
 
+    void reachFinishImport(BrokerDouble &broker, PersonalTab &tab)
+    {
+        QTRY_VERIFY(broker.received(1, "GetCapabilities"));
+        QVERIFY(broker.reply(capabilities()));
+        QTRY_VERIFY(broker.received(2, "List"));
+        QVERIFY(broker.reply(QVariant::fromValue(QList<QByteArray>{})));
+        QTRY_VERIFY(tab.add->isEnabled());
+        auto *buttons = tab.askPassword("dialog.p12");
+        QVERIFY(buttons);
+        buttons->button(QDialogButtonBox::Ok)->click();
+        QTRY_VERIFY(broker.received(3, "BeginImport"));
+        QVERIFY(broker.reply(QStringLiteral("fixture-operation")));
+        QTRY_VERIFY(broker.received(4, "AuthorizeSecret"));
+        {
+            const auto channel = channelReply();
+            QVERIFY(channel.isValid());
+            QVERIFY(broker.reply(channel));
+        }
+        QTRY_VERIFY(broker.received(5, "FinishImport"));
+    }
+
 private slots:
     void initTestCase()
     {
@@ -329,28 +350,63 @@ private slots:
         QVERIFY(!tab.shows("outcome of an earlier"));
     }
 
+    void canonicalFinishImportSelectsCertificate()
+    {
+        BrokerDouble broker;
+        QVERIFY(broker.start());
+        PersonalTab tab;
+        reachFinishImport(broker, tab);
+        QVERIFY(!QTest::currentTestFailed());
+        QVERIFY(broker.reply(fixtureFingerprint(der)));
+        QTRY_VERIFY(broker.received(6, "GetCapabilities"));
+        QVERIFY(broker.reply(capabilities()));
+        QTRY_VERIFY(broker.received(7, "List"));
+        QVERIFY(broker.reply(QVariant::fromValue(QList<QByteArray>{der})));
+        QTRY_VERIFY(tab.details->toPlainText().contains(fixtureFingerprint(der)));
+        QVERIFY(tab.shows("Import succeeded."));
+        QVERIFY(!tab.shows("outcome of an earlier"));
+    }
+
+    void malformedFinishImportNeedsExplicitRefresh_data()
+    {
+        QTest::addColumn<QVariantList>("arguments");
+        const auto id = fixtureFingerprint(der);
+        QTest::newRow("empty") << QVariantList{QString()};
+        QTest::newRow("trailing newline") << QVariantList{id + u'\n'};
+        QTest::newRow("wrong type") << QVariantList{true};
+        QTest::newRow("extra argument") << QVariantList{id, true};
+    }
+
+    void malformedFinishImportNeedsExplicitRefresh()
+    {
+        QFETCH(QVariantList, arguments);
+        BrokerDouble broker;
+        QVERIFY(broker.start());
+        PersonalTab tab;
+        reachFinishImport(broker, tab);
+        QVERIFY(!QTest::currentTestFailed());
+        QVERIFY(broker.bus.send(broker.calls.last().createReply(arguments)));
+        QTRY_VERIFY(tab.refreshButton->isEnabled() || broker.calls.size() > 5);
+        QVERIFY(!tab.shows("Import succeeded."));
+        QVERIFY(tab.shows("outcome of an earlier"));
+        QVERIFY(tab.refreshButton->isEnabled());
+        QVERIFY(broker.barrier());
+        QCOMPARE(broker.calls.size(), 5);
+        tab.refreshButton->click();
+        populate(broker, tab, 6);
+        QTRY_VERIFY(tab.details->toPlainText().contains(fixtureFingerprint(der)));
+        QVERIFY(!tab.shows("outcome of an earlier"));
+        QVERIFY(broker.barrier());
+        QCOMPARE(broker.calls.size(), 7);
+    }
+
     void ownerChangeDuringImportRecoversWithoutRetrying()
     {
         BrokerDouble first, second;
         QVERIFY(first.start());
         PersonalTab tab;
-        QTRY_VERIFY(first.received(1, "GetCapabilities"));
-        QVERIFY(first.reply(capabilities()));
-        QTRY_VERIFY(first.received(2, "List"));
-        QVERIFY(first.reply(QVariant::fromValue(QList<QByteArray>{})));
-        QTRY_VERIFY(tab.add->isEnabled());
-        auto *buttons = tab.askPassword("dialog.p12");
-        QVERIFY(buttons);
-        buttons->button(QDialogButtonBox::Ok)->click();
-        QTRY_VERIFY(first.received(3, "BeginImport"));
-        QVERIFY(first.reply(QStringLiteral("fixture-operation")));
-        QTRY_VERIFY(first.received(4, "AuthorizeSecret"));
-        {
-            const auto channel = channelReply();
-            QVERIFY(channel.isValid());
-            QVERIFY(first.reply(channel));
-        }
-        QTRY_VERIFY(first.received(5, "FinishImport"));
+        reachFinishImport(first, tab);
+        QVERIFY(!QTest::currentTestFailed());
         QVERIFY(first.bus.unregisterService(credentials));
         QVERIFY(second.start());
         populate(second, tab);

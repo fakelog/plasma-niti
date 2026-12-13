@@ -1,7 +1,9 @@
 #pragma once
 
 #include <QCoreApplication>
+#include <QDBusMessage>
 #include <QFile>
+#include <QRegularExpression>
 #include <QString>
 #include <fcntl.h>
 #include <optional>
@@ -16,6 +18,26 @@ inline constexpr qint64 MaxInput = 16 * 1024 * 1024;
 inline QString text(const char *value)
 {
     return QCoreApplication::translate("Sfera", value);
+}
+
+inline bool isCanonicalId(const QString &id)
+{
+    static const QRegularExpression pattern(QStringLiteral("\\Asha256:[0-9a-f]{64}\\z"));
+    return pattern.match(id).hasMatch();
+}
+
+inline bool parseCredentialId(const QDBusMessage &reply, QString &id)
+{
+    if (reply.type() != QDBusMessage::ReplyMessage || reply.signature() != QStringLiteral("s"))
+        return false;
+    const QVariantList arguments = reply.arguments();
+    if (arguments.size() != 1 || arguments.constFirst().metaType() != QMetaType::fromType<QString>())
+        return false;
+    const QString value = arguments.constFirst().toString();
+    if (!isCanonicalId(value))
+        return false;
+    id = value;
+    return true;
 }
 
 class Fd {
