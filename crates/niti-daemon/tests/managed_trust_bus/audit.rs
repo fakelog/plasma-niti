@@ -549,6 +549,11 @@ async fn authorized_terminal_errors_expose_only_validated_ids() {
         NOT_INSTALLED
     );
     fixture.expect_one(&identity, "org.niti.v1.credential.import", None, None, "NotInstalled");
+    // NoAgent panics on any consult: reaching the reply already proves no agent write.
+    assert!(fixture.state.drain_events(0).await.unwrap().is_empty());
+    assert!(fixture.state.pending_trust().await.unwrap().is_none());
+    assert!(fixture.state.list_links().await.unwrap().is_empty());
+    assert!(fixture.state.list_profiles().await.unwrap().is_empty());
 
     assert_eq!(
         failure(&credential, "DeleteCredential", &(ID, OPERATION.to_string())).await,
