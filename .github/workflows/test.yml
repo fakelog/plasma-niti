@@ -33,6 +33,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B -m unittest discover -s tests -p test_polkit.py
+          python3 -B -m unittest discover -s tests -p test_trust_store_policy.py
           python3 -B -m unittest discover -s tests -p test_backend_helper.py
           python3 -B -m unittest discover -s tests -p 'test_overlay*.py'
           python3 -B -m unittest discover -s tests -p test_package_removal.py

@@ -89,6 +89,12 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
   отдельно сверяет UID отправителя с UID демона и отказывает при ошибке.
   Это [чтение снимка](../api/PUBLIC_API.md#4-объекты-и-интерфейсы), а не
   право записи доверия по [ADR 0009](../adr/0009-system-trust-store-provider.md).
+  Для [MED-7](https://linear.app/medusium/issue/MED-7) команда
+  `python3 -B -m unittest discover -s tests -p test_trust_store_policy.py`
+  сверяет объявления `sysusers`, активации и юнита и проверяет `RequestName`
+  на отдельной шине с копией политики пакета. Роли сопоставляются с UID
+  фикстуры без смены пользователя. Это не проверка установленных учётных
+  записей, активации сервиса или прав на файлы хранилища.
 
 ### 1.3 Скрипты установки
 
