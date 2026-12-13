@@ -239,6 +239,11 @@ impl Profile {
         out
     }
 
+    pub(crate) fn render_if_valid(&self) -> Result<String, (Error, &'static str)> {
+        self.validate()?;
+        Ok(self.render())
+    }
+
     /// The EAP secret is kept in its own file so connection reloads never touch it.
     pub fn render_secrets(&self) -> Option<String> {
         if self.auth != "eap-tls" {

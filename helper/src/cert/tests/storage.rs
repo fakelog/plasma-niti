@@ -1,4 +1,6 @@
 use super::*;
+use crate::profile::Profile;
+use crate::swanctl::Block;
 use std::os::unix::fs::symlink;
 use tempfile::TempDir;
 
@@ -153,6 +155,88 @@ fn failed_directory_open_removes_only_the_directory_just_created() {
     });
     assert_eq!(result.unwrap_err(), Error::Failed);
     assert!(fx.ca.is_dir() && moved.is_dir());
+}
+
+fn profile_with(cert_id: &str, ca_id: &str) -> Profile {
+    Profile::from_value(&json!({
+        "name": "Corporate VPN",
+        "gateway": "vpn.example.com",
+        "server_id": "vpn.example.com",
+        "local_id": "user@example.com",
+        "cert_id": cert_id,
+        "ca_id": ca_id,
+    }))
+    .expect("profile with defaults")
+}
+
+#[test]
+fn imported_ids_render_as_the_files_the_chain_wrote_and_read_back_as_themselves() {
+    let fx = Fixture::new();
+    let entries = confirmed_entries(fx.chain().expect("chain import"), &[]);
+    let personal = entries
+        .iter()
+        .find(|entry| entry["kind"].as_str() == Some("personal"))
+        .expect("personal entry");
+    let ca = entries
+        .iter()
+        .find(|entry| entry["kind"].as_str() == Some("ca"))
+        .expect("ca entry");
+
+    let profile = profile_with(
+        personal["id"].as_str().expect("personal entry id"),
+        ca["id"].as_str().expect("ca entry id"),
+    );
+    let text = profile.render_if_valid().expect("valid imported ids render");
+
+    let root = Block::parse(&text);
+    let connection = root
+        .block("connections")
+        .and_then(|block| block.block(&format!("niti-{}", profile.id)))
+        .expect("connection block");
+
+    let certs = connection
+        .block("local")
+        .expect("local block")
+        .field("certs")
+        .expect("local certs");
+    let cacerts = connection
+        .block("remote")
+        .expect("remote block")
+        .field("cacerts")
+        .expect("remote cacerts");
+
+    assert_eq!(certs, CLIENT_FILE);
+    assert_eq!(cacerts, CA_FILE);
+
+    let client_cert = read_cert(&fx.personal.join(certs)).expect("client cert reads back");
+    let ca_cert = read_cert(&fx.ca.join(cacerts)).expect("ca cert reads back");
+    assert_eq!(client_cert.id, CLIENT_ID);
+    assert!(!client_cert.is_ca);
+    assert_eq!(ca_cert.id, CA_ID);
+    assert!(ca_cert.is_ca);
+}
+
+#[test]
+fn bad_nonempty_cert_and_ca_ids_never_reach_a_rendered_config() {
+    let hex = &CA_ID["sha256:".len()..];
+    let bad = [
+        format!("sha256:{}", &hex[..63]),
+        format!("sha256:{}", "g".repeat(64)),
+        format!("sha256:{hex}.pem"),
+        format!("niti-{hex}.pem"),
+    ];
+    for id in &bad {
+        let err = profile_with(id, CA_ID)
+            .render_if_valid()
+            .expect_err("bad cert id rejected before any config text");
+        assert_eq!(err.0, Error::InvalidArg);
+        let err = profile_with(CLIENT_ID, id)
+            .render_if_valid()
+            .expect_err("bad ca id rejected before any config text");
+        assert_eq!(err.0, Error::InvalidArg);
+    }
+
+    assert!(profile_with(CLIENT_ID, CA_ID).render_if_valid().is_ok());
 }
 
 #[test]

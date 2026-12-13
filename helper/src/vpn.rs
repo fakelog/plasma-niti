@@ -140,12 +140,13 @@ fn save(request: &Request) -> Reply {
         Ok(profile) => profile,
         Err(err) => return Reply::from_error(err),
     };
-    if let Err((error, detail)) = profile.validate() {
-        return Reply::err(error, detail);
-    }
+    let config_text = match profile.render_if_valid() {
+        Ok(text) => text,
+        Err((error, detail)) => return Reply::err(error, detail),
+    };
 
     let config = paths::profile_conf(&profile.id);
-    if let Err(err) = write_private(&config, profile.render().as_bytes(), 0o644) {
+    if let Err(err) = write_private(&config, config_text.as_bytes(), 0o644) {
         return Reply::from_error(err);
     }
 
