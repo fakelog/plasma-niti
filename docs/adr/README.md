@@ -38,6 +38,7 @@
 | [0009](0009-system-trust-store-provider.md) | Провайдер системного хранилища доверия | Accepted |
 | [0010](0010-sfera-credential-service.md) | Sfera владеет сервисом сертификатов и ключей | Accepted |
 | [0011](0011-sfera-credential-metadata.md) | Владелец метаданных сертификатов и ключей Sfera | Accepted |
+| [0012](0012-association-dhcpv4-evidence.md) | Происхождение аренды DHCPv4 подтверждают владельцы ассоциации и IP | Accepted |
 
 0011 заменяет только пункт 1 ADR 0007 в части владения метаданными
 сертификатов и ключей, обслуживаемых Sfera, и вытекающую из него
