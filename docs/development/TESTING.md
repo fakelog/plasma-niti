@@ -124,6 +124,11 @@ lib `niti_helper` (база `niti-system-agent`); 39 lib + 39 bin тестов.
    действий `org.niti.v1.policy`, fail-closed; пропуск без песочницы).
    Этот прогон не охватывает обёртку `swanctl`, переходный путь `backend.py`
    и связку `cert`↔`paths`↔`swanctl` на реальных файлах.
+   Отдельная проверка для ВМ из корня репозитория:
+   `python3 -B -m unittest discover -s tests -p test_backend_helper.py`.
+   Она входит в задание `workspace` и проверяет маршруты `backend.py`, ответы
+   helper и отказ авторизации на заглушке процесса, без запуска `pkexec`.
+   Для текущей ревизии результат прогона не подтверждён.
 3. **D-Bus/CLI контрактные тесты — M1**: см. §2.3 (контракт поверхности M1
    покрыт `dbus_integration_tests`, `connect_regression` и `polkit_live`;
    изолированные проверки этой ревизии — §1.5). Проверки клиентов M2 перечислены в §2.8.

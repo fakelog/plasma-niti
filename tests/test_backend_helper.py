@@ -1,0 +1,112 @@
+"""run_helper envelope parsing driven through public routes on a fake process boundary.
+
+subprocess.run is a fixed answer table; backend.os.environ is swapped for an
+empty dict per case, so the real environment is never read or mutated.
+"""
+import contextlib
+import json
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "package/contents/scripts"))
+import backend
+
+SENTINEL = "fixture-evil-detail"
+
+
+class FakeRunner:
+    def __init__(self, code=0, out="", err=""):
+        self.code, self.out, self.err, self.calls = code, out, err, []
+
+    def __call__(self, cmd, timeout=10, input=None, capture_output=None, text=None, env=None):
+        self.calls.append({"cmd": list(cmd), "input": input})
+        return subprocess.CompletedProcess(cmd, self.code, self.out, self.err)
+
+
+class FakeBoundary:
+    def __init__(self, code=0, out="", err=""):
+        self.runner = FakeRunner(code, out, err)
+
+    def __enter__(self):
+        self.stack = contextlib.ExitStack()
+        self.stack.enter_context(patch.object(backend.subprocess, "run", self.runner))
+        self.stack.enter_context(patch.object(backend.os, "access", return_value=True))
+        self.stack.enter_context(patch.object(backend.os, "environ", {}))
+        self.stack.enter_context(patch.object(backend.shutil, "which", return_value="/usr/bin/pkexec"))
+        return self
+
+    def __exit__(self, *exc):
+        return self.stack.__exit__(*exc)
+
+
+class RunHelperEnvelope(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(backend.reset_helper_state)
+        backend.reset_helper_state()
+
+    def test_cert_import_success_maps_input_and_reply(self):
+        imported = [{"id": "sha256:ab", "kind": "personal"}]
+        with FakeBoundary(out=json.dumps({"ok": True, "data": {"imported": imported}})) as b:
+            result = backend.cert_import({"filename": "fixture.pem", "content_b64": "AAEC"})
+        self.assertEqual(result, {"ok": True, "imported": imported})
+        call, = b.runner.calls
+        self.assertEqual(call["cmd"], ["pkexec", "/usr/lib/niti/niti-helper", "cert"])
+        body = json.loads(call["input"])
+        self.assertEqual((body["action"], body["payload"]["filename"], body["payload"]["content_b64"]),
+                         ("import", "fixture.pem", "AAEC"))
+        self.assertNotIn("password", body["payload"])
+
+    def test_valid_success_routes_map_input_and_reply(self):
+        cases = (
+            ("certs_list", "cert-read", "list", {"personal": [{"id": "sha256:ab"}], "ca": []},
+             {"personal": [{"id": "sha256:ab"}], "ca": []}),
+            ("vpn_status", "vpn-read", "status", {"service": {}, "profiles": [{"id": "corp"}], "sas": []},
+             {"service": {}, "profiles": [{"id": "corp"}], "sas": []}),
+            ("trust_list", "trust-read", "list", {"anchors": []}, {"anchors": []}),
+        )
+        for route, group, action, data, expect in cases:
+            with FakeBoundary(out=json.dumps({"ok": True, "data": data})) as b:
+                result = getattr(backend, route)()
+            cmd, body = b.runner.calls[-1]["cmd"], json.loads(b.runner.calls[-1]["input"])
+            self.assertEqual((result, cmd[2], body["action"]), (expect, group, action))
+
+    def test_documented_error_keeps_code_detail_and_caches(self):
+        with FakeBoundary(code=1, out=json.dumps({"ok": False, "error": "not_installed", "detail": "absent"})) as b:
+            first, second = backend.certs_list(), backend.certs_list()
+        self.assertEqual((first["error"], first["detail"], second["error"]),
+                         ("not_installed", "absent", "not_installed"))
+        self.assertEqual(len(b.runner.calls), 1)
+
+    def test_auth_refusal_126_and_127(self):
+        for code in (126, 127):
+            with FakeBoundary(code=code) as b:
+                result = backend.cert_import({"filename": "fixture.pem", "content_b64": "AAEC"})
+            self.assertEqual((result["ok"], result["error"]), (False, "auth_required"))
+            self.assertIsInstance(result["detail"], str)
+            self.assertNotIn("AAEC", json.dumps(result))
+
+    def test_malformed_envelopes_are_generic_failed(self):
+        shapes = ({"ok": True}, {"ok": True, "data": None}, {"ok": True, "data": "x"},
+                  {"ok": True, "data": [{"id": "sha256:ab"}]}, {"ok": False, "error": ["not_found"]},
+                  {"ok": False, "error": {"code": "not_found"}, "detail": SENTINEL},
+                  {"ok": 1, "error": "not_installed"}, {"ok": "yes", "data": {}}, {"error": "failed"})
+        valid = {"ok": True, "data": {"anchors": []}}
+        for shape in shapes:
+            backend.reset_helper_state()
+            with FakeBoundary(out=json.dumps(shape)) as b:
+                result = backend.certs_list()
+                b.runner.out = json.dumps(valid)
+                second = backend.trust_list()
+            self.assertEqual((result["ok"], result["error"]), (False, "failed"))
+            self.assertIsInstance(result["detail"], str)
+            self.assertNotIn(SENTINEL, json.dumps(result))
+            self.assertNotIn(json.dumps(shape), json.dumps(result))
+            self.assertEqual(second, {"anchors": []})
+            self.assertEqual(len(b.runner.calls), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

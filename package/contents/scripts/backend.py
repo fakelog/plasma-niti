@@ -778,14 +778,20 @@ def run_helper(group, action, payload=None, timeout=HELPER_TIMEOUT):
 
     if reply.get("ok") is True:
         data = reply.get("data")
-        return {"ok": True, "data": data if isinstance(data, dict) else {}}
+        if isinstance(data, dict):
+            return {"ok": True, "data": data}
+        return helper_error("failed", group, "Некорректный ответ helper.")
 
-    code = HELPER_CODE_MAP.get(reply.get("error"), "failed")
-    detail = reply.get("detail")
-    result = helper_error(code, group, detail if isinstance(detail, str) and detail else None)
-    if code == "not_installed":
-        _helper_state["skip"] = result["detail"]
-    return result
+    if reply.get("ok") is False and isinstance(reply.get("error"), str):
+        error = reply.get("error")
+        code = HELPER_CODE_MAP.get(error, "failed")
+        detail = reply.get("detail")
+        result = helper_error(code, group, detail if isinstance(detail, str) and detail else None)
+        if code == "not_installed":
+            _helper_state["skip"] = result["detail"]
+        return result
+
+    return helper_error("failed", group, "Некорректный ответ helper.")
 
 
 def load_secret():
