@@ -5,7 +5,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 pub(super) const EMPTY_PFX: &[u8] =
     b"\x30\x16\x02\x01\x03\x30\x11\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x07\x01\xa0\x04\x04\x02\x30\x00";
 
-fn request(filename: &str, content: &[u8]) -> Request {
+pub(super) fn request(filename: &str, content: &[u8]) -> Request {
     Request {
         action: "import".into(),
         payload: json!({"filename": filename, "content_b64": STANDARD.encode(content)}),

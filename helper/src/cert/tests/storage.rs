@@ -31,13 +31,7 @@ impl Fixture {
     }
 
     fn import(&self, extracted: Result<Vec<u8>, Error>) -> Result<Vec<ImportedCert>, Reply> {
-        let request = Request {
-            action: "import".to_string(),
-            payload: json!({
-                "filename": "chain.p12",
-                "content_b64": base64_encode(super::formats::EMPTY_PFX),
-            }),
-        };
+        let request = super::formats::request("chain.p12", super::formats::EMPTY_PFX);
         let dirs = ImportDirs { personal: &self.personal, ca: &self.ca, private: &self.private };
         import_into(&request, &dirs, |_, _| extracted)
     }
@@ -93,6 +87,52 @@ fn repeated_import_preserves_prior_files_and_creates_no_container() {
     assert_eq!(fs::metadata(&ca).unwrap().ino(), original.metadata().unwrap().ino());
     assert_eq!(fs::read(&sentinel).unwrap(), SENTINEL);
     assert_eq!(files_under(&fx.root), [sentinel, fx.personal.join(CLIENT_FILE), ca]);
+}
+
+#[test]
+fn openssl_import_keeps_only_certificate_and_key_and_preserves_previous_container() {
+    let pair = Command::new("openssl")
+        .args(["req", "-new", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256"])
+        .args(["-nodes", "-keyout", "-", "-out", "-", "-subj", "/CN=fixture.invalid"])
+        .args(["-addext", "basicConstraints=CA:FALSE"])
+        .output()
+        .expect("generate ephemeral key and certificate");
+    assert!(pair.status.success(), "fixture generation failed");
+    let input = anonymous_input(&pair.stdout).unwrap();
+    let pfx = Command::new("openssl")
+        .args(["pkcs12", "-export", "-in"])
+        .arg(format!("/proc/{}/fd/{}", std::process::id(), input.as_raw_fd()))
+        .args(["-passout", "stdin"])
+        .stdin(anonymous_input(b"\n").unwrap())
+        .output()
+        .expect("export ephemeral PFX");
+    assert!(pfx.status.success(), "fixture export failed");
+
+    let fx = Fixture::new();
+    let previous = fx.pkcs12.join("chain.p12");
+    fx.seed(&previous, SENTINEL);
+    let dirs = ImportDirs { personal: &fx.personal, ca: &fx.ca, private: &fx.private };
+    let import = |bytes: &[u8]| {
+        let request = super::formats::request("chain.p12", bytes);
+        import_into(&request, &dirs, extract_pkcs12)
+    };
+    let imported = import(&pfx.stdout).unwrap_or_else(|_| panic!("import certificate and key"));
+    assert_eq!(imported.len(), 1);
+    let cert = &imported[0].cert.path;
+    assert_eq!(cert.parent(), Some(fx.personal.as_path()));
+    let key = fx.private.join("chain-0.pem");
+    let original_key = fs::read(&key).unwrap();
+    assert!(!original_key.is_empty());
+    assert_eq!(fs::metadata(&key).unwrap().mode() & 0o777, 0o600);
+    let expected = [previous.clone(), key.clone(), cert.clone()];
+    assert_eq!(files_under(&fx.root), expected);
+    assert!(fs::read(&previous).unwrap() == SENTINEL, "prior container overwritten");
+    assert_eq!(import(super::formats::EMPTY_PFX).err().unwrap().error, Some("invalid_arg"));
+    assert_eq!(files_under(&fx.root), expected);
+    assert!(fs::read(previous).unwrap() == SENTINEL, "prior container changed on refusal");
+    assert!(fs::read(key).unwrap() == original_key, "key changed on refusal");
+    assert_eq!(read_cert(cert).unwrap().id, imported[0].cert.id);
+    fx._root.close().expect("remove ephemeral import material");
 }
 
 #[test]
