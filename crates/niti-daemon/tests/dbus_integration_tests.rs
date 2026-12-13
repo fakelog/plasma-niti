@@ -1034,26 +1034,23 @@ async fn test_failed_agent_does_not_commit_profile_no_false_disconnected() {
 
 #[tokio::test]
 async fn test_full_lifecycle_each_transition_exactly_once() {
-    let (connection, _guard) = start_private_bus().await;
+    use futures::FutureExt;
+    use niti_daemon::api::{profile_to_dict, Dictionary};
 
+    const ID: &str = "lifecycle-test";
+    let (connection, bus) = start_private_bus().await;
+    let client = Builder::address(bus.address().as_str()).build().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let state = Arc::new(
-        StateManager::new(Some(
-            tempfile::tempdir()
-                .unwrap()
-                .path()
-                .to_str()
-                .unwrap()
-                .to_string(),
-        ))
-        .await
-        .unwrap(),
+        StateManager::new(Some(dir.path().to_str().unwrap().to_string()))
+            .await
+            .unwrap(),
     );
     let api = Arc::new(DaemonApi::new(state));
-    let authorizer = Authorizer::mock(true);
     let proxy = Arc::new(MockAgentProxy::new());
     let agent: Arc<dyn AgentClient> = Arc::new(niti_core::SystemAgentClient::new(
         AgentClientConfig::default(),
-        proxy,
+        proxy.clone(),
     ));
 
     let emitter = SignalEmitter::new(&connection, "/org/niti/v1").unwrap();
@@ -1092,46 +1089,17 @@ async fn test_full_lifecycle_each_transition_exactly_once() {
     // Request the well-known name
     connection.request_name("org.niti.v1").await.unwrap();
 
-    // Subscribe to ConnectionStateChanged signal via proxy
     let signal_proxy = zbus::Proxy::new(
-        &connection,
+        &client,
         "org.niti.v1",
         "/org/niti/v1",
         "org.niti.v1.Connection",
     )
     .await
     .unwrap();
-    let mut stream = signal_proxy
-        .receive_signal("ConnectionStateChanged")
-        .await
-        .unwrap();
-
-    let collector = SignalCollector::new();
-    let collector_clone = collector.clone();
-    let listen_task = tokio::spawn(async move {
-        while let Some(signal) = stream.next().await {
-            let dict: std::collections::HashMap<String, OwnedVariant> =
-                signal.body().deserialize().unwrap();
-            collector_clone
-                .connection_state_changed
-                .lock()
-                .unwrap()
-                .push(dict);
-        }
-    });
-
-    // First save a profile via core API
-    let profile = make_test_profile("lifecycle-test", "Lifecycle Test");
-    api.save_profile(
-        profile,
-        Some(OperationId::from_string("save-lifecycle".to_string())),
-    )
-    .await
-    .unwrap();
-
-    // Connect via Profile API
-    let proxy_obj = zbus::Proxy::new(
-        &connection,
+    let mut stream = signal_proxy.receive_all_signals().await.unwrap();
+    let profiles = zbus::Proxy::new(
+        &client,
         "org.niti.v1",
         "/org/niti/v1",
         "org.niti.v1.Profile",
@@ -1139,63 +1107,73 @@ async fn test_full_lifecycle_each_transition_exactly_once() {
     .await
     .unwrap();
 
-    let reply = proxy_obj
-        .call_method(
-            "ConnectProfile",
-            &("lifecycle-test".to_string(), "lifecycle-op".to_string()),
-        )
-        .await
-        .unwrap();
-
-    let _result: std::collections::HashMap<String, OwnedVariant> =
-        reply.body().deserialize().unwrap();
-
-    // Wait for lifecycle to complete - wait for Connected state signal
-    let mut got_connected = false;
-    for _ in 0..100 {
-        let signals = collector.connection_state_changed.lock().unwrap().clone();
-        if signals.iter().any(|s| {
-            let v: zbus::Str = s["state"].clone().try_into().unwrap();
-            v.to_string() == "Connected"
-        }) {
-            got_connected = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    fn field<'a>(dict: &'a Dictionary, key: &str) -> &'a str {
+        dict[key].downcast_ref::<&str>().unwrap()
     }
-    assert!(got_connected, "Expected Connected state signal");
 
-    publisher.publish_new().await.unwrap();
+    async fn event(
+        stream: &mut (impl futures::Stream<Item = zbus::Message> + Unpin),
+        member: &str,
+        operation: &str,
+    ) -> Dictionary {
+        let message = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("missing lifecycle event")
+            .expect("signal stream ended");
+        assert_eq!(message.header().member().unwrap().as_str(), member);
+        let change: Dictionary = message.body().deserialize().unwrap();
+        assert_eq!(field(&change, "profile_id"), ID);
+        assert_eq!(field(&change, "operation_id"), operation);
+        change
+    }
 
-    // Check signals - each transition exactly once
-    let signals = collector.connection_state_changed.lock().unwrap().clone();
+    let profile = profile_to_dict(make_test_profile(ID, "Lifecycle Test"));
+    let saved: Dictionary = profiles.call("SaveProfile", &(profile, "save")).await.unwrap();
+    assert_eq!(field(&saved, "operation_id"), "save");
+    let change = event(&mut stream, "ProfileChanged", "save").await;
+    assert_eq!(field(&change, "change"), "saved");
+    let stored: Dictionary = profiles.call("GetProfile", &(ID,)).await.unwrap();
+    assert_eq!(field(&stored, "profile_id"), ID);
+    assert_eq!(field(&stored, "cert_id"), format!("sha256:{}", "a".repeat(64)));
 
-    let get_str = |s: &std::collections::HashMap<String, OwnedVariant>, key: &str| -> String {
-        let v: zbus::Str = s[key].clone().try_into().unwrap();
-        v.to_string()
-    };
-    let states: Vec<String> = signals.iter().map(|s| get_str(s, "state")).collect();
-
-    // Should have Validating, PreparingCredentials, StartingProvider, Connecting, ApplyingNetworkPolicy, Connected
-    let expected = vec![
-        "Validating",
-        "PreparingCredentials",
-        "StartingProvider",
-        "Connecting",
-        "ApplyingNetworkPolicy",
-        "Connected",
+    let connecting = [
+        "Validating", "PreparingCredentials", "StartingProvider",
+        "Connecting", "ApplyingNetworkPolicy", "Connected",
     ];
-
-    for expected_state in expected {
-        let count = states.iter().filter(|s| *s == expected_state).count();
-        assert_eq!(
-            count, 1,
-            "State {} should appear exactly once, appeared {} times",
-            expected_state, count
-        );
+    for (method, operation, states) in [
+        ("ConnectProfile", "start", connecting.as_slice()),
+        ("DisconnectProfile", "stop", &["Disconnected"][..]),
+    ] {
+        let reply: Dictionary = profiles.call(method, &(ID, operation)).await.unwrap();
+        assert_eq!(field(&reply, "operation_id"), operation);
+        for &state in states {
+            let change = event(&mut stream, "ConnectionStateChanged", operation).await;
+            assert_eq!(field(&change, "link_name"), ID);
+            assert_eq!(field(&change, "state"), state);
+            if state == "Disconnected" {
+                assert_eq!(field(&change, "reason"), "requested");
+            }
+        }
+        let status: String = signal_proxy.call("GetConnectionState", &(ID,)).await.unwrap();
+        assert_eq!(status, *states.last().unwrap());
     }
 
-    listen_task.abort();
+    let deleted: Dictionary = profiles.call("DeleteProfile", &(ID, "delete")).await.unwrap();
+    assert_eq!(field(&deleted, "operation_id"), "delete");
+    let change = event(&mut stream, "ProfileChanged", "delete").await;
+    assert_eq!(field(&change, "change"), "deleted");
+    let remaining: Vec<Dictionary> = profiles.call("ListProfiles", &()).await.unwrap();
+    assert!(remaining.is_empty());
+    let links: Vec<Dictionary> = signal_proxy.call("ListLinks", &()).await.unwrap();
+    for link in links {
+        assert_eq!(field(&link, "profile_id"), "");
+        assert_eq!(field(&link, "state"), "Disconnected");
+    }
+    // The list replies follow all synchronous delete notifications on this connection.
+    assert!(stream.next().now_or_never().is_none(), "extra lifecycle signal");
+    let calls = proxy.get_calls();
+    let actions: Vec<_> = calls.iter().map(|(g, a, _)| (g.as_str(), a.as_str())).collect();
+    assert_eq!(actions, [("vpn", "save"), ("vpn", "connect"), ("vpn", "disconnect"), ("vpn", "delete")]);
 }
 
 #[tokio::test]
