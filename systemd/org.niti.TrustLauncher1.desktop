@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Niti trust session
+Name[ru]=Сеанс управления доверием Niti
+Exec=/usr/lib/niti/niti-trust-session
+TryExec=/usr/lib/niti/niti-trust-session
+OnlyShowIn=KDE;
+NoDisplay=true
+Terminal=false

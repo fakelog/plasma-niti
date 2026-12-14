@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+AUTOSTART = Path("etc/xdg/autostart/org.niti.TrustLauncher1.desktop")
 sys.path.insert(0, str(ROOT / "sfera/tests"))
 from verify_packaged_tree import BINARY, DELIVERABLES
 
@@ -14,7 +15,9 @@ def inventory(package):
     owned = set()
     for path in package.rglob("*"):
         relative = path.relative_to(package)
-        if path.is_symlink() or relative.parts[0] != "usr":
+        if path.is_symlink() or (relative.parts[0] != "usr" and not (
+            (relative == AUTOSTART and path.is_file()) or (relative in AUTOSTART.parents and path.is_dir())
+        )):
             raise ValueError(f"Unexpected package entry: {relative}")
         if not path.is_dir():
             owned.add(relative)
@@ -94,6 +97,13 @@ class PackageRemoval(unittest.TestCase):
 
     def test_reject_package_claiming_catalog_data(self):
         self.stage("var/lib/niti/credentials/metadata/sfera/catalog.sqlite3")
+        with self.assertRaisesRegex(ValueError, "Unexpected package entry"):
+            removal_plan(self.package)
+
+    def test_only_niti_launcher_may_be_removed_from_autostart(self):
+        self.stage(AUTOSTART, ROOT / "systemd" / AUTOSTART.name)
+        self.assertIn(AUTOSTART, removal_plan(self.package))
+        self.stage(AUTOSTART.with_name("other.desktop"))
         with self.assertRaisesRegex(ValueError, "Unexpected package entry"):
             removal_plan(self.package)
 

@@ -66,6 +66,7 @@ _package_niti() {
     local binaries=(niti-helper niti-daemon niti-system-agent niti-trust-store)
     if (( _trust_arch )); then
         binaries+=(niti-trust-session)
+        install -Dm644 systemd/org.niti.TrustLauncher1.desktop "${pkgdir}/etc/xdg/autostart/org.niti.TrustLauncher1.desktop"
         install -Dm644 dbus/org.niti.TrustLauncher1.conf "${pkgdir}/usr/share/dbus-1/system.d/org.niti.TrustLauncher1.conf"
         install -Dm644 systemd/niti-trust-tmpfiles.conf "${pkgdir}/usr/lib/tmpfiles.d/niti-trust.conf"
     fi
