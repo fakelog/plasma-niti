@@ -366,6 +366,16 @@ class Contracts(unittest.TestCase):
             store.get.assert_called_once_with("wifi:Lab", "psk")
             connect.assert_called_once_with("wlan0", "Lab", "fixture")
 
+    def test_secret_service_receives_the_entire_utf8_passphrase(self):
+        secret = Mock()
+        secret.Value.new.side_effect = lambda value, length, mime: value.encode("utf-8")[:length]
+        marker = "я" + secrets.token_hex(12) + "界"
+        with (patch.object(backend.niti_secrets, "_load", return_value=True),
+              patch.object(backend.niti_secrets, "_secret", return_value=secret)):
+            self.assertTrue(backend.niti_secrets.store("wifi:Lab", "psk", marker))
+        self.assertEqual(secret.Item.create_sync.call_count, 1)
+        self.assertTrue(secret.Item.create_sync.call_args.args[4] == marker.encode("utf-8"))
+
     def test_reentered_wifi_password_replaces_the_session_reference_only_after_success(self):
         saved = {}
 

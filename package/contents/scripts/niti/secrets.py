@@ -112,7 +112,7 @@ def store(profile, key, value, label=None):
         collection = _default_collection(Secret)
         if collection is None:
             return False
-        secret_value = Secret.Value.new(value, len(value), "text/plain")
+        secret_value = Secret.Value.new(value, len(value.encode("utf-8")), "text/plain")
         Secret.Item.create_sync(
             collection,
             _schema,
