@@ -29,15 +29,17 @@ pub(super) struct Journal {
 }
 
 impl Journal {
-    pub(super) fn read_receipt(mut dir: Directory, change: &Change) -> Result<Finished, Error> {
+    pub(super) fn read_receipt(mut dir: Directory, change: &Change) -> Result<Option<Finished>, Error> {
+        validate_change(change)?;
         dir.lock_exclusive()?;
         let mut state = Self::read_state(&dir)?;
-        if state.pending.is_some() {
+        if state.pending.is_some_and(|pending| pending.change != *change) {
             return Err(Error::ServiceUnavailable);
         }
-        state.finished.remove(&change.operation_id)
-            .filter(|record| record.change == *change)
-            .ok_or(Error::ServiceUnavailable)
+        match state.finished.remove(&change.operation_id) {
+            Some(record) if record.change != *change => Err(Error::ServiceUnavailable),
+            record => Ok(record),
+        }
     }
 
     /// Writes the image only when it is genuinely absent: an existing image is

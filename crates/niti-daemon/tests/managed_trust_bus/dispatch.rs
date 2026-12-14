@@ -206,7 +206,7 @@ async fn session_launch_replaces_stdin_before_exec_and_claims_once() {
     assert!(state.pending_trust().await.unwrap().is_none());
     assert!(state.drain_events(0).await.unwrap().is_empty());
     let fenced = Change { operation_id: canceled.2.into(), credential_id: ID.into(), trusted: true };
-    assert_eq!(read_receipt(&root, &fenced).unwrap().outcome, Ok(Outcome::NotApplied));
+    assert_eq!(read_receipt(&root, &fenced).unwrap().unwrap().outcome, Ok(Outcome::NotApplied));
     assert_eq!(rejected(canceled).await, "org.niti.error.Failed");
     assert!(exits.try_recv().is_err());
     assert!(!path("anchors").try_exists().unwrap());
@@ -217,7 +217,7 @@ async fn session_launch_replaces_stdin_before_exec_and_claims_once() {
         assert!(exits.try_recv().unwrap().success());
         assert!(state.pending_trust().await.unwrap().is_none());
         let change = Change { operation_id: token.into(), credential_id: ID.into(), trusted };
-        assert_eq!(read_receipt(&root, &change).unwrap().outcome, Ok(Outcome::Applied));
+        assert_eq!(read_receipt(&root, &change).unwrap().unwrap().outcome, Ok(Outcome::Applied));
         for dir in ["anchors", "effective", "secondary"] {
             if trusted {
                 assert_eq!(fs::read(path(dir)).unwrap(), ca);

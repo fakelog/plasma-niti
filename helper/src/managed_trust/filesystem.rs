@@ -28,7 +28,7 @@ const CA: &[u8] = include_bytes!("../../tests/fixtures/ca.pem");
 #[cfg(test)]
 const OTHER_CERT: &[u8] = include_bytes!("../../tests/fixtures/client.pem");
 
-pub fn read_receipt(root: &File, change: &Change) -> Result<Finished, Error> {
+pub fn read_receipt(root: &File, change: &Change) -> Result<Option<Finished>, Error> {
     let _root_lock = Directory::lock_root(root)?;
     Journal::read_receipt(Directory::open(root, "state")?, change)
 }
@@ -364,11 +364,14 @@ fn receipt_lookup_never_repairs_or_bypasses_an_unsettled_journal() {
     let result = transaction::resolve(&mut writer, &request).unwrap();
     assert_eq!(read_receipt(&root, &request), Err(Error::ServiceUnavailable));
     drop(writer);
-    assert_eq!(read_receipt(&root, &request), Ok(result));
+    assert_eq!(read_receipt(&root, &request), Ok(Some(result)));
+    assert_eq!(read_receipt(&root, &change("other", true)), Ok(None));
     let mut writer = FixtureBackend::open(&root, false).unwrap();
     writer.prepare(&Pending { change: change("other", true), previous_anchor: None }).unwrap();
     drop(writer);
     let pending = fs::read(&path).unwrap();
+    assert_eq!(read_receipt(&root, &change("other", true)), Ok(None));
+    assert_eq!(read_receipt(&root, &change("other", false)), Err(Error::ServiceUnavailable));
     assert_eq!(read_receipt(&root, &request), Err(Error::ServiceUnavailable));
     assert_eq!(fs::read(&path).unwrap(), pending);
     fixture_fs::write(&path, b"{").unwrap();

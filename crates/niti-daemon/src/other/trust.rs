@@ -256,10 +256,16 @@ impl TrustExecutor for BusTrustExecutor {
 
     async fn outcome(&self, command: TrustCommand<'_>) -> niti_core::Result<Option<TrustReceipt>> {
         let proxy = self.proxy().await?;
-        let wire: TrustReceiptWire = proxy
+        let wire: TrustReceiptWire = match proxy
             .get_trust_outcome(command.operation_id, command.credential_id, command.trusted)
             .await
-            .map_err(|_| ApiError::ServiceUnavailable)?;
+        {
+            Ok(wire) => wire,
+            Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == "org.niti.error.TrustUnresolved" => {
+                return Ok(None);
+            }
+            Err(_) => return Err(ApiError::ServiceUnavailable),
+        };
         let receipt: TrustReceipt = wire.try_into()?;
         Ok(Some(receipt))
     }

@@ -291,7 +291,8 @@ impl FileStore {
             operation_id: operation_id.into(),
             credential_id: credential_id.into(),
             trusted,
-        }).map_err(|_| unavailable())?;
+        }).map_err(|_| unavailable())?
+            .ok_or_else(|| TrustStoreError::TrustUnresolved("Нет подтверждённого результата.".into()))?;
         Ok(TrustReceipt::try_from(record).map_err(|_| unavailable())?.into())
     }
 }
@@ -722,7 +723,9 @@ async fn one_shot_recovers_a_lost_file_receipt_without_republishing() {
     let store = env.store_proxy().await;
     let journal = tree.path().join("state/journal.json");
     let committed = fs::read(&journal).unwrap();
-    for wrong in [("unknown", CA_ID, true), ("file-add", CA_ID, false), ("file-add", MISSING_ID, true)] {
+    let missing = store.call::<_, _, TrustReceiptWire>("GetTrustOutcome", &("unknown", CA_ID, true)).await.unwrap_err();
+    assert_eq!(error_name(missing), "org.niti.error.TrustUnresolved");
+    for wrong in [("file-add", CA_ID, false), ("file-add", MISSING_ID, true)] {
         let error = store.call::<_, _, TrustReceiptWire>("GetTrustOutcome", &wrong).await.unwrap_err();
         assert_eq!(error_name(error), UNAVAILABLE);
     }
@@ -750,6 +753,50 @@ async fn one_shot_recovers_a_lost_file_receipt_without_republishing() {
         assert_eq!(receipt, (token.into(), CA_ID.into(), trusted, "Applied".into()));
     }
     assert_eq!(env.backend.lock().unwrap().apply_trust_calls, 2);
+}
+
+#[tokio::test]
+async fn one_shot_file_resolution_requires_a_readable_journal_and_never_reapplies() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    for interrupted in [false, true] {
+        let tree = tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::env::temp_dir()).unwrap();
+        for dir in ["source", "anchors", "effective", "secondary", "state"] {
+            fs::DirBuilder::new().mode(0o700).create(tree.path().join(dir)).unwrap();
+        }
+        let root = Arc::new(File::open(tree.path()).unwrap());
+        let change = Change { operation_id: "resolve-file".into(), credential_id: CA_ID.into(), trusted: true };
+        let mut writer = FixtureBackend::open(&root, true).unwrap();
+        if interrupted {
+            writer.prepare(&Pending { change: change.clone(), previous_anchor: None }).unwrap();
+            writer.replace_anchor(CA_ID, Some(CA_PEM)).unwrap();
+            writer.refresh_trust().unwrap();
+        }
+        drop(writer);
+        let env = TestEnv::configured(Some(false), Some(root.clone())).await;
+        let request = TrustRequest::new(env.daemon_uid, CA_ID, true, change.operation_id.clone()).unwrap();
+        assert_eq!(env.state.begin_trust(&request, true).await.unwrap(), TrustAdmission::Reserved);
+        assert_eq!(env.trust.recover_pending().await, Err(ApiError::ServiceUnavailable));
+        let journal = tree.path().join("state/journal.json");
+        let original = fs::read(&journal).unwrap();
+        fs::write(&journal, b"{").unwrap();
+        assert_eq!(error_name(env.set_trust(CA_ID, true, "resolve-file").await.unwrap_err()), UNAVAILABLE);
+        assert_eq!(env.backend.lock().unwrap().apply_trust_calls, 0);
+        assert_eq!(fs::read(&journal).unwrap(), b"{");
+        assert_eq!(env.state.pending_trust().await.unwrap(), Some(request));
+        fs::write(&journal, original).unwrap();
+        assert_eq!(error_name(env.set_trust(CA_ID, true, "resolve-file").await.unwrap_err()), "org.niti.error.Failed");
+        assert!(env.state.pending_trust().await.unwrap().is_none());
+        let record = read_receipt(&root, &change).unwrap().unwrap();
+        let receipt: TrustReceiptWire = TrustReceipt::try_from(record).unwrap().into();
+        assert_eq!(receipt.3, if interrupted { "RolledBack" } else { "NotApplied" });
+        for dir in ["anchors", "effective", "secondary"] {
+            assert_eq!(fs::read_dir(tree.path().join(dir)).unwrap().count(), 0);
+        }
+        assert!(env.state.drain_events(0).await.unwrap().is_empty());
+        assert_eq!(env.backend.lock().unwrap().apply_trust_calls, 1);
+    }
 }
 
 #[tokio::test]

@@ -32,6 +32,7 @@ pub const DAEMON_ACCOUNT: &str = "niti";
 #[zbus(prefix = "org.niti.error")]
 pub enum TrustStoreError {
     ServiceUnavailable(String),
+    TrustUnresolved(String),
     #[zbus(error)]
     ZBus(zbus::Error),
 }
