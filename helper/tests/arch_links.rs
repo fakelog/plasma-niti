@@ -34,23 +34,28 @@ fn addition() -> Change {
     }
 }
 
-fn extract(out: &Path, fixture_etc: &Path, empty_share: &Path) {
-    try_extract(out, fixture_etc, empty_share).unwrap();
+fn extract(out: &Path, fixture_etc: &Path, share: &Path) {
+    try_extract(out, fixture_etc, share, None).unwrap();
 }
 
-fn try_extract(out: &Path, fixture_etc: &Path, empty_share: &Path) -> Result<(), Error> {
+fn try_extract(out: &Path, fixture_etc: &Path, share: &Path, anchors: Option<&Path>) -> Result<(), Error> {
     fs::create_dir_all(out).unwrap();
-    let status = Command::new("/usr/bin/bwrap")
+    let mut sandbox = Command::new("/usr/bin/bwrap");
+    sandbox
         .args(["--unshare-all", "--die-with-parent", "--clearenv", "--setenv", "PATH", "/usr/bin"])
         .args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"])
         .args(["--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin"])
         .args(["--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64"])
         .arg("--ro-bind")
-        .arg(empty_share)
+        .arg(share)
         .arg("/usr/share/ca-certificates")
         .arg("--ro-bind")
-        .arg(fixture_etc)
-        .arg("/etc/ca-certificates")
+        .arg(fixture_etc.join("trust-source"))
+        .arg("/etc/ca-certificates/trust-source");
+    if let Some(anchors) = anchors {
+        sandbox.arg("--ro-bind").arg(anchors).arg("/etc/ca-certificates/trust-source/anchors");
+    }
+    let status = sandbox
         .arg("--bind")
         .arg(out)
         .arg("/out")
@@ -66,12 +71,13 @@ fn generator(base: &Path, stage: &str, initialize: bool) -> Result<FixtureBacken
         fs::DirBuilder::new().recursive(true).mode(0o700).create(work.join(dir)).unwrap();
     }
     let share = base.join("share");
+    let local = base.join("etc/ca-certificates");
     FixtureBackend::generate_arch(
         &File::open(base.join("store")).unwrap(), initialize,
         File::open(base.join("etc/ca-certificates")).unwrap(),
         File::open(base.join("etc/ssl/certs")).unwrap(),
         File::open(&work).unwrap(),
-        move || try_extract(&work.join("next"), &work.join("input"), &share),
+        move || try_extract(&work.join("next"), &local, &share, Some(&work.join("input/trust-source/anchors"))),
     )
 }
 
@@ -332,7 +338,7 @@ fn journal_decides_arch_recovery_after_process_exit() {
         let name = format!("niti-{}.pem", change.credential_id.strip_prefix("sha256:").unwrap());
         for path in ["store/source", "store/anchors", "store/state",
             "etc/ca-certificates/extracted", "etc/ssl/certs/java", "share/trust-source",
-            "empty/trust-source/anchors"] {
+            "empty/trust-source/anchors", "etc/ca-certificates/trust-source/anchors"] {
             fs::DirBuilder::new().recursive(true).mode(0o700).create(base.join(path)).unwrap();
         }
         let pem = fs::read(FIXTURE_CA).unwrap();
@@ -432,6 +438,53 @@ fn journal_decides_arch_recovery_after_process_exit() {
             assert!(!verify_leaf(&certs));
             assert_eq!(fs::read(&java).unwrap(), fs::read(base.join("work/next/java-cacerts.jks")).unwrap());
             assert_eq!(fs::read(base.join("store/source").join(&name)).unwrap(), pem);
+        }
+    }
+}
+
+#[test]
+fn removing_niti_anchor_respects_vendor_trust_and_local_distrust() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    for blocked in [false, true] {
+        let tree = TempDir::new().unwrap();
+        let base = tree.path();
+        for path in ["store/source", "store/anchors", "store/state", "etc/ssl/certs/java",
+            "etc/ca-certificates/trust-source/anchors", "etc/ca-certificates/trust-source/blocklist",
+            "etc/ca-certificates/extracted", "share/trust-source/anchors", "empty/trust-source/anchors",
+            "empty-share/trust-source"] {
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(base.join(path)).unwrap();
+        }
+        let certs = base.join("etc/ssl/certs");
+        symlink("../../../ca-certificates/extracted/java-cacerts.jks", certs.join("java/cacerts")).unwrap();
+        let ca = base.join("etc/ca-certificates");
+        let extracted = ca.join("extracted");
+        extract(&extracted, &base.join("empty"), &base.join("empty-share"));
+        let change = addition();
+        let name = format!("niti-{}.pem", change.credential_id.strip_prefix("sha256:").unwrap());
+        let pem = fs::read(FIXTURE_CA).unwrap();
+        File::options().write(true).create_new(true).mode(0o600)
+            .open(base.join("store/source").join(&name)).unwrap().write_all(&pem).unwrap();
+        let mut add = generator(base, "add", true).unwrap();
+        assert_eq!(set_trust(&mut add, &change), Ok(Outcome::Applied));
+        drop(add);
+        assert!(verify_leaf(&certs));
+
+        let vendor = base.join("share/trust-source/anchors/vendor.pem");
+        let block = ca.join("trust-source/blocklist/admin.pem");
+        fs::write(&vendor, &pem).unwrap();
+        if blocked {
+            fs::write(&block, &pem).unwrap();
+        }
+        let removal = Change { operation_id: "arch-remove".into(), trusted: false, ..change };
+        let mut remove = generator(base, "remove", false).unwrap();
+        assert_eq!(set_trust(&mut remove, &removal), Ok(Outcome::Applied));
+        assert!(!base.join("store/anchors").join(&name).try_exists().unwrap());
+        assert_eq!(verify_leaf(&certs), !blocked);
+        assert_eq!(fs::read(vendor).unwrap(), pem);
+        if blocked {
+            assert_eq!(fs::read(block).unwrap(), pem);
         }
     }
 }
