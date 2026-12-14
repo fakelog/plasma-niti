@@ -21,6 +21,10 @@ mod test_bus;
 #[cfg(test)]
 mod test_trust_store;
 
+#[cfg(test)]
+#[path = "../../niti-daemon/tests/common/login_fixture.rs"]
+mod login_fixture;
+
 /// The one account allowed to read the snapshot. There is no override.
 pub const DAEMON_ACCOUNT: &str = "niti";
 

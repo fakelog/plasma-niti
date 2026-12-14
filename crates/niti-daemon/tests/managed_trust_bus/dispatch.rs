@@ -3,6 +3,9 @@ use niti_core::{trust_store::TrustReceipt, TrustRequest};
 use niti_daemon::other::trust::{dispatch::TrustDispatch, TrustCommand};
 use tokio::sync::{mpsc, oneshot};
 
+#[path = "../common/login_fixture.rs"]
+mod login_fixture;
+
 const PATH: &str = "/org/niti/TrustDispatch1";
 const INTERFACE: &str = "org.niti.TrustDispatch1";
 
@@ -21,8 +24,8 @@ impl TrustExecutor for Launcher {
         unreachable!()
     }
 
-    async fn apply(&self, command: TrustCommand<'_>) -> Option<TrustReceipt> {
-        self.dispatch.run(command, |uid, id| async move {
+    async fn apply(&self, command: TrustCommand<'_>, sender: &str) -> Option<TrustReceipt> {
+        self.dispatch.run(command, sender, |uid, id| async move {
             let (exit, wait) = oneshot::channel();
             self.launches.send((uid, id, exit)).unwrap();
             wait.await.unwrap();
@@ -57,10 +60,11 @@ async fn executor_uid_is_checked_independently_of_the_claimed_initiator() {
     let uid = zbus::fdo::DBusProxy::new(&client).await.unwrap()
         .get_connection_unix_user(client.unique_name().unwrap().to_owned().into()).await.unwrap();
     let dispatch = TrustDispatch::new(uid ^ 1);
+    login_fixture::serve(&daemon, uid).await;
     daemon.object_server().at(PATH, dispatch.clone()).await.unwrap();
     let proxy = Proxy::new(&client, daemon.unique_name().unwrap().as_str(), PATH, INTERFACE).await.unwrap();
     let request = TrustRequest::new(uid, ID, true, "add".into()).unwrap();
-    let receipt = dispatch.run((&request).into(), |_, id| async {
+    let receipt = dispatch.run((&request).into(), client.unique_name().unwrap().as_str(), |_, id| async {
         denied(proxy.call::<_, _, Claim>("Claim", &(id, uid)).await);
     }).await;
     assert!(receipt.is_none());
@@ -77,24 +81,75 @@ async fn cancellation_revokes_claim_without_resolving_the_initiators_reservation
     daemon.object_server().at(PATH, dispatch.clone()).await.unwrap();
     let proxy = Proxy::new(&worker, daemon.unique_name().unwrap().as_str(), PATH, INTERFACE).await.unwrap();
     let state = StateManager::new(Some(bus.dir().path().to_str().unwrap().into())).await.unwrap();
-    let initiator = uid ^ 1;
+    let initiator = uid;
+    login_fixture::serve(&daemon, uid).await;
     let request = TrustRequest::new(initiator, ID, true, "add".into()).unwrap();
     assert_eq!(state.begin_trust(&request, true).await.unwrap(), niti_core::TrustAdmission::Reserved);
     let (offer, offered) = oneshot::channel();
-    let mut run = Box::pin(dispatch.run((&request).into(), |owner, id| {
+    let mut run = Box::pin(dispatch.run((&request).into(), daemon.unique_name().unwrap().as_str(), |owner, id| {
         offer.send((owner, id)).unwrap();
         std::future::pending()
     }));
     assert!(futures::poll!(&mut run).is_pending());
     let (owner, id) = offered.await.unwrap();
     assert_eq!(owner, initiator);
-    denied(proxy.call::<_, _, Claim>("Claim", &(&id, uid)).await);
+    denied(proxy.call::<_, _, Claim>("Claim", &(&id, uid ^ 1)).await);
     let claimed: Claim = proxy.call("Claim", &(&id, initiator)).await.unwrap();
     assert_eq!(claimed, ("add".to_string(), ID.to_string(), true));
     drop(run);
     denied(proxy.call::<_, _, ()>("Complete", &(&id, ("add", ID, true, "Applied"))).await);
     assert_eq!(state.pending_trust().await.unwrap(), Some(request));
     assert!(state.drain_events(0).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn claim_requires_a_live_caller_in_the_same_active_local_session() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let bus = PrivateBus::start();
+    let daemon = connect(&bus.address()).await;
+    let worker = connect(&bus.address()).await;
+    let client = connect(&bus.address()).await;
+    let uid = zbus::fdo::DBusProxy::new(&worker).await.unwrap()
+        .get_connection_unix_user(worker.unique_name().unwrap().to_owned().into()).await.unwrap();
+    let dispatch = TrustDispatch::new(uid);
+    daemon.object_server().at(PATH, dispatch.clone()).await.unwrap();
+    let proxy = Proxy::new(&worker, daemon.unique_name().unwrap().as_str(), PATH, INTERFACE).await.unwrap();
+    let request = TrustRequest::new(uid, ID, true, "add".into()).unwrap();
+    let sender = client.unique_name().unwrap().to_string();
+    let login = connect(&bus.address()).await;
+    let receipt = dispatch.run((&request).into(), &sender, |_, id| async move {
+        denied(proxy.call::<_, _, Claim>("Claim", &(&id, uid)).await);
+        let session = login_fixture::serve(&login, uid).await;
+        session.active.store(false, SeqCst);
+        denied(proxy.call::<_, _, Claim>("Claim", &(&id, uid)).await);
+        session.active.store(true, SeqCst);
+        session.remote.store(true, SeqCst);
+        denied(proxy.call::<_, _, Claim>("Claim", &(&id, uid)).await);
+        session.remote.store(false, SeqCst);
+        session.other_session.store(true, SeqCst);
+        denied(proxy.call::<_, _, Claim>("Claim", &(&id, uid)).await);
+        for disconnect in [false, true] {
+            let (entered, during) = oneshot::channel();
+            let (resume, wait) = oneshot::channel();
+            *session.pause.lock().unwrap() = Some((entered, wait));
+            let interrupt = async {
+                during.await.unwrap();
+                if disconnect {
+                    client.clone().close().await.unwrap();
+                } else {
+                    login.release_name("org.freedesktop.login1").await.unwrap();
+                    login.request_name("org.freedesktop.login1").await.unwrap();
+                }
+                resume.send(()).unwrap();
+            };
+            let args = (&id, uid);
+            let (reply, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(proxy.call::<_, _, Claim>("Claim", &args), interrupt)
+            }).await.unwrap();
+            denied(reply);
+        }
+    }).await;
+    assert!(receipt.is_none());
 }
 
 #[tokio::test]
@@ -108,6 +163,7 @@ async fn only_the_claiming_connection_can_confirm_a_reserved_operation() {
     let dispatch = TrustDispatch::new(uid);
     daemon.object_server().at(PATH, dispatch.clone()).await.unwrap();
     let (launches, mut requests) = mpsc::unbounded_channel();
+    login_fixture::serve(&daemon, uid).await;
     let launcher = Arc::new(Launcher { dispatch, launches });
     let (state, _) = install(&daemon, bus.dir(), true, Some(launcher)).await;
     let api = Proxy::new(&client, "org.niti.v1", OBJECT_PATH, "org.niti.v1.Credential").await.unwrap();

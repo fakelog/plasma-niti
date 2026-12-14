@@ -275,7 +275,7 @@ impl CredentialApi {
             .begin(connection, &header, "org.niti.v1.credential.trust", Some((credential_id, trusted)))
             .await?;
         let result = self
-            .set_trust_inner(credential_id, trusted, operation_id, &mut attempt)
+            .set_trust_inner(credential_id, trusted, operation_id, &header, &mut attempt)
             .await;
         attempt.finish(result, "Success")
     }
@@ -287,6 +287,7 @@ impl CredentialApi {
         credential_id: &str,
         trusted: bool,
         operation_id: String,
+        header: &Header<'_>,
         attempt: &mut crate::audit::Attempt,
     ) -> Result<Dictionary> {
         if self.trust.executor().is_none() {
@@ -300,7 +301,8 @@ impl CredentialApi {
         let uid = attempt.uid().ok_or_else(|| error(ApiError::AuthRequired))?;
         let request = TrustRequest::new(uid, credential_id, trusted, operation_id).map_err(error)?;
         attempt.credential(request.credential_id());
-        self.trust.submit(&request).await.map_err(error)?;
+        let sender = header.sender().ok_or_else(|| error(ApiError::AuthRequired))?;
+        self.trust.submit(&request, sender.as_str()).await.map_err(error)?;
         operation_result(request.operation_id()).map_err(error)
     }
 }

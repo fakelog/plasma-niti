@@ -277,8 +277,8 @@ impl TrustExecutor for OneShot {
         self.store.candidates().await
     }
 
-    async fn apply(&self, command: TrustCommand<'_>) -> Option<TrustReceipt> {
-        self.dispatch.run(command, |uid, launch| async move {
+    async fn apply(&self, command: TrustCommand<'_>, sender: &str) -> Option<TrustReceipt> {
+        self.dispatch.run(command, sender, |uid, launch| async move {
             let _ = niti_core::trust_store::dispatch::execute(
                 &self.worker, self.daemon_uid, uid, &launch,
                 || {
@@ -353,6 +353,7 @@ impl TestEnv {
         publisher.initialize().await.expect("the event publisher initializes");
         let store = BusTrustExecutor::new(executor_conn);
         let executor: Arc<dyn TrustExecutor> = if let Some(mismatch) = mismatch_uid {
+            super::login_fixture::serve(&store_conn, daemon_uid).await;
             let dispatch = TrustDispatch::new(daemon_uid);
             daemon_conn.object_server().at("/org/niti/TrustDispatch1", dispatch.clone()).await.unwrap();
             Arc::new(OneShot {

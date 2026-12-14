@@ -456,6 +456,7 @@ dependencies = [
  "libc",
  "niti-core",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

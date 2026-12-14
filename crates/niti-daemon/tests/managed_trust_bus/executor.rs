@@ -141,7 +141,7 @@ impl TrustExecutor for FixtureStore {
         )])
     }
 
-    async fn apply(&self, command: TrustCommand<'_>) -> Option<TrustReceipt> {
+    async fn apply(&self, command: TrustCommand<'_>, _sender: &str) -> Option<TrustReceipt> {
         let mut state = self.lock();
         state.writes += 1;
         if !state.ready {

@@ -7,6 +7,7 @@ use super::{TrustCommand, TrustReceipt};
 
 struct Launch {
     id: String,
+    sender: String,
     initiator_uid: u32,
     operation_id: String,
     credential_id: String,
@@ -43,6 +44,7 @@ impl TrustDispatch {
     pub async fn run<F: Future<Output = ()>>(
         &self,
         command: TrustCommand<'_>,
+        sender: &str,
         launch: impl FnOnce(u32, String) -> F,
     ) -> Option<TrustReceipt> {
         let id = OperationId::new().to_string();
@@ -53,6 +55,7 @@ impl TrustDispatch {
             }
             *active = Some(Launch {
                 id: id.clone(),
+                sender: sender.to_owned(),
                 initiator_uid: command.initiator_uid,
                 operation_id: command.operation_id.to_owned(),
                 credential_id: command.credential_id.to_owned(),
@@ -92,6 +95,15 @@ impl TrustDispatch {
         #[zbus(header)] header: Header<'_>,
     ) -> fdo::Result<(String, String, bool)> {
         let peer = self.executor(connection, &header).await?;
+        let sender = {
+            let active = self.active.lock().map_err(|_| denied())?;
+            let entry = active.as_ref().ok_or_else(denied)?;
+            if entry.id != launch_id || entry.initiator_uid != initiator_uid || entry.peer.is_some() {
+                return Err(denied());
+            }
+            entry.sender.clone()
+        };
+        super::session::verify(connection, &sender, &peer, initiator_uid).await.map_err(|_| denied())?;
         let mut active = self.active.lock().map_err(|_| denied())?;
         let entry = active.as_mut().ok_or_else(denied)?;
         if entry.id != launch_id || entry.initiator_uid != initiator_uid || entry.peer.is_some() {

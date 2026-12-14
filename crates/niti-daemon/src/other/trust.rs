@@ -8,6 +8,7 @@ use zbus::Connection;
 use crate::events::EventPublisher;
 
 pub mod dispatch;
+mod session;
 
 /// The receipt shape is owned by the core trust store contract.
 pub use niti_core::trust_store::TrustReceipt;
@@ -47,7 +48,7 @@ pub trait TrustExecutor: Send + Sync {
     async fn candidates(&self) -> Option<Vec<TrustCandidateRow>>;
 
     /// Apply a trust change (dispatch). `None` reports a lost answer.
-    async fn apply(&self, command: TrustCommand<'_>) -> Option<TrustReceipt>;
+    async fn apply(&self, command: TrustCommand<'_>, sender: &str) -> Option<TrustReceipt>;
 
     /// Status lookup only: never writes and never synthesizes a receipt.
     async fn outcome(&self, command: TrustCommand<'_>) -> niti_core::Result<Option<TrustReceipt>>;
@@ -108,7 +109,7 @@ impl TrustCoordinator {
         Ok(guard)
     }
 
-    pub(super) async fn submit(&self, request: &TrustRequest) -> Result<()> {
+    pub(super) async fn submit(&self, request: &TrustRequest, sender: &str) -> Result<()> {
         let store = self.executor().ok_or(ApiError::NotInstalled)?;
         let _guard = self.gate.lock().await;
         let state = self.api.state();
@@ -122,7 +123,7 @@ impl TrustCoordinator {
             TrustAdmission::Replay => Ok(()),
             TrustAdmission::Reserved => {
                 let command = request.into();
-                let receipt = store.apply(command).await;
+                let receipt = store.apply(command, sender).await;
                 self.finish(request, receipt).await
             }
         }
@@ -217,7 +218,7 @@ impl TrustExecutor for BusTrustExecutor {
         Some(rows)
     }
 
-    async fn apply(&self, command: TrustCommand<'_>) -> Option<TrustReceipt> {
+    async fn apply(&self, command: TrustCommand<'_>, _sender: &str) -> Option<TrustReceipt> {
         let proxy = self.proxy().await.ok()?;
         let wire: TrustReceiptWire = proxy
             .apply_trust(command.operation_id, command.credential_id, command.trusted)
