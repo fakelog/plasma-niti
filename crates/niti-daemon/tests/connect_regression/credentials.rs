@@ -5,6 +5,7 @@ use std::{fs::File, io::Write, os::fd::OwnedFd, sync::Mutex};
 use tokio::sync::oneshot;
 
 struct Gate {
+    machine: bool,
     grant: niti_secrets::Authorization,
     result: Mutex<Option<oneshot::Sender<niti_core::Result<()>>>>,
     lease: Mutex<Option<niti_secrets::Lease>>,
@@ -21,7 +22,9 @@ impl Policy for Gate {
         let (tx, outcome) = oneshot::channel();
         assert!(self.result.lock().unwrap().replace(tx).is_none());
         Ok(Some(Admission {
-            scope: Scope::User { uid, session: "fixture".into() },
+            scope: if self.machine { Scope::Machine } else {
+                Scope::User { uid, session: "fixture".into() }
+            },
             usage: Use::VpnEap,
             deadline: tokio::time::Instant::now() + EVENT_TIMEOUT,
             outcome,
@@ -31,6 +34,9 @@ impl Policy for Gate {
 
 impl Broker for Gate {
     fn open(&self, _: &Request) -> niti_core::Result<Channel> {
+        if self.machine {
+            return Err(ApiError::InvalidArg);
+        }
         let tx = self.result.lock().unwrap().take().ok_or(ApiError::Conflict)?;
         let (writer, lease, pending) = niti_secrets::channel(&self.grant, 10000).unwrap();
         self.lease.lock().unwrap().replace(lease);
@@ -50,11 +56,24 @@ impl Broker for Gate {
     }
 }
 
+async fn check_connect_sinks(harness: &Harness, marker: &leaks::Marker, id: &str) {
+    let journal = harness.api.drain_events(0).await.unwrap();
+    assert!(journal.iter().any(|event| event.operation_id.as_deref() == Some(id)));
+    marker.check("event journal", &serde_json::to_vec(&journal).unwrap());
+    let calls = harness.agent.calls.lock().unwrap();
+    marker.check("agent requests", &serde_json::to_vec(&*calls).unwrap());
+    let root = harness._state_dir.path();
+    assert!(root.join("state.sqlite3").is_file());
+    marker.tree(root);
+    marker.tree(harness._bus._dir.path());
+}
+
 #[tokio::test]
 async fn only_committed_credentials_advance_to_provider() {
     let Some(marker) = leaks::Marker::isolated() else { return };
     for case in ["cancel", "oversize", "commit"] {
         let gate = Arc::new(Gate {
+            machine: false,
             grant: niti_secrets::Authorization::granted(),
             result: Mutex::default(),
             lease: Mutex::default(),
@@ -110,14 +129,76 @@ async fn only_committed_credentials_advance_to_provider() {
             assert!(harness.agent.calls_of("vpn", "disconnect").is_empty());
         }
         assert!(secret.call::<_, _, Channel>("AuthorizeSecret", &(case, "eap_secret")).await.is_err());
-        let journal = harness.api.drain_events(0).await.unwrap();
-        assert!(journal.iter().any(|event| event.operation_id.as_deref() == Some(case)));
-        marker.check("event journal", &serde_json::to_vec(&journal).unwrap());
-        let calls = harness.agent.calls.lock().unwrap();
-        marker.check("agent requests", &serde_json::to_vec(&*calls).unwrap());
-        let root = harness._state_dir.path();
-        assert!(root.join("state.sqlite3").is_file());
-        marker.tree(root);
+        check_connect_sinks(&harness, &marker, case).await;
     }
+    marker.complete();
+}
+
+#[tokio::test]
+async fn machine_apply_keeps_credentials_out_of_connect_events_and_storage() {
+    use niti_secrets::machine::{Broker as MachineBroker, Purpose, Store, INTERFACE, PATH};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let Some(marker) = leaks::Marker::isolated() else { return };
+    let directory = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir().unwrap();
+    let path = directory.path().join(format!("niti.vpn-eap.{}", "ab".repeat(32)));
+    File::options().write(true).create_new(true).mode(0o400).open(path).unwrap()
+        .write_all(marker.bytes()).unwrap();
+    let gate = Arc::new(Gate {
+        machine: true,
+        grant: niti_secrets::Authorization::granted(),
+        result: Mutex::default(),
+        lease: Mutex::default(),
+    });
+    struct NoSession;
+    impl Broker for NoSession {
+        fn open(&self, _: &Request) -> niti_core::Result<Channel> {
+            panic!("machine operation requested a user channel")
+        }
+        fn revoke(&self, _: &Request) {
+            panic!("machine operation revoked a user channel")
+        }
+    }
+    let operations = Operations::new(Arc::new(NoSession), gate.clone()).with_policy(gate.clone());
+    let harness = Harness::with_secrets(RecordingAgent::plain(), Some(operations)).await;
+    let address = format!("unix:path={}/bus", harness._bus._dir.path().display());
+    let worker = Builder::address(address.as_str()).build().await.unwrap();
+    let store = Store::new(File::open(directory.path()).unwrap()).unwrap();
+    let broker = MachineBroker::register(&worker, rustix::process::getuid().as_raw(), store).await.unwrap();
+    let machine = zbus::Proxy::new(&harness.connection, worker.unique_name().unwrap(), PATH, INTERFACE)
+        .await.unwrap();
+    harness.save_profile("machine").await;
+    let connection = harness.connection_proxy().await;
+    let signals = connection.receive_signal("ConnectionStateChanged").await.unwrap();
+    let mut events = Box::pin(signals.inspect(|message| {
+        marker.check("machine state signal", message.data().bytes());
+    }));
+    let profile = harness.profile_proxy().await;
+    let id = "machine-connect";
+    profile.call_method("ConnectProfile", &("machine", id)).await.unwrap();
+    for state in ["Validating", "PreparingCredentials"] {
+        assert_eq!(dict_text(&next_state_event(&mut events).await, "state"), state);
+    }
+    let secret = zbus::Proxy::new(&harness.connection, "org.niti.v1", "/org/niti/v1", "org.niti.v1.Secret")
+        .await.unwrap();
+    assert!(secret.call::<_, _, Channel>("AuthorizeSecret", &(id, "eap_secret")).await.is_err());
+    let expected = marker.bytes().to_vec();
+    assert!(harness.agent.calls_of("vpn", "connect").is_empty());
+    let outcome = gate.result.lock().unwrap().take().unwrap();
+    let registration = broker.admit(id, Purpose::VpnEap, [0xab; 32], move |bytes| {
+        assert!(bytes == expected);
+        outcome.send(Ok(())).map_err(|_| niti_secrets::Failure::Cancelled)
+    }).await.unwrap();
+    let reply = machine.call_method("Apply", &(registration.slot(), id)).await.unwrap();
+    marker.check("machine reply", reply.data().bytes());
+    assert!(reply.data().fds().is_empty());
+    let (): () = reply.body().deserialize().unwrap();
+    for state in ["StartingProvider", "Connecting", "ApplyingNetworkPolicy", "Connected"] {
+        assert_eq!(dict_text(&next_state_event(&mut events).await, "state"), state);
+    }
+    assert_eq!(harness.agent.calls_of("vpn", "connect").len(), 1);
+    check_connect_sinks(&harness, &marker, id).await;
+    marker.process();
     marker.complete();
 }
