@@ -6,7 +6,9 @@ use std::{fs::File, io::Read, os::unix::fs::MetadataExt};
 use tokio::sync::oneshot;
 
 mod operation;
-pub use operation::Operation;
+use operation::Operation;
+mod service;
+pub use service::{Broker, Registration, INTERFACE, PATH};
 
 #[derive(Clone, Copy)]
 pub enum Purpose {

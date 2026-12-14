@@ -57,7 +57,7 @@ async fn client(bus: &private_bus::PrivateBus) -> Connection {
 
 #[tokio::test]
 async fn machine_credential_requires_the_authorized_operation_and_continuous_daemon_ownership() {
-    use niti_secrets::{machine::{Grant, Operation, Purpose, Store}, Failure};
+    use niti_secrets::{machine::{Broker as MachineBroker, Purpose, Store, INTERFACE, PATH}, Failure};
     use std::{fs, os::unix::fs::PermissionsExt};
 
     let Some(marker) = leaks::Marker::isolated() else { return };
@@ -66,46 +66,61 @@ async fn machine_credential_requires_the_authorized_operation_and_continuous_dae
     let broker = client(&bus).await;
     let other = client(&bus).await;
     daemon.request_name(WELL_KNOWN_NAME).await.unwrap();
-    let owner = daemon.unique_name().unwrap();
     let uid = rustix::process::getuid().as_raw();
     let directory = tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700))
         .tempdir().unwrap();
     let path = directory.path().join(format!("niti.wifi-psk.{}", "ab".repeat(32)));
     fs::write(&path, marker.bytes()).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o400)).unwrap();
-    let store = Arc::new(Store::new(fs::File::open(directory.path()).unwrap()).unwrap());
-    let issue = || Grant::issue(Purpose::WifiPsk, [0xab; 32]);
-    let bind = |uid, permit| Operation::bind(&broker, uid, "connect", store.clone(), permit);
-    let refuse = |_: &[u8]| panic!("unauthorized credential dispatch");
-    let (_grant, permit) = issue();
-    assert!(matches!(bind(uid.wrapping_add(1), permit).await, Err(Failure::AuthRequired)));
-    let (_grant, permit) = issue();
-    let mut operation = bind(uid, permit).await.unwrap();
-    assert_eq!(operation.apply(other.unique_name().unwrap(), "connect", refuse).await,
-               Err(Failure::AuthRequired));
-    assert_eq!(operation.apply(owner, "other", refuse).await, Err(Failure::AuthRequired));
+    let store = || Store::new(fs::File::open(directory.path()).unwrap()).unwrap();
+    let refuse = |_: &[u8]| Err(Failure::ServiceUnavailable);
+    let wrong = MachineBroker::register(&client(&bus).await, uid.wrapping_add(1), store()).await.unwrap();
+    assert!(matches!(wrong.admit("connect", Purpose::WifiPsk, [0xab; 32], refuse).await,
+                     Err(Failure::AuthRequired)));
+    let service = MachineBroker::register(&broker, uid, store()).await.unwrap();
+    let destination = broker.unique_name().unwrap().as_str();
+    let owner = Proxy::new(&daemon, destination, PATH, INTERFACE).await.unwrap();
+    let stranger = Proxy::new(&other, destination, PATH, INTERFACE).await.unwrap();
+    let check_error = |reply: zbus::Result<zbus::Message>, expected: &str| {
+        let Err(zbus::Error::MethodError(name, _, message)) = reply else {
+            panic!("expected machine broker refusal");
+        };
+        assert!(name.as_str() == expected);
+        marker.check("machine refusal", message.data().bytes());
+        assert!(message.data().fds().is_empty());
+    };
+    let denied = "org.niti.MachineSecret1.Error.Denied";
     let expected = marker.bytes().to_vec();
-    operation.apply(owner, "connect", move |value| {
-        assert!(value == expected);
-        Ok(())
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let operation = service.admit("connect", Purpose::WifiPsk, [0xab; 32], move |value| {
+        tx.send(value == expected).map_err(|_| Failure::ServiceUnavailable)
     }).await.unwrap();
-    assert_eq!(operation.apply(owner, "connect", refuse).await, Err(Failure::AuthRequired));
-    let (grant, permit) = issue();
-    let mut revoked = bind(uid, permit).await.unwrap();
-    grant.revoke();
-    assert_eq!(revoked.apply(owner, "connect", refuse).await, Err(Failure::AuthRequired));
-    let (_grant, permit) = issue();
-    let mut stale = bind(uid, permit).await.unwrap();
+    let request = (operation.slot(), "connect");
+    check_error(stranger.call_method("Apply", &request).await, denied);
+    check_error(owner.call_method("Apply", &(operation.slot(), "other")).await, denied);
+    let success = owner.call_method("Apply", &request).await.unwrap();
+    marker.check("machine success", success.data().bytes());
+    assert!(success.data().fds().is_empty());
+    let (): () = success.body().deserialize().unwrap();
+    assert!(rx.await.unwrap());
+    check_error(owner.call_method("Apply", &request).await, denied);
+    let admit = || service.admit("connect", Purpose::WifiPsk, [0xab; 32], refuse);
+    let revoked = admit().await.unwrap();
+    let stale_slot = revoked.slot();
+    drop(revoked);
+    let unavailable = admit().await.unwrap();
+    check_error(owner.call_method("Apply", &(stale_slot, "connect")).await, denied);
+    check_error(owner.call_method("Apply", &(unavailable.slot(), "connect")).await,
+                "org.niti.MachineSecret1.Error.Unavailable");
+    let stale = admit().await.unwrap();
     daemon.release_name(WELL_KNOWN_NAME).await.unwrap();
     daemon.request_name(WELL_KNOWN_NAME).await.unwrap();
-    assert_eq!(stale.apply(owner, "connect", refuse).await, Err(Failure::AuthRequired));
-    let (_grant, permit) = issue();
-    let mut replaced = bind(uid, permit).await.unwrap();
+    check_error(owner.call_method("Apply", &(stale.slot(), "connect")).await, denied);
+    let replaced = admit().await.unwrap();
     daemon.release_name(WELL_KNOWN_NAME).await.unwrap();
     other.request_name(WELL_KNOWN_NAME).await.unwrap();
-    assert_eq!(replaced.apply(other.unique_name().unwrap(), "connect", refuse).await,
-               Err(Failure::AuthRequired));
-    assert_eq!(replaced.apply(owner, "connect", refuse).await, Err(Failure::AuthRequired));
+    check_error(stranger.call_method("Apply", &(replaced.slot(), "connect")).await, denied);
+    check_error(owner.call_method("Apply", &(replaced.slot(), "connect")).await, denied);
     marker.tree(bus.dir().path());
     marker.process();
     marker.complete();

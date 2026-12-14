@@ -11,7 +11,7 @@ pub struct Operation {
     owner: OwnedUniqueName,
     changes: Pin<Box<dyn Stream<Item = ()> + Send>>,
     connection: Connection,
-    permit: Option<Permit>,
+    permit: Permit,
     store: Arc<Store>,
 }
 
@@ -41,24 +41,21 @@ impl Operation {
             owner,
             changes,
             connection: connection.clone(),
-            permit: Some(permit),
+            permit,
             store,
         })
     }
 
-    /// `sender` comes from the header on the bound bus. The provider handoff
-    /// must be nonblocking; only file I/O runs on the blocking worker.
-    pub async fn apply(
-        &mut self,
-        sender: &UniqueName<'_>,
-        operation: &str,
+    pub(super) fn matches(&self, sender: &UniqueName<'_>, operation: &str) -> bool {
+        sender.as_str() == self.owner.as_str() && operation == self.id
+    }
+
+    pub(super) async fn apply(
+        mut self,
         provider: impl FnOnce(&[u8]) -> Result<(), Failure> + Send,
     ) -> Result<(), Failure> {
-        if sender.as_str() != self.owner.as_str() || operation != self.id {
-            return Err(Failure::AuthRequired);
-        }
-        let permit = self.permit.take().ok_or(Failure::AuthRequired)?;
-        let store = self.store.clone();
+        let permit = self.permit;
+        let store = self.store;
         let prepared = tokio::task::spawn_blocking(move || store.prepare(permit)).await
             .map_err(|_| Failure::ServiceUnavailable)?;
         let bus = DBusProxy::new(&self.connection).await.map_err(|_| Failure::ServiceUnavailable)?;
