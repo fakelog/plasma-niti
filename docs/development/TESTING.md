@@ -204,14 +204,19 @@ polkit, установленным клиентом или личными клю
 Клиент системного доверия проверяется в выделенной ВМ из корня репозитория:
 
 ```sh
-make -C sfera build/trust-client-test
+make -C sfera build/trust-client-test build/trust-panel-test
 python3 -B sfera/tests/run-machine-service-test.py --trust sfera/build/trust-client-test
+python3 -B sfera/tests/run-machine-service-test.py --trust sfera/build/trust-panel-test
 ```
 
 Флаг `--trust` направляет клиент на приватную шину с заглушкой Niti.
 Тест различает пустой список, ошибку и неверную сигнатуру ответа,
 проверяет пустые и повторяющиеся метки, привязку `SetTrust` к снимку
 и проверку токена ответа. KCM и службы Niti не запускаются.
+Отдельный `trust-panel-test` (MED-65) проверяет виджет offscreen: оба
+списка после смены владельца, отказ, недоступность, пустой ответ и
+сохранение предупреждения до успешного ручного обновления. Итог операции
+передаётся прямо обработчику виджета, без вызова `SetTrust`.
 Проверки разбора ответа агента на стороне демона
 выбираются командой `cargo test --offline --locked -p niti-daemon --lib other::tests`.
 

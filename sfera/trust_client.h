@@ -26,15 +26,18 @@ class TrustClient : public QObject {
 public:
     enum class Outcome { Success, Unavailable, Denied, NotInstalled, Unknown, Failed };
 
-    explicit TrustClient(QDBusConnection bus, QObject *parent = nullptr)
+    explicit TrustClient(QDBusConnection bus, QObject *parent = nullptr,
+                         std::function<void(bool)> ownerChanged = {})
         : QObject(parent), m_bus(std::move(bus))
     {
         auto *watcher = new QDBusServiceWatcher(service(), m_bus,
             QDBusServiceWatcher::WatchForOwnerChange, this);
         connect(watcher, &QDBusServiceWatcher::serviceOwnerChanged, this,
-                [this] {
+                [this, ownerChanged = std::move(ownerChanged)](const QString &, const QString &, const QString &owner) {
                     ++m_ownerEpoch;
                     invalidateSnapshot();
+                    if (ownerChanged)
+                        ownerChanged(!owner.isEmpty());
                 });
     }
 

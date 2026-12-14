@@ -1246,6 +1246,7 @@ private:
 };
 
 class TrustPanel : public QWidget {
+    friend class TrustPanelTest;
 public:
     explicit TrustPanel(QWidget *parent) : QWidget(parent)
     {
@@ -1308,14 +1309,10 @@ public:
         if (m_client)
             return;
         const auto bus = QDBusConnection::systemBus();
-        m_client = new TrustClient(bus, this);
-        auto *ownerWatcher = new QDBusServiceWatcher(QStringLiteral("org.niti.v1"), bus,
-            QDBusServiceWatcher::WatchForOwnerChange, this);
-        connect(ownerWatcher, &QDBusServiceWatcher::serviceOwnerChanged, this,
-            [this](const QString &, const QString &, const QString &newOwner) {
-                m_writerUnavailable = false;
-                refresh(newOwner.isEmpty() ? Refresh::Offline : Refresh::Automatic);
-            });
+        m_client = new TrustClient(bus, this, [this](bool available) {
+            m_writerUnavailable = false;
+            refresh(available ? Refresh::Automatic : Refresh::Offline);
+        });
         refresh(Refresh::Automatic);
     }
 
