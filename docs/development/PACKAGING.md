@@ -96,6 +96,12 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
   [ADR 0013](../adr/0013-one-shot-trust-writer.md). Пока он только собирается,
   не устанавливается и не активируется. Для переключения нужен путь
   `/usr/lib/niti/niti-trust-session` в активном локальном сеансе.
+  [Политика получателя](../../dbus/org.niti.TrustLauncher1.conf) пока
+  проверяется только на приватной шине. Она разрешает владение именами
+  с префиксом `org.niti.TrustLauncher1`, а вызовы `Ready` и `Launch` —
+  демону `niti`. Префикс не связывает суффикс имени с UID: чужой процесс
+  может занять имя и помешать запуску, но проверка UID владельца и сеанса
+  в демоне не допускает передачу ему операции.
   Дочерний процесс после `Arm` заменяет себя через `exec` на
   `/usr/bin/pkexec --disable-internal-agent /usr/lib/niti/niti-helper trust`:
   stdin предназначен для `trust_dispatch`, не для текстовой аутентификации.

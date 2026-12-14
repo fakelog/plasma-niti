@@ -506,6 +506,49 @@ async fn every_store_method_denies_a_mismatched_uid_on_the_private_bus() {
 }
 
 #[tokio::test]
+async fn launcher_policy_routes_only_daemon_calls_to_the_unique_owner() {
+    struct Receiver;
+    #[interface(name = "org.niti.TrustLauncher1")]
+    impl Receiver {
+        fn ready(&self) -> bool { true }
+        fn launch(&self, id: &str) -> String { id.to_owned() }
+        fn unrelated(&self) {}
+    }
+
+    let uid = nix::unistd::Uid::current().as_raw();
+    let name = format!("org.niti.TrustLauncher1.u{uid}");
+    let path = "/org/niti/TrustLauncher1";
+    for authorized in [true, false] {
+        let role = if authorized { uid.to_string() } else if uid == 0 { "nobody".into() } else { "root".into() };
+        let policy = include_str!("../../../dbus/org.niti.TrustLauncher1.conf")
+            .replace("user=\"niti\"", &format!("user=\"{role}\""))
+            .replace("<busconfig>", r#"<busconfig><policy context="default">
+                <deny own="*"/>
+                <deny send_type="method_call"/>
+                <allow send_destination="org.freedesktop.DBus"/>
+                </policy>"#);
+        let bus = PrivateBus::start_with_policy(Some(&policy));
+        let server = connect(&bus.address()).await;
+        let client = connect(&bus.address()).await;
+        server.object_server().at(path, Receiver).await.unwrap();
+        server.request_name(name.as_str()).await.unwrap();
+        assert_denied(server.request_name("org.niti.TrustStore1").await);
+        let proxy = Proxy::new(&client, server.unique_name().unwrap().as_str(), path,
+            "org.niti.TrustLauncher1").await.unwrap();
+        let ready = proxy.call::<_, _, bool>("Ready", &()).await;
+        let launch = proxy.call::<_, _, String>("Launch", &("fixture",)).await;
+        if authorized {
+            assert!(ready.unwrap());
+            assert_eq!(launch.unwrap(), "fixture");
+        } else {
+            assert_denied(ready);
+            assert_denied(launch);
+        }
+        assert_denied(proxy.call::<_, _, ()>("Unrelated", &()).await);
+    }
+}
+
+#[tokio::test]
 async fn packaged_bus_policy_limits_the_daemon_to_read_methods() {
     let uid = nix::unistd::Uid::current().as_raw();
     // dbus-daemon drops policy blocks for unknown UIDs, even on a private bus.
