@@ -42,6 +42,19 @@ pub async fn serve(
     authorizer: Authorizer,
     milestone: String,
 ) -> Result<(), Box<dyn Error>> {
+    register_interfaces(connection.clone(), api, agent, authorizer, milestone, None).await?;
+    std::future::pending::<()>().await;
+    Ok(())
+}
+
+pub async fn register_interfaces(
+    connection: zbus::Connection,
+    api: Arc<DaemonApi>,
+    agent: Arc<dyn niti_core::AgentClient>,
+    authorizer: Authorizer,
+    milestone: String,
+    operations: Option<other::secrets::Operations>,
+) -> Result<(), Box<dyn Error>> {
     let emitter = SignalEmitter::new(&connection, OBJECT_PATH)?;
 
     // Initialize EventPublisher - single shared publisher, no polling
@@ -106,6 +119,7 @@ pub async fn serve(
             OBJECT_PATH,
             SecretApi {
                 authorizer: authorizer.clone(),
+                operations,
             },
         )
         .await?;
@@ -118,6 +132,5 @@ pub async fn serve(
         .at(OBJECT_PATH, DiagnosticsApi)
         .await?;
 
-    std::future::pending::<()>().await;
     Ok(())
 }

@@ -215,7 +215,7 @@ impl AuditFixture {
             .unwrap();
         daemon
             .object_server()
-            .at(OBJECT_PATH, SecretApi { authorizer: authorizer.clone() })
+            .at(OBJECT_PATH, SecretApi { authorizer: authorizer.clone(), operations: None })
             .await
             .unwrap();
         daemon

@@ -12,6 +12,7 @@ use crate::{
 };
 
 pub mod trust;
+pub mod secrets;
 
 #[derive(Clone)]
 pub struct CredentialApi {
@@ -308,6 +309,7 @@ impl CredentialApi {
 #[derive(Clone)]
 pub struct SecretApi {
     pub authorizer: Authorizer,
+    pub operations: Option<secrets::Operations>,
 }
 
 #[interface(name = "org.niti.v1.Secret")]
@@ -319,12 +321,17 @@ impl SecretApi {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<(OwnedFd, String, u64)> {
+        let pending = self.operations.as_ref().map(|ops| ops.snapshot(operation_id));
         let attempt = self
             .authorizer
             .begin(connection, &header, "org.niti.v1.secret.authorize", None)
             .await?;
-        let _ = (operation_id, purpose);
-        attempt.finish(Err(error(ApiError::NotInstalled)), "Success")
+        let result = match pending {
+            None => Err(ApiError::NotInstalled),
+            Some(None) => Err(ApiError::InvalidArg),
+            Some(Some(ticket)) => ticket.open(purpose, header.sender(), attempt.uid()),
+        };
+        attempt.finish(result.map_err(error), "Success")
     }
 }
 

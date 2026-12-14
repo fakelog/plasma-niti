@@ -496,7 +496,16 @@ Connecting → ApplyingNetworkPolicy → Connected`, cancel/rollback на шаг
 
 ### 2.6 Проверки на утечку секретов
 
-Целевое (не существует как слой): для каждой операции с `eap_secret`,
+Текущее покрытие [MED-17](https://linear.app/medusium/issue/MED-17):
+`cargo test --offline --locked -p niti-daemon --test secret_dispatch`
+запускает изолированный дочерний процесс с приватной шиной и двумя
+заглушками брокера. Синтетический маркер поступает через stdin. Проверяются
+выдача fd и EOF, ошибка назначения, отказ другому клиенту и отзыв до EOF.
+Проверка охватывает argv и окружение тестового процесса, захваченные
+stdout/stderr, аудит, журнал событий, SQLite и дерево фикстуры. Это не
+проверка реального journald, внешних процессов провайдера или legacy helper.
+
+Целевое полное покрытие: для каждой операции с `eap_secret`,
 `password`, `content_b64` (PKCS#12), закрытым ключом — ни один байт секрета не
 появляется в argv (`/proc/<pid>/cmdline`), stdout/stderr helper, сообщениях
 journald, `swanctl.conf`, `*.secrets.conf`, логах `backend.py`. M0 helper
