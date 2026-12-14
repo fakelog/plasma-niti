@@ -27,6 +27,8 @@ pub struct Registration {
     table: Weak<Table>,
     slot: u64,
     _lease: Lease,
+    #[cfg(feature = "secret-service")]
+    pub(super) deadline: tokio::time::Instant,
 }
 
 impl Registration {
@@ -67,9 +69,15 @@ impl Broker {
             &self.connection, initiator, uid, authorization, ttl_ms,
         ).await?;
         operation.verify().await?;
+        #[cfg(feature = "secret-service")]
+        let deadline = channel.pending.deadline;
         let (send, receive) = oneshot::channel();
         let slot = self.table.insert(operation, Entry { writer: writer.into(), channel, send })?;
-        Ok((Registration { table: Arc::downgrade(&self.table), slot, _lease: lease }, receive))
+        Ok((Registration {
+            table: Arc::downgrade(&self.table), slot, _lease: lease,
+            #[cfg(feature = "secret-service")]
+            deadline,
+        }, receive))
     }
 }
 

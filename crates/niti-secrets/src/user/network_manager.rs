@@ -16,6 +16,10 @@ mod agent;
 pub(super) mod activation;
 #[cfg(feature = "secret-service")]
 pub use agent::Agent;
+#[cfg(feature = "secret-service")]
+mod operation;
+#[cfg(feature = "secret-service")]
+pub use operation::{Target, WifiOperation};
 
 pub struct Profile {
     owner: OwnedUniqueName,

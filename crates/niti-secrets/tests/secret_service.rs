@@ -182,7 +182,7 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
     }
     for (case, active) in [("deactivated", "/a1"), ("profile", "/a2"), ("uuid", "/a3"),
                            ("device", "/a4"), ("replaced", "/a5"), ("lost", "/a6"),
-                           ("invalidated", "/a7"), ("cancel", "/a8"), ("delayed", "/a9"), ("ok", "/a10")] {
+                           ("invalidated", "/a7"), ("cancel", "/a8"), ("delayed", "/a9")] {
         let pending = matches!(case, "delayed" | "deactivated" | "cancel");
         let (observed, read) = oneshot::channel();
         let state = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(if pending { 1 } else { 2 }));
@@ -201,11 +201,7 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
         let name = registrations.try_recv().unwrap();
         let proxy = zbus::Proxy::new(&provider, name.as_str(), "/org/freedesktop/NetworkManager/SecretAgent",
             "org.freedesktop.NetworkManager.SecretAgent").await.unwrap();
-        let value = match case {
-            "delayed" => "synthetic-delayed",
-            "ok" => "synthetic-confirmed",
-            _ => "synthetic-rejected",
-        };
+        let value = if case == "delayed" { "synthetic-delayed" } else { "synthetic-rejected" };
         fs::File::from(writer).write_all(value.as_bytes()).unwrap();
         let path: zbus::OwnedObjectPath = PATH.try_into().unwrap();
         let data: Reply = proxy.call("GetSecrets", &(Saved.get_settings(), path, SECURITY,
@@ -244,7 +240,7 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
             let _ = resume.send(());
         }
         let expected = match case {
-            "delayed" | "ok" => Ok(()),
+            "delayed" => Ok(()),
             "cancel" => Err(Failure::Cancelled),
             _ => Err(Failure::AuthRequired),
         };
@@ -255,5 +251,96 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
             assert!(bytes == saved.as_bytes());
             Ok(())
         }).unwrap();
+    }
+
+    use niti_secrets::user::{self, network_manager::Target};
+    let service = user::Broker::register(broker, uid).await.unwrap();
+    let daemon = Builder::address(address).build().await.unwrap();
+    daemon.request_name("org.niti.v1").await.unwrap();
+    let api = zbus::Proxy::new(&daemon, broker.unique_name().unwrap(), user::PATH, user::INTERFACE)
+        .await.unwrap();
+    server.at("/a10", Active {
+        case: "ok", state: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(2)),
+        observed: std::sync::Mutex::new(None),
+    }).await.unwrap();
+    for id in ["revoked", "expiry", "after-open", "pending", "failed", "connected"] {
+        *device.active.lock().unwrap() = None;
+        let grant = Authorization::granted();
+        let operation = service.admit_wifi(id, user.unique_name().unwrap().clone(), &grant, 10000,
+            Target { provider_uid: uid, uuid: UUID.into(), ssid: "Lab".into(),
+                     device: DEVICE.try_into().unwrap() }).await.unwrap();
+        let request = (operation.slot(), id);
+        let dedicated = Builder::address(address).build().await.unwrap();
+        if id == "revoked" {
+            drop(grant);
+            assert!(api.call::<_, _, zbus::OwnedFd>("Open", &request).await.is_err());
+            assert_eq!(operation.run(dedicated, |_, _, _| async {
+                panic!("activation after revocation")
+            }).await, Err(Failure::AuthRequired));
+            continue;
+        }
+        if id == "expiry" {
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(10)).await;
+            let expired = operation.run(dedicated, |_, _, _| async {
+                panic!("activation after expiry")
+            }).await;
+            tokio::time::resume();
+            assert_eq!(expired, Err(Failure::ServiceUnavailable));
+            assert!(api.call::<_, _, zbus::OwnedFd>("Open", &request).await.is_err());
+            continue;
+        }
+        let writer: zbus::OwnedFd = api.call("Open", &request).await.unwrap();
+        fs::File::from(std::os::fd::OwnedFd::from(writer)).write_all(b"synthetic-confirmed").unwrap();
+        if id == "after-open" {
+            drop(grant);
+            assert_eq!(operation.run(dedicated, |_, _, _| async {
+                panic!("activation after channel revocation")
+            }).await, Err(Failure::AuthRequired));
+            continue;
+        }
+        if id == "pending" {
+            let result = operation.run(dedicated, |_, _, _| async move {
+                drop(grant);
+                std::future::pending().await
+            }).await;
+            assert_eq!(result, Err(Failure::AuthRequired));
+            registrations.try_recv().unwrap();
+            continue;
+        }
+        let mut before = Vec::new();
+        store.apply(|bytes| {
+            assert!(bytes != b"synthetic-confirmed");
+            before.extend_from_slice(bytes);
+            Ok(())
+        }).unwrap();
+        let provider = &provider;
+        let registrations = &mut registrations;
+        let device = &device;
+        let outcome = operation.run(dedicated, |owner, path, selected| async move {
+            assert_eq!(owner.as_str(), provider.unique_name().unwrap().as_str());
+            assert_eq!(path.as_str(), PATH);
+            assert_eq!(selected.as_str(), DEVICE);
+            let name = registrations.try_recv().unwrap();
+            if id == "failed" {
+                return Err(Failure::ServiceUnavailable);
+            }
+            let agent = zbus::Proxy::new(provider, name.as_str(), "/org/freedesktop/NetworkManager/SecretAgent",
+                "org.freedesktop.NetworkManager.SecretAgent").await.unwrap();
+            let data: Reply = agent.call("GetSecrets", &(Saved.get_settings(), path, SECURITY,
+                Vec::<String>::new(), 1u32)).await.unwrap();
+            assert!(data[SECURITY]["psk"].downcast_ref::<&str>().unwrap() == "synthetic-confirmed");
+            *device.active.lock().unwrap() = Some("/a10");
+            Ok("/a10".try_into().unwrap())
+        }).await;
+        if id == "failed" {
+            assert_eq!(outcome, Err(Failure::ServiceUnavailable));
+            store.apply(|bytes| {
+                assert!(bytes == before);
+                Ok(())
+            }).unwrap();
+        } else {
+            outcome.unwrap();
+        }
     }
 }

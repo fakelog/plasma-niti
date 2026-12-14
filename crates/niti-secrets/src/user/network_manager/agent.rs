@@ -38,6 +38,8 @@ impl State {
 pub struct Agent {
     connection: Connection,
     state: Arc<Mutex<State>>,
+    pub(super) owner: OwnedUniqueName,
+    pub(super) path: OwnedObjectPath,
 }
 
 impl Agent {
@@ -77,6 +79,7 @@ impl Agent {
         channel.changes = Box::pin(futures::stream::select(channel.changes, changes));
         let (finished, result) = oneshot::channel();
         let (claim, claimed) = oneshot::channel();
+        let path = profile.path.clone();
         *state.lock().unwrap() = State::Waiting(Box::new(Request { profile, claim }));
         let pending = state.clone();
         tokio::spawn(async move {
@@ -84,7 +87,8 @@ impl Agent {
             *pending.lock().unwrap() = State::Finished;
             let _ = finished.send(outcome);
         });
-        Ok((Self { connection, state }, result))
+        drop(manager);
+        Ok((Self { connection, state, owner, path }, result))
     }
 
     async fn serve(
