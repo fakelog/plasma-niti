@@ -14,6 +14,48 @@ const OUTPUTS: [&str; 6] = [
     "java-cacerts.jks",
 ];
 const RECORD: &str = "exchange-v2.json";
+const SEAL: &str = "retirement.sha256";
+
+fn retirement_digest(work: &Directory) -> Result<[u8; 32], Error> {
+    let mut digest = Sha256::new();
+    let mut stack = vec![(String::new(), Directory::open(work, "input")?),
+        ("links".into(), Directory::open(work, "links")?),
+        ("next".into(), Directory::open(work, "next")?)];
+    for name in names(work)? {
+        if !matches!(name.as_str(), "input" | "links" | "next" | RECORD | SEAL) {
+            return Err(Error::Conflict);
+        }
+    }
+    digest.update(Sha256::digest(work.read(RECORD)?.ok_or(Error::Conflict)?));
+    while let Some((path, dir)) = stack.pop() {
+        digest.update(Sha256::digest(path.as_bytes()));
+        digest.update(identity(&dir)?.1.to_le_bytes());
+        let mut entries = names(&dir)?;
+        entries.sort();
+        digest.update((entries.len() as u64).to_le_bytes());
+        for name in entries {
+            let stat = fs::statat(&dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(|_| Error::Conflict)?;
+            digest.update(Sha256::digest(name.as_bytes()));
+            digest.update(stat.st_ino.to_le_bytes());
+            digest.update(stat.st_mode.to_le_bytes());
+            match FileType::from_raw_mode(stat.st_mode as RawMode) {
+                FileType::Directory if matches!((path.as_str(), name.as_str()),
+                    ("", "trust-source") | ("/trust-source", "anchors") | ("next", "cadir")) => {
+                    stack.push((format!("{path}/{name}"), Directory::open(&dir, &name)?));
+                }
+                FileType::RegularFile => digest.update(Sha256::digest(dir.read(&name)?.ok_or(Error::Conflict)?)),
+                FileType::Symlink => digest.update(Sha256::digest(link(&dir, &name)?.ok_or(Error::Conflict)?)),
+                _ => return Err(Error::Conflict),
+            }
+        }
+    }
+    Ok(digest.finalize().into())
+}
+
+pub(in crate::managed_trust) fn sealed(work: &Directory) -> Result<bool, Error> {
+    let Some(saved) = work.read(SEAL)? else { return Ok(false) };
+    Ok(saved.as_slice() == retirement_digest(work)?)
+}
 
 fn locked(parent: &Directory, name: &str) -> Result<Directory, Error> {
     let mut dir = Directory::open(parent, name)?;
@@ -59,6 +101,7 @@ fn signature(dir: &Directory, cadir: &Directory) -> Result<[u8; 32], Error> {
 }
 
 pub struct Publication {
+    reopened: bool,
     pub(crate) fingerprint: [u8; 32],
     pub(crate) anchor_mode: u32,
     change: Change,
@@ -137,7 +180,7 @@ impl Publication {
             work.replace(RECORD, &image)?;
         }
         let fingerprint = Sha256::digest(image).into();
-        Ok(Self { fingerprint, anchor_mode, change: change.clone(), ca, work, previous, next, links })
+        Ok(Self { reopened: reopen, fingerprint, anchor_mode, change: change.clone(), ca, work, previous, next, links })
     }
 
     fn check_java(certs: &Directory) -> Result<(), Error> {
@@ -181,6 +224,14 @@ impl Publication {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn seal(&self) -> Result<(), Error> {
+        // Recovery verifies publication, not the provenance of abandoned inputs.
+        if self.reopened {
+            return Ok(());
+        }
+        self.work.replace(SEAL, &retirement_digest(&self.work)?)
     }
 
     fn transition(&mut self, publish: bool) -> Result<(), Error> {

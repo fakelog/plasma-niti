@@ -61,12 +61,31 @@ impl Directory {
         };
         dir.lock_exclusive()?;
         let stat = fs::fstat(&dir).map_err(|_| Error::Failed)?;
-        if stat.st_mode & 0o7777 != 0o700 {
+        if !matches!(stat.st_mode & 0o7777, 0o700 | 0o2700) {
             return Err(Error::Conflict);
         }
-        let archive = format!("{name}.saved-{}-{}", stat.st_dev, stat.st_ino);
-        fs::renameat_with(self, name, self, archive.as_str(), fs::RenameFlags::NOREPLACE)
+        let retired = if super::arch::sealed(&dir).unwrap_or(false) {
+            ".niti-retired"
+        } else {
+            ".niti-preserved"
+        };
+        let destination = match Self::open(self, retired) {
+            Ok(destination) => destination,
+            Err(Error::NotFound) => self.create_private(retired)?,
+            Err(err) => return Err(err),
+        };
+        match fs::fstat(&destination).map_err(|_| Error::Failed)?.st_mode & 0o7777 {
+            0o700 => {}
+            0o2700 => {
+                fs::fchmod(&destination, Mode::from_raw_mode(0o700)).map_err(|_| Error::Failed)?;
+                destination.sync()?;
+            }
+            _ => return Err(Error::Conflict),
+        }
+        let archive = format!("{}-{}", stat.st_dev, stat.st_ino);
+        fs::renameat_with(self, name, &destination, archive.as_str(), fs::RenameFlags::NOREPLACE)
             .map_err(|_| Error::Conflict)?;
+        destination.sync()?;
         self.sync()
     }
 

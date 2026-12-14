@@ -351,7 +351,12 @@ impl Backend for FixtureBackend {
             }
             plan.verify(finished.outcome == Ok(Outcome::Applied))?;
         }
-        self.journal.finish(finished)
+        self.journal.finish(finished)?;
+        if let Outputs::Arch(plan) = &self.outputs {
+            // A missing seal preserves the snapshot; it cannot undo a durable receipt.
+            let _ = plan.seal();
+        }
+        Ok(())
     }
 }
 

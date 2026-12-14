@@ -301,7 +301,7 @@ fn link_plan_publish_and_rollback_against_update_ca_trust_cadir() {
 #[test]
 fn journal_decides_arch_recovery_after_process_exit() {
     use std::io::Write;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     const STAGE: &str = "NITI_ARCH_JOURNAL_CHILD";
     let change = addition();
     if let Ok(stage) = std::env::var(STAGE) {
@@ -346,7 +346,7 @@ fn journal_decides_arch_recovery_after_process_exit() {
         assert!(!anchor.try_exists().unwrap());
         assert!(!base.join(STATE).join("journal.json").try_exists().unwrap());
         fs::remove_file(&candidates).unwrap();
-        fs::rename(moved, candidates).unwrap();
+        fs::rename(moved, &candidates).unwrap();
         let mut failed = generator(base, true).unwrap();
         assert_eq!(base.join(WORK).metadata().unwrap().permissions().mode() & 0o7777, 0o700);
         let denied_output = base.join(WORK).join("next");
@@ -361,7 +361,18 @@ fn journal_decides_arch_recovery_after_process_exit() {
         drop(failed);
         let sentinel = base.join(WORK).join("foreign");
         fs::write(&sentinel, b"preserve").unwrap();
-        let saved = File::open(&sentinel).unwrap();
+        fs::write(base.join(WORK).join(".niti-temp-1-0"), b"partial").unwrap();
+        let retired = base.join("etc/ca-certificates/.niti-retired");
+        let preserved = base.join("etc/ca-certificates/.niti-preserved");
+        let mut refused = generator(base, false).unwrap();
+        symlink(&candidates, &preserved).unwrap();
+        assert_eq!(set_trust(&mut refused, &change), Err(Error::ServiceUnavailable));
+        assert_eq!(fs::read(&sentinel).unwrap(), b"preserve");
+        assert!(!retired.try_exists().unwrap());
+        assert_eq!(fs::read(candidates.join(&name)).unwrap(), pem);
+        assert!(refused.pending().unwrap().is_none());
+        fs::remove_file(&preserved).unwrap();
+        drop(refused);
         let mut child = Command::new(std::env::current_exe().unwrap());
         child.current_dir(base).env_clear().env(STAGE, stage)
             .args(["--exact", std::thread::current().name().unwrap()]);
@@ -369,8 +380,10 @@ fn journal_decides_arch_recovery_after_process_exit() {
             child.env("LD_LIBRARY_PATH", path);
         }
         assert!(child.status().unwrap().success());
-        assert_eq!(saved.metadata().unwrap().nlink(), 1);
-        assert!(!sentinel.try_exists().unwrap());
+        assert!(!retired.try_exists().unwrap());
+        let saved = fs::read_dir(&preserved).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(fs::read(saved.join("foreign")).unwrap(), b"preserve");
+        assert_eq!(fs::read(saved.join(".niti-temp-1-0")).unwrap(), b"partial");
         assert!(verify_leaf(&certs));
         let published = fs::read(&java).unwrap();
         assert_eq!(extracted.metadata().unwrap().permissions().mode() & 0o777, 0o755);
@@ -392,6 +405,7 @@ fn journal_decides_arch_recovery_after_process_exit() {
         let applied = stage == "applied";
         if !applied {
             assert!(FixtureBackend::generate_arch(&store, false).is_err());
+            assert!(!retired.try_exists().unwrap());
             let ssl = base.join("etc/ssl");
             let moved = base.join("moved-ssl");
             fs::rename(&ssl, &moved).unwrap();
@@ -445,6 +459,7 @@ fn journal_decides_arch_recovery_after_process_exit() {
             let previous = fs::read(work.join("next/java-cacerts.jks")).unwrap();
             let mut remove = generator(base, false).unwrap();
             assert_eq!(set_trust(&mut remove, &change), Ok(Outcome::Applied));
+            assert!(!retired.try_exists().unwrap());
             assert_eq!(fs::read(work.join("next/java-cacerts.jks")).unwrap(), previous);
             fs::rename(offline, vendor).unwrap();
             let removal = Change { operation_id: "arch-remove".into(), trusted: false, ..change.clone() };
@@ -459,7 +474,11 @@ fn journal_decides_arch_recovery_after_process_exit() {
             assert_eq!(fs::read(&anchor).unwrap(), pem);
             assert!(verify_leaf(&certs));
             fs::remove_file(duplicate).unwrap();
+            fs::create_dir(&retired).unwrap();
+            fs::set_permissions(&retired, fs::Permissions::from_mode(0o2700)).unwrap();
             assert_eq!(set_trust(&mut remove, &removal), Ok(Outcome::Applied));
+            assert_eq!(retired.metadata().unwrap().permissions().mode() & 0o7777, 0o700);
+            assert_eq!(fs::read_dir(&retired).unwrap().count(), 1);
             assert!(!anchor.try_exists().unwrap());
             assert!(!verify_leaf(&certs));
             assert_eq!(fs::read(&java).unwrap(), previous);
@@ -518,6 +537,7 @@ fn removing_niti_anchor_respects_vendor_trust_and_local_distrust() {
             writer.replace_anchor(&change.credential_id, None).unwrap();
         }
         drop(writer);
+        fs::write(base.join(WORK).join("input/foreign"), b"before-recovery").unwrap();
         let recovered = FixtureBackend::open_arch(&File::open(base).unwrap(), &interrupted).unwrap();
         drop(recovered);
         assert_eq!(fs::read(&anchor).unwrap(), pem);
@@ -536,6 +556,20 @@ fn removing_niti_anchor_respects_vendor_trust_and_local_distrust() {
         assert!(!base.join(ANCHORS).join(&name).try_exists().unwrap());
         assert!(!base.join(CANDIDATES).try_exists().unwrap());
         assert_eq!(fs::read(base.join("offline").join(&name)).unwrap(), pem);
+        assert_eq!(verify_leaf(&certs), !blocked);
+        let saved = fs::read_dir(ca.join(".niti-preserved")).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(fs::read(saved.join("input/foreign")).unwrap(), b"before-recovery");
+        drop(remove);
+        fs::write(base.join(WORK).join("next/foreign"), b"nested").unwrap();
+        fs::rename(base.join("offline"), base.join(CANDIDATES)).unwrap();
+        let mut again = generator(base, false).unwrap();
+        let readd = Change { operation_id: "readd".into(), trusted: true, ..removal };
+        assert_eq!(set_trust(&mut again, &readd), Ok(Outcome::Applied));
+        let nested = fs::read_dir(ca.join(".niti-preserved")).unwrap()
+            .map(|entry| entry.unwrap().path().join("next/foreign"))
+            .find(|path| path.try_exists().unwrap()).unwrap();
+        assert_eq!(fs::read(nested).unwrap(), b"nested");
+        assert_eq!(fs::read(base.join(CANDIDATES).join(&name)).unwrap(), pem);
         assert_eq!(verify_leaf(&certs), !blocked);
         assert_eq!(fs::read(vendor).unwrap(), pem);
         if blocked {

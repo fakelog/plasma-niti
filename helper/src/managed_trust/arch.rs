@@ -8,6 +8,7 @@ use crate::errors::Error;
 
 mod publication;
 pub use publication::Publication;
+pub(super) use publication::sealed;
 
 pub(super) fn extract(
     vendor: &Directory, local: &Directory, projection: &Directory, output: &Directory,
