@@ -505,6 +505,11 @@ Connecting → ApplyingNetworkPolicy → Connected`, cancel/rollback на шаг
 stdout/stderr, аудит, журнал событий, SQLite и дерево фикстуры. Это не
 проверка реального journald, внешних процессов провайдера или legacy helper.
 
+`cargo test --offline --locked -p niti-secrets --test channel` проверяет
+приём в брокере: последний писатель закрывает канал, 4096 байт допустимы,
+лишний байт отклоняется без ожидания EOF. Отзыв и истечение срока до
+приёма исключают передачу данных провайдеру. Тест не запускает службу.
+
 Целевое полное покрытие: для каждой операции с `eap_secret`,
 `password`, `content_b64` (PKCS#12), закрытым ключом — ни один байт секрета не
 появляется в argv (`/proc/<pid>/cmdline`), stdout/stderr helper, сообщениях

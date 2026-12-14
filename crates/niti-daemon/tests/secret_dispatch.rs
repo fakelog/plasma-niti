@@ -1,5 +1,5 @@
 use std::{
-    io::{pipe, PipeReader, Read, Write},
+    io::{pipe, Write},
     os::fd::OwnedFd,
     sync::{Arc, Mutex},
 };
@@ -19,7 +19,7 @@ mod leaks;
 
 struct Endpoint {
     scope: Scope,
-    reader: Mutex<Option<PipeReader>>,
+    reader: Mutex<Option<(niti_secrets::Lease, Option<niti_secrets::Pending>)>>,
 }
 
 impl Endpoint {
@@ -36,9 +36,10 @@ impl Broker for Endpoint {
         if self.scope != request.scope {
             return Err(ApiError::AuthRequired);
         }
-        let (reader, writer) = pipe().unwrap();
-        *self.reader.lock().unwrap() = Some(reader);
-        Ok((OwnedFd::from(writer).into(), OperationId::new().to_string(), 30000))
+        let (writer, lease, pending) =
+            niti_secrets::channel(30000).map_err(|_| ApiError::ServiceUnavailable)?;
+        *self.reader.lock().unwrap() = Some((lease, Some(pending)));
+        Ok((writer.into(), OperationId::new().to_string(), 30000))
     }
 
     fn revoke(&self, _: &Request) {
@@ -185,17 +186,20 @@ async fn only_the_initiating_connection_can_open_the_selected_broker_once() {
             let bytes = marker.bytes();
             writer.write_all(bytes).unwrap();
             marker.process();
-            let mut received = vec![0; bytes.len()];
-            selected.reader.lock().unwrap().as_mut().unwrap().read_exact(&mut received).unwrap();
-            assert!(received == bytes);
+            let pending = selected.reader.lock().unwrap().as_mut().unwrap().1.take().unwrap();
+            let receive = pending.receive(|received| {
+                assert!(received == bytes);
+                Ok(())
+            });
+            tokio::pin!(receive);
+            assert!(futures::poll!(&mut receive).is_pending());
             if matches!(usage, Use::WifiEap) {
                 drop(writer);
-                let mut tail = [0u8; 1];
-                let mut reader = selected.reader.lock().unwrap().take().unwrap();
-                assert_eq!(reader.read(&mut tail).unwrap(), 0);
+                assert_eq!(receive.await, Ok(()));
                 drop(registration);
             } else {
                 drop(registration);
+                assert_eq!(receive.await, Err(niti_secrets::Failure::Cancelled));
                 assert_eq!(writer.write(&[0]).unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
             }
             refused(authorize(&owner, &id, purpose).await, ApiError::InvalidArg);

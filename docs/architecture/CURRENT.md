@@ -437,8 +437,12 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
 - **Нет Secret Framework**: есть `NITI_SECRET_B64` (M0 env-канал) и
   `niti_secrets` (Secret Service; на KDE обычно `ksecretd`) для Wi-Fi PSK в
   `package/contents/scripts/niti/secrets.py`; `Secret.AuthorizeSecret`
-  объявлен и авторизуется polkit-действием, но возвращает `NotInstalled`
-  (M4). Системного контура секретов (systemd credentials/TPM) нет.
+  в штатном демоне после polkit возвращает `NotInstalled`. Для
+  [MED-34](https://linear.app/medusium/issue/MED-34) реализованы диспетчеризация
+  по допуску живой операции и библиотека приёма канала `crates/niti-secrets`.
+  Демон зависит от библиотеки только в тестах с двумя заглушками брокера
+  ([проверки M4](../development/TESTING.md#26-проверки-на-утечку-секретов)).
+  Системного хранилища секретов (systemd credentials/TPM) пока нет.
 - **Нет полного системного Credential Framework**: `ListCredentials` читает метаданные через
   агента `cert-read`, а `ListTrustAnchors` — метки системных якорей через
   `trust-read` (маршруты чтения метаданных сохранены, авторизация — UID демона);

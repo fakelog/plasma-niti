@@ -457,6 +457,7 @@ dependencies = [
  "libc",
  "niti-core",
  "niti-helper",
+ "niti-secrets",
  "rusqlite",
  "rustix",
  "serde",
@@ -482,6 +483,13 @@ dependencies = [
  "uuid",
  "x509-parser",
  "zbus",
+]
+
+[[package]]
+name = "niti-secrets"
+version = "0.1.0"
+dependencies = [
+ "tokio",
 ]
 
 [[package]]

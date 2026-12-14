@@ -1,5 +1,5 @@
 [workspace]
-members = ["helper", "crates/niti-core", "crates/niti-daemon", "crates/niti-system-agent"]
+members = ["helper", "crates/niti-core", "crates/niti-daemon", "crates/niti-secrets", "crates/niti-system-agent"]
 resolver = "2"
 
 [workspace.package]
