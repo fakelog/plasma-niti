@@ -30,7 +30,7 @@ pub(super) struct Journal {
 impl Journal {
     /// Writes the image only when it is genuinely absent: an existing image is
     /// validated and reused, never repaired or overwritten.
-    pub(super) fn initialize(dir: Directory) -> Result<Self, Error> {
+    pub(super) fn initialize(mut dir: Directory) -> Result<Self, Error> {
         dir.lock_exclusive()?;
         dir.sync()?;
         match dir.read(IMAGE)? {
@@ -47,7 +47,7 @@ impl Journal {
 
     /// A missing or unparsable image leaves the backend unusable instead of
     /// silently starting a fresh journal over unknown rollback state.
-    pub(super) fn open(dir: Directory) -> Result<Self, Error> {
+    pub(super) fn open(mut dir: Directory) -> Result<Self, Error> {
         dir.lock_exclusive()?;
         dir.sync()?;
         let image = dir.read(IMAGE)?.ok_or(Error::ServiceUnavailable)?;

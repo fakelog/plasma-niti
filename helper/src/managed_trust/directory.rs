@@ -16,6 +16,18 @@ static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 pub(super) struct Directory {
     dir: OwnedFd,
     owner: u32,
+    #[cfg(test)]
+    locked: bool,
+}
+
+#[cfg(test)]
+impl Drop for Directory {
+    fn drop(&mut self) {
+        if self.locked {
+            // A forked child can retain the open file description until exec.
+            let _ = fs::flock(&self.dir, FlockOperation::Unlock);
+        }
+    }
 }
 
 impl AsFd for Directory {
@@ -31,7 +43,7 @@ impl Directory {
 
     #[cfg(test)]
     pub(super) fn lock_root(root: &impl AsFd) -> Result<Self, Error> {
-        let dir = Self::open_at(root, ".")?;
+        let mut dir = Self::open_at(root, ".")?;
         dir.lock_exclusive()?;
         Ok(dir)
     }
@@ -63,13 +75,20 @@ impl Directory {
         {
             return Err(Error::Conflict);
         }
-        Ok(Directory { dir, owner: stat.st_uid })
+        Ok(Directory {
+            dir,
+            owner: stat.st_uid,
+            #[cfg(test)]
+            locked: false,
+        })
     }
 
     #[cfg(test)]
-    pub(super) fn lock_exclusive(&self) -> Result<(), Error> {
+    pub(super) fn lock_exclusive(&mut self) -> Result<(), Error> {
         fs::flock(&self.dir, FlockOperation::NonBlockingLockExclusive)
-            .map_err(|_| Error::ServiceUnavailable)
+            .map_err(|_| Error::ServiceUnavailable)?;
+        self.locked = true;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -372,8 +391,8 @@ mod tests {
     fn directory_namespace_is_identified_by_the_open_descriptor() {
         let fixture = Fixture::new();
         std_fs::create_dir(fixture.root.path().join("other")).expect("other");
-        let first = fixture.open("managed");
-        let second = fixture.open("managed");
+        let mut first = fixture.open("managed");
+        let mut second = fixture.open("managed");
         let other = fixture.open("other");
         assert_eq!(first.same_as(&second), Ok(true));
         assert_eq!(first.same_as(&other), Ok(false));
@@ -383,5 +402,9 @@ mod tests {
             Err(Error::ServiceUnavailable)
         );
         assert!(first.lock_exclusive().is_ok());
+        let inherited = first.as_fd().try_clone_to_owned().unwrap();
+        drop(first);
+        assert_eq!(second.lock_exclusive(), Ok(()));
+        drop(inherited);
     }
 }
