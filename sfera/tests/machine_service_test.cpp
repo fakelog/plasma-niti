@@ -4,6 +4,8 @@
 #include "machine_service.h"
 #include "machine_test_panel.h"
 #include "machine_test_keys.h"
+#include "machine_pkcs11.h"
+#include "machine_test_token.h"
 
 #include <QCryptographicHash>
 #include <QDBusArgument>
@@ -344,6 +346,19 @@ private:
 
 // The authority, service and direct test client have separate connections.
 // The panel uses Qt's default systemBus connection on the same private bus.
+QString bindingPath(const QString &directory, const QByteArray &id)
+{
+    return directory + "/" + QString::fromLatin1(id.mid(7)) + ".binding";
+}
+
+bool provision(const QString &directory, const QByteArray &id, const QByteArray &module = "fixture.so")
+{
+    const auto path = bindingPath(directory, id);
+    const auto serial = QByteArray("SFERA-TEST-00001").toHex();
+    return writeFile(path, "v1 " + id + " " + module + " " + serial + " 01\n")
+        && ::chmod(QFile::encodeName(path).constData(), 0640) == 0;
+}
+
 class Fixture {
 public:
     explicit Fixture(const QString &tag)
@@ -866,6 +881,59 @@ private slots:
         QVERIFY(hasAuthorityCheck(fixture, signAction, 0));
         for (const auto &check : fixture.authority().checks())
             QCOMPARE(check.flags, 0u);
+    }
+
+    void persistentBindingRequiresAdministratorAndUniqueObject()
+    {
+        using namespace SferaMachineKeys;
+        Fixture fixture("token");
+        QVERIFY(fixture.prepare());
+        const auto metadata = fixture.metadataDirectory();
+        MachineCatalog catalog(metadata, fixture.certificatesDirectory());
+        const auto der = TestToken::certificate();
+        QByteArray id;
+        QCOMPARE(catalog.importCertificate(der, id), MachineCatalog::Error::None);
+        const auto path = bindingPath(metadata, id);
+        std::unique_ptr<Binding> binding;
+        Pkcs11Provider provider(metadata, TestToken::module());
+        QVERIFY(provision(metadata, id, "../other.so"));
+        QCOMPARE(provider.resolve(id, binding), Error::Failed);
+        QVERIFY(provision(metadata, id));
+        if (::getuid() != 0) {
+            Pkcs11Provider production(metadata);
+            QCOMPARE(production.resolve(id, binding), Error::StorageUnavailable);
+        }
+        QVERIFY(::chmod(QFile::encodeName(path).constData(), 0660) == 0);
+        QCOMPARE(provider.resolve(id, binding), Error::StorageUnavailable);
+        QVERIFY(provision(metadata, id));
+        TestToken::available = false;
+        const auto reset = qScopeGuard([] {
+            TestToken::available = true;
+            TestToken::duplicate = TestToken::extractable = false;
+        });
+        QCOMPARE(provider.resolve(id, binding), Error::ProviderUnavailable);
+        TestToken::available = true;
+        TestToken::extractable = true;
+        QCOMPARE(provider.resolve(id, binding), Error::ProviderUnavailable);
+        TestToken::extractable = false;
+        TestToken::duplicate = true;
+        QCOMPARE(provider.resolve(id, binding), Error::Failed);
+        TestToken::duplicate = false;
+        QCOMPARE(provider.resolve(id, binding), Error::None);
+        std::unique_ptr<Binding> competing;
+        QCOMPARE(provider.resolve(id, competing), Error::Busy);
+        binding.reset();
+        QVERIFY(fixture.serve(::getuid(), &provider));
+        QVERIFY(fixture.client().registerService("org.niti.v1"));
+        const auto release = qScopeGuard([&] { fixture.client().unregisterService("org.niti.v1"); });
+        const auto certId = QString::fromLatin1(id);
+        const auto reply = fixture.callAt(keysPath, keysInterface, "Sign",
+                                          {certId, "rsa-pkcs1-sha256", QByteArray("challenge")});
+        QVERIFY(expectSuccess(reply, "ay", "persistent binding"));
+        QVERIFY(expectSuccess(fixture.deleteCertificate(certId), "", "revoke with certificate"));
+        QCOMPARE(catalog.importCertificate(der, id), MachineCatalog::Error::None);
+        Pkcs11Provider reopened(metadata, TestToken::module());
+        QCOMPARE(reopened.resolve(id, binding), Error::NotBound);
     }
 
     void checksMachineSignatureAndInvalidatesOnDeletion()
@@ -1778,11 +1846,19 @@ static int jointTest(const QString &client)
     for (bool rsa : {false, true}) {
         FixtureProvider provider;
         Fixture fixture(QStringLiteral("joint"));
-        if (!fixture.prepare() || !fixture.serve(::getuid(), &provider))
+        if (!fixture.prepare())
+            return 1;
+        SferaMachineKeys::Pkcs11Provider token(fixture.metadataDirectory(), TestToken::module());
+        SferaMachineKeys::Provider *keys = &provider;
+        if (rsa)
+            keys = &token;
+        if (!fixture.serve(::getuid(), keys))
             return 1;
         MachineCatalog catalog(fixture.metadataDirectory(), fixture.certificatesDirectory());
         QByteArray id;
-        if (catalog.importCertificate(provider.generate(rsa), id) != MachineCatalog::Error::None)
+        const auto der = rsa ? TestToken::certificate() : provider.generate(false);
+        if (catalog.importCertificate(der, id) != MachineCatalog::Error::None
+            || (rsa && !provision(fixture.metadataDirectory(), id)))
             return 1;
         QProcess process;
         process.setProcessChannelMode(QProcess::ForwardedChannels);

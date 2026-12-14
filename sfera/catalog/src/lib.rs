@@ -64,6 +64,7 @@ impl Catalog<'_> {
         let indexed = catalog.index.contains(id)?;
         catalog.files.ensure_leaf(id, der, indexed)?;
         if !indexed {
+            catalog.files.revoke_binding(id)?;
             catalog.index.insert(id)?;
         }
         Ok(())
@@ -91,6 +92,7 @@ impl Catalog<'_> {
         let mut catalog = self.open()?;
         let leaf = catalog.matching_leaf(id)?;
         catalog.files.verify_identity(id, &leaf)?;
+        catalog.files.revoke_binding(id)?;
         catalog.index.delete(id)?;
         catalog.files.cleanup(id);
         Ok(())

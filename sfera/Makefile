@@ -8,18 +8,19 @@ BROKER := Qt6DBus openssl libsecret-1 gio-2.0
 DBUS_TEST := Qt6DBus Qt6Test
 MACHINE_CLIENT_TEST := $(DBUS_TEST) Qt6Widgets
 MACHINE_CLIENT_HEADERS := client_input.h machine_client.h machine_panel.h service_owner.h
-MACHINE_PANEL_TEST_HEADERS := tests/machine_test_panel.h tests/machine_test_bus.h tests/machine_test_keys.h $(MACHINE_CLIENT_HEADERS)
+MACHINE_PANEL_TEST_HEADERS := tests/machine_test_panel.h tests/machine_test_bus.h tests/machine_test_keys.h tests/machine_test_token.h $(MACHINE_CLIENT_HEADERS)
 CERT_TEST := Qt6Test openssl
 CATALOG_TEST := $(CERT_TEST) sqlite3
-MACHINE := Qt6DBus openssl sqlite3
+MACHINE := Qt6DBus openssl sqlite3 p11-kit-1
 MACHINE_TEST := $(MACHINE) Qt6Test Qt6Widgets
-MACHINE_SOURCES := machine_service.cpp machine_authorization.cpp machine_catalog.cpp machine_keys.cpp certificate.cpp
-MACHINE_HEADERS := machine_service.h machine_authorization.h auth.h machine_catalog.h machine_keys.h certificate.h
+MACHINE_SOURCES := machine_service.cpp machine_authorization.cpp machine_catalog.cpp machine_keys.cpp machine_pkcs11.cpp certificate.cpp
+MACHINE_HEADERS := machine_service.h machine_authorization.h auth.h machine_catalog.h machine_keys.h machine_pkcs11.h certificate.h
 RUST_MACHINE_SOURCES := $(subst machine_catalog.cpp,machine_catalog_rust.cpp,$(MACHINE_SOURCES))
 RUST_CATALOG := $(OUT)/cargo/release/libsfera_machine_catalog.a
 RUST_LIBS := $(RUST_CATALOG) -ldl -pthread -lm
 TEST_FIXTURES := $(abspath tests/fixtures)
 FLAGS := -std=c++17 -fPIC -I. $(CPPFLAGS) $(CXXFLAGS)
+$(OUT)/machine-service-test $(OUT)/machine-service-rust-test $(OUT)/sfera-machine-certificates $(OUT)/sfera-machine-certificates-rust: FLAGS += -DSFERA_PKCS11_DIR='"$(shell pkg-config --variable=p11_module_path p11-kit-1)"'
 
 .PHONY: all install
 all: $(OUT)/kcm_sfera.so $(OUT)/sfera-broker $(OUT)/sfera-machine-certificates

@@ -49,7 +49,7 @@ jobs:
     container: archlinux:base-devel
     steps:
       - name: Install build and test dependencies
-        run: pacman -Syu --noconfirm --needed git make gcc pkgconf qt6-base kcmutils kcoreaddons openssl sqlite libsecret glib2-devel dbus python python-dbus python-gobject rust
+        run: pacman -Syu --noconfirm --needed git make gcc pkgconf qt6-base kcmutils kcoreaddons openssl sqlite p11-kit libsecret glib2-devel dbus python python-dbus python-gobject rust
 
       - name: Checkout
         run: |

@@ -13,7 +13,7 @@ const INDEX: &CStr = c"catalog.sqlite3";
 
 pub(super) struct Files {
     _lock: File,
-    _metadata: File,
+    metadata: File,
     certificates: File,
     database: PathBuf,
 }
@@ -91,7 +91,7 @@ impl Files {
         }
         Ok(Self {
             _lock: lock,
-            _metadata: root,
+            metadata: root,
             certificates,
             database,
         })
@@ -184,5 +184,31 @@ impl Files {
             unsafe { libc::unlinkat(self.certificates.as_raw_fd(), name.as_ptr(), 0) };
             let _ = self.certificates.sync_all();
         }
+    }
+
+    pub(super) fn revoke_binding(&self, id: &str) -> Result<(), Error> {
+        let digest = id.strip_prefix("sha256:").ok_or(Failed)?;
+        let name = CString::new(format!("{digest}.binding")).map_err(|_| Failed)?;
+        let directory = self.metadata.as_raw_fd();
+        match open_at(&self.metadata, &name, libc::O_PATH) {
+            Ok(file) => {
+                let info = file.metadata().map_err(|_| Failed)?;
+                if !info.is_file()
+                    || info.nlink() != 1
+                    || (info.uid() != 0 && info.uid() != unsafe { libc::geteuid() })
+                    || (info.mode() & (libc::S_IWGRP | libc::S_IWOTH)) != 0
+                {
+                    return Err(Failed);
+                }
+                if unsafe { libc::unlinkat(directory, name.as_ptr(), 0) } != 0
+                    && io::Error::last_os_error().kind() != io::ErrorKind::NotFound
+                {
+                    return Err(Failed);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(Failed),
+        }
+        self.metadata.sync_all().map_err(|_| StorageUnavailable)
     }
 }

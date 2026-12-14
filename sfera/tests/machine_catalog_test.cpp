@@ -212,6 +212,29 @@ QByteArray fileDigest(const QString &path)
     return hash.result();
 }
 
+QByteArray bindingContent(const QByteArray &id)
+{
+    return QByteArrayLiteral("v1 ") + id + QByteArrayLiteral(" fixture.so 00000000000000000000000000000000 01\n");
+}
+
+bool writeBinding(const QString &path, const QByteArray &content, QFileDevice::Permissions permissions)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly))
+        return false;
+    if (file.write(content) != content.size())
+        return false;
+    file.close();
+    return file.setPermissions(permissions);
+}
+
+bool makeHardLink(const QString &target, const QString &linkPath)
+{
+    const auto encodedTarget = QFile::encodeName(target);
+    const auto encodedLink = QFile::encodeName(linkPath);
+    return ::link(encodedTarget.constData(), encodedLink.constData()) == 0;
+}
+
 // The v1 index schema is identified by these exact bytes in sqlite_master.
 QByteArray expectedV1SchemaSql()
 {
@@ -319,6 +342,11 @@ public:
 private:
     QTemporaryDir m_root;
 };
+
+QString bindingPath(const Sandbox &sandbox, const QByteArray &id)
+{
+    return sandbox.metadataDirectory() + QStringLiteral("/") + QString::fromLatin1(id.mid(7)) + QStringLiteral(".binding");
+}
 }
 
 class MachineCatalogTest : public QObject {
@@ -1148,6 +1176,279 @@ private slots:
         QCOMPARE(catalog.get(clientId, der), Error::None);
         QCOMPARE(der, clientDer);
         QCOMPARE(catalog.remove(clientId), Error::None);
+    }
+
+    void revokesBindingBeforePublishingUnindexedRow()
+    {
+        Sandbox sandbox(QStringLiteral("binding-publish"));
+        QVERIFY(sandbox.prepare());
+        MachineCatalog catalog(sandbox.metadataDirectory(), sandbox.certificatesDirectory());
+        const auto binding = bindingPath(sandbox, caId);
+        QVERIFY(writeBinding(binding, bindingContent(caId), QFileDevice::ReadOwner | QFileDevice::WriteOwner
+            | QFileDevice::ReadGroup));
+        QVERIFY(QFileInfo(binding).isFile());
+
+        QByteArray id;
+        Error error = catalog.importCertificate(caPem, id);
+        QCOMPARE(error, Error::None);
+        QCOMPARE(id, caId);
+        QVERIFY(!QFileInfo(binding).exists());
+        QCOMPARE(entryNames(sandbox.metadataDirectory()), QStringList{QStringLiteral("catalog.sqlite3")});
+
+        // An already indexed duplicate import leaves the binding untouched.
+        QVERIFY(writeBinding(binding, bindingContent(caId), QFileDevice::ReadOwner | QFileDevice::WriteOwner
+            | QFileDevice::ReadGroup));
+        QByteArray duplicate;
+        error = catalog.importCertificate(caDer, duplicate);
+        QCOMPARE(error, Error::None);
+        QCOMPARE(duplicate, caId);
+        QVERIFY(QFileInfo(binding).exists());
+
+        // A second unindexed row revokes its own binding, and the absent
+        // identifier simply stays absent (the metadata directory is still
+        // synced for identifiers without a binding).
+        const auto clientBinding = bindingPath(sandbox, clientId);
+        QVERIFY(writeBinding(clientBinding, bindingContent(clientId), QFileDevice::ReadOwner | QFileDevice::WriteOwner
+            | QFileDevice::ReadGroup));
+        error = catalog.importCertificate(clientPem, id);
+        QCOMPARE(error, Error::None);
+        QCOMPARE(id, clientId);
+        QVERIFY(!QFileInfo(clientBinding).exists());
+        QVERIFY(QFileInfo(binding).exists());
+
+        {
+            MachineCatalog reopened(sandbox.metadataDirectory(), sandbox.certificatesDirectory());
+            QList<QByteArray> ids;
+            error = reopened.list(QByteArray(), 128, ids);
+            QCOMPARE(error, Error::None);
+            QCOMPARE(ids, sortedIds({caId, clientId}));
+            const auto entries = entryNames(sandbox.metadataDirectory());
+            QVERIFY(entries.contains(QStringLiteral("catalog.sqlite3")));
+            QVERIFY(entries.contains(QFileInfo(binding).fileName()));
+            QVERIFY(!entries.contains(QFileInfo(clientBinding).fileName()));
+        }
+    }
+
+    void revokesBindingBeforeDeletingIndexedRow()
+    {
+        Sandbox sandbox(QStringLiteral("binding-delete"));
+        QVERIFY(sandbox.prepare());
+        MachineCatalog catalog(sandbox.metadataDirectory(), sandbox.certificatesDirectory());
+        QByteArray id;
+        Error error = catalog.importCertificate(caPem, id);
+        QCOMPARE(error, Error::None);
+        QCOMPARE(id, caId);
+
+        const auto binding = bindingPath(sandbox, caId);
+        QVERIFY(writeBinding(binding, bindingContent(caId), QFileDevice::ReadOwner | QFileDevice::WriteOwner
+            | QFileDevice::ReadGroup));
+        QVERIFY(QFileInfo(binding).exists());
+
+        error = catalog.remove(caId);
+        QCOMPARE(error, Error::None);
+        QVERIFY(!QFileInfo(binding).exists());
+        QList<QByteArray> ids;
+        error = catalog.list(QByteArray(), 128, ids);
+        QCOMPARE(error, Error::None);
+        QVERIFY(ids.isEmpty());
+
+        error = catalog.remove(caId);
+        QCOMPARE(error, Error::NotFound);
+        QVERIFY(!QFileInfo(binding).exists());
+        QCOMPARE(entryNames(sandbox.metadataDirectory()), QStringList{QStringLiteral("catalog.sqlite3")});
+
+        {
+            MachineCatalog reopened(sandbox.metadataDirectory(), sandbox.certificatesDirectory());
+            error = reopened.list(QByteArray(), 128, ids);
+            QCOMPARE(error, Error::None);
+            QVERIFY(ids.isEmpty());
+            QVERIFY(!QFileInfo(binding).exists());
+            QCOMPARE(reopened.remove(caId), Error::NotFound);
+        }
+    }
+
+    void revokesBindingWhenReusingOrphan()
+    {
+        Sandbox sandbox(QStringLiteral("binding-orphan"));
+        QVERIFY(sandbox.prepare());
+        QFile orphan(sandbox.certificatePath(clientId));
+        QVERIFY(orphan.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QCOMPARE(orphan.write(clientDer), static_cast<qint64>(clientDer.size()));
+        orphan.close();
+
+        const auto binding = bindingPath(sandbox, clientId);
+        QVERIFY(writeBinding(binding, bindingContent(clientId), QFileDevice::ReadOwner | QFileDevice::WriteOwner
+            | QFileDevice::ReadGroup));
+        QVERIFY(QFileInfo(binding).exists());
+
+        MachineCatalog catalog(sandbox.metadataDirectory(), sandbox.certificatesDirectory());
+        QByteArray id;
+        Error error = catalog.importCertificate(clientPem, id);
+        QCOMPARE(error, Error::None);
+        QCOMPARE(id, clientId);
+        QVERIFY(!QFileInfo(binding).exists());
+        QList<QByteArray> ids;
+        error = catalog.list(QByteArray(), 128, ids);
+        QCOMPARE(error, Error::None);
+        QCOMPARE(ids, (QList<QByteArray>{clientId}));
+
+        {
+            MachineCatalog reopened(sandbox.metadataDirectory(), sandbox.certificatesDirectory());
+            error = reopened.list(QByteArray(), 128, ids);
+            QCOMPARE(error, Error::None);
+            QCOMPARE(ids, (QList<QByteArray>{clientId}));
+            QVERIFY(!QFileInfo(binding).exists());
+            QCOMPARE(reopened.remove(clientId), Error::None);
+            QVERIFY(!QFileInfo(sandbox.certificatePath(clientId)).exists());
+        }
+    }
+
+    void refusesUnsafeBindingEntries()
+    {
+        const auto bindingPermissions = QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup;
+        const auto groupWritable = bindingPermissions | QFileDevice::WriteGroup;
+
+        auto refusesImport = [this](Sandbox &sandbox, const QString &target, const QString &binding, auto &&createEntry, auto &&removeEntry) {
+            QVERIFY(createEntry(target, binding));
+            QVERIFY(QFileInfo(binding).exists());
+
+            MachineCatalog catalog(sandbox.metadataDirectory(), sandbox.certificatesDirectory());
+            QByteArray id;
+            Error error = catalog.importCertificate(caPem, id);
+            QCOMPARE(error, Error::Failed);
+            QVERIFY(QFileInfo(binding).exists());
+            QVERIFY(entryNames(sandbox.metadataDirectory()).contains(QFileInfo(binding).fileName()));
+            QList<QByteArray> ids;
+            error = catalog.list(QByteArray(), 128, ids);
+            QCOMPARE(error, Error::None);
+            QVERIFY(ids.isEmpty());
+
+            QVERIFY(removeEntry(target, binding));
+            error = catalog.importCertificate(caPem, id);
+            QCOMPARE(error, Error::None);
+            QCOMPARE(id, caId);
+        };
+
+        auto refusesRemove = [this](Sandbox &sandbox, const QString &target, const QString &binding, auto &&createEntry, auto &&removeEntry) {
+            QVERIFY(createEntry(target, binding));
+            QVERIFY(QFileInfo(binding).exists());
+
+            MachineCatalog catalog(sandbox.metadataDirectory(), sandbox.certificatesDirectory());
+            Error error = catalog.remove(caId);
+            QCOMPARE(error, Error::Failed);
+            QVERIFY(QFileInfo(binding).exists());
+            QVERIFY(entryNames(sandbox.metadataDirectory()).contains(QFileInfo(binding).fileName()));
+            QList<QByteArray> ids;
+            error = catalog.list(QByteArray(), 128, ids);
+            QCOMPARE(error, Error::None);
+            QCOMPARE(ids, (QList<QByteArray>{caId}));
+
+            QVERIFY(removeEntry(target, binding));
+            error = catalog.remove(caId);
+            QCOMPARE(error, Error::None);
+            QVERIFY(!QFileInfo(binding).exists());
+            error = catalog.list(QByteArray(), 128, ids);
+            QCOMPARE(error, Error::None);
+            QVERIFY(ids.isEmpty());
+        };
+
+        auto symlinkEntry = [](const QString &target, const QString &path) {
+            return createSymlink(target, path) && QFileInfo(path).isSymLink();
+        };
+        auto symlinkRemoval = [](const QString &, const QString &path) { return QFile::remove(path); };
+
+        auto directoryEntry = [](const QString &, const QString &path) { return QDir().mkdir(path) && QFileInfo(path).isDir(); };
+        auto directoryRemoval = [](const QString &, const QString &path) { return QDir().rmdir(path); };
+
+        auto hardlinkEntry = [this, bindingPermissions](const QString &, const QString &path) {
+            if (!writeBinding(path, bindingContent(caId), bindingPermissions))
+                return false;
+            return makeHardLink(path, path + QStringLiteral(".link"));
+        };
+        auto hardlinkRemoval = [](const QString &, const QString &path) {
+            return QFile::remove(path) && QFile::remove(path + QStringLiteral(".link"));
+        };
+
+        auto groupWritableEntry = [this, groupWritable](const QString &, const QString &path) {
+            return writeBinding(path, bindingContent(caId), groupWritable) && QFileInfo(path).isFile();
+        };
+        auto groupWritableRemoval = [](const QString &, const QString &path) { return QFile::remove(path); };
+
+        {
+            Sandbox sandbox(QStringLiteral("binding-symlink"));
+            QVERIFY(sandbox.prepare());
+            const auto target = sandbox.metadataDirectory();
+            const auto binding = bindingPath(sandbox, caId);
+            refusesImport(sandbox, target, binding, symlinkEntry, symlinkRemoval);
+            refusesRemove(sandbox, target, binding, symlinkEntry, symlinkRemoval);
+            {
+                MachineCatalog reopened(sandbox.metadataDirectory(), sandbox.certificatesDirectory());
+                QList<QByteArray> ids;
+                Error error = reopened.list(QByteArray(), 128, ids);
+                QCOMPARE(error, Error::None);
+                QVERIFY(ids.isEmpty());
+                QVERIFY(!QFileInfo(binding).exists());
+            }
+        }
+
+        {
+            Sandbox sandbox(QStringLiteral("binding-directory"));
+            QVERIFY(sandbox.prepare());
+            const auto binding = bindingPath(sandbox, caId);
+            refusesImport(sandbox, binding, binding, directoryEntry, directoryRemoval);
+            refusesRemove(sandbox, binding, binding, directoryEntry, directoryRemoval);
+        }
+
+        {
+            Sandbox sandbox(QStringLiteral("binding-hardlink"));
+            QVERIFY(sandbox.prepare());
+            const auto binding = bindingPath(sandbox, caId);
+            refusesImport(sandbox, binding, binding, hardlinkEntry, hardlinkRemoval);
+            refusesRemove(sandbox, binding, binding, hardlinkEntry, hardlinkRemoval);
+        }
+
+        {
+            Sandbox sandbox(QStringLiteral("binding-group-writable"));
+            QVERIFY(sandbox.prepare());
+            const auto binding = bindingPath(sandbox, caId);
+            refusesImport(sandbox, binding, binding, groupWritableEntry, groupWritableRemoval);
+            refusesRemove(sandbox, binding, binding, groupWritableEntry, groupWritableRemoval);
+        }
+    }
+
+    void keepsIndexedDuplicateImportAndBindingUnchanged()
+    {
+        Sandbox sandbox(QStringLiteral("binding-duplicate"));
+        QVERIFY(sandbox.prepare());
+        MachineCatalog catalog(sandbox.metadataDirectory(), sandbox.certificatesDirectory());
+        QByteArray id;
+        Error error = catalog.importCertificate(caPem, id);
+        QCOMPARE(error, Error::None);
+        QCOMPARE(id, caId);
+
+        const auto binding = bindingPath(sandbox, caId);
+        QVERIFY(writeBinding(binding, bindingContent(caId), QFileDevice::ReadOwner | QFileDevice::WriteOwner
+            | QFileDevice::ReadGroup));
+        QVERIFY(QFileInfo(binding).exists());
+
+        // An already indexed duplicate import does not touch the binding.
+        QByteArray duplicate;
+        error = catalog.importCertificate(caDer, duplicate);
+        QCOMPARE(error, Error::None);
+        QCOMPARE(duplicate, caId);
+        QVERIFY(QFileInfo(binding).exists());
+        QList<QByteArray> ids;
+        error = catalog.list(QByteArray(), 128, ids);
+        QCOMPARE(error, Error::None);
+        QCOMPARE(ids, (QList<QByteArray>{caId}));
+
+        {
+            MachineCatalog reopened(sandbox.metadataDirectory(), sandbox.certificatesDirectory());
+            error = reopened.list(QByteArray(), 128, ids);
+            QCOMPARE(error, Error::None);
+            QCOMPARE(ids, (QList<QByteArray>{caId}));
+            QVERIFY(QFileInfo(binding).exists());
+        }
     }
 
 #ifdef SFERA_CATALOG_COMPAT

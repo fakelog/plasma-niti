@@ -1,4 +1,5 @@
 #include "machine_service.h"
+#include "machine_pkcs11.h"
 
 #include <QCoreApplication>
 #include <QDBusConnection>
@@ -24,13 +25,14 @@ int main(int argc, char **argv)
     const auto *niti = ::getpwnam("niti");
     const std::optional<uint> nitiUid = niti && niti->pw_uid != 0
         ? std::optional<uint>(niti->pw_uid) : std::nullopt;
+    const auto metadata = QStringLiteral("/var/lib/niti/credentials/metadata/sfera");
+    SferaMachineKeys::Pkcs11Provider keys(metadata);
     MachineCertificateService service(
         bus,
-        MachineCatalog(QStringLiteral("/var/lib/niti/credentials/metadata/sfera"),
-                       QStringLiteral("/var/lib/niti/credentials/certificates/sfera")),
+        MachineCatalog(metadata, QStringLiteral("/var/lib/niti/credentials/certificates/sfera")),
         [](const QJsonObject &record) {
             qInfo().noquote() << "SferaAudit" << QJsonDocument(record).toJson(QJsonDocument::Compact);
-        }, nitiUid);
+        }, nitiUid, &keys);
     if (!service.registerObjects()
         || !bus.registerService(QStringLiteral("ru.medusa.sfera.MachineCertificates1"))) {
         qCritical("Sfera: could not register the machine certificate service");

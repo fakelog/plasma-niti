@@ -52,6 +52,25 @@ QByteArray leafName(QByteArrayView id)
     return QByteArray(id.data() + idPrefixSize, derNameSize) + QByteArrayLiteral(".der");
 }
 
+// Sync even on ENOENT: an earlier unlink may have failed its directory sync.
+Error revokeBinding(int metadataFd, QByteArrayView id)
+{
+    const QByteArray name = QByteArray(id.data() + idPrefixSize, derNameSize) + QByteArrayLiteral(".binding");
+    struct stat info {};
+    if (::fstatat(metadataFd, name.constData(), &info, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno != ENOENT)
+            return Error::Failed;
+        return ::fsync(metadataFd) == 0 ? Error::None : Error::StorageUnavailable;
+    }
+    if (!S_ISREG(info.st_mode) || info.st_nlink != 1 || (info.st_uid != 0 && info.st_uid != ::geteuid())
+        || (info.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        return Error::Failed;
+    }
+    if (::unlinkat(metadataFd, name.constData(), 0) != 0 && errno != ENOENT)
+        return Error::Failed;
+    return ::fsync(metadataFd) == 0 ? Error::None : Error::StorageUnavailable;
+}
+
 // The provisioned directory must be a real directory owned by this process
 // with no group or world access; the descriptor pins the identity used for
 // every later openat().
@@ -572,6 +591,8 @@ CppMachineCatalog::Error CppMachineCatalog::importCertificate(QByteArrayView inp
 
     // The DER is durable before the index can reference it, so an interrupted
     // import leaves an invisible leaf that the next import reuses.
+    if (const auto error = revokeBinding(catalog.metadata.fd, certificate->id); error != Error::None)
+        return error;
     if (const auto error = insertRecord(catalog.database.handle, certificate->id); error != Error::None)
         return error;
     id = certificate->id;
@@ -673,8 +694,9 @@ CppMachineCatalog::Error CppMachineCatalog::remove(QByteArrayView id) const
         || current.st_ino != leafStatus.st_ino)
         return Error::Failed;
 
-    // The index decides membership: the entry leaves the catalog durably
-    // first, and the verified leaf is removed afterwards.
+    // A crash may leave an unbound certificate, never a reusable authorization.
+    if (const auto error = revokeBinding(catalog.metadata.fd, id); error != Error::None)
+        return error;
     if (const auto error = deleteRecord(catalog.database.handle, id); error != Error::None)
         return error;
     ::unlinkat(catalog.certificates.fd, name.constData(), 0);
