@@ -10,6 +10,11 @@ const SECURITY: &str = "802-11-wireless-security";
 const AGENT_OWNED: u32 = 1;
 type Settings = HashMap<String, HashMap<String, OwnedVariant>>;
 
+#[cfg(feature = "secret-service")]
+mod agent;
+#[cfg(feature = "secret-service")]
+pub use agent::Agent;
+
 pub struct Profile {
     owner: OwnedUniqueName,
     uuid: String,

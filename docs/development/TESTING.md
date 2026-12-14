@@ -522,6 +522,11 @@ stdout/stderr, аудит, журнал событий, SQLite и дерево �
 `org.niti.v1`, отказ для другого соединения и другой операции, отзыв до
 выдачи и потерю имени после неё. Допуск создаёт тестовая политика.
 
+`cargo test --offline --locked -p niti-daemon --features secret-service --test secret_dispatch`
+добавляет проверку регистрации `SecretAgent` у заглушки NetworkManager,
+одноразовой выдачи PSK, отказа чужому соединению, отмены во время проверки
+сессии и завершения агента. Подключение не подтверждается, записи в хранилище нет.
+
 `cargo test --offline --locked -p niti-secrets --features secret-service --test secret_service`
 запускает клиент `libsecret-1` на приватной шине с
 [заглушкой Sfera](../../sfera/tests/e2e/harness/secret_service_double.py).

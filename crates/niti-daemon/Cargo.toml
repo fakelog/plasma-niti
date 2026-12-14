@@ -10,6 +10,7 @@ name = "niti-daemon"
 path = "src/main.rs"
 
 [features]
+secret-service = ["niti-secrets/secret-service"]
 trust-arch = ["dep:niti-helper", "niti-helper/trust-arch"]
 
 [dependencies]
