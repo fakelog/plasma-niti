@@ -6,6 +6,7 @@ use crate::{
 };
 
 mod directory;
+pub mod dispatch;
 mod reader;
 pub mod transaction;
 

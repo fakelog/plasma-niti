@@ -1,5 +1,5 @@
 use crate::{ApiError, CredentialId, Result, TrustOutcome};
-use niti_helper::managed_trust::transaction::{Finished, Outcome};
+use niti_helper::managed_trust::transaction::Finished;
 use zbus::proxy;
 
 pub mod dispatch;
@@ -20,7 +20,7 @@ pub struct TrustReceipt {
 
 /// Wire format for D-Bus: (operation_id, credential_id, trusted, outcome)
 /// where outcome is exactly one of: Applied, Unchanged, NotFound, RolledBack, NotApplied
-pub type TrustReceiptWire = (String, String, bool, String);
+pub use niti_helper::managed_trust::dispatch::TrustReceiptWire;
 
 impl From<TrustReceipt> for TrustReceiptWire {
     fn from(receipt: TrustReceipt) -> Self {
@@ -69,20 +69,9 @@ impl TryFrom<Finished> for TrustReceipt {
     /// Identity is preserved verbatim; only terminal persisted results become a
     /// receipt, never an arbitrary lookup error.
     fn try_from(finished: Finished) -> Result<Self> {
-        let outcome = match finished.outcome {
-            Ok(Outcome::Applied) => TrustOutcome::Applied,
-            Ok(Outcome::Unchanged) => TrustOutcome::Unchanged,
-            Ok(Outcome::NotApplied) => TrustOutcome::NotApplied,
-            Err(niti_helper::errors::Error::Failed) => TrustOutcome::RolledBack,
-            Err(niti_helper::errors::Error::NotFound) => TrustOutcome::NotFound,
-            Err(err) => return Err(ApiError::from_helper_error(err)),
-        };
-        Ok(Self {
-            operation_id: finished.change.operation_id,
-            credential_id: finished.change.credential_id,
-            trusted: finished.change.trusted,
-            outcome,
-        })
+        niti_helper::managed_trust::dispatch::receipt(finished)
+            .map_err(ApiError::from_helper_error)?
+            .try_into()
     }
 }
 

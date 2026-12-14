@@ -310,25 +310,25 @@ impl SessionRunner for TrustLauncherFixture {
     async fn run(&self, request: LaunchRequest) -> niti_core::Result<()> {
         let launch_id = request.arm(&self.arm).await?;
         if let Some(root) = &self.files {
-            return niti_core::trust_store::dispatch::execute(
+            return niti_helper::managed_trust::dispatch::execute(
                 &self.worker, self.execute_daemon_uid, self.daemon_uid, &launch_id,
                 || {
                     let mut controls = self.backend.lock().unwrap();
                     controls.apply_trust_calls += 1;
-                    let mut writer = FixtureBackend::open(root, false).map_err(|_| ApiError::ServiceUnavailable)?;
+                    let mut writer = FixtureBackend::open(root, false)?;
                     writer.fail_receipt_read = std::mem::take(&mut controls.lose_reply);
                     Ok(Box::new(writer))
                 },
-            ).await;
+            ).await.map_err(ApiError::from_helper_error);
         }
-        niti_core::trust_store::dispatch::execute(
+        niti_helper::managed_trust::dispatch::execute(
             &self.worker, self.execute_daemon_uid, self.daemon_uid, &launch_id,
             || {
                 let mut backend = self.backend.lock().unwrap();
                 backend.apply_trust_calls += 1;
                 Ok(backend)
             },
-        ).await
+        ).await.map_err(ApiError::from_helper_error)
     }
 }
 
