@@ -17,7 +17,8 @@ use super::{
 };
 use journal::Journal;
 #[cfg(test)]
-use super::transaction::{self, Change, Outcome};
+use super::transaction::{self, Outcome};
+use super::transaction::Change;
 
 #[cfg(test)]
 const ID: &str = "sha256:1fdc8ae486e5de0d35de46ef47d4c3490b4b593c2bc44907fc9d03afb248870a";
@@ -25,6 +26,11 @@ const ID: &str = "sha256:1fdc8ae486e5de0d35de46ef47d4c3490b4b593c2bc44907fc9d03a
 const CA: &[u8] = include_bytes!("../../tests/fixtures/ca.pem");
 #[cfg(test)]
 const OTHER_CERT: &[u8] = include_bytes!("../../tests/fixtures/client.pem");
+
+pub fn read_receipt(root: &File, change: &Change) -> Result<Finished, Error> {
+    let _root_lock = Directory::lock_root(root)?;
+    Journal::read_receipt(Directory::open(root, "state")?, change)
+}
 
 pub struct FixtureBackend {
     source: Directory,
@@ -173,6 +179,29 @@ fn change(token: &str, trusted: bool) -> Change {
         credential_id: ID.to_owned(),
         trusted,
     }
+}
+
+#[test]
+fn receipt_lookup_never_repairs_or_bypasses_an_unsettled_journal() {
+    let (dir, root) = fixture();
+    let path = dir.path().join("state/journal.json");
+    let request = change("missing", false);
+    assert_eq!(read_receipt(&root, &request), Err(Error::ServiceUnavailable));
+    assert!(!path.try_exists().unwrap());
+    let mut writer = FixtureBackend::open(&root, true).unwrap();
+    let result = transaction::resolve(&mut writer, &request).unwrap();
+    assert_eq!(read_receipt(&root, &request), Err(Error::ServiceUnavailable));
+    drop(writer);
+    assert_eq!(read_receipt(&root, &request), Ok(result));
+    let mut writer = FixtureBackend::open(&root, false).unwrap();
+    writer.prepare(&Pending { change: change("other", true), previous_anchor: None }).unwrap();
+    drop(writer);
+    let pending = fs::read(&path).unwrap();
+    assert_eq!(read_receipt(&root, &request), Err(Error::ServiceUnavailable));
+    assert_eq!(fs::read(&path).unwrap(), pending);
+    fs::write(&path, b"{").unwrap();
+    assert_eq!(read_receipt(&root, &request), Err(Error::ServiceUnavailable));
+    assert_eq!(fs::read(&path).unwrap(), b"{");
 }
 
 #[test]

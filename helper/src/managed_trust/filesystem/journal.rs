@@ -28,6 +28,17 @@ pub(super) struct Journal {
 }
 
 impl Journal {
+    pub(super) fn read_receipt(mut dir: Directory, change: &Change) -> Result<Finished, Error> {
+        dir.lock_exclusive()?;
+        let mut state = Self::read_state(&dir)?;
+        if state.pending.is_some() {
+            return Err(Error::ServiceUnavailable);
+        }
+        state.finished.remove(&change.operation_id)
+            .filter(|record| record.change == *change)
+            .ok_or(Error::ServiceUnavailable)
+    }
+
     /// Writes the image only when it is genuinely absent: an existing image is
     /// validated and reused, never repaired or overwritten.
     pub(super) fn initialize(mut dir: Directory) -> Result<Self, Error> {
@@ -49,9 +60,7 @@ impl Journal {
     /// silently starting a fresh journal over unknown rollback state.
     pub(super) fn open(mut dir: Directory) -> Result<Self, Error> {
         dir.lock_exclusive()?;
-        dir.sync()?;
-        let image = dir.read(IMAGE)?.ok_or(Error::ServiceUnavailable)?;
-        decode(&image)?;
+        Self::read_state(&dir)?;
         Ok(Self { dir })
     }
 
@@ -117,9 +126,13 @@ impl Journal {
     }
 
     fn state(&self) -> Result<State, Error> {
+        Self::read_state(&self.dir)
+    }
+
+    fn read_state(dir: &Directory) -> Result<State, Error> {
         // A previous rename may have succeeded without its directory sync.
-        self.dir.sync()?;
-        let image = self.dir.read(IMAGE)?.ok_or(Error::ServiceUnavailable)?;
+        dir.sync()?;
+        let image = dir.read(IMAGE)?.ok_or(Error::ServiceUnavailable)?;
         decode(&image)
     }
 }

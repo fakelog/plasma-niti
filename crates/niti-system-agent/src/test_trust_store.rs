@@ -6,7 +6,7 @@
 
 use std::{collections::BTreeMap, sync::{Arc, Mutex}};
 use std::fs::{self, File};
-use niti_helper::managed_trust::filesystem::FixtureBackend;
+use niti_helper::managed_trust::filesystem::{read_receipt, FixtureBackend};
 
 use niti_core::{
     trust_store::{TrustCandidateRow, TrustReceipt, TrustReceiptWire, OBJECT_PATH, SERVICE},
@@ -286,13 +286,11 @@ impl FileStore {
         #[zbus(connection)] connection: &Connection,
     ) -> Result<TrustReceiptWire, TrustStoreError> {
         self.service.authorize(sender_uid(connection, &header).await)?;
-        let mut backend = FixtureBackend::open(&self.root, false).map_err(|_| unavailable())?;
-        if backend.pending().map_err(|_| unavailable())?.is_some() {
-            return Err(unavailable());
-        }
-        let record = backend.finished(operation_id).map_err(|_| unavailable())?
-            .filter(|r| r.change.credential_id == credential_id && r.change.trusted == trusted)
-            .ok_or_else(unavailable)?;
+        let record = read_receipt(&self.root, &Change {
+            operation_id: operation_id.into(),
+            credential_id: credential_id.into(),
+            trusted,
+        }).map_err(|_| unavailable())?;
         Ok(TrustReceipt::try_from(record).map_err(|_| unavailable())?.into())
     }
 }
@@ -670,7 +668,20 @@ async fn one_shot_recovers_a_lost_file_receipt_without_republishing() {
         assert_eq!(fs::read(path(dir)).unwrap(), CA_PEM);
     }
     assert_eq!(error_name(env.set_trust(CA_ID, false, "file-remove").await.unwrap_err()), UNAVAILABLE);
+    let store = env.store_proxy().await;
+    let journal = tree.path().join("state/journal.json");
+    let committed = fs::read(&journal).unwrap();
+    for wrong in [("unknown", CA_ID, true), ("file-add", CA_ID, false), ("file-add", MISSING_ID, true)] {
+        let error = store.call::<_, _, TrustReceiptWire>("GetTrustOutcome", &wrong).await.unwrap_err();
+        assert_eq!(error_name(error), UNAVAILABLE);
+    }
+    let source = tree.path().join("source");
+    let offline = tree.path().join("offline");
+    fs::rename(&source, &offline).unwrap();
+    assert!(!store.call::<_, _, bool>("IsReady", &()).await.unwrap());
     env.trust.recover_pending().await.unwrap();
+    assert_eq!(fs::read(&journal).unwrap(), committed);
+    fs::rename(offline, source).unwrap();
     assert!(env.state.pending_trust().await.unwrap().is_none());
     assert_eq!(env.set_trust(CA_ID, true, "file-add").await.unwrap(), "file-add");
     assert_eq!(env.state.drain_events(0).await.unwrap().len(), 1);
