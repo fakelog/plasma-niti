@@ -1,10 +1,13 @@
 #pragma once
 
+#include "service_owner.h"
+
 #include <QDBusArgument>
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
+#include <QDBusServiceWatcher>
 #include <QObject>
 #include <QRegularExpression>
 #include <QSet>
@@ -23,29 +26,26 @@ public:
     explicit TrustClient(QDBusConnection bus, QObject *parent = nullptr)
         : QObject(parent), m_bus(std::move(bus))
     {
+        auto *watcher = new QDBusServiceWatcher(service(), m_bus,
+            QDBusServiceWatcher::WatchForOwnerChange, this);
+        connect(watcher, &QDBusServiceWatcher::serviceOwnerChanged, this,
+                [this] { ++m_ownerEpoch; });
     }
 
     void refresh(std::function<void(const QStringList &, bool available)> done)
     {
-        auto *watcher = request(QStringLiteral("ListTrustAnchors"));
-        connect(watcher, &QDBusPendingCallWatcher::finished, this,
-                [watcher, done = std::move(done)] {
-                    const QDBusPendingReply<QStringList> reply(*watcher);
-                    watcher->deleteLater();
-                    if (reply.isError())
-                        done({}, false);
-                    else
-                        done(reply.value(), true);
+        request(QStringLiteral("ListTrustAnchors"),
+                [done = std::move(done)](const QDBusMessage &reply) {
+                    if (reply.type() != QDBusMessage::ReplyMessage || reply.signature() != QStringLiteral("as"))
+                        return done({}, false);
+                    done(reply.arguments().constFirst().toStringList(), true);
                 });
     }
 
     void refreshManaged(std::function<void(const QList<ManagedTrustCandidate> &, bool)> done)
     {
-        auto *watcher = request(QStringLiteral("ListManagedTrustCandidates"));
-        connect(watcher, &QDBusPendingCallWatcher::finished, this,
-                [watcher, done = std::move(done)] {
-                    const auto reply = watcher->reply();
-                    watcher->deleteLater();
+        request(QStringLiteral("ListManagedTrustCandidates"),
+                [done = std::move(done)](const QDBusMessage &reply) {
                     if (reply.type() != QDBusMessage::ReplyMessage
                         || reply.signature() != QStringLiteral("aa{sv}")) {
                         done({}, false);
@@ -88,13 +88,30 @@ public:
     }
 
 private:
-    QDBusPendingCallWatcher *request(const QString &method)
+    static QString service() { return QStringLiteral("org.niti.v1"); }
+
+    void request(const QString &method, std::function<void(const QDBusMessage &)> done)
     {
-        const auto message = QDBusMessage::createMethodCall(
-            QStringLiteral("org.niti.v1"), QStringLiteral("/org/niti/v1"),
-            QStringLiteral("org.niti.v1.Credential"), method);
-        return new QDBusPendingCallWatcher(m_bus.asyncCall(message), this);
+        SferaUi::resolveOwner(this, m_bus, service(), true, [this, method, done](const QString &owner) {
+            if (owner.isEmpty())
+                return done({});
+            const auto epoch = m_ownerEpoch;
+            const auto message = QDBusMessage::createMethodCall(
+                owner, QStringLiteral("/org/niti/v1"), QStringLiteral("org.niti.v1.Credential"), method);
+            auto *watcher = new QDBusPendingCallWatcher(m_bus.asyncCall(message), this);
+            connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, owner, epoch, done] {
+                const auto reply = watcher->reply();
+                watcher->deleteLater();
+                if (epoch != m_ownerEpoch || (!reply.service().isEmpty() && reply.service() != owner))
+                    return done({});
+                SferaUi::resolveOwner(this, m_bus, service(), false,
+                    [this, owner, epoch, reply, done](const QString &current) {
+                        done(epoch == m_ownerEpoch && current == owner ? reply : QDBusMessage{});
+                    });
+            });
+        });
     }
 
     const QDBusConnection m_bus;
+    quint64 m_ownerEpoch = 0;
 };

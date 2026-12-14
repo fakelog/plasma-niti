@@ -40,7 +40,7 @@ $(OUT)/kcm_sfera.so: client.cpp trust_client.h $(MACHINE_CLIENT_HEADERS) $(OUT)/
 $(OUT)/trust_client_test.moc: tests/trust_client_test.cpp | $(OUT)
 	$(MOC) $(shell pkg-config --cflags $(DBUS_TEST)) "$<" -o "$@"
 
-$(OUT)/trust-client-test: tests/trust_client_test.cpp trust_client.h $(OUT)/trust_client_test.moc
+$(OUT)/trust-client-test: tests/trust_client_test.cpp trust_client.h service_owner.h $(OUT)/trust_client_test.moc
 	$(CXX) $(FLAGS) -I"$(OUT)" $(shell pkg-config --cflags $(DBUS_TEST)) \
 	    "$<" $(LDFLAGS) $(shell pkg-config --libs $(DBUS_TEST)) -o "$@"
 
