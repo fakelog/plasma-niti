@@ -48,6 +48,10 @@ impl TrustRequest {
     pub fn trusted(&self) -> bool {
         self.parameters.trusted
     }
+
+    pub fn initiator_uid(&self) -> u32 {
+        self.parameters.uid
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

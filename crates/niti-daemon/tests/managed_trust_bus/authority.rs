@@ -13,6 +13,7 @@ pub const AUTHORITY_PATH: &str = "/org/freedesktop/PolicyKit1/Authority";
 #[derive(Clone, Debug, Default)]
 pub struct FakeAuthority {
     calls: Arc<Mutex<Vec<(String, String, String, String)>>>,
+    pub details: Arc<Mutex<Vec<HashMap<String, String>>>>,
     fail_next: Arc<AtomicBool>,
 }
 
@@ -41,7 +42,7 @@ impl AuthorityService {
         #[zbus(header)] header: Header<'_>,
         subject: (String, Dictionary),
         action_id: String,
-        _details: HashMap<String, String>,
+        details: HashMap<String, String>,
         _flags: u32,
         _cancellation_id: String,
     ) -> Result<((bool, bool, HashMap<String, String>),), FdoError> {
@@ -56,6 +57,7 @@ impl AuthorityService {
             .lock()
             .unwrap()
             .push((sender.clone(), action_id.clone(), kind.clone(), subject_name.clone()));
+        self.0.details.lock().unwrap().push(details);
         if self.0.fail_next.swap(false, Ordering::SeqCst) {
             return Err(FdoError::Failed("authority fixture failure".to_string()));
         }

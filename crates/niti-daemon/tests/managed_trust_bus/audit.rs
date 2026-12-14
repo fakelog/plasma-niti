@@ -443,6 +443,26 @@ async fn denied_protected_methods_answer_auth_required_and_audit_one_denial_each
 }
 
 #[tokio::test]
+async fn trust_authorization_only_discloses_canonical_fingerprint_and_direction() {
+    let (fixture, authority) = AuditFixture::start_with_authority(None).await;
+    let credential = fixture.proxy("org.niti.v1.Credential").await;
+    let upper = format!("sha256:{}", ID[7..].to_ascii_uppercase());
+    for trusted in [true, false] {
+        denied(&credential, "SetTrust", &(upper.as_str(), trusted, OPERATION)).await;
+    }
+    denied(&credential, "SetTrust", &(PATH, true, OPERATION)).await;
+    denied(&credential, "DeleteCredential", &(ID, OPERATION)).await;
+    let expected = |direction: &str| HashMap::from([
+        ("credential_id".to_owned(), ID.to_owned()),
+        ("trusted".to_owned(), direction.to_owned()),
+    ]);
+    assert_eq!(
+        *authority.details.lock().unwrap(),
+        [expected("true"), expected("false"), HashMap::new(), HashMap::new()]
+    );
+}
+
+#[tokio::test]
 async fn authority_service_error_answers_auth_required_with_authorization_failed_audit() {
     let (fixture, authority) = AuditFixture::start_with_authority(Some(Arc::new(FixtureStore::default()))).await;
     let identity = fixture.identity().await;

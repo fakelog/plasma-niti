@@ -272,7 +272,7 @@ impl CredentialApi {
     ) -> Result<Dictionary> {
         let mut attempt = self
             .authorizer
-            .begin(connection, &header, "org.niti.v1.credential.trust", Some(trusted))
+            .begin(connection, &header, "org.niti.v1.credential.trust", Some((credential_id, trusted)))
             .await?;
         let result = self
             .set_trust_inner(credential_id, trusted, operation_id, &mut attempt)

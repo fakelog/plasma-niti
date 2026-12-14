@@ -7,6 +7,8 @@ use zbus::Connection;
 
 use crate::events::EventPublisher;
 
+pub mod dispatch;
+
 /// The receipt shape is owned by the core trust store contract.
 pub use niti_core::trust_store::TrustReceipt;
 
@@ -14,6 +16,7 @@ pub use niti_core::trust_store::TrustReceipt;
 /// The daemon owns the public operation; core owns only the receipt wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrustCommand<'a> {
+    pub initiator_uid: u32,
     pub operation_id: &'a str,
     pub credential_id: &'a str,
     pub trusted: bool,
@@ -22,6 +25,7 @@ pub struct TrustCommand<'a> {
 impl<'a> From<&'a TrustRequest> for TrustCommand<'a> {
     fn from(request: &'a TrustRequest) -> Self {
         Self {
+            initiator_uid: request.initiator_uid(),
             operation_id: request.operation_id().as_str(),
             credential_id: request.credential_id().as_str(),
             trusted: request.trusted(),

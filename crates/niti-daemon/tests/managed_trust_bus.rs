@@ -22,6 +22,8 @@ const ID: &str = "sha256:1fdc8ae486e5de0d35de46ef47d4c3490b4b593c2bc44907fc9d03a
 mod executor;
 #[path = "managed_trust_bus/scenarios.rs"]
 mod scenarios;
+#[path = "managed_trust_bus/dispatch.rs"]
+mod dispatch;
 #[path = "managed_trust_bus/audit.rs"]
 mod audit;
 

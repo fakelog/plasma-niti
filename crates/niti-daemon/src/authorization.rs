@@ -36,7 +36,7 @@ impl Authorizer {
     }
 
     pub async fn authorize(&self, header: &Header<'_>, action: &str) -> Result<()> {
-        self.inner.authorize(header, action).await.map_err(|_| ApiError::AuthRequired)
+        self.inner.authorize(header, action, &HashMap::new()).await.map_err(|_| ApiError::AuthRequired)
     }
 
     pub(crate) async fn begin(
@@ -44,12 +44,20 @@ impl Authorizer {
         connection: &zbus::Connection,
         header: &Header<'_>,
         action: &'static str,
-        trusted: Option<bool>,
+        trust: Option<(&str, bool)>,
     ) -> NitiResult<crate::audit::Attempt> {
         let sender = header.sender().map(|s| s.to_string());
         let uid = Self::verified_uid(connection, header).await;
+        let trusted = trust.map(|(_, trusted)| trusted);
         let attempt = crate::audit::Attempt::new(sender, uid, action, trusted, self.sink.clone());
-        match self.inner.authorize(header, action).await {
+        let mut details = HashMap::new();
+        let fingerprint;
+        if let Some((id, trusted)) = trust.filter(|(id, _)| niti_core::CredentialId::is_valid(id)) {
+            fingerprint = id.to_ascii_lowercase();
+            details.insert("credential_id", fingerprint.as_str());
+            details.insert("trusted", if trusted { "true" } else { "false" });
+        }
+        match self.inner.authorize(header, action, &details).await {
             Ok(()) => Ok(attempt),
             Err(failure) => {
                 let result = if matches!(failure, ApiError::AuthRequired) {
@@ -75,6 +83,7 @@ pub trait Authorization: Send + Sync + 'static {
         &'a self,
         header: &'a Header<'_>,
         action: &'a str,
+        details: &'a HashMap<&str, &str>,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 }
 
@@ -83,6 +92,7 @@ impl Authorization for AuthorityProxy<'static> {
         &'a self,
         header: &'a Header<'_>,
         action: &'a str,
+        details: &'a HashMap<&str, &str>,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
             let subject =
@@ -91,7 +101,7 @@ impl Authorization for AuthorityProxy<'static> {
                 .check_authorization(
                     &subject,
                     action,
-                    &HashMap::new(),
+                    details,
                     CheckAuthorizationFlags::ALLOW_USER_INTERACTION,
                     "",
                 )
@@ -116,6 +126,7 @@ impl Authorization for MockAuthorization {
         &'a self,
         _header: &'a Header<'_>,
         _action: &'a str,
+        _details: &'a HashMap<&str, &str>,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
             if self.authorized {
