@@ -7,6 +7,7 @@
 use std::{collections::BTreeMap, sync::{Arc, Mutex}};
 use std::fs::{self, File};
 use niti_helper::managed_trust::filesystem::{read_receipt, FixtureBackend};
+use niti_core::trust_store::dispatch::{LaunchRequest, SessionRunner, TrustLauncher};
 
 use niti_core::{
     trust_store::{TrustCandidateRow, TrustReceipt, TrustReceiptWire, OBJECT_PATH, SERVICE},
@@ -295,12 +296,6 @@ impl FileStore {
     }
 }
 
-/// Per-user `org.niti.TrustLauncher1` fixture served on the private bus.
-///
-/// `Ready` answers the coordinator's pre-flight probe and `Launch` performs
-/// the same `Arm` and `execute` steps a real launcher would, on separate
-/// connections, so the coordinator's session launch path is exercised end to
-/// end.
 struct TrustLauncherFixture {
     files: Option<Arc<File>>,
     daemon_uid: u32,
@@ -310,18 +305,12 @@ struct TrustLauncherFixture {
     worker: Connection,
 }
 
-#[interface(name = "org.niti.TrustLauncher1")]
-impl TrustLauncherFixture {
-    fn ready(&self) -> bool {
-        true
-    }
-
-    async fn launch(&self, launch_id: String) {
-        let arm = Proxy::new(&self.arm, "org.niti.v1", "/org/niti/TrustDispatch1",
-            "org.niti.TrustDispatch1").await.unwrap();
-        arm.call::<_, _, ()>("Arm", &(&launch_id,)).await.unwrap();
+#[async_trait::async_trait]
+impl SessionRunner for TrustLauncherFixture {
+    async fn run(&self, request: LaunchRequest) -> niti_core::Result<()> {
+        let launch_id = request.arm(&self.arm).await?;
         if let Some(root) = &self.files {
-            let _ = niti_core::trust_store::dispatch::execute(
+            return niti_core::trust_store::dispatch::execute(
                 &self.worker, self.execute_daemon_uid, self.daemon_uid, &launch_id,
                 || {
                     let mut controls = self.backend.lock().unwrap();
@@ -331,16 +320,15 @@ impl TrustLauncherFixture {
                     Ok(Box::new(writer))
                 },
             ).await;
-            return;
         }
-        let _ = niti_core::trust_store::dispatch::execute(
+        niti_core::trust_store::dispatch::execute(
             &self.worker, self.execute_daemon_uid, self.daemon_uid, &launch_id,
             || {
                 let mut backend = self.backend.lock().unwrap();
                 backend.apply_trust_calls += 1;
                 Ok(backend)
             },
-        ).await;
+        ).await
     }
 }
 
@@ -420,7 +408,7 @@ impl TestEnv {
                 arm: arm_conn.clone(),
                 worker: worker_conn.clone(),
             };
-            launcher_conn.object_server().at("/org/niti/TrustLauncher1", launcher).await.unwrap();
+            launcher_conn.object_server().at("/org/niti/TrustLauncher1", TrustLauncher::new(daemon_uid, launcher)).await.unwrap();
             launcher_conn
                 .request_name(format!("org.niti.TrustLauncher1.u{daemon_uid}").as_str())
                 .await
@@ -631,8 +619,71 @@ async fn executor_pending_alone_blocks_snapshots_and_new_tokens_until_resolved()
     assert_eq!(env.set_trust(CA_ID, true, "next").await.unwrap(), "next");
 }
 
-/// The public `SetTrust` add/remove path dispatches to the store; both terminal
-/// receipts persist as exact `Applied` records and the row flags follow them.
+#[tokio::test]
+async fn one_shot_launcher_checks_the_current_owner_and_daemon_uid_before_running() {
+    struct Dispatch(tokio::sync::mpsc::UnboundedSender<String>);
+    #[interface(name = "org.niti.TrustDispatch1")]
+    impl Dispatch {
+        async fn arm(&self, launch_id: String, #[zbus(connection)] connection: &Connection) {
+            if launch_id == "reacquire" {
+                connection.release_name("org.niti.v1").await.unwrap();
+                connection.request_name("org.niti.v1").await.unwrap();
+            }
+            self.0.send(launch_id).unwrap();
+        }
+    }
+
+    struct Capture(tokio::sync::mpsc::UnboundedSender<LaunchRequest>);
+    #[async_trait::async_trait]
+    impl SessionRunner for Capture {
+        async fn run(&self, request: LaunchRequest) -> niti_core::Result<()> {
+            self.0.send(request).map_err(|_| ApiError::ServiceUnavailable)
+        }
+    }
+
+    let bus = PrivateBus::start();
+    let daemon = connect(&bus.address()).await;
+    let peer = connect(&bus.address()).await;
+    let receiver = connect(&bus.address()).await;
+    let uid = DBusProxy::new(&daemon).await.unwrap()
+        .get_connection_unix_user(daemon.unique_name().unwrap().to_owned().into()).await.unwrap();
+    daemon.request_name("org.niti.v1").await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let destination = receiver.unique_name().unwrap().as_str();
+    let interface = "org.niti.TrustLauncher1";
+    for (path, expected) in [("/launcher", uid), ("/wrong", uid ^ 1)] {
+        receiver.object_server().at(path, TrustLauncher::new(expected, Capture(tx.clone()))).await.unwrap();
+    }
+    let old = Proxy::new(&daemon, destination, "/launcher", interface).await.unwrap();
+    let other = Proxy::new(&peer, destination, "/launcher", interface).await.unwrap();
+    let wrong = Proxy::new(&daemon, destination, "/wrong", interface).await.unwrap();
+    for caller in [&other, &wrong] {
+        assert_denied(caller.call::<_, _, bool>("Ready", &()).await);
+        assert_denied(caller.call::<_, _, ()>("Launch", &("invalid",)).await);
+    }
+    assert!(rx.try_recv().is_err());
+    assert!(old.call::<_, _, bool>("Ready", &()).await.unwrap());
+    old.call::<_, _, ()>("Launch", &("pending",)).await.unwrap();
+    let pending = rx.try_recv().unwrap();
+    let (arms, mut armed) = tokio::sync::mpsc::unbounded_channel();
+    for connection in [&daemon, &peer] {
+        connection.object_server().at("/org/niti/TrustDispatch1", Dispatch(arms.clone())).await.unwrap();
+    }
+    daemon.release_name("org.niti.v1").await.unwrap();
+    peer.request_name("org.niti.v1").await.unwrap();
+    assert_denied(old.call::<_, _, ()>("Launch", &("stale",)).await);
+    assert!(rx.try_recv().is_err());
+    assert!(other.call::<_, _, bool>("Ready", &()).await.unwrap());
+    assert!(pending.arm(&receiver).await.is_err());
+    assert!(armed.try_recv().is_err());
+    other.call::<_, _, ()>("Launch", &("current",)).await.unwrap();
+    assert_eq!(rx.try_recv().unwrap().arm(&receiver).await.unwrap(), "current");
+    assert_eq!(armed.try_recv().unwrap(), "current");
+    other.call::<_, _, ()>("Launch", &("reacquire",)).await.unwrap();
+    assert!(rx.try_recv().unwrap().arm(&receiver).await.is_err());
+    assert_eq!(armed.try_recv().unwrap(), "reacquire");
+}
+
 #[tokio::test]
 async fn one_shot_wrong_daemon_uid_never_opens_the_writer() {
     let env = TestEnv::with_dispatch(Some(true)).await;

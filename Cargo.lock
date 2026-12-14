@@ -435,6 +435,7 @@ name = "niti-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures",
  "niti-helper",
  "rusqlite",
  "serde",
