@@ -4,8 +4,8 @@ use niti_daemon::other::secrets::{Admission, Broker, Channel, Operations, Policy
 use std::{fs::File, io::Write, os::fd::OwnedFd, sync::Mutex};
 use tokio::sync::oneshot;
 
-#[derive(Default)]
 struct Gate {
+    grant: niti_secrets::Authorization,
     result: Mutex<Option<oneshot::Sender<niti_core::Result<()>>>>,
     lease: Mutex<Option<niti_secrets::Lease>>,
 }
@@ -32,7 +32,7 @@ impl Policy for Gate {
 impl Broker for Gate {
     fn open(&self, _: &Request) -> niti_core::Result<Channel> {
         let tx = self.result.lock().unwrap().take().ok_or(ApiError::Conflict)?;
-        let (writer, lease, pending) = niti_secrets::channel(10000).unwrap();
+        let (writer, lease, pending) = niti_secrets::channel(&self.grant, 10000).unwrap();
         self.lease.lock().unwrap().replace(lease);
         tokio::spawn(async move {
             let result = pending.receive(|_| Ok(())).await.map_err(|failure| match failure {
@@ -53,7 +53,11 @@ impl Broker for Gate {
 #[tokio::test]
 async fn only_committed_credentials_advance_to_provider() {
     for case in ["cancel", "oversize", "commit"] {
-        let gate = Arc::new(Gate::default());
+        let gate = Arc::new(Gate {
+            grant: niti_secrets::Authorization::granted(),
+            result: Mutex::default(),
+            lease: Mutex::default(),
+        });
         let operations = Operations::new(gate.clone(), gate.clone()).with_policy(gate.clone());
         let harness = Harness::with_secrets(RecordingAgent::plain(), Some(operations)).await;
         harness.save_profile("pending").await;

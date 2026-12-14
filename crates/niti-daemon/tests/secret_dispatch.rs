@@ -19,6 +19,7 @@ mod leaks;
 
 struct Endpoint {
     scope: Scope,
+    grant: Mutex<Option<niti_secrets::Authorization>>,
     reader: Mutex<Option<(niti_secrets::Lease, Option<niti_secrets::Pending>)>>,
 }
 
@@ -26,6 +27,7 @@ impl Endpoint {
     fn new(scope: Scope) -> Arc<Self> {
         Arc::new(Self {
             scope,
+            grant: Mutex::new(Some(niti_secrets::Authorization::granted())),
             reader: Mutex::default(),
         })
     }
@@ -36,8 +38,10 @@ impl Broker for Endpoint {
         if self.scope != request.scope {
             return Err(ApiError::AuthRequired);
         }
-        let (writer, lease, pending) =
-            niti_secrets::channel(30000).map_err(|_| ApiError::ServiceUnavailable)?;
+        let grant = self.grant.lock().unwrap();
+        let (writer, lease, pending) = niti_secrets::channel(
+            grant.as_ref().ok_or(ApiError::AuthRequired)?, 30000,
+        ).map_err(|_| ApiError::ServiceUnavailable)?;
         *self.reader.lock().unwrap() = Some((lease, Some(pending)));
         Ok((writer.into(), OperationId::new().to_string(), 30000))
     }
@@ -220,6 +224,28 @@ async fn only_the_initiating_connection_can_open_the_selected_broker_once() {
     let _foreign = operations.register(foreign).unwrap();
     refused(authorize(&owner, &id, "wifi_psk").await, ApiError::InvalidArg);
     assert!(machine.reader.lock().unwrap().is_none());
+
+    for (scope, selected, other_scope) in [
+        (session, &user, &machine),
+        (Scope::Machine, &machine, &user),
+    ] {
+        let request = request(scope, Use::VpnEap);
+        let id = request.operation.clone();
+        let registration = operations.register(request).unwrap();
+        let (fd, _, _) = authorize(&owner, &id, "eap_secret").await.unwrap();
+        let mut writer = std::fs::File::from(OwnedFd::from(fd));
+        writer.write_all(marker.bytes()).unwrap();
+        let pending = selected.reader.lock().unwrap().as_mut().unwrap().1.take().unwrap();
+        let receive = pending.receive(|_| panic!("provider called after revocation"));
+        tokio::pin!(receive);
+        assert!(futures::poll!(&mut receive).is_pending());
+        selected.grant.lock().unwrap().take();
+        selected.grant.lock().unwrap().replace(niti_secrets::Authorization::granted());
+        drop(writer);
+        assert_eq!(receive.await, Err(niti_secrets::Failure::AuthRequired));
+        assert!(other_scope.reader.lock().unwrap().is_none());
+        drop(registration);
+    }
 
     let records = audit.lock().unwrap().clone();
     assert!(!records.is_empty());
