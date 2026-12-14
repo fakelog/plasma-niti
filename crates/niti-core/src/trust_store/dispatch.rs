@@ -29,6 +29,51 @@ pub struct LaunchRequest {
     id: String,
 }
 
+fn validate_launch_id(id: &str) -> Result<()> {
+    let uuid = uuid::Uuid::parse_str(id).map_err(|_| ApiError::InvalidArg)?;
+    if uuid.get_version_num() != 4 || uuid.get_variant() != uuid::Variant::RFC4122 || uuid.to_string() != id {
+        return Err(ApiError::InvalidArg);
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(tag = "action", deny_unknown_fields)]
+enum HelperRequest {
+    #[serde(rename = "trust_dispatch")]
+    Dispatch { payload: LaunchPayload },
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+enum LaunchPayload {
+    #[serde(rename = "launch_id")]
+    LaunchId(String),
+}
+
+pub fn read_helper_input(input: impl std::io::Read) -> Result<String> {
+    use serde::{de::{MapAccess, Visitor, value::MapAccessDeserializer}, Deserialize, Deserializer};
+
+    struct Envelope;
+    impl<'de> Visitor<'de> for Envelope {
+        type Value = HelperRequest;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a trust dispatch object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> std::result::Result<Self::Value, M::Error> {
+            HelperRequest::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+
+    let mut json = serde_json::Deserializer::from_reader(input);
+    let HelperRequest::Dispatch { payload: LaunchPayload::LaunchId(id) } =
+        (&mut json).deserialize_map(Envelope).map_err(|_| ApiError::InvalidArg)?;
+    json.end().map_err(|_| ApiError::InvalidArg)?;
+    validate_launch_id(&id)?;
+    Ok(id)
+}
+
 impl LaunchRequest {
     pub fn send(self, input: impl std::io::Write) -> Result<()> {
         serde_json::to_writer(input, &(self.owner.as_str(), self.id)).map_err(unavailable)
@@ -37,19 +82,15 @@ impl LaunchRequest {
     pub fn receive(input: impl std::io::Read, daemon_uid: u32) -> Result<Self> {
         let (owner, id): (OwnedUniqueName, String) =
             serde_json::from_reader(input).map_err(|_| ApiError::InvalidArg)?;
-        let uuid = uuid::Uuid::parse_str(&id).map_err(|_| ApiError::InvalidArg)?;
-        if uuid.get_version_num() != 4 || uuid.get_variant() != uuid::Variant::RFC4122 || uuid.to_string() != id {
-            return Err(ApiError::InvalidArg);
-        }
+        validate_launch_id(&id)?;
         Ok(Self { owner, daemon_uid, id })
     }
 
     pub async fn helper_input(self, connection: &Connection) -> Result<std::process::Stdio> {
         let id = self.arm(connection).await?;
         let (reader, writer) = std::io::pipe().map_err(unavailable)?;
-        serde_json::to_writer(writer, &serde_json::json!({
-            "action": "trust_dispatch", "payload": { "launch_id": id }
-        })).map_err(unavailable)?;
+        let payload = LaunchPayload::LaunchId(id);
+        serde_json::to_writer(writer, &HelperRequest::Dispatch { payload }).map_err(unavailable)?;
         Ok(reader.into())
     }
 

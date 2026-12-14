@@ -1,6 +1,6 @@
 use super::*;
 use niti_core::TrustRequest;
-use niti_core::trust_store::dispatch::{LaunchRequest, SessionRunner, TrustLauncher};
+use niti_core::trust_store::dispatch::{execute, read_helper_input, LaunchRequest, SessionRunner, TrustLauncher};
 use niti_daemon::other::trust::dispatch::TrustDispatch;
 use tokio::sync::{mpsc, oneshot};
 
@@ -80,6 +80,10 @@ fn launch_input_rejects_extra_authority_and_noncanonical_identifiers() {
 
 #[tokio::test]
 async fn session_launch_replaces_stdin_before_exec_and_claims_once() {
+    use niti_helper::managed_trust::{filesystem::{read_receipt, FixtureBackend}, transaction::{Change, Outcome}};
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     const STAGE: &str = "NITI_TEST_SESSION_STAGE";
@@ -99,18 +103,21 @@ async fn session_launch_replaces_stdin_before_exec_and_claims_once() {
                 .args(["--exact", &name, "--nocapture"]).env(STAGE, "helper").stdin(input).exec());
         }
         assert_eq!(stage, "helper");
-        let input: serde_json::Value = serde_json::from_reader(std::io::stdin().lock()).unwrap();
-        let id = input["payload"]["launch_id"].as_str().unwrap();
-        assert_eq!(input, serde_json::json!({"action":"trust_dispatch","payload":{"launch_id":id}}));
+        let id = read_helper_input(std::io::stdin().lock()).unwrap();
+        let tree = std::env::current_dir().unwrap();
+        assert_eq!(format!("unix:path={}/bus", tree.parent().unwrap().display()), address);
+        assert_eq!(tree.file_name().unwrap(), "writer");
+        execute(&connection, uid, uid, &id, || {
+            let root = File::open(&tree).unwrap();
+            Ok(Box::new(FixtureBackend::open(&root, false).unwrap()))
+        }).await.unwrap();
         let proxy = Proxy::new(&connection, "org.niti.v1", PATH, INTERFACE).await.unwrap();
-        let claim: Claim = proxy.call("Claim", &(id, uid)).await.unwrap();
-        assert_eq!(claim, ("session-exec".into(), ID.into(), true));
-        denied(proxy.call::<_, _, Claim>("Claim", &(id, uid)).await);
-        proxy.call::<_, _, ()>("Complete", &(id, ("session-exec", ID, true, "Applied"))).await.unwrap();
+        denied(proxy.call::<_, _, Claim>("Claim", &(&id, uid)).await);
         return;
     }
 
     struct Runner {
+        tree: std::path::PathBuf,
         address: String,
         name: String,
         session: login_fixture::Session,
@@ -121,7 +128,7 @@ async fn session_launch_replaces_stdin_before_exec_and_claims_once() {
     impl SessionRunner for Runner {
         async fn run(&self, request: LaunchRequest) -> niti_core::Result<()> {
             let mut command = Command::new(std::env::current_exe().unwrap());
-            command.args(["--exact", &self.name, "--nocapture"]).env_clear()
+            command.current_dir(&self.tree).args(["--exact", &self.name, "--nocapture"]).env_clear()
                 .env(STAGE, "arm").env(ADDRESS, &self.address).stdin(Stdio::piped());
             if let Some(path) = std::env::var_os("LD_LIBRARY_PATH") {
                 command.env("LD_LIBRARY_PATH", path);
@@ -144,16 +151,63 @@ async fn session_launch_replaces_stdin_before_exec_and_claims_once() {
     let dispatch = TrustDispatch::new(uid);
     daemon.object_server().at(PATH, dispatch.clone()).await.unwrap();
     let (status, mut exits) = mpsc::unbounded_channel();
-    let launcher = TrustLauncher::new(uid, Runner { address, name, session, status });
+    let tree = bus.dir().path().join("writer");
+    let ca = include_bytes!("../../../../helper/tests/fixtures/ca.pem");
+    let file = format!("niti-{}.pem", ID.strip_prefix("sha256:").unwrap());
+    let path = |dir: &str| tree.join(dir).join(&file);
+    fs::DirBuilder::new().mode(0o700).create(&tree).unwrap();
+    for dir in ["source", "anchors", "effective", "secondary", "state"] {
+        fs::DirBuilder::new().mode(0o700).create(tree.join(dir)).unwrap();
+    }
+    File::options().write(true).create_new(true).mode(0o600)
+        .open(path("source")).unwrap().write_all(ca).unwrap();
+    let root = File::open(&tree).unwrap();
+    drop(FixtureBackend::open(&root, true).unwrap());
+    let launcher = TrustLauncher::new(uid, Runner { tree: tree.clone(), address, name, session, status });
     receiver.object_server().at("/org/niti/TrustLauncher1", launcher).await.unwrap();
     receiver.request_name(format!("org.niti.TrustLauncher1.u{uid}").as_str()).await.unwrap();
     let store = Arc::new(executor::FixtureStore::default());
     let (state, _) = install_with_dispatch(&daemon, bus.dir(), true, Some(store), Some(dispatch)).await;
     let api = Proxy::new(&client, "org.niti.v1", OBJECT_PATH, "org.niti.v1.Credential").await.unwrap();
-    let reply: Dictionary = api.call("SetTrust", &(ID, true, "session-exec")).await.unwrap();
-    assert_eq!(reply["operation_id"].downcast_ref::<&str>().unwrap(), "session-exec");
-    assert!(exits.try_recv().unwrap().success());
-    assert!(state.pending_trust().await.unwrap().is_none());
+    for (token, trusted) in [("session-exec", true), ("session-remove", false)] {
+        let args = (ID, trusted, token);
+        let reply: Dictionary = api.call("SetTrust", &args).await.unwrap();
+        assert_eq!(reply["operation_id"].downcast_ref::<&str>().unwrap(), token);
+        assert!(exits.try_recv().unwrap().success());
+        assert!(state.pending_trust().await.unwrap().is_none());
+        let change = Change { operation_id: token.into(), credential_id: ID.into(), trusted };
+        assert_eq!(read_receipt(&root, &change).unwrap().outcome, Ok(Outcome::Applied));
+        for dir in ["anchors", "effective", "secondary"] {
+            if trusted {
+                assert_eq!(fs::read(path(dir)).unwrap(), ca);
+            } else {
+                assert!(!path(dir).try_exists().unwrap());
+            }
+        }
+        let _: Dictionary = api.call("SetTrust", &args).await.unwrap();
+        assert!(exits.try_recv().is_err());
+    }
+    assert_eq!(fs::read(path("source")).unwrap(), ca);
+}
+
+#[test]
+fn helper_dispatch_rejects_duplicate_or_injected_arguments() {
+    let id = "d8f6767a-bb99-4fcf-9a6b-810c4329ca78";
+    let valid = format!(r#"{{"action":"trust_dispatch","payload":{{"launch_id":"{id}"}}}}"#);
+    assert_eq!(read_helper_input(valid.as_bytes()).unwrap(), id);
+    for bad in [
+        valid.replace("trust_dispatch", "add"),
+        valid.replace(id, "public-token"),
+        valid.replace("\"payload\"", "\"uid\":0,\"payload\""),
+        valid.replace("\"launch_id\"", "\"trusted\":true,\"launch_id\""),
+        valid.replace("\"launch_id\"", &format!("\"launch_id\":\"{id}\",\"launch_id\"")),
+        valid.replace("\"action\"", "\"action\":\"trust_dispatch\",\"action\""),
+        format!(r#"{{"action":"trust_dispatch","payload":["{id}"]}}"#),
+        format!(r#"["trust_dispatch",{{"launch_id":"{id}"}}]"#),
+        format!("{valid}{valid}"),
+    ] {
+        assert!(read_helper_input(bad.as_bytes()).is_err());
+    }
 }
 
 #[tokio::test]

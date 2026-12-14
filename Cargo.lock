@@ -456,6 +456,7 @@ dependencies = [
  "futures",
  "libc",
  "niti-core",
+ "niti-helper",
  "rusqlite",
  "rustix",
  "serde",
