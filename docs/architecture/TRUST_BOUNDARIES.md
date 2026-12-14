@@ -84,7 +84,9 @@ flowchart TD
    Целевой писатель системного доверия (M3) — разовый процесс `niti-helper`
    по [ADR 0013](../adr/0013-one-shot-trust-writer.md), не служба чтения.
 4. **User/System secret contours**: изолированы друг от друга (TARGET.md §4).
-   M0/M1: только User-контур (`niti_secrets`/`NITI_SECRET_B64`); `Secret.AuthorizeSecret`
+   M0/M1: только User-контур (`niti_secrets`/Secret Service для Wi-Fi PSK через
+   stdin или Secret Service; присутствие `NITI_SECRET_B64` для Wi-Fi/VPN-сохранений
+   отклоняется до записи); `Secret.AuthorizeSecret`
    объявлен → `NotInstalled` (M4).
 5. **Сторонние провайдеры**: процессуальная изоляция (Lifecycle Manager,
    `/run/niti/providers`), без доступа к системному уровню и чужим секретам —
@@ -110,31 +112,31 @@ flowchart TD
 резерва демона, а не сам механизм повышения прав.
 
 Граница привилегий для переходных операций helper — `pkexec /usr/lib/niti/niti-helper <group>`
-с гранулярностью по **группе argv1** (`vpn`, `vpn-read`, `cert`, `cert-read`,
-`trust`, `trust-read`), чтение групп `*-read` — `allow_active=yes`; запись групп
-`vpn`/`cert` — `auth_admin_keep`, группы `trust` — `auth_admin` (подтверждение
-администратора не сохраняется между вызовами) (политика
+с гранулярностью по **группе argv1**: остались `vpn`/`vpn-read` (запись `vpn` —
+`auth_admin_keep`, чтение `vpn-read` — `allow_active=yes`; снятые `cert`/`cert-read`/`trust`/`trust-read`
+и их polkit-действия удалены, MED-12; разовый `trust-dispatch` Arch-сборки имеет
+своё `org.kde.niti.trust` `auth_admin`) (политика
 `/usr/share/polkit-1/actions/org.kde.niti.helper.policy`,
 `helper/PROTOCOL.md` «Права»; ссылка, не копия). Секрет не пишется в
 stdout/stderr/журнал/argv (подтверждено `helper/src/vpn.rs`, `backend.py`):
-`NITI_SECRET_B64` удаляется из env дочернего pkexec-процесса; Wi-Fi PSK — через
-passwd-file/stdin. После M1 у демона есть и вторая практика секретов: агент
-отклоняет секретные поля до обработчика; события не несут секретов.
+`backend.py` отклоняет присутствие `NITI_SECRET_B64` для сохранений Wi-Fi/VPN
+(до записи, пустое тоже); пароль Wi-Fi — stdin или Secret Service. После M1
+у демона есть и вторая практика секретов: агент отклоняет секретные поля до
+обработчика; события не несут секретов. Сохранение VPN не пишет файлы
+секретов, не читает и не удаляет их и не вызывает `--load-creds` —
+только `swanctl --load-conns`.
 
 ```mermaid
 flowchart TD
   subgraph NOW["Переходная граница (CURRENT.md §5–6, helper/PROTOCOL.md)"]
     Q["QML/KCM (непривилегированный)"]
-    BP["backend.py (pkexec только для vpn/cert/trust)"]
+    BP["backend.py (pkexec только для vpn; cert/trust сняты, MED-12)"]
     H["niti-helper (один процесс, pkexec)"]
-    SW["strongSwan / p11-kit (привилегированные каталоги /etc/swanctl, /etc/ca-certificates)"]
+    SW["strongSwan (/etc/swanctl)"]
   end
-  Q -->|"QProcess, Wi-Fi через stdin, пароль импорта через env"| BP
+  Q -->|"QProcess, Wi-Fi через stdin или Secret Service, без env-канала"| BP
   BP -->|"pkexec niti-helper <group> · stdin JSON"| H
-  H -->|"swanctl / update-ca-trust"| SW
-  BP -.->|"NITI_SECRET_B64 удалён из env дочернего процесса"| H
-  H -.->|"секрет только в stdin payload · памяти процесса · 0600+O_EXCL+rename"| SW
-  Q -.->|"сеть: nmcli/networkctl/resolvectl — БЕЗ pkexec (README Passwordless Actions)"| SW
+  H -->|"перезагрузка VPN: swanctl --load-conns (без --load-creds)"| SW
 ```
 
 Вместо авторизации группы требуется авторизация конкретной операции
@@ -179,9 +181,9 @@ flowchart TD
 ```mermaid
 flowchart TD
   subgraph TN["Переходное (CURRENT.md §4, §7)"]
-    N1["NITI_SECRET_B64 (env, одноразовый канал)"]
+    N1["присутствие NITI_SECRET_B64 для Wi-Fi/VPN-сохранений отклоняется до записи"]
     N2["niti_secrets: KWallet/Secret Service, только User-контур"]
-    N3["Wi-Fi PSK через passwd-file / stdin iwctl (0600 temp + rename)"]
+    N3["Wi-Fi PSK: временный passwd-file для nmcli или stdin для iwctl"]
   end
   subgraph TG["Целевое (TARGET.md §4, ADR 0005)"]
     T1["User Secrets: oo7 / KWallet / GNOME Keyring — изолированный контур"]
@@ -192,8 +194,9 @@ flowchart TD
 ```
 
 В переходном устройстве **нет** System-контура (systemd credentials/TPM) и нет
-broker: секрет проходит через env→payload→файл 0600 в одноразовом процессе.
-Это целевое направление, не выполненное (CURRENT.md §7).
+broker: env→payload→файл 0600 для сохранений закрыт — присутствие
+`NITI_SECRET_B64` отклоняется до записи, файлы секретов не пишутся; Wi-Fi PSK —
+stdin или Secret Service. Это целевое направление, не выполненное (CURRENT.md §7).
 
 ## 5. Чего нет (защита от «planned as implemented») — и что появилось в M1
 

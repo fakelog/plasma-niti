@@ -12,7 +12,6 @@ import shutil
 import os
 import re
 import time
-import base64
 import tempfile
 
 from niti import paths, secrets as niti_secrets
@@ -790,23 +789,6 @@ def run_helper(group, action, payload=None, timeout=HELPER_TIMEOUT):
     return helper_error("failed", group, "Некорректный ответ helper.")
 
 
-def load_secret():
-    """Decode NITI_SECRET_B64. Returns (secret, error_text); never logs it."""
-    raw = os.environ.get("NITI_SECRET_B64")
-    if not raw:
-        return None, None
-    try:
-        decoded = base64.b64decode(raw, validate=True)
-    except Exception:
-        return None, "Секрет передан в неверном формате (NITI_SECRET_B64)."
-    if not decoded:
-        return None, None
-    try:
-        return decoded.decode("utf-8"), None
-    except UnicodeDecodeError:
-        return None, "Секрет передан в неверном формате (NITI_SECRET_B64)."
-
-
 def redact(text, *secrets):
     if not text:
         return text
@@ -894,7 +876,21 @@ def vpn_summary(status=None):
     }
 
 
+def has_secret_field(value):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if key.lower() in {"eap_secret", "password", "content_b64", "private_key", "key_pem"}:
+                return True
+            if has_secret_field(child):
+                return True
+    elif isinstance(value, list):
+        return any(has_secret_field(child) for child in value)
+    return False
+
+
 def vpn_save(profile):
+    if "NITI_SECRET_B64" in os.environ or has_secret_field(profile):
+        return helper_error("invalid_arg", "vpn", "Секреты не принимаются в профиле VPN.")
     res = run_helper("vpn", "save", profile)
     if not res["ok"]:
         return res
@@ -1000,6 +996,8 @@ def open_settings(kcm_id=None):
 
 def network_request(cmd, arg):
     from niti.network import Network, Providers, NetworkError
+    if cmd == "wifi_connect" and "NITI_SECRET_B64" in os.environ:
+        raise NetworkError("invalid_arg")
     network = Network(Providers(), sys.modules[__name__])
     if cmd in ("status", "get_status", "network_status"):
         data = network.status()
@@ -1017,15 +1015,12 @@ def network_request(cmd, arg):
     ssid = arg(0)
     if not ssid:
         raise NetworkError("invalid_arg")
+    passphrase = None
     if arg(2) == "--stdin":
         raw = sys.stdin.buffer.read(4097)
         if len(raw) > 4096:
             raise NetworkError("invalid_arg")
         passphrase = raw.decode("utf-8")
-    else:
-        passphrase, error = load_secret()
-        if error:
-            raise NetworkError("invalid_arg")
     if not passphrase and niti_secrets.available():
         passphrase = niti_secrets.get(f"wifi:{ssid}", "psk")
     result = network.connect(arg(1), ssid, passphrase)
@@ -1063,12 +1058,6 @@ def main():
         if err:
             print(json.dumps(helper_error("invalid_arg", "vpn", err)))
             return
-        secret, secret_err = load_secret()
-        if secret_err:
-            print(json.dumps(helper_error("invalid_arg", "vpn", secret_err)))
-            return
-        if secret:
-            body["eap_secret"] = secret
         print(json.dumps(vpn_save(body)))
     elif cmd in ("vpn_delete", "vpn_connect", "vpn_disconnect", "vpn_diagnostics"):
         profile_id = arg(0)

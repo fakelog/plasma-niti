@@ -343,6 +343,27 @@ class Contracts(unittest.TestCase):
             self.net.connect("wlan0", "Lab", None)
         self.assertEqual(self.api.now, 0)
 
+    def test_legacy_environment_cannot_trigger_wifi_or_keyring_access(self):
+        with (patch.object(backend.os, "environ", {"NITI_SECRET_B64": "Zml4dHVyZQ=="}),
+              patch("niti.network.Providers") as providers,
+              patch.object(backend, "niti_secrets") as store):
+            with self.assertRaisesRegex(NetworkError, "^invalid_arg$"):
+                backend.network_request("wifi_connect", ["Lab", "wlan0", None].__getitem__)
+            providers.assert_not_called()
+            self.assertFalse(store.mock_calls)
+
+    def test_wifi_reconnect_uses_the_existing_session_reference(self):
+        with (patch.object(backend.os, "environ", {}),
+              patch("niti.network.Providers", return_value=self.api),
+              patch("niti.network.Network.connect", return_value={"success": True}) as connect,
+              patch.object(backend, "niti_secrets") as store):
+            store.available.return_value = True
+            store.get.return_value = "fixture"
+            result = backend.network_request("wifi_connect", ["Lab", "wlan0", None].__getitem__)
+            self.assertTrue(result["success"])
+            store.get.assert_called_once_with("wifi:Lab", "psk")
+            connect.assert_called_once_with("wlan0", "Lab", "fixture")
+
     def test_unconfirmed_association_does_not_save_a_password_or_report_success(self):
         self.api.link.update(READY)
         output = io.StringIO()

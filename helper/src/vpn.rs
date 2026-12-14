@@ -14,8 +14,8 @@ pub fn handle(request: Request) -> Reply {
     match request.action.as_str() {
         "list" => list_profiles(),
         "status" => status(),
-        "save" => save(&request),
-        "delete" => delete(&request),
+        "save" => save(&request, paths::CONF_D.as_ref(), reload),
+        "delete" => delete(&request, paths::CONF_D.as_ref(), reload),
         "connect" => connect(&request),
         "disconnect" => disconnect(&request),
         "diagnostics" => diagnostics(&request),
@@ -93,12 +93,8 @@ fn read_profiles(dir: &std::path::Path) -> Vec<Value> {
             None => json!({ "id": id, "name": id }),
         };
         if let Some(object) = value.as_object_mut() {
-            let secrets = format!("{}{id}{}", paths::PROFILE_PREFIX, paths::SECRETS_SUFFIX);
             object.insert("file".to_string(), json!(name));
-            object.insert(
-                "has_secrets".to_string(),
-                json!(dir.join(secrets).exists()),
-            );
+            object.insert("has_secrets".to_string(), json!(false));
         }
         profiles.push(value);
     }
@@ -135,8 +131,11 @@ fn connection_name(section: &str) -> String {
     }
 }
 
-fn save(request: &Request) -> Reply {
-    let mut profile = match Profile::from_value(&request.payload) {
+fn save(request: &Request, dir: &std::path::Path, reload: impl FnOnce() -> bool) -> Reply {
+    if let Some(field) = crate::secret_field(&request.payload) {
+        return Reply::err(Error::InvalidArg, &format!("Поле {field} не принимается."));
+    }
+    let profile = match Profile::from_value(&request.payload) {
         Ok(profile) => profile,
         Err(err) => return Reply::from_error(err),
     };
@@ -145,24 +144,12 @@ fn save(request: &Request) -> Reply {
         Err((error, detail)) => return Reply::err(error, detail),
     };
 
-    let config = paths::profile_conf(&profile.id);
+    let config = paths::profile_conf_in(dir, &profile.id);
     if let Err(err) = write_private(&config, config_text.as_bytes(), 0o644) {
         return Reply::from_error(err);
     }
 
-    if let Some(secret) = profile.eap_secret.take() {
-        if secret.is_empty() {
-            let _ = fs::remove_file(paths::profile_secrets(&profile.id));
-        } else if let Err(err) = write_private(
-            &paths::profile_secrets(&profile.id),
-            secret_file(&profile, &secret).as_bytes(),
-            0o600,
-        ) {
-            return Reply::from_error(err);
-        }
-    }
-
-    let reloaded = reload(true);
+    let reloaded = reload();
     Reply::ok(json!({
         "id": profile.id,
         "profile": profile.summary(),
@@ -170,33 +157,21 @@ fn save(request: &Request) -> Reply {
     }))
 }
 
-fn secret_file(profile: &Profile, secret: &str) -> String {
-    let eap_id = match profile.eap_id.is_empty() {
-        true => &profile.local_id,
-        false => &profile.eap_id,
-    };
-    format!(
-        "secrets {{\n    eap-{} {{\n        id = {eap_id}\n        secret = \"{secret}\"\n    }}\n}}\n",
-        profile.id
-    )
-}
-
-fn delete(request: &Request) -> Reply {
+fn delete(request: &Request, dir: &std::path::Path, reload: impl FnOnce() -> bool) -> Reply {
     let id = match request.string("id").and_then(|id| {
         paths::check_id(&id).map(|v| v.to_string()).map_err(|_| Error::InvalidArg)
     }) {
         Ok(id) => id,
         Err(err) => return Reply::from_error(err),
     };
-    let config = paths::profile_conf(&id);
+    let config = paths::profile_conf_in(dir, &id);
     if !config.exists() {
         return Reply::err(Error::NotFound, "Профиль не найден.");
     }
     if let Err(error) = fs::remove_file(&config) {
         return Reply::err(Error::Failed, &format!("Не удалось удалить профиль: {error}"));
     }
-    let _ = fs::remove_file(paths::profile_secrets(&id));
-    let _ = reload(true);
+    let _ = reload();
     Reply::ok(json!({ "id": id }))
 }
 
@@ -286,14 +261,11 @@ fn request_id(request: &Request) -> Result<String, Error> {
     Ok(id.to_string())
 }
 
-fn reload(load_creds: bool) -> bool {
+fn reload() -> bool {
     if !swanctl::daemon_running() {
         return false;
     }
     let _ = swanctl::run(&["--load-conns"]);
-    if load_creds {
-        let _ = swanctl::run(&["--load-creds", "--noprompt"]);
-    }
     true
 }
 
@@ -391,7 +363,7 @@ mod tests {
         let listed = read_profiles(&dir);
         let _ = fs::remove_dir_all(&dir);
 
-        assert_eq!(listed.len(), 1);
+        assert_eq!(listed.len(), 1, "legacy secrets file must not be listed");
         let entry = &listed[0];
         assert_eq!(entry["name"], "Corporate VPN");
         assert_eq!(entry["gateway"], "vpn.example.com");
@@ -406,9 +378,58 @@ mod tests {
         assert_eq!(entry["dns"][0], "10.10.0.1");
         assert_eq!(entry["always_on"], true);
         assert_eq!(entry["enabled"], true);
-        assert_eq!(entry["has_secrets"], true);
+        assert_eq!(entry["has_secrets"], false, "has_secrets is compatibility-only");
         assert_eq!(entry["file"], "niti-corp-vpn.conf");
         assert!(entry.get("eap_secret").is_none());
+    }
+
+    #[test]
+    fn save_rejects_secret_fields_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = sample_profile().summary();
+        let cases = [
+            ("eap_secret", json!(null)),
+            ("eap_secret", json!("")),
+            ("eap_secret", json!("fixture-marker")),
+            ("password", json!("fixture-marker")),
+            ("key_pem", json!("fixture-marker")),
+            ("content_b64", json!("fixture-marker")),
+            ("private_key", json!("fixture-marker")),
+            ("extra", json!([{"EAP_SECRET": "fixture-marker"}])),
+            ("id", json!("corp-vpn.secrets")),
+        ];
+        for (key, value) in cases {
+            let mut payload = base.clone();
+            payload[key] = value;
+            let request = Request { action: "save".into(), payload };
+            let reply = save(&request, dir.path(), || panic!("reloaded on refusal"));
+            assert_eq!(reply.error, Some("invalid_arg"));
+            assert!(!serde_json::to_string(&reply).unwrap().contains("fixture-marker"));
+            assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+        }
+    }
+
+    #[test]
+    fn updating_or_deleting_a_profile_preserves_unmigrated_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("niti-corp-vpn.secrets.conf");
+        fs::write(&old, b"legacy-fixture").unwrap();
+        let mut profile = sample_profile();
+        for auth in ["cert", "eap-tls"] {
+            profile.auth = auth.into();
+            let request = Request { action: "save".into(), payload: profile.summary() };
+            assert!(save(&request, dir.path(), || true).ok);
+            let listed = read_profiles(dir.path());
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0]["auth"], auth);
+            assert_eq!(listed[0]["cert_id"], profile.cert_id);
+            assert_eq!(listed[0]["ca_id"], profile.ca_id);
+            assert_eq!(fs::read(&old).unwrap(), b"legacy-fixture");
+        }
+        let request = Request { action: "delete".into(), payload: json!({"id": profile.id}) };
+        assert!(delete(&request, dir.path(), || true).ok);
+        assert!(read_profiles(dir.path()).is_empty());
+        assert_eq!(fs::read(old).unwrap(), b"legacy-fixture");
     }
 
     #[test]

@@ -50,12 +50,11 @@ class RunHelperEnvelope(unittest.TestCase):
         self.addCleanup(backend.reset_helper_state)
         backend.reset_helper_state()
 
-    def test_save_forwards_marker_only_in_helper_stdin(self):
+    def test_save_forwards_only_profile_metadata(self):
         profile = {"id": "lab", "name": "Lab", "auth": "eap-tls", "gateway": "vpn.example.org",
                    "server_id": "vpn.example.org", "ca_id": "sha256:" + "ab" * 32,
                    "cert_id": "sha256:" + "cd" * 32, "eap_id": "lab@example.org"}
         with FakeBoundary(out=json.dumps({"ok": True, "data": {"id": "assigned"}})) as b:
-            backend.os.environ["NITI_SECRET_B64"] = base64.b64encode(SENTINEL.encode()).decode()
             output = io.StringIO()
             diagnostics = io.StringIO()
             with patch.object(sys, "argv", ["backend.py", "vpn_save"]), \
@@ -67,8 +66,30 @@ class RunHelperEnvelope(unittest.TestCase):
         call, = b.runner.calls
         self.assertEqual(call["cmd"], ["/usr/bin/pkexec", "/usr/lib/niti/niti-helper", "vpn"])
         self.assertEqual(call["env"], {})
-        self.assertEqual(json.loads(call["input"]),
-                         {"action": "save", "payload": {**profile, "eap_secret": SENTINEL}})
+        self.assertEqual(json.loads(call["input"]), {"action": "save", "payload": profile})
+
+    def test_legacy_secrets_are_refused_before_launch(self):
+        encoded = base64.b64encode(SENTINEL.encode()).decode()
+        for env, fields in (
+            ({"NITI_SECRET_B64": encoded}, {}),
+            ({"NITI_SECRET_B64": ""}, {}),
+            ({}, {"eap_secret": ""}),
+            ({}, {"eap_secret": None}),
+            ({}, {"password": SENTINEL}),
+            ({}, {"extra": [{"KEY_PEM": SENTINEL}]}),
+        ):
+            with FakeBoundary() as boundary:
+                backend.os.environ.update(env)
+                output, diagnostics = io.StringIO(), io.StringIO()
+                body = json.dumps({"id": "lab", **fields})
+                with patch.object(sys, "argv", ["backend.py", "vpn_save"]), \
+                        patch.object(sys, "stdin", io.StringIO(body)), \
+                        contextlib.redirect_stdout(output), contextlib.redirect_stderr(diagnostics):
+                    backend.main()
+                self.assertFalse(boundary.runner.calls)
+                self.assertEqual(json.loads(output.getvalue())["error"], "invalid_arg")
+                self.assertFalse(diagnostics.getvalue())
+                self.assertFalse(any(s in output.getvalue() for s in (SENTINEL, encoded)))
 
     def test_valid_success_routes_map_input_and_reply(self):
         cases = (

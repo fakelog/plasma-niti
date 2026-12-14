@@ -521,7 +521,7 @@ stdout/stderr, аудит, журнал событий, SQLite и дерево �
 появляется в argv (`/proc/<pid>/cmdline`), stdout/stderr helper, сообщениях
 journald, `swanctl.conf`, `*.secrets.conf`, логах `backend.py`. M0 helper
 обязуется в `PROTOCOL.md` (пароль PKCS#12 — файловым дескриптором OpenSSL, не
-argv; `eap_secret` в ответах отсутствует, `skip_serializing_if`); автоматически
+argv; `eap_secret` запрещён при сохранении VPN и отсутствует в ответах); автоматически
 не проверяется.
 
 M1 (факт кода, не слой проверки): агент `niti-system-agent` отклоняет секретные

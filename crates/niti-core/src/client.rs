@@ -9,38 +9,7 @@ pub const SYSTEM_AGENT_SERVICE: &str = "org.niti.SystemAgent";
 pub const SYSTEM_AGENT_PATH: &str = "/org/niti/SystemAgent";
 pub const SYSTEM_AGENT_INTERFACE: &str = "org.niti.SystemAgent1";
 
-/// Fields that carry a secret or private key material. They must never cross the
-/// daemon → agent boundary (ADR 0005); the agent rejects them and the client
-/// refuses to send them.
-pub const SECRET_FIELDS: &[&str] = &[
-    "eap_secret",
-    "password",
-    "content_b64",
-    "private_key",
-    "key_pem",
-];
-
-/// First forbidden field found anywhere in the payload, at any nesting depth.
-pub fn secret_field(value: &Value) -> Option<&'static str> {
-    match value {
-        Value::Object(map) => {
-            for (key, nested) in map {
-                if let Some(field) = SECRET_FIELDS
-                    .iter()
-                    .find(|field| key.eq_ignore_ascii_case(field))
-                {
-                    return Some(field);
-                }
-                if let Some(found) = secret_field(nested) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        Value::Array(items) => items.iter().find_map(secret_field),
-        _ => None,
-    }
-}
+pub use niti_helper::{secret_field, SECRET_FIELDS};
 
 /// Client-side view of the agent's `Execute` method. Implemented in production
 /// by the generated zbus proxy below; tests implement it with a stub.

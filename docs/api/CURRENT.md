@@ -37,16 +37,11 @@
 | `link_action` | `action link` | `up` / `down` / `reconfigure` / `renew`; для NetworkManager `renew` возвращает `renew_unsupported` | `Network.link_action` |
 | `service_action` | `start\|stop\|...` | `systemctl`/`networkctl reload` для `systemd-networkd` | `service_action` |
 | `vpn_status` | — | `vpn_status` (profiles/sas/service) | `vpn_status` |
-| `vpn_save` | stdin JSON | `run_helper("vpn","save")` | `vpn_save` |
+| `vpn_save` | stdin JSON | `run_helper("vpn","save")`; `NITI_SECRET_B64` и секретные поля запрещены | `vpn_save` |
 | `vpn_delete` | `profile_id` | удаление профиля | `vpn_delete` |
 | `vpn_connect` | `profile_id` | запуск соединения | `vpn_connect` |
 | `vpn_disconnect` | `profile_id` | завершение соединения | `vpn_disconnect` |
 | `vpn_diagnostics` | `profile_id` | последние записи журнала | `vpn_diagnostics` |
-| `certs_list` | — | `cert-read list` | `certs_list` |
-| `cert_import` | stdin JSON | helper различает X.509 DER, PEM и PKCS#12 по содержимому, а не по расширению; зашифрованный PEM отклоняет до записи | `cert_import` |
-| `cert_delete` | `cert_id` | удаление по `sha256:...` | `cert_delete` |
-| `trust_list` | — | `trust-read list` | `trust_list` |
-| `trust_add` / `trust_remove` | `cert_id` | доверие p11-kit | `trust_add`/`trust_remove` |
 | `open_settings` | `[kcm_id]` | запускает `systemsettings`/`kcmshell6` | `open_settings` |
 | `flush_dns` | — | `resolvectl flush-caches` / `systemd-resolve` | `flush_dns` |
 
@@ -67,11 +62,14 @@
 
 - **Однократность.** Один вызов — одна команда — один JSON-ответ. Нет
   сессии, подписки, потока событий. Реактивность UI на стороне клиента.
-- **Секреты.** Сетевые клиенты запускают Python напрямую через `QProcess`
-  и удаляют `NITI_SECRET_B64` из окружения. При `wifi_connect --stdin`
-  пароль передаётся отдельным потоком stdin. Пароль VPN отклоняется до
-  отправки. В Certificates & Trust KCM для импорта остаётся переходный
-  env-канал — известное исключение A-1, не устранённое в M2. `run_helper`
+- **Секреты.** `backend.py` отклоняет присутствие `NITI_SECRET_B64` для
+  сохранений Wi-Fi и VPN — до записи, пустое значение тоже. Пароль Wi-Fi
+  приходит через stdin (`wifi_connect --stdin`) или Secret Service
+  (`niti_secrets`); env-канал для сохранений не используется. `vpn_save` и
+  helper отклоняют секретные поля из [протокола](../../helper/PROTOCOL.md) до записи,
+  включая пустые; файлы секретов не пишутся, не читаются и не удаляются.
+  Переходный env-канал Certificates & Trust KCM снят вместе с KCM (в пакет
+  не входит); исключение A-1 закрыто. `run_helper`
   фильтрует окружение перед вызовом helper,
   который получает тело запроса как JSON через stdin.
 - **`service_action`.** Команда остаётся в диспетчере для
@@ -84,13 +82,15 @@
 - **Владение интерфейсом.** `Snapshot.owner` в `niti/network.py` проверяет
   ответы служб перед вызовом провайдера. Правила приведены в
   [текущей архитектуре](../architecture/CURRENT.md) §4 (ADR 0008).
-- **Авторизация — вне процесса.** helper вызывается только через `pkexec`;
-  действие выбирается по `argv1` из шести действующих polkit-действий
-  (`org.kde.niti.{vpn,vpn-read,cert,cert-read,trust,trust-read}`), каждое с
-  `exec.path` и `exec.argv1`. Чтения (`vpn-read`/`cert-read`/`trust-read`) —
-  `allow_active=yes` (любая активная сессия, без пароля); записи групп
-  `vpn`/`cert` — `auth_admin_keep`, группы `trust` — `auth_admin` (подтверждение
-  администратора не сохраняется между вызовами); `allow_any`/`allow_inactive=no`
+- **Авторизация — вне процесса.** helper вызывается только через `pkexec`
+  (группы `HELPER_GROUPS` — `vpn`/`vpn-read`; переходные `cert`/`cert-read`/`trust`/`trust-read`
+  сняты вместе с обработчиками, MED-12); действие выбирается по `argv1` из
+  оставшихся переходных polkit-действий (`org.kde.niti.vpn` `auth_admin_keep`,
+  `org.kde.niti.vpn.read` `allow_active=yes`; в Arch-сборке у разового
+  `trust-dispatch` своё `org.kde.niti.trust` `auth_admin`), каждое с
+  `exec.path` и `exec.argv1`. Чтение (`vpn-read`) —
+  `allow_active=yes` (любая активная сессия, без пароля); запись группы
+  `vpn` — `auth_admin_keep`; `allow_any`/`allow_inactive=no`
   везде. Чтение закрытых
   ключей и профилей в действующей установке доступно root-процессу helper
   (каталоги `/etc/swanctl/x509`, `/etc/swanctl/private` недоступны
@@ -111,7 +111,7 @@
 
 ```json
 {"success": true, ...}        // команды сети
-{"ok": true, "data": {...}}   // путь helper (vpn/cert/trust)
+{"ok": true, "data": {...}}   // путь helper (vpn)
 {"ok": false, "error": "...", "detail": "..."}   // ошибка (см. ERRORS.md-маппинг)
 {"error": "Unknown command ..."}                 // диспетчер
 ```
@@ -121,12 +121,8 @@
 
 ## 2. Внутренний протокол `niti-helper`
 
-Не дублируется. Действующий каталог кодов ошибок — единый источник —
-[`helper/PROTOCOL.md`](../../helper/PROTOCOL.md) (коды и правила: секрет
-только в stdin payload'е, пути из проверенного идентификатора, файлы ключей
-`0600` через `O_CREAT|O_EXCL`+`rename`); действующие права шести polkit-
-действий — [`helper/PROTOCOL.md`](../../helper/PROTOCOL.md) (живой источник;
-ссылка, не копия). Этот раздел фиксирует только то, как диспетчер вызывает
+Коды ошибок, запрещённые поля и права polkit определены в
+[`helper/PROTOCOL.md`](../../helper/PROTOCOL.md). Этот раздел фиксирует только то, как диспетчер вызывает
 helper (§2.1), и правила маппинга его кодов в целевое пространство —
 [ERRORS.md](ERRORS.md) §3;
 сами коды здесь не повторяются.
@@ -138,10 +134,9 @@ stdout = {"ok": true, "data": {...}} | {"ok": false, "error": "...", "detail": "
 ```
 
 Группа выбирается из фиксированного набора `HELPER_GROUPS`
-(`vpn`, `vpn-read`, `cert`, `cert-read`, `trust`, `trust-read`); неизвестная
-группа — `ValueError` до вызова. Действующие права шести действий
-(`allow_active=yes` у `*-read`, `auth_admin_keep` у записей `vpn`/`cert`,
-`auth_admin` у `trust` без сохранения между вызовами) —
+(`vpn`, `vpn-read`); снятые `cert`/`cert-read`/`trust`/`trust-read` дают
+`ValueError` до вызова. Действующие права оставшихся действий
+(`allow_active=yes` у `vpn-read`, `auth_admin_keep` у записи `vpn`) —
 `security/AUTHORIZATION.md` §1.2; живой источник таблицы — `helper/PROTOCOL.md`
 (ссылка, не копия). Закрытые ключи командами чтения не возвращаются. Целевая модель авторизации —
 polkit на каждой чувствительной операции границы API (ADR 0004), не свойство
@@ -167,7 +162,7 @@ polkit на каждой чувствительной операции гран�
 | `status`/`wifi_scan`/`link_action` | методы + query-состояние State Manager | [PUBLIC_API.md](PUBLIC_API.md) |
 | сигналы M1 и повторное чтение | сигналы `org.niti.v1.Connection`, replay/reconciliation | [EVENTS.md](EVENTS.md) |
 | действующие коды `helper` (каталог — только [`helper/PROTOCOL.md`](../../helper/PROTOCOL.md)) | стабильное пространство `org.niti.error.*`, маппинг — правило §3, не копия каталога | [ERRORS.md](ERRORS.md) §3 |
-| секрет в `NITI_SECRET_B64`+stdin | контролируемый канал, не в ответах/событиях/журналах | [PUBLIC_API.md](PUBLIC_API.md), ADR 0005 |
+| присутствие `NITI_SECRET_B64` отклоняется для сохранений Wi-Fi/VPN; пароль Wi-Fi — stdin или Secret Service | секрет не в ответах/событиях/журналах; файлы секретов не пишутся, `--load-creds` не вызывается | [PUBLIC_API.md](PUBLIC_API.md), ADR 0005 |
 | `Snapshot.owner` (выбор на интерфейс) | Provider Registry + capabilities, «объявлено vs реализовано» | ADR 0003 |
 
 Переходное устройство (CLI + helper до переноса на Rust) — не предмет этого

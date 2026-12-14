@@ -138,8 +138,9 @@ sequenceDiagram
 Личный срез уже обслуживает [сессионный сервис Sfera](../api/SFERA.md).
 У [машинного каталога M3](../api/SFERA_MACHINE_CERTIFICATES.md) отдельный
 публичный контракт только для открытого сертификата; привязка ключа — M4.
-В переходном KCM всё ещё есть `cert_import` через `pkexec niti-helper cert`
-и `NITI_SECRET_B64` ([CURRENT.md#transition](CURRENT.md#transition)).
+Переходный Certificates & Trust KCM в пакет не входит (MED-12); `cert`-маршрут
+helper и env-канал `NITI_SECRET_B64` для сохранений закрыты
+([CURRENT.md#transition](CURRENT.md#transition)).
 
 ## 4. Целевой поток: доверие (Trust Store) — отдельная операция
 
@@ -227,9 +228,11 @@ flowchart TD
   KEY --> SS
 ```
 
-Контуры изолированы; в текущем устройстве есть только пользовательский контур
-через `niti_secrets` (KWallet/Secret Service) для Wi-Fi PSK и одноразовый
-`NITI_SECRET_B64` (CURRENT.md §4, §7). M1 добавляет объявление `Secret.AuthorizeSecret`
+Контуры изолированы; в текущем устройстве пользовательский контур — `niti_secrets`
+(KWallet/Secret Service) для Wi-Fi PSK (stdin или Secret Service). Присутствие
+`NITI_SECRET_B64` для сохранений Wi-Fi/VPN отклоняется до записи; файлы
+секретов не пишутся, не читаются и не удаляются, `swanctl --load-conns`
+вызывается без `--load-creds`. M1 добавляет объявление `Secret.AuthorizeSecret`
 с polkit-действием `org.niti.v1.secret.authorize` (чтения без секрета через
 агента; сама авторизация секрета возвращает `NotInstalled` — M4 не реализован).
 Системного контура (systemd credentials/TPM) нет — целевой (TARGET.md §4, ADR 0005).

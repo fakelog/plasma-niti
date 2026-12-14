@@ -21,7 +21,7 @@ pub fn check_id(value: &str) -> Result<&str, Error> {
     let valid_rest = bytes.iter().all(|b| {
         b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
     });
-    if valid_len && valid_head && valid_rest {
+    if valid_len && valid_head && valid_rest && !value.ends_with(".secrets") {
         Ok(value)
     } else {
         Err(Error::InvalidArg)
@@ -38,11 +38,11 @@ pub fn check_cert_id(value: &str) -> Result<&str, Error> {
 }
 
 pub fn profile_conf(id: &str) -> PathBuf {
-    Path::new(CONF_D).join(format!("{PROFILE_PREFIX}{id}.conf"))
+    profile_conf_in(Path::new(CONF_D), id)
 }
 
-pub fn profile_secrets(id: &str) -> PathBuf {
-    Path::new(CONF_D).join(format!("{PROFILE_PREFIX}{id}{SECRETS_SUFFIX}"))
+pub fn profile_conf_in(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{PROFILE_PREFIX}{id}.conf"))
 }
 
 pub fn profile_id_from_name(name: &str) -> Option<String> {

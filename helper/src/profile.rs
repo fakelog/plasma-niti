@@ -37,10 +37,6 @@ pub struct Profile {
     pub dpd_delay: String,
     #[serde(default)]
     pub always_on: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub eap_secret: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub eap_secret_set: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -244,24 +240,6 @@ impl Profile {
         Ok(self.render())
     }
 
-    /// The EAP secret is kept in its own file so connection reloads never touch it.
-    pub fn render_secrets(&self) -> Option<String> {
-        if self.auth != "eap-tls" {
-            return None;
-        }
-        let eap_id = match self.eap_id.is_empty() {
-            true => &self.local_id,
-            false => &self.eap_id,
-        };
-        if eap_id.is_empty() {
-            return None;
-        }
-        Some(format!(
-            "secrets {{\n    eap-{} {{\n        id = {eap_id}\n        secret = \"%any\"\n    }}\n}}\n",
-            self.id
-        ))
-    }
-
     /// Parses a `niti-<id>.conf` the helper itself wrote. `None` means the text
     /// is not a single `connections { niti-<id> { ... } }` block.
     pub fn from_config(id: &str, text: &str) -> Option<Self> {
@@ -331,17 +309,11 @@ impl Profile {
                 .map(str::to_string)
                 .unwrap_or_else(default_dpd),
             always_on: meta("always_on") == Some("yes"),
-            eap_secret: None,
-            eap_secret_set: None,
         })
     }
 
     pub fn summary(&self) -> Value {
-        let mut value = serde_json::to_value(self).unwrap_or_else(|_| json!({}));
-        if let Some(object) = value.as_object_mut() {
-            object.remove("eap_secret");
-        }
-        value
+        serde_json::to_value(self).unwrap_or_else(|_| json!({}))
     }
 }
 
@@ -433,8 +405,6 @@ mod tests {
             dns: vec![],
             dpd_delay: default_dpd(),
             always_on: false,
-            eap_secret: None,
-            eap_secret_set: None,
         }
     }
 
@@ -478,20 +448,19 @@ mod tests {
     }
 
     #[test]
-    fn eap_tls_uses_eap_auth_and_separate_secret_file() {
+    fn eap_tls_renders_auth_without_secrets() {
         let mut profile = sample();
         profile.auth = "eap-tls".into();
         profile.eap_id = "user@example.com".into();
         let text = profile.render();
         assert!(text.contains("auth = eap-tls"));
         assert!(!text.contains("secret ="));
-        let secrets = profile.render_secrets().expect("secret file");
-        assert!(secrets.contains("secret = \"%any\""));
     }
 
     #[test]
-    fn cert_mode_never_writes_a_secret_file() {
-        assert!(sample().render_secrets().is_none());
+    fn cert_mode_renders_without_secrets() {
+        let text = sample().render();
+        assert!(!text.contains("secret ="));
     }
 
     #[test]
@@ -528,6 +497,7 @@ mod tests {
     #[test]
     fn ids_are_validated() {
         assert!(crate::paths::check_id("corp-vpn").is_ok());
+        assert!(crate::paths::check_id("corp-vpn.secrets").is_err());
         assert!(crate::paths::check_id("-leading").is_err());
         assert!(crate::paths::check_id("with space").is_err());
         assert!(crate::paths::check_id("").is_err());
@@ -596,13 +566,12 @@ mod tests {
     }
 
     #[test]
-    fn rendered_profile_hides_only_the_secret() {
-        let mut profile = split_eap();
-        profile.eap_secret = Some("s3cret".into());
+    fn rendered_profile_carries_no_secret_fields() {
+        let profile = split_eap();
         let parsed = Profile::from_config(&profile.id, &profile.render()).expect("parsed");
-        assert_eq!(parsed.eap_secret, None);
         assert_eq!(parsed.summary().get("eap_secret"), None);
         assert_eq!(parsed.summary()["auth"], "eap-tls");
+        assert!(!profile.render().contains("secret"), "config must not carry secrets");
     }
 
     #[test]

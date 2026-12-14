@@ -364,10 +364,13 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
 
 - Профили — файлы `niti-<id>.conf` в каталоге `paths::CONF_D` (профили из
   конфигов strongSwan); нечитабельный/непарсящийся файл остаётся в списке с
-  `id`, `name`, `file` и `has_secrets`, но без настроек профиля.
-- `save`: пишет `niti-<id>.conf` (0644), `eap_secret` — в
-  `niti-<id>.secrets.conf` (0600), затем `swanctl --load-conns` (и
-  `--load-creds --noprompt` при наличии секрета).
+  `id`, `name` и `file`, но без настроек профиля. `has_secrets` остаётся
+  полем совместимости и всегда `false` — секретные файлы не читаются.
+- `save`: отклоняет секретные поля (даже пустые) до записи,
+  пишет только `niti-<id>.conf` (0644), затем
+  `swanctl --load-conns` без `--load-creds`; файлы секретов не пишутся,
+  не читаются и не удаляются. Внешний strongSwan может независимо читать
+  устаревшие файлы. Окончание `.secrets` в ID запрещено для защиты этих файлов.
 - `connect`/`disconnect`: `swanctl --initiate|--terminate --ike niti-<id>`.
 - `diagnostics`: `journalctl -u strongswan.service -n <lines> -o json`.
 - `list`/`status` доступны и в режиме чтения (`vpn-read`); запись — только `vpn`.
@@ -411,10 +414,11 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
   к [конкретным сетевым действиям](../security/AUTHORIZATION.md#14-идентичность-вызывающего).
   Для `manage-units` должны совпасть и юнит `systemd-networkd.service`,
   и операция. Правило не заменяет проверку владельца интерфейса.
-- VPN/cert/trust операции идут через `pkexec`: чтение групп `*-read` —
-  `allow_active=yes` (без пароля в активной сессии), запись групп `vpn`/`cert` —
-  `auth_admin_keep`, группы `trust` — `auth_admin` (подтверждение администратора
-  не сохраняется между вызовами).
+- VPN-операции идут через `pkexec`: чтение группы `vpn-read` —
+  `allow_active=yes` (без пароля в активной сессии), записывающая группа
+  `vpn` требует `auth_admin_keep`; снятые `org.kde.niti.{cert,cert.read,trust.read}`
+  и группа `trust` удалены (MED-12), у разового `trust-dispatch` Arch-сборки
+  своё `org.kde.niti.trust` `auth_admin`.
 
 ## 7. Чего в текущем устройстве НЕТ (важно для разделения статусов)
 
@@ -434,10 +438,12 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
   в поставке пуст. `Policy.*` и
   `Diagnostics.GetEntries` возвращают `NotInstalled`; декларативная политика
   и постраничная диагностика — целевые.
-- **Нет Secret Framework**: есть `NITI_SECRET_B64` (M0 env-канал) и
-  `niti_secrets` (Secret Service; на KDE обычно `ksecretd`) для Wi-Fi PSK в
-  `package/contents/scripts/niti/secrets.py`; `Secret.AuthorizeSecret`
-  в штатном демоне после polkit возвращает `NotInstalled`. Для
+- **Нет Secret Framework**: `backend.py` отклоняет присутствие `NITI_SECRET_B64`
+  для сохранений Wi-Fi и VPN — до записи, пустое значение тоже; пароль Wi-Fi
+  приходит через stdin (`wifi_connect --stdin`) или Secret Service
+  (`niti_secrets`); env-канал для сохранений не используется. Поставляемый
+  Secret API остаётся `NotInstalled`: `Secret.AuthorizeSecret` в штатном
+  демоне после polkit возвращает `NotInstalled`. Для
   [MED-34](https://linear.app/medusium/issue/MED-34) реализованы диспетчеризация
   по допуску живой операции и библиотека приёма канала `crates/niti-secrets`.
   С подключённой политикой `ConnectProfile` и `ConnectLink` ждут решения
@@ -536,7 +542,7 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
 | 2 | Network & VPN KCM | На D-Bus переводят только доступные операции. После смены владельца имени клиент перечитывает состояние, игнорируя устаревшие ответы. |
 | 3 | Certificates & Trust KCM | Каталоги принадлежат Sfera, запись доверия — авторизованному Trust Store Niti. Импорт не включает доверие. Старые писатели отключаются до включения нового. |
 | 4 | `backend.py` | Независимо заменяют сертификатные, VPN и сетевые операции. При конфликте владельцев интерфейса запись запрещена. |
-| 5 | `NITI_SECRET_B64`, `*.secrets.conf` | Закрыть оба канала, включая прямой вызов старого backend, после переноса секретов или согласованного повторного ввода. Не терять рабочие профили. |
+| 5 | `NITI_SECRET_B64`, `*.secrets.conf` | Приём отключён. Для [MED-46](https://linear.app/medusium/issue/MED-46) требуется подтвердить подключение и откат без прежних файлов после переноса или повторного ввода. Не удалять неперенесённые данные. |
 | 6 | `pkexec niti-helper` | Оставшаяся переходная группа — `vpn`/`vpn-read` (VPN). Переходные `cert`/`cert-read`/`trust`/`trust-read` и их polkit-действия сняты (MED-12); запись доверия в Arch-сборке `--features trust-arch` — разовый `pkexec niti-helper trust-dispatch` (ADR 0013) после авторизации `org.niti.v1.credential.trust`; без feature писателя доверия нет. |
 | 7 | Внутренний [протокол helper](../../helper/PROTOCOL.md) | Версионированные контракты провайдеров не возвращают снятые полномочия. Протокол helper не является публичным API. |
 | 8 | Файловые профили и `swanctl` | Сначала проверить управление через VICI, перенос профилей и фильтрованную диагностику конкретной операции, затем отключить старые VPN-маршруты. |
@@ -598,9 +604,12 @@ sequenceDiagram
 - `package/contents/ui/*.qml`, `kcm/ui/*.qml`, `package/plugin/niticlient.cpp`,
   `kcm/nitidbus.cpp` — клиенты M2 и адаптер D-Bus.
 - `package/contents/scripts/backend.py`, `niti/network.py` — оставшиеся
-  переходные операции (только VPN; обработчики `cert`/`trust` сняты, MED-12).
+  переходные операции (только VPN; обработчики `cert`/`trust` сняты, MED-12);
+  `backend.py` отклоняет присутствие `NITI_SECRET_B64` для сохранений
+  Wi-Fi/VPN; пароль Wi-Fi — stdin или Secret Service.
 - `package/contents/scripts/niti/{paths,secrets}.py` — id-валидация, Secret
-  Service для Wi-Fi PSK (M0, переходный контур звена 9).
+  Service для Wi-Fi PSK; env-канал для сохранений не используется
+  (звено 9 закрыто для Wi-Fi/VPN-сохранений).
 - `kcm_certificates/` — исходник старого Certificates & Trust KCM сохранён
   для справки; в пакет не входит (MED-12).
 - `sfera/client.cpp` (TrustPanel) — вызов `org.niti.v1.Credential.SetTrust`.
