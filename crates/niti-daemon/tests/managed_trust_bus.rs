@@ -60,6 +60,10 @@ struct BadStoreDouble;
 
 #[interface(name = "org.niti.TrustStore1")]
 impl BadStoreDouble {
+    fn is_ready(&self) -> bool {
+        true
+    }
+
     fn list_managed_trust_candidates(&self) -> String {
         "invalid reply type".into()
     }
@@ -251,4 +255,53 @@ async fn set_trust_authorized_valid_request_is_not_installed() {
         ],
     )
     .await;
+}
+
+#[cfg(feature = "trust-arch")]
+#[tokio::test]
+async fn trust_arch_wiring_registers_dispatch_and_wires_bus_executor() {
+    let bus = PrivateBus::start();
+    let daemon = connect(&bus.address()).await;
+
+    let state = Arc::new(
+        StateManager::new(Some(bus.dir().path().to_str().unwrap().to_owned()))
+            .await
+            .unwrap(),
+    );
+    let api = Arc::new(DaemonApi::new(state.clone()));
+    let emitter = SignalEmitter::new(&daemon, OBJECT_PATH).unwrap();
+    let publisher = Arc::new(EventPublisher::new(api.clone(), emitter));
+    publisher.initialize().await.unwrap();
+
+    let trust = TrustCoordinator::startup_arch(api.clone(), publisher.clone(), &daemon).await.unwrap();
+    assert!(TrustCoordinator::startup_arch(api, publisher, &daemon).await.is_err());
+    register(&daemon, OBJECT_PATH, Arc::new(trust), true).await;
+    daemon.request_name("org.niti.v1").await.unwrap();
+
+    let client = connect(&bus.address()).await;
+    let dispatch = Proxy::new(&client, "org.niti.v1", "/org/niti/TrustDispatch1", "org.niti.TrustDispatch1")
+        .await.unwrap();
+    dispatch::denied(dispatch.call::<_, _, ()>("Arm", &("unreserved",)).await);
+
+    // Wiring reaches the bus executor instead of the default NotInstalled:
+    // the TrustStore1 service is absent, so readiness fails closed.
+    let proxy = Proxy::new(&client, "org.niti.v1", OBJECT_PATH, "org.niti.v1.Credential")
+        .await
+        .unwrap();
+    let err = proxy
+        .call::<_, _, Dictionary>("SetTrust", &(ID, true, "fixture-trust-add"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, zbus::Error::MethodError(name, _, _) if name.as_str() == "org.niti.error.ServiceUnavailable"),
+        "expected ServiceUnavailable from the wired executor, got {err:?}",
+    );
+    let invalid = connect(&bus.address()).await;
+    invalid.object_server().at(STORE_PATH, BadStoreDouble).await.unwrap();
+    invalid.request_name(STORE_NAME).await.unwrap();
+    let malformed = proxy.call::<_, _, Vec<Dictionary>>("ListManagedTrustCandidates", &()).await.unwrap_err();
+    assert!(matches!(malformed, zbus::Error::MethodError(name, _, _)
+        if name.as_str() == "org.niti.error.Failed"));
+    assert!(state.pending_trust().await.unwrap().is_none());
+    assert!(state.drain_events(0).await.unwrap().is_empty());
 }

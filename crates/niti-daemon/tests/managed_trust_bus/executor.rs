@@ -123,16 +123,16 @@ impl TrustExecutor for FixtureStore {
         self.lock().ready
     }
 
-    async fn candidates(&self) -> Option<Vec<TrustCandidateRow>> {
+    async fn candidates(&self) -> zbus::Result<Vec<TrustCandidateRow>> {
         let state = self.lock();
         if !state.ready {
-            return None;
+            return Err(zbus::fdo::Error::ServiceUnknown("fixture unavailable".into()).into());
         }
         let available = state.source.is_some();
         if !available && !state.anchor {
-            return Some(Vec::new());
+            return Ok(Vec::new());
         }
-        Some(vec![(
+        Ok(vec![(
             ID.to_string(),
             SUBJECT.to_string(),
             ISSUER.to_string(),

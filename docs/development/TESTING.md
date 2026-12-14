@@ -326,6 +326,7 @@ cargo test --offline --locked -p niti-core --lib state::tests::trust_journal
 cargo test --offline --locked -p niti-core --lib trust_store
 cargo test --offline --locked -p niti-system-agent --bin niti-trust-store
 cargo test --offline --locked -p niti-system-agent --features trust-arch --bin niti-trust-store
+cargo test --offline --locked -p niti-daemon --features trust-arch --test managed_trust_bus
 ```
 
 Первые две команды входят в задание `workspace` в `.github/workflows/test.yml`.

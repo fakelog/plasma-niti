@@ -800,7 +800,7 @@ async fn one_shot_recovers_a_lost_file_receipt_without_republishing() {
 async fn one_shot_file_resolution_requires_a_readable_journal_and_never_reapplies() {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
-    for interrupted in [false, true] {
+    for (interrupted, server_token) in [(false, false), (true, false), (false, true)] {
         let tree = tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(std::env::temp_dir()).unwrap();
         for dir in ["source", "anchors", "effective", "secondary", "state"] {
@@ -816,18 +816,24 @@ async fn one_shot_file_resolution_requires_a_readable_journal_and_never_reapplie
         }
         drop(writer);
         let env = TestEnv::configured(Some(false), Some(root.clone())).await;
-        let request = TrustRequest::new(env.daemon_uid, CA_ID, true, change.operation_id.clone()).unwrap();
+        let token = if server_token { "" } else { "resolve-file" };
+        let request = TrustRequest::new(env.daemon_uid, CA_ID, true, token.into()).unwrap();
+        let change = Change { operation_id: request.operation_id().as_str().to_owned(), ..change };
         assert_eq!(env.state.begin_trust(&request, true).await.unwrap(), TrustAdmission::Reserved);
         assert_eq!(env.trust.recover_pending().await, Err(ApiError::ServiceUnavailable));
         let journal = tree.path().join("state/journal.json");
         let original = fs::read(&journal).unwrap();
         fs::write(&journal, b"{").unwrap();
-        assert_eq!(error_name(env.set_trust(CA_ID, true, "resolve-file").await.unwrap_err()), UNAVAILABLE);
+        assert_eq!(error_name(env.set_trust(CA_ID, true, token).await.unwrap_err()), UNAVAILABLE);
         assert_eq!(env.backend.lock().unwrap().apply_trust_calls, 0);
         assert_eq!(fs::read(&journal).unwrap(), b"{");
         assert_eq!(env.state.pending_trust().await.unwrap(), Some(request));
         fs::write(&journal, original).unwrap();
-        assert_eq!(error_name(env.set_trust(CA_ID, true, "resolve-file").await.unwrap_err()), "org.niti.error.Failed");
+        if server_token {
+            assert_eq!(error_name(env.set_trust(CA_ID, false, "").await.unwrap_err()), UNAVAILABLE);
+            assert_eq!(env.backend.lock().unwrap().apply_trust_calls, 0);
+        }
+        assert_eq!(error_name(env.set_trust(CA_ID, true, token).await.unwrap_err()), "org.niti.error.Failed");
         assert!(env.state.pending_trust().await.unwrap().is_none());
         let record = read_receipt(&root, &change).unwrap().unwrap();
         let receipt: TrustReceiptWire = TrustReceipt::try_from(record).unwrap().into();

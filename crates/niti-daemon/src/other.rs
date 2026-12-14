@@ -112,10 +112,7 @@ impl CredentialApi {
     ) -> Result<Vec<Dictionary>> {
         let _snapshot = self.trust.read().await.map_err(error)?;
         if let Some(executor) = self.trust.executor() {
-            let rows = executor
-                .candidates()
-                .await
-                .ok_or_else(|| error(ApiError::ServiceUnavailable))?;
+            let rows = executor.candidates().await.map_err(trust_store_error)?;
             return managed_trust_candidates(rows);
         }
         let store = TrustStoreProxy::new(connection)
@@ -299,10 +296,11 @@ impl CredentialApi {
             return Err(error(ApiError::NotInstalled));
         }
         let uid = attempt.uid().ok_or_else(|| error(ApiError::AuthRequired))?;
-        let request = TrustRequest::new(uid, credential_id, trusted, operation_id).map_err(error)?;
+        let server_token = operation_id.is_empty();
+        let mut request = TrustRequest::new(uid, credential_id, trusted, operation_id).map_err(error)?;
         attempt.credential(request.credential_id());
         let sender = header.sender().ok_or_else(|| error(ApiError::AuthRequired))?;
-        self.trust.submit(&request, sender.as_str()).await.map_err(error)?;
+        self.trust.submit(&mut request, sender.as_str(), server_token).await.map_err(error)?;
         operation_result(request.operation_id()).map_err(error)
     }
 }

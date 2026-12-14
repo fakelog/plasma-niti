@@ -44,8 +44,7 @@ pub trait TrustExecutor: Send + Sync {
     /// result or `Conflict`.
     async fn ready(&self) -> bool;
 
-    /// List managed trust candidates. `None` reports an unavailable backend.
-    async fn candidates(&self) -> Option<Vec<TrustCandidateRow>>;
+    async fn candidates(&self) -> zbus::Result<Vec<TrustCandidateRow>>;
 
     /// Apply a trust change (dispatch). `None` reports a lost answer.
     async fn apply(&self, command: TrustCommand<'_>, sender: &str) -> Option<TrustReceipt>;
@@ -93,6 +92,22 @@ impl TrustCoordinator {
         coordinator
     }
 
+    #[cfg(feature = "trust-arch")]
+    pub async fn startup_arch(
+        api: Arc<DaemonApi>,
+        publisher: Arc<EventPublisher>,
+        connection: &Connection,
+    ) -> zbus::Result<Self> {
+        let dispatch = dispatch::TrustDispatch::new(0);
+        let path = niti_helper::managed_trust::dispatch::PATH;
+        if connection.object_server().at(path, dispatch.clone()).await?.is_some() {
+            return Err(zbus::Error::Failure("TrustDispatch1 already registered".into()));
+        }
+        let reader = Arc::new(BusTrustExecutor::new(connection.clone()));
+        Ok(Self::startup(api, publisher, Some(reader)).await
+            .with_session_launcher(connection.clone(), dispatch))
+    }
+
     pub fn with_session_launcher(mut self, connection: Connection, dispatch: dispatch::TrustDispatch) -> Self {
         self.launcher = Some((connection, dispatch));
         self
@@ -116,11 +131,22 @@ impl TrustCoordinator {
         Ok(guard)
     }
 
-    pub(super) async fn submit(&self, request: &TrustRequest, sender: &str) -> Result<()> {
+    pub(super) async fn submit(&self, request: &mut TrustRequest, sender: &str, server_token: bool) -> Result<()> {
         let store = self.executor().ok_or(ApiError::NotInstalled)?;
         let _guard = self.gate.lock().await;
         let state = self.api.state();
         let pending = state.pending_trust().await;
+        if let Ok(Some(open)) = pending.as_ref() {
+            if server_token && self.launcher.is_some()
+                && open.initiator_uid() == request.initiator_uid()
+                && open.credential_id() == request.credential_id()
+                && open.trusted() == request.trusted()
+            {
+                *request = TrustRequest::new(open.initiator_uid(), open.credential_id().as_str(),
+                    open.trusted(), open.operation_id().as_str().to_owned())?;
+            }
+        }
+        let request = &*request;
         if matches!(&pending, Ok(Some(open)) if open == request) {
             let command = request.into();
             let mut receipt = store.outcome(command).await.map_err(|_| ApiError::ServiceUnavailable)?;
@@ -239,10 +265,9 @@ impl TrustExecutor for BusTrustExecutor {
         }
     }
 
-    async fn candidates(&self) -> Option<Vec<TrustCandidateRow>> {
-        let proxy = self.proxy().await.ok()?;
-        let rows = proxy.list_managed_trust_candidates().await.ok()?;
-        Some(rows)
+    async fn candidates(&self) -> zbus::Result<Vec<TrustCandidateRow>> {
+        niti_core::trust_store::TrustStoreProxy::new(&self.connection).await?
+            .list_managed_trust_candidates().await
     }
 
     async fn apply(&self, command: TrustCommand<'_>, _sender: &str) -> Option<TrustReceipt> {

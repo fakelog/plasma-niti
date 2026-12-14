@@ -31,7 +31,7 @@ impl Launcher {
     }
 }
 
-fn denied<T: std::fmt::Debug>(result: zbus::Result<T>) {
+pub(super) fn denied<T: std::fmt::Debug>(result: zbus::Result<T>) {
     const DENIED: &str = "org.freedesktop.DBus.Error.AccessDenied";
     match result.unwrap_err() {
         zbus::Error::MethodError(name, _, _) => assert_eq!(name.as_str(), DENIED),

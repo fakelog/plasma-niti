@@ -62,6 +62,7 @@ pub async fn serve(
     }
 
     let cancellation_registry = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+
     let profile = ProfileApi {
         api: api.clone(),
         agent: agent.clone(),
@@ -83,6 +84,10 @@ pub async fn serve(
         .at(OBJECT_PATH, connection_api)
         .await?;
     connection.object_server().at(OBJECT_PATH, profile).await?;
+    #[cfg(feature = "trust-arch")]
+    let trust = TrustCoordinator::startup_arch(api, publisher, &connection).await?;
+    #[cfg(not(feature = "trust-arch"))]
+    let trust = TrustCoordinator::new(api, publisher, None);
     connection
         .object_server()
         .at(
@@ -90,7 +95,7 @@ pub async fn serve(
             CredentialApi {
                 agent,
                 authorizer: authorizer.clone(),
-                trust: Arc::new(TrustCoordinator::new(api, publisher, None)),
+                trust: Arc::new(trust),
             },
         )
         .await?;

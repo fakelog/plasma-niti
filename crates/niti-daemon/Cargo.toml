@@ -9,8 +9,12 @@ license.workspace = true
 name = "niti-daemon"
 path = "src/main.rs"
 
+[features]
+trust-arch = ["dep:niti-helper", "niti-helper/trust-arch"]
+
 [dependencies]
 niti-core = { path = "../niti-core" }
+niti-helper = { path = "../../helper", optional = true, default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
