@@ -1,5 +1,6 @@
 use super::*;
 use niti_core::TrustRequest;
+use niti_core::trust_store::dispatch::{LaunchRequest, SessionRunner, TrustLauncher};
 use niti_daemon::other::trust::dispatch::TrustDispatch;
 use tokio::sync::{mpsc, oneshot};
 
@@ -47,6 +48,112 @@ impl Drop for ChildGuard {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+async fn wait_for_exit(mut child: ChildGuard) -> std::process::ExitStatus {
+    tokio::task::spawn_blocking(move || {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+        use rustix::process::{pidfd_open, Pid, PidfdFlags};
+        let pid = child.0.id();
+        let fd = pidfd_open(Pid::from_raw(pid as i32).unwrap(), PidfdFlags::empty()).unwrap();
+        let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+        let timeout = Timespec { tv_sec: 10, tv_nsec: 0 };
+        assert_eq!(poll(&mut fds, Some(&timeout)).unwrap(), 1);
+        assert!(fds[0].revents().contains(PollFlags::IN));
+        child.0.wait().unwrap()
+    }).await.unwrap()
+}
+
+#[test]
+fn launch_input_rejects_extra_authority_and_noncanonical_identifiers() {
+    let id = "d8f6767a-bb99-4fcf-9a6b-810c4329ca78";
+    for input in [
+        serde_json::json!(["org.niti.v1", id]),
+        serde_json::json!([":1.5", id, 0]),
+        serde_json::json!([":1.5", id.to_uppercase()]),
+        serde_json::json!([":1.5", "user-token"]),
+        serde_json::json!([":1.5", "00000000-0000-0000-0000-000000000000"]),
+    ] {
+        assert!(LaunchRequest::receive(input.to_string().as_bytes(), 1000).is_err());
+    }
+}
+
+#[tokio::test]
+async fn session_launch_replaces_stdin_before_exec_and_claims_once() {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const STAGE: &str = "NITI_TEST_SESSION_STAGE";
+    const ADDRESS: &str = "NITI_TEST_PRIVATE_ADDRESS";
+
+    let name = std::thread::current().name().unwrap().to_owned();
+    if let Ok(stage) = std::env::var(STAGE) {
+        let address = std::env::var(ADDRESS).unwrap();
+        assert!(address.starts_with("unix:path=/tmp/") && address.ends_with("/bus"));
+        let connection = connect(&address).await;
+        let uid = rustix::process::getuid().as_raw();
+        if stage == "arm" {
+            let request = LaunchRequest::receive(std::io::stdin().lock(), uid).unwrap();
+            let input = request.helper_input(&connection).await.unwrap();
+            connection.close().await.unwrap();
+            panic!("fixture exec failed: {}", Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"]).env(STAGE, "helper").stdin(input).exec());
+        }
+        assert_eq!(stage, "helper");
+        let input: serde_json::Value = serde_json::from_reader(std::io::stdin().lock()).unwrap();
+        let id = input["payload"]["launch_id"].as_str().unwrap();
+        assert_eq!(input, serde_json::json!({"action":"trust_dispatch","payload":{"launch_id":id}}));
+        let proxy = Proxy::new(&connection, "org.niti.v1", PATH, INTERFACE).await.unwrap();
+        let claim: Claim = proxy.call("Claim", &(id, uid)).await.unwrap();
+        assert_eq!(claim, ("session-exec".into(), ID.into(), true));
+        denied(proxy.call::<_, _, Claim>("Claim", &(id, uid)).await);
+        proxy.call::<_, _, ()>("Complete", &(id, ("session-exec", ID, true, "Applied"))).await.unwrap();
+        return;
+    }
+
+    struct Runner {
+        address: String,
+        name: String,
+        session: login_fixture::Session,
+        status: mpsc::UnboundedSender<std::process::ExitStatus>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionRunner for Runner {
+        async fn run(&self, request: LaunchRequest) -> niti_core::Result<()> {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", &self.name, "--nocapture"]).env_clear()
+                .env(STAGE, "arm").env(ADDRESS, &self.address).stdin(Stdio::piped());
+            if let Some(path) = std::env::var_os("LD_LIBRARY_PATH") {
+                command.env("LD_LIBRARY_PATH", path);
+            }
+            let mut child = ChildGuard(command.spawn().unwrap());
+            self.session.worker.store(child.0.id(), std::sync::atomic::Ordering::SeqCst);
+            request.send(child.0.stdin.take().unwrap())?;
+            self.status.send(wait_for_exit(child).await).unwrap();
+            Ok(())
+        }
+    }
+
+    let bus = PrivateBus::start();
+    let address = bus.address();
+    let daemon = connect(&address).await;
+    let client = connect(&address).await;
+    let receiver = connect(&address).await;
+    let uid = rustix::process::getuid().as_raw();
+    let session = login_fixture::serve(&daemon, uid).await;
+    let dispatch = TrustDispatch::new(uid);
+    daemon.object_server().at(PATH, dispatch.clone()).await.unwrap();
+    let (status, mut exits) = mpsc::unbounded_channel();
+    let launcher = TrustLauncher::new(uid, Runner { address, name, session, status });
+    receiver.object_server().at("/org/niti/TrustLauncher1", launcher).await.unwrap();
+    receiver.request_name(format!("org.niti.TrustLauncher1.u{uid}").as_str()).await.unwrap();
+    let store = Arc::new(executor::FixtureStore::default());
+    let (state, _) = install_with_dispatch(&daemon, bus.dir(), true, Some(store), Some(dispatch)).await;
+    let api = Proxy::new(&client, "org.niti.v1", OBJECT_PATH, "org.niti.v1.Credential").await.unwrap();
+    let reply: Dictionary = api.call("SetTrust", &(ID, true, "session-exec")).await.unwrap();
+    assert_eq!(reply["operation_id"].downcast_ref::<&str>().unwrap(), "session-exec");
+    assert!(exits.try_recv().unwrap().success());
+    assert!(state.pending_trust().await.unwrap().is_none());
 }
 
 #[tokio::test]
@@ -103,7 +210,7 @@ async fn only_the_process_armed_before_exec_can_claim() {
         if let Some(path) = std::env::var_os("LD_LIBRARY_PATH") {
             child.env("LD_LIBRARY_PATH", path);
         }
-        let mut child = ChildGuard(child.spawn().unwrap());
+        let child = ChildGuard(child.spawn().unwrap());
         let pid = child.0.id();
         session.worker.store(pid, std::sync::atomic::Ordering::SeqCst);
         let input = serde_json::to_string(&(&address, &id, uid)).unwrap();
@@ -119,16 +226,7 @@ async fn only_the_process_armed_before_exec_can_claim() {
         denied(impostor.call::<_, _, Claim>("Claim", &(&id, uid)).await);
         writeln!(pipe, "{input}").unwrap();
         drop(pipe);
-        let status = tokio::task::spawn_blocking(move || {
-            use rustix::event::{poll, PollFd, PollFlags, Timespec};
-            use rustix::process::{pidfd_open, Pid, PidfdFlags};
-            let fd = pidfd_open(Pid::from_raw(pid as i32).unwrap(), PidfdFlags::empty()).unwrap();
-            let mut fds = [PollFd::new(&fd, PollFlags::IN)];
-            let timeout = Timespec { tv_sec: 10, tv_nsec: 0 };
-            assert_eq!(poll(&mut fds, Some(&timeout)).unwrap(), 1);
-            assert!(fds[0].revents().contains(PollFlags::IN));
-            child.0.wait().unwrap()
-        }).await.unwrap();
+        let status = wait_for_exit(child).await;
         assert!(status.success());
     }).await.unwrap();
     assert_eq!(receipt.operation_id, "exec");

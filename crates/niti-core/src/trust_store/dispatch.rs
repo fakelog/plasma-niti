@@ -30,6 +30,29 @@ pub struct LaunchRequest {
 }
 
 impl LaunchRequest {
+    pub fn send(self, input: impl std::io::Write) -> Result<()> {
+        serde_json::to_writer(input, &(self.owner.as_str(), self.id)).map_err(unavailable)
+    }
+
+    pub fn receive(input: impl std::io::Read, daemon_uid: u32) -> Result<Self> {
+        let (owner, id): (OwnedUniqueName, String) =
+            serde_json::from_reader(input).map_err(|_| ApiError::InvalidArg)?;
+        let uuid = uuid::Uuid::parse_str(&id).map_err(|_| ApiError::InvalidArg)?;
+        if uuid.get_version_num() != 4 || uuid.get_variant() != uuid::Variant::RFC4122 || uuid.to_string() != id {
+            return Err(ApiError::InvalidArg);
+        }
+        Ok(Self { owner, daemon_uid, id })
+    }
+
+    pub async fn helper_input(self, connection: &Connection) -> Result<std::process::Stdio> {
+        let id = self.arm(connection).await?;
+        let (reader, writer) = std::io::pipe().map_err(unavailable)?;
+        serde_json::to_writer(writer, &serde_json::json!({
+            "action": "trust_dispatch", "payload": { "launch_id": id }
+        })).map_err(unavailable)?;
+        Ok(reader.into())
+    }
+
     pub async fn arm(self, connection: &Connection) -> Result<String> {
         let bus = DBusProxy::new(connection).await.map_err(unavailable)?;
         let mut changes = bus.receive_name_owner_changed_with_args(&[(0, DAEMON)]).await.map_err(unavailable)?;
