@@ -66,7 +66,7 @@ impl Config {
     }
 }
 
-fn daemon_uid_of(name: &str) -> Result<u32, Box<dyn Error>> {
+pub fn daemon_uid_of(name: &str) -> Result<u32, Box<dyn Error>> {
     let user = User::from_name(name)
         .map_err(|error| format!("NITI_DAEMON_USER={name}: cannot resolve user: {error}"))?
         .ok_or_else(|| format!("NITI_DAEMON_USER={name}: no such user"))?;

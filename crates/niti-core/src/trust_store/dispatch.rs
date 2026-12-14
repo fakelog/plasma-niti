@@ -86,7 +86,15 @@ impl LaunchRequest {
         Ok(Self { owner, daemon_uid, id })
     }
 
-    pub async fn helper_input(self, connection: &Connection) -> Result<std::process::Stdio> {
+    pub async fn exec(self, connection: Connection, command: &mut std::process::Command) -> Result<()> {
+        use std::os::unix::process::CommandExt;
+
+        let input = self.helper_input(&connection).await?;
+        connection.close().await.map_err(unavailable)?;
+        Err(unavailable(command.stdin(input).exec()))
+    }
+
+    async fn helper_input(self, connection: &Connection) -> Result<std::process::Stdio> {
         let id = self.arm(connection).await?;
         let (reader, writer) = std::io::pipe().map_err(unavailable)?;
         let payload = LaunchPayload::LaunchId(id);
@@ -120,6 +128,21 @@ pub struct TrustLauncher {
 }
 
 impl TrustLauncher {
+    pub async fn watch_registration<'a>(
+        connection: &'a Connection, name: &'a str,
+    ) -> Result<impl std::future::Future<Output = Result<()>> + 'a> {
+        let bus = DBusProxy::new(connection).await.map_err(unavailable)?;
+        let mut changes = bus.receive_name_owner_changed_with_args(&[(0, name)]).await.map_err(unavailable)?;
+        let owner = bus.get_name_owner(BusName::try_from(name).map_err(unavailable)?).await.map_err(unavailable)?;
+        if connection.unique_name() != Some(&owner) {
+            return Err(ApiError::ServiceUnavailable);
+        }
+        Ok(async move {
+            changes.next().await;
+            Err(ApiError::ServiceUnavailable)
+        })
+    }
+
     pub fn new(daemon_uid: u32, runner: impl SessionRunner + 'static) -> Self {
         Self { daemon_uid, runner: Box::new(runner) }
     }

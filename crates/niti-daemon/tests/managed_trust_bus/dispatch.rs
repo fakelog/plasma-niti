@@ -79,12 +79,23 @@ fn launch_input_rejects_extra_authority_and_noncanonical_identifiers() {
 }
 
 #[tokio::test]
+async fn session_launcher_reports_registration_loss_on_bus_shutdown() {
+    let bus = PrivateBus::start();
+    let receiver = connect(&bus.address()).await;
+    let name = format!("org.niti.TrustLauncher1.u{}", rustix::process::getuid().as_raw());
+    receiver.request_name(name.as_str()).await.unwrap();
+    let watch = TrustLauncher::watch_registration(&receiver, &name).await.unwrap();
+    drop(bus);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), watch).await.unwrap();
+    assert!(matches!(result, Err(niti_core::ApiError::ServiceUnavailable)));
+}
+
+#[tokio::test]
 async fn session_launch_replaces_stdin_before_exec_and_claims_once() {
     use niti_helper::managed_trust::{filesystem::{read_receipt, FixtureBackend}, transaction::{Change, Outcome}};
     use std::fs::{self, File};
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     const STAGE: &str = "NITI_TEST_SESSION_STAGE";
     const ADDRESS: &str = "NITI_TEST_PRIVATE_ADDRESS";
@@ -97,10 +108,9 @@ async fn session_launch_replaces_stdin_before_exec_and_claims_once() {
         let uid = rustix::process::getuid().as_raw();
         if stage == "arm" {
             let request = LaunchRequest::receive(std::io::stdin().lock(), uid).unwrap();
-            let input = request.helper_input(&connection).await.unwrap();
-            connection.close().await.unwrap();
-            panic!("fixture exec failed: {}", Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &name, "--nocapture"]).env(STAGE, "helper").stdin(input).exec());
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", &name, "--nocapture"]).env(STAGE, "helper");
+            return request.exec(connection, &mut command).await.unwrap();
         }
         assert_eq!(stage, "helper");
         let id = read_helper_input(std::io::stdin().lock()).unwrap();

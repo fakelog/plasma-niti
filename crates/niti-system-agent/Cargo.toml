@@ -17,7 +17,12 @@ path = "src/main.rs"
 name = "niti-trust-store"
 path = "src/trust_store_main.rs"
 
+[[bin]]
+name = "niti-trust-session"
+path = "src/trust_session_main.rs"
+
 [dependencies]
+async-trait = "0.1"
 niti-core = { path = "../niti-core" }
 niti-helper = { path = "../../helper" }
 nix = { version = "0.27", features = ["user"] }
@@ -30,4 +35,3 @@ niti-helper = { path = "../../helper", features = ["trust-fixture"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 tempfile = "3"
 niti-daemon = { path = "../niti-daemon" }
-async-trait = "0.1"

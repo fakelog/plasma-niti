@@ -92,6 +92,13 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
   По [ADR 0013](../adr/0013-one-shot-trust-writer.md) повышать права
   `niti-trust` для записи не требуется. Переходный KCM на Arch использует
   `/usr/bin/pkexec` и `/usr/lib/niti/niti-helper` без поиска через `PATH`.
+  `niti-trust-session` — непривилегированный получатель запуска для
+  [ADR 0013](../adr/0013-one-shot-trust-writer.md). Пока он только собирается,
+  не устанавливается и не активируется. Для переключения нужен путь
+  `/usr/lib/niti/niti-trust-session` в активном локальном сеансе.
+  Дочерний процесс после `Arm` заменяет себя через `exec` на
+  `/usr/bin/pkexec --disable-internal-agent /usr/lib/niti/niti-helper trust`:
+  stdin предназначен для `trust_dispatch`, не для текстовой аутентификации.
   Для [MED-7](https://linear.app/medusium/issue/MED-7) команда
   `python3 -B -m unittest discover -s tests -p test_trust_store_policy.py`
   сверяет объявления `sysusers`, активации и юнита и проверяет `RequestName`
