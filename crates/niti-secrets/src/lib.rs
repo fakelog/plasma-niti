@@ -1,6 +1,8 @@
 //! Broker-side receiver for PUBLIC_API §9.2. The daemon only forwards the writer.
 
 pub mod machine;
+pub mod session;
+pub mod user;
 
 use std::{os::fd::OwnedFd, time::Duration};
 use tokio::{
@@ -74,17 +76,28 @@ pub fn channel(authorization: &Authorization, ttl_ms: u64) -> Result<(OwnedFd, L
 impl Pending {
     /// The provider runs only if both the operation lease and authorization are live at EOF.
     pub async fn receive(
+        self,
+        commit: impl FnOnce(&[u8]) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        self.receive_checked(std::future::pending(), std::future::ready(Ok(())), commit).await
+    }
+
+    async fn receive_checked(
         mut self,
+        invalidated: impl std::future::Future<Output = ()>,
+        check: impl std::future::Future<Output = Result<(), Failure>>,
         commit: impl FnOnce(&[u8]) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
         let mut buffer = Box::new(Buffer([0; LIMIT + 1]));
         let mut used = 0;
         let expiry = sleep_until(self.deadline);
         tokio::pin!(expiry);
+        tokio::pin!(invalidated);
         loop {
             let count = tokio::select! {
                 biased;
                 _ = &mut self.cancelled => return Err(Failure::Cancelled),
+                _ = &mut invalidated => return Err(Failure::AuthRequired),
                 _ = self.authorization.changed() => return Err(Failure::AuthRequired),
                 _ = &mut expiry => return Err(Failure::ServiceUnavailable),
                 read = self.reader.read(&mut buffer.0[used..]) => {
@@ -92,6 +105,14 @@ impl Pending {
                 }
             };
             if count == 0 {
+                tokio::select! {
+                    biased;
+                    _ = &mut self.cancelled => return Err(Failure::Cancelled),
+                    _ = &mut invalidated => return Err(Failure::AuthRequired),
+                    _ = self.authorization.changed() => return Err(Failure::AuthRequired),
+                    _ = &mut expiry => return Err(Failure::ServiceUnavailable),
+                    result = check => result?,
+                }
                 // Close is the commit boundary. A revocation sent before it still wins.
                 self.cancelled.close();
                 if self.cancelled.try_recv().is_ok() {
@@ -100,7 +121,7 @@ impl Pending {
                 if Instant::now() >= self.deadline {
                     return Err(Failure::ServiceUnavailable);
                 }
-                if self.authorization.has_changed().is_err() {
+                if self.authorization.has_changed().is_err() || futures::poll!(&mut invalidated).is_ready() {
                     return Err(Failure::AuthRequired);
                 }
                 return commit(&buffer.0[..used]);

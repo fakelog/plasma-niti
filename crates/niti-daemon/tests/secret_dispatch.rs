@@ -16,6 +16,8 @@ use zbus::{connection::Builder, Connection, Proxy};
 mod private_bus;
 #[path = "common/leaks.rs"]
 mod leaks;
+#[path = "common/login_fixture.rs"]
+mod login_fixture;
 
 struct Endpoint {
     scope: Scope,
@@ -53,6 +55,67 @@ impl Broker for Endpoint {
 
 async fn client(bus: &private_bus::PrivateBus) -> Connection {
     Builder::address(bus.address().as_str()).build().await.unwrap()
+}
+
+#[tokio::test]
+async fn user_channel_requires_the_same_active_local_session_through_commit() {
+    use niti_secrets::{user::UserChannel, Authorization, Failure};
+    use std::sync::atomic::Ordering::SeqCst;
+    let Some(marker) = leaks::Marker::isolated() else { return };
+    let bus = private_bus::PrivateBus::start();
+    let login = client(&bus).await;
+    let broker = client(&bus).await;
+    let user = client(&bus).await;
+    let sender = user.unique_name().unwrap().clone();
+    let uid = rustix::process::getuid().as_raw();
+    let grant = Authorization::granted();
+    let open = |uid| UserChannel::open(&broker, sender.clone(), uid, &grant, 10000);
+    assert!(matches!(open(uid).await, Err(Failure::AuthRequired)));
+    let session = login_fixture::serve(&login, uid).await;
+    assert!(matches!(open(uid.wrapping_add(1)).await, Err(Failure::AuthRequired)));
+    session.active.store(false, SeqCst);
+    assert!(matches!(open(uid).await, Err(Failure::AuthRequired)));
+    session.active.store(true, SeqCst);
+    session.remote.store(true, SeqCst);
+    assert!(matches!(open(uid).await, Err(Failure::AuthRequired)));
+    session.remote.store(false, SeqCst);
+    for case in ["commit", "inactive", "reactivated", "moved", "restart", "disconnect"] {
+        let (fd, _lease, pending) = open(uid).await.unwrap();
+        let mut writer = std::fs::File::from(fd);
+        writer.write_all(marker.bytes()).unwrap();
+        match case {
+            "inactive" => session.active.store(false, SeqCst),
+            "reactivated" => {
+                let emitter = zbus::object_server::SignalEmitter::new(
+                    &login, "/org/freedesktop/login1/session/fixture",
+                ).unwrap();
+                session.active.store(false, SeqCst);
+                session.active_changed(&emitter).await.unwrap();
+                session.active.store(true, SeqCst);
+                session.active_changed(&emitter).await.unwrap();
+            }
+            "moved" => session.other_session.store(true, SeqCst),
+            "restart" => {
+                login.release_name("org.freedesktop.login1").await.unwrap();
+                login.request_name("org.freedesktop.login1").await.unwrap();
+            }
+            "disconnect" => user.clone().close().await.unwrap(),
+            _ => {}
+        }
+        drop(writer);
+        let mut delivered = false;
+        let outcome = pending.receive(|value| {
+            assert!(value == marker.bytes());
+            delivered = true;
+            Ok(())
+        }).await;
+        assert_eq!(delivered, case == "commit", "{case}");
+        assert_eq!(outcome, if delivered { Ok(()) } else { Err(Failure::AuthRequired) }, "{case}");
+        session.active.store(true, SeqCst);
+    }
+    marker.process();
+    marker.tree(bus.dir().path());
+    marker.complete();
 }
 
 #[tokio::test]
