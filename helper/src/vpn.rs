@@ -16,7 +16,7 @@ pub fn handle(request: Request) -> Reply {
         "status" => status(),
         "save" => save(&request, paths::CONF_D.as_ref(), reload),
         "delete" => delete(&request, paths::CONF_D.as_ref(), reload),
-        "connect" => connect(&request),
+        "connect" => connect(&request, paths::CONF_D.as_ref(), swanctl::run),
         "disconnect" => disconnect(&request),
         "diagnostics" => diagnostics(&request),
         _ => Reply::err(Error::InvalidRequest, "Неизвестное действие VPN."),
@@ -131,6 +131,28 @@ fn connection_name(section: &str) -> String {
     }
 }
 
+// --load-conns uses the shared configuration, not just the requested profile.
+fn check_legacy_files(dir: &std::path::Path) -> Result<(), Reply> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(Reply::from_error(Error::Failed)),
+    };
+    for entry in entries {
+        let name = entry.map_err(|_| Reply::from_error(Error::Failed))?.file_name();
+        let bytes = name.as_encoded_bytes();
+        if bytes.starts_with(paths::PROFILE_PREFIX.as_bytes())
+            && bytes.ends_with(paths::SECRETS_SUFFIX.as_bytes())
+        {
+            return Err(Reply::err(
+                Error::Conflict,
+                "Администратор должен вывести прежние файлы секретов Niti из конфигурации strongSwan.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn save(request: &Request, dir: &std::path::Path, reload: impl FnOnce() -> bool) -> Reply {
     if let Some(field) = crate::secret_field(&request.payload) {
         return Reply::err(Error::InvalidArg, &format!("Поле {field} не принимается."));
@@ -144,6 +166,9 @@ fn save(request: &Request, dir: &std::path::Path, reload: impl FnOnce() -> bool)
         Err((error, detail)) => return Reply::err(error, detail),
     };
 
+    if let Err(reply) = check_legacy_files(dir) {
+        return reply;
+    }
     let config = paths::profile_conf_in(dir, &profile.id);
     if let Err(err) = write_private(&config, config_text.as_bytes(), 0o644) {
         return Reply::from_error(err);
@@ -164,6 +189,9 @@ fn delete(request: &Request, dir: &std::path::Path, reload: impl FnOnce() -> boo
         Ok(id) => id,
         Err(err) => return Reply::from_error(err),
     };
+    if let Err(reply) = check_legacy_files(dir) {
+        return reply;
+    }
     let config = paths::profile_conf_in(dir, &id);
     if !config.exists() {
         return Reply::err(Error::NotFound, "Профиль не найден.");
@@ -175,16 +203,23 @@ fn delete(request: &Request, dir: &std::path::Path, reload: impl FnOnce() -> boo
     Reply::ok(json!({ "id": id }))
 }
 
-fn connect(request: &Request) -> Reply {
+fn connect(
+    request: &Request,
+    dir: &std::path::Path,
+    run: impl FnOnce(&[&str]) -> Result<String, Error>,
+) -> Reply {
     let id = match request_id(request) {
         Ok(id) => id,
         Err(err) => return Reply::from_error(err),
     };
-    if !paths::profile_conf(&id).exists() {
+    if let Err(reply) = check_legacy_files(dir) {
+        return reply;
+    }
+    if !paths::profile_conf_in(dir, &id).exists() {
         return Reply::err(Error::NotFound, "Профиль не найден.");
     }
     let connection = format!("niti-{id}");
-    match swanctl::run(&["--initiate", "--ike", &connection]) {
+    match run(&["--initiate", "--ike", &connection]) {
         Ok(_) => Reply::ok(json!({ "id": id, "initiated": true })),
         Err(Error::ServiceUnavailable) => Reply::err(
             Error::ServiceUnavailable,
@@ -265,8 +300,7 @@ fn reload() -> bool {
     if !swanctl::daemon_running() {
         return false;
     }
-    let _ = swanctl::run(&["--load-conns"]);
-    true
+    swanctl::run(&["--load-conns"]).is_ok()
 }
 
 fn write_private(path: &std::path::Path, content: &[u8], mode: u32) -> Result<(), Error> {
@@ -410,26 +444,62 @@ mod tests {
     }
 
     #[test]
-    fn updating_or_deleting_a_profile_preserves_unmigrated_data() {
+    fn legacy_file_blocks_shared_reload_and_initiation_before_mutation() {
         let dir = tempfile::tempdir().unwrap();
-        let old = dir.path().join("niti-corp-vpn.secrets.conf");
+        let old = dir.path().join("niti-other.secrets.conf");
+        let config = dir.path().join("niti-corp-vpn.conf");
         fs::write(&old, b"legacy-fixture").unwrap();
+        fs::write(&config, b"original").unwrap();
+        let request = Request { action: "save".into(), payload: sample_profile().summary() };
+        let never = || panic!("unexpected reload");
+        assert_eq!(save(&request, dir.path(), never).error, Some("conflict"));
+        assert_eq!(delete(&request, dir.path(), never).error, Some("conflict"));
+        assert_eq!(connect(&request, dir.path(), |_| panic!("initiated")).error, Some("conflict"));
+        assert_eq!(fs::read(config).unwrap(), b"original");
+        assert_eq!(fs::read(old).unwrap(), b"legacy-fixture");
+    }
+
+    #[test]
+    fn offline_cutover_preserves_cert_profiles_and_rollback_without_old_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join("conf.d");
+        fs::create_dir(&active).unwrap();
+        let old = active.join("niti-corp-vpn.secrets.conf");
+        let retained = dir.path().join("retained");
+        fs::write(&old, b"legacy-fixture").unwrap();
+        fs::rename(&old, &retained).unwrap();
+        let config = active.join("niti-corp-vpn.conf");
         let mut profile = sample_profile();
         for auth in ["cert", "eap-tls"] {
             profile.auth = auth.into();
             let request = Request { action: "save".into(), payload: profile.summary() };
-            assert!(save(&request, dir.path(), || true).ok);
-            let listed = read_profiles(dir.path());
+            assert!(save(&request, &active, || true).ok);
+            let listed = read_profiles(&active);
             assert_eq!(listed.len(), 1);
             assert_eq!(listed[0]["auth"], auth);
             assert_eq!(listed[0]["cert_id"], profile.cert_id);
             assert_eq!(listed[0]["ca_id"], profile.ca_id);
-            assert_eq!(fs::read(&old).unwrap(), b"legacy-fixture");
+            let original = fs::read(&config).unwrap();
+            let mut update = listed[0].clone();
+            update["gateway"] = json!("new.example.org");
+            let change = Request { action: "save".into(), payload: update };
+            let failed = save(&change, &active, || false);
+            assert_eq!(failed.data.unwrap()["reloaded"], false);
+            assert_ne!(fs::read(&config).unwrap(), original);
+            let restore = Request { action: "save".into(), payload: listed[0].clone() };
+            assert!(save(&restore, &active, || true).ok);
+            assert_eq!(fs::read(&config).unwrap(), original);
+            assert!(connect(&request, &active, |args| {
+                assert_eq!(args, ["--initiate", "--ike", "niti-corp-vpn"]);
+                Ok(String::new())
+            }).ok);
+            assert!(!old.exists());
+            assert_eq!(fs::read(&retained).unwrap(), b"legacy-fixture");
         }
         let request = Request { action: "delete".into(), payload: json!({"id": profile.id}) };
-        assert!(delete(&request, dir.path(), || true).ok);
-        assert!(read_profiles(dir.path()).is_empty());
-        assert_eq!(fs::read(old).unwrap(), b"legacy-fixture");
+        assert!(delete(&request, &active, || true).ok);
+        assert!(read_profiles(&active).is_empty());
+        assert_eq!(fs::read(retained).unwrap(), b"legacy-fixture");
     }
 
     #[test]

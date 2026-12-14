@@ -111,6 +111,12 @@ pkexec /usr/lib/niti/niti-helper <group>
 | `disconnect` | да | `{"id": "..."}` | `{"id": "...", "terminated": bool}` |
 | `diagnostics` | нет | `{"id": "...", "lines": 200}` | `{"entries": [{"ts":"...","level":"...","message":"..."}]}` |
 
+Если в `/etc/swanctl/conf.d` осталась запись `niti-*.secrets.conf`, `save`,
+`delete` и `connect` для любого профиля возвращают `conflict` до изменения
+файлов и запуска `swanctl`: конфигурация общая. `disconnect` остаётся доступен.
+После записи `reloaded: false` означает, что соединения не перезагружены;
+это не автоматический откат. См. [переход M4](../docs/development/PACKAGING.md#secret-cutover).
+
 `Service`:
 
 ```json

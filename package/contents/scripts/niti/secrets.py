@@ -2,8 +2,7 @@
 
 User-scoped secrets (Wi-Fi passphrases, key passphrases) are stored through
 the existing Secret Service — on KDE that is ksecretd. No Niti-owned secret
-store is created. System-scoped secrets needed before login (EAP secrets for
-Always On VPN) stay in strongSwan's own storage, not here.
+store is created. This module does not handle machine credentials.
 
 Secrets are never passed on a command line, never logged, never echoed.
 """

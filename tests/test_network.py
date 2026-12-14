@@ -364,6 +364,26 @@ class Contracts(unittest.TestCase):
             store.get.assert_called_once_with("wifi:Lab", "psk")
             connect.assert_called_once_with("wlan0", "Lab", "fixture")
 
+    def test_reentered_wifi_password_replaces_the_session_reference_only_after_success(self):
+        saved = {}
+
+        def remember(profile, key, value, label):
+            saved[profile, key] = value
+
+        with (patch.object(backend.os, "environ", {}),
+              patch("niti.network.Providers", return_value=self.api),
+              patch("niti.network.Network.connect", return_value={"success": True}) as connect,
+              patch.object(backend, "niti_secrets") as store,
+              patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"fixture")))):
+            store.available.return_value = True
+            store.store.side_effect = remember
+            store.get.side_effect = lambda profile, key: saved.get((profile, key))
+            backend.network_request("wifi_connect", ["Lab", "wlan0", "--stdin"].__getitem__)
+            store.get.assert_not_called()
+            self.assertTrue(("wifi:Lab", "psk") in saved)
+            backend.network_request("wifi_connect", ["Lab", "wlan0", None].__getitem__)
+            self.assertTrue(connect.call_args.args == ("wlan0", "Lab", "fixture"))
+
     def test_unconfirmed_association_does_not_save_a_password_or_report_success(self):
         self.api.link.update(READY)
         output = io.StringIO()

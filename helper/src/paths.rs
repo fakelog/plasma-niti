@@ -37,10 +37,6 @@ pub fn check_cert_id(value: &str) -> Result<&str, Error> {
     }
 }
 
-pub fn profile_conf(id: &str) -> PathBuf {
-    profile_conf_in(Path::new(CONF_D), id)
-}
-
 pub fn profile_conf_in(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{PROFILE_PREFIX}{id}.conf"))
 }

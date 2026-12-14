@@ -371,6 +371,9 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
   `swanctl --load-conns` без `--load-creds`; файлы секретов не пишутся,
   не читаются и не удаляются. Внешний strongSwan может независимо читать
   устаревшие файлы. Окончание `.secrets` в ID запрещено для защиты этих файлов.
+- До [перехода M4](../development/PACKAGING.md#secret-cutover) при наличии
+  `niti-*.secrets.conf` в `conf.d` операции `save`, `delete` и `connect`
+  возвращают `conflict` для всех профилей. Отключение доступно.
 - `connect`/`disconnect`: `swanctl --initiate|--terminate --ike niti-<id>`.
 - `diagnostics`: `journalctl -u strongswan.service -n <lines> -o json`.
 - `list`/`status` доступны и в режиме чтения (`vpn-read`); запись — только `vpn`.
