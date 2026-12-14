@@ -1,5 +1,6 @@
 use super::{activation::Activation, Failure, Profile, Settings, UserChannel, SECURITY};
 use crate::user::store::WifiPsk;
+use futures::StreamExt;
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::oneshot;
 use zbus::{interface, message::Header, names::OwnedUniqueName, Connection, OwnedObjectPath, Proxy, Str};
@@ -12,13 +13,11 @@ const USER_REQUESTED: u32 = 4;
 
 type Outcome = Result<(), Failure>;
 type Confirmation = oneshot::Receiver<Result<OwnedObjectPath, Failure>>;
+type Claim = (oneshot::Sender<Settings>, oneshot::Receiver<()>);
 
 struct Request {
     profile: Profile,
-    channel: UserChannel,
-    activation: Activation,
-    confirmation: Confirmation,
-    finished: oneshot::Sender<Outcome>,
+    claim: oneshot::Sender<Claim>,
 }
 
 enum State {
@@ -30,9 +29,8 @@ enum State {
 impl State {
     fn cancel(&mut self) {
         match std::mem::replace(self, Self::Finished) {
-            Self::Waiting(request) => { let _ = request.finished.send(Err(Failure::Cancelled)); }
             Self::Reading(cancel) => { let _ = cancel.send(()); }
-            Self::Finished => {}
+            Self::Waiting(_) | Self::Finished => {}
         }
     }
 }
@@ -50,7 +48,7 @@ impl Agent {
         uuid: &str,
         ssid: &str,
         device: OwnedObjectPath,
-        channel: UserChannel,
+        mut channel: UserChannel,
         confirmation: Confirmation,
     ) -> Result<(Self, oneshot::Receiver<Outcome>), Failure> {
         let mut profile = Profile::bind(&connection, provider_uid, uuid, ssid).await?;
@@ -73,11 +71,59 @@ impl Agent {
         manager.call::<_, _, ()>("RegisterWithCapabilities", &("ru.medusa.niti.wifi", 0u32))
             .await.map_err(|_| Failure::ServiceUnavailable)?;
         profile.unchanged()?;
+        channel.pending.check_live()?;
+        let store = WifiPsk::new(&profile.ssid)?;
+        let changes = std::mem::replace(&mut profile.changes, Box::pin(futures::stream::empty()));
+        channel.changes = Box::pin(futures::stream::select(channel.changes, changes));
         let (finished, result) = oneshot::channel();
-        *state.lock().unwrap() = State::Waiting(Box::new(Request {
-            profile, channel, activation, confirmation, finished,
-        }));
+        let (claim, claimed) = oneshot::channel();
+        *state.lock().unwrap() = State::Waiting(Box::new(Request { profile, claim }));
+        let pending = state.clone();
+        tokio::spawn(async move {
+            let outcome = Self::serve(&pending, channel, claimed, store, activation, confirmation).await;
+            *pending.lock().unwrap() = State::Finished;
+            let _ = finished.send(outcome);
+        });
         Ok((Self { connection, state }, result))
+    }
+
+    async fn serve(
+        state: &Mutex<State>,
+        mut channel: UserChannel,
+        claimed: oneshot::Receiver<Claim>,
+        store: WifiPsk,
+        activation: Activation,
+        confirmation: Confirmation,
+    ) -> Outcome {
+        let (send, cancelled) = tokio::select! {
+            biased;
+            _ = &mut channel.pending.cancelled => return Err(Failure::Cancelled),
+            _ = channel.changes.next() => return Err(Failure::AuthRequired),
+            _ = channel.pending.authorization.changed() => return Err(Failure::AuthRequired),
+            _ = tokio::time::sleep_until(channel.pending.deadline) => return Err(Failure::ServiceUnavailable),
+            result = claimed => result.map_err(|_| Failure::Cancelled)?,
+        };
+        tokio::select! {
+            biased;
+            _ = cancelled => Err(Failure::Cancelled),
+            result = store.connect_checked(channel, |value| {
+                let text = std::str::from_utf8(value).map_err(|_| Failure::InvalidArg)?;
+                let fields = [
+                    ("name".to_owned(), Str::from(SECURITY).into()),
+                    ("psk".to_owned(), Str::from(text.to_owned()).into()),
+                ];
+                let guard = state.lock().unwrap();
+                if !matches!(*guard, State::Reading(_)) {
+                    return Err(Failure::Cancelled);
+                }
+                send.send(Settings::from([(SECURITY.to_owned(), fields.into())]))
+                    .map_err(|_| Failure::Cancelled)?;
+                Ok(async move {
+                    let active = confirmation.await.map_err(|_| Failure::ServiceUnavailable)??;
+                    activation.verify(active).await.map(Some)
+                })
+            }) => result,
+        }
     }
 
     pub async fn close(self) {
@@ -136,56 +182,16 @@ impl Service {
             return Err(denied());
         }
         let state = self.state.upgrade().ok_or_else(denied)?;
-        let (cancel, cancelled) = oneshot::channel();
-        let (store, channel, activation, confirmation, finished) = {
+        let (send, reply) = oneshot::channel();
+        {
             let mut guard = state.lock().unwrap();
             let State::Waiting(request) = &*guard else { return Err(denied()) };
             request.profile.validate(&connection).map_err(|_| denied())?;
-            let sender = header.sender().ok_or_else(denied)?;
-            let State::Waiting(request) = std::mem::replace(&mut *guard, State::Finished)
+            let (cancel, cancelled) = oneshot::channel();
+            let State::Waiting(request) = std::mem::replace(&mut *guard, State::Reading(cancel))
                 else { unreachable!() };
-            let Request { profile, channel, activation, confirmation, finished } = *request;
-            let prepared = WifiPsk::new(&profile.ssid).and_then(|store| {
-                profile.authorize(sender, &connection_path, &connection, channel)
-                    .map(|channel| (store, channel))
-            });
-            match prepared {
-                Ok((store, channel)) => {
-                    *guard = State::Reading(cancel);
-                    (store, channel, activation, confirmation, finished)
-                }
-                Err(failure) => {
-                    let _ = finished.send(Err(failure));
-                    return Err(denied());
-                }
-            }
-        };
-        let (send, reply) = oneshot::channel();
-        tokio::spawn(async move {
-            let outcome = tokio::select! {
-                biased;
-                _ = cancelled => Err(Failure::Cancelled),
-                result = store.connect_checked(channel, |value| {
-                    let text = std::str::from_utf8(value).map_err(|_| Failure::InvalidArg)?;
-                    let fields = [
-                        ("name".to_owned(), Str::from(SECURITY).into()),
-                        ("psk".to_owned(), Str::from(text.to_owned()).into()),
-                    ];
-                    let guard = state.lock().unwrap();
-                    if !matches!(*guard, State::Reading(_)) {
-                        return Err(Failure::Cancelled);
-                    }
-                    send.send(Settings::from([(SECURITY.to_owned(), fields.into())]))
-                        .map_err(|_| Failure::Cancelled)?;
-                    Ok(async move {
-                        let active = confirmation.await.map_err(|_| Failure::ServiceUnavailable)??;
-                        activation.verify(active).await.map(Some)
-                    })
-                }) => result,
-            };
-            *state.lock().unwrap() = State::Finished;
-            let _ = finished.send(outcome);
-        });
+            request.claim.send((send, cancelled)).map_err(|_| denied())?;
+        }
         reply.await.map_err(|_| Error::AgentCanceled(String::new()))
     }
 

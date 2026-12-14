@@ -524,7 +524,8 @@ stdout/stderr, аудит, журнал событий, SQLite и дерево �
 
 `cargo test --offline --locked -p niti-daemon --features secret-service --test secret_dispatch`
 добавляет проверку регистрации `SecretAgent` у заглушки NetworkManager,
-одноразовой выдачи PSK, отказа чужому соединению, отмены во время проверки
+одноразовой выдачи PSK, отказа чужому соединению, отзыва и истечения срока
+до первого `GetSecrets` на управляемых часах, отмены во время проверки
 сессии и завершения агента. Подключение не подтверждается, записи в хранилище нет.
 
 `cargo test --offline --locked -p niti-secrets --features secret-service --test secret_service`

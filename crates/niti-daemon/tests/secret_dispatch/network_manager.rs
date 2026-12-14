@@ -91,9 +91,9 @@ async fn only_network_manager_can_claim_or_cancel_a_single_interactive_request()
     provider.request_name(NAME).await.unwrap();
     let path: OwnedObjectPath = PATH.try_into().unwrap();
     let args = |flags: u32| (Saved.get_settings(), path.clone(), SECURITY, Vec::<String>::new(), flags);
-    for case in ["early", "updated", "cancel", "drop", "deliver"] {
+    for case in ["lease", "grant", "expiry", "early", "updated", "cancel", "drop", "deliver"] {
         let grant = Authorization::granted();
-        let (fd, _lease, channel) = UserChannel::open(
+        let (fd, lease, channel) = UserChannel::open(
             &broker, user.unique_name().unwrap().clone(), uid, &grant, 10000,
         ).await.unwrap();
         let (confirm, confirmation) = oneshot::channel();
@@ -102,6 +102,23 @@ async fn only_network_manager_can_claim_or_cancel_a_single_interactive_request()
         let name = registrations.try_recv().unwrap();
         let nm = Proxy::new(&provider, name.as_str(), OBJECT, INTERFACE).await.unwrap();
         let other = Proxy::new(&user, name.as_str(), OBJECT, INTERFACE).await.unwrap();
+        if matches!(case, "lease" | "grant" | "expiry") {
+            tokio::time::pause();
+            let expected = match case {
+                "lease" => { drop(lease); Failure::Cancelled }
+                "grant" => { drop(grant); Failure::AuthRequired }
+                _ => {
+                    tokio::time::advance(std::time::Duration::from_secs(10)).await;
+                    Failure::ServiceUnavailable
+                }
+            };
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), result).await;
+            tokio::time::resume();
+            assert_eq!(outcome.expect("agent still waiting for GetSecrets").unwrap(), Err(expected));
+            assert!(nm.call::<_, _, Reply>("GetSecrets", &args(1)).await.is_err());
+            agent.close().await;
+            continue;
+        }
         std::fs::File::from(fd).write_all(b"synthetic-fixture").unwrap();
         assert!(other.call::<_, _, Reply>("GetSecrets", &args(1)).await.is_err());
         assert!(nm.call::<_, _, Reply>("GetSecrets", &args(0)).await.is_err());
