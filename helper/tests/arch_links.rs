@@ -64,10 +64,6 @@ fn extract(out: &Path, fixture_etc: &Path, share: &Path) {
 }
 
 fn generator(base: &Path, initialize: bool) -> Result<FixtureBackend, Error> {
-    let work = base.join(WORK);
-    for dir in ["input/trust-source/anchors", "links", "next"] {
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(work.join(dir)).unwrap();
-    }
     FixtureBackend::generate_arch(&File::open(base).unwrap(), initialize)
 }
 
@@ -305,7 +301,7 @@ fn link_plan_publish_and_rollback_against_update_ca_trust_cadir() {
 #[test]
 fn journal_decides_arch_recovery_after_process_exit() {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     const STAGE: &str = "NITI_ARCH_JOURNAL_CHILD";
     let change = addition();
     if let Ok(stage) = std::env::var(STAGE) {
@@ -340,6 +336,7 @@ fn journal_decides_arch_recovery_after_process_exit() {
         let extracted = base.join("etc/ca-certificates/extracted");
         extract(&extracted, &base.join("empty"), &base.join("usr/share/ca-certificates"));
         let original = fs::read(&java).unwrap();
+        fs::set_permissions(base.join("etc/ca-certificates"), fs::Permissions::from_mode(0o2755)).unwrap();
         let anchor = base.join(ANCHORS).join(&name);
         let candidates = base.join(CANDIDATES);
         let moved = base.join("moved-candidates");
@@ -351,6 +348,7 @@ fn journal_decides_arch_recovery_after_process_exit() {
         fs::remove_file(&candidates).unwrap();
         fs::rename(moved, candidates).unwrap();
         let mut failed = generator(base, true).unwrap();
+        assert_eq!(base.join(WORK).metadata().unwrap().permissions().mode() & 0o7777, 0o700);
         let denied_output = base.join(WORK).join("next");
         fs::set_permissions(&denied_output, fs::Permissions::from_mode(0o500)).unwrap();
         assert_eq!(set_trust(&mut failed, &change), Err(Error::ServiceUnavailable));
@@ -361,7 +359,9 @@ fn journal_decides_arch_recovery_after_process_exit() {
         assert!(!verify_leaf(&certs));
         fs::set_permissions(denied_output, fs::Permissions::from_mode(0o700)).unwrap();
         drop(failed);
-        fs::rename(base.join(WORK), base.join("failed")).unwrap();
+        let sentinel = base.join(WORK).join("foreign");
+        fs::write(&sentinel, b"preserve").unwrap();
+        let saved = File::open(&sentinel).unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap());
         child.current_dir(base).env_clear().env(STAGE, stage)
             .args(["--exact", std::thread::current().name().unwrap()]);
@@ -369,6 +369,8 @@ fn journal_decides_arch_recovery_after_process_exit() {
             child.env("LD_LIBRARY_PATH", path);
         }
         assert!(child.status().unwrap().success());
+        assert_eq!(saved.metadata().unwrap().nlink(), 1);
+        assert!(!sentinel.try_exists().unwrap());
         assert!(verify_leaf(&certs));
         let published = fs::read(&java).unwrap();
         assert_eq!(extracted.metadata().unwrap().permissions().mode() & 0o777, 0o755);
@@ -440,10 +442,10 @@ fn journal_decides_arch_recovery_after_process_exit() {
             let vendor = base.join("usr/share/ca-certificates");
             let offline = base.join("offline-vendor");
             fs::rename(&vendor, &offline).unwrap();
-            fs::rename(&work, base.join("work")).unwrap();
+            let previous = fs::read(work.join("next/java-cacerts.jks")).unwrap();
             let mut remove = generator(base, false).unwrap();
             assert_eq!(set_trust(&mut remove, &change), Ok(Outcome::Applied));
-            assert!(!work.join("next/cadir").try_exists().unwrap());
+            assert_eq!(fs::read(work.join("next/java-cacerts.jks")).unwrap(), previous);
             fs::rename(offline, vendor).unwrap();
             let removal = Change { operation_id: "arch-remove".into(), trusted: false, ..change.clone() };
             let duplicate = base.join(ANCHORS).join(format!("niti-{}.pem", "0".repeat(64)));
@@ -453,14 +455,14 @@ fn journal_decides_arch_recovery_after_process_exit() {
             let before = fs::read(&journal).unwrap();
             assert_eq!(set_trust(&mut remove, &removal), Err(Error::ServiceUnavailable));
             assert_eq!(fs::read(&journal).unwrap(), before);
-            assert!(!work.join("next/cadir").try_exists().unwrap());
+            assert_eq!(fs::read(work.join("next/java-cacerts.jks")).unwrap(), previous);
             assert_eq!(fs::read(&anchor).unwrap(), pem);
             assert!(verify_leaf(&certs));
             fs::remove_file(duplicate).unwrap();
             assert_eq!(set_trust(&mut remove, &removal), Ok(Outcome::Applied));
             assert!(!anchor.try_exists().unwrap());
             assert!(!verify_leaf(&certs));
-            assert_eq!(fs::read(&java).unwrap(), fs::read(base.join("work/next/java-cacerts.jks")).unwrap());
+            assert_eq!(fs::read(&java).unwrap(), previous);
             assert_eq!(fs::read(base.join(CANDIDATES).join(&name)).unwrap(), pem);
         }
     }
@@ -498,8 +500,17 @@ fn removing_niti_anchor_respects_vendor_trust_and_local_distrust() {
         let anchor = base.join(ANCHORS).join(&name);
         fs::set_permissions(&anchor, fs::Permissions::from_mode(0o600)).unwrap();
         let interrupted = Change { operation_id: "interrupt-remove".into(), trusted: false, ..change.clone() };
-        fs::rename(base.join(WORK), base.join("add")).unwrap();
         let mut writer = generator(base, false).unwrap();
+        if blocked {
+            fs::rename(base.join(WORK), base.join("retired")).unwrap();
+            fs::set_permissions(&ca, fs::Permissions::from_mode(0o500)).unwrap();
+            assert_eq!(writer.prepare_change(&Pending {
+                change: interrupted.clone(), previous_anchor: Some(pem.clone()),
+            }, None), Err(Error::Failed));
+            assert!(!base.join(WORK).try_exists().unwrap());
+            assert!(writer.pending().unwrap().is_none());
+            fs::set_permissions(&ca, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         writer.prepare_change(&Pending {
             change: interrupted.clone(), previous_anchor: Some(pem.clone()),
         }, None).unwrap();
@@ -520,7 +531,6 @@ fn removing_niti_anchor_respects_vendor_trust_and_local_distrust() {
         }
         let removal = Change { operation_id: "arch-remove".into(), trusted: false, ..change };
         fs::rename(base.join(CANDIDATES), base.join("offline")).unwrap();
-        fs::rename(base.join(WORK), base.join("interrupt")).unwrap();
         let mut remove = generator(base, false).unwrap();
         assert_eq!(set_trust(&mut remove, &removal), Ok(Outcome::Applied));
         assert!(!base.join(ANCHORS).join(&name).try_exists().unwrap());

@@ -43,23 +43,21 @@ struct Generator {
     ca: Directory,
     certs: Directory,
     root: File,
+    fresh: Option<Directory>,
 }
 
 const WORK: &str = ".niti-work";
 
 impl Generator {
-    fn generate(&self, anchors: &Directory, pending: &Pending, next: Option<&[u8]>) -> Result<Publication, Error> {
-        let work = Directory::open(&self.ca, WORK)?;
-        let input = Directory::open(&work, "input")?;
-        let trust = Directory::open(&input, "trust-source")?;
-        let projection = Directory::open(&trust, "anchors")?;
-        let output = Directory::open(&work, "next")?;
-        if super::arch::names(&trust)? != ["anchors"]
-            || !super::arch::names(&projection)?.is_empty()
-            || !super::arch::names(&output)?.is_empty()
-        {
-            return Err(Error::Conflict);
-        }
+    fn create_work(&self) -> Result<Directory, Error> {
+        let work = self.ca.create_private(WORK)?;
+        work.create_private("input")?.create_private("trust-source")?.create_private("anchors")?;
+        work.create_private("links")?;
+        work.create_private("next")?;
+        Ok(work)
+    }
+
+    fn generate(&mut self, anchors: &Directory, pending: &Pending, next: Option<&[u8]>) -> Result<Publication, Error> {
         let id = &pending.change.credential_id;
         let target = managed_name(id)?;
         if anchors.read(&target)? != pending.previous_anchor || next.is_some() != pending.change.trusted {
@@ -79,6 +77,26 @@ impl Generator {
                 }
                 retained.push((name, data));
             }
+        }
+        let work = match self.fresh.take() {
+            Some(work) => work,
+            None => {
+                self.ca.archive_if_present(WORK)?;
+                self.create_work()?
+            }
+        };
+        if !work.same_as(&Directory::open(&self.ca, WORK)?)? {
+            return Err(Error::Conflict);
+        }
+        let input = Directory::open(&work, "input")?;
+        let trust = Directory::open(&input, "trust-source")?;
+        let projection = Directory::open(&trust, "anchors")?;
+        let output = Directory::open(&work, "next")?;
+        if super::arch::names(&trust)? != ["anchors"]
+            || !super::arch::names(&projection)?.is_empty()
+            || !super::arch::names(&output)?.is_empty()
+        {
+            return Err(Error::Conflict);
         }
         for (name, data) in retained {
             projection.replace(&name, &data)?;
@@ -116,10 +134,18 @@ impl FixtureBackend {
             ca: open_directory(root, "/etc/ca-certificates")?,
             certs: open_directory(root, "/etc/ssl/certs")?,
             root: root.try_clone().map_err(|_| Error::Failed)?,
+            fresh: None,
         };
         let mut backend = Self::open_with(root, initialize, Some(Outputs::Generate(generator)))?;
         if backend.pending()?.is_some() {
             return Err(Error::ServiceUnavailable);
+        }
+        if let Outputs::Generate(generator) = &mut backend.outputs {
+            match Directory::open(&generator.ca, WORK) {
+                Ok(_) => {}
+                Err(Error::NotFound) => generator.fresh = Some(generator.create_work()?),
+                Err(err) => return Err(err),
+            }
         }
         Ok(backend)
     }
@@ -250,7 +276,7 @@ impl Backend for FixtureBackend {
     }
 
     fn prepare_change(&mut self, pending: &Pending, next: Option<&[u8]>) -> Result<(), Error> {
-        if let Outputs::Generate(generator) = &self.outputs {
+        if let Outputs::Generate(generator) = &mut self.outputs {
             let plan = generator.generate(&self.anchors, pending, next)?;
             self.outputs = Outputs::Arch(Box::new(plan));
         }

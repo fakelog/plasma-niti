@@ -42,6 +42,35 @@ impl Directory {
     }
 
     #[cfg(any(test, feature = "trust-fixture"))]
+    pub(super) fn create_private(&self, name: &str) -> Result<Self, Error> {
+        let mode = Mode::RUSR | Mode::WUSR | Mode::XUSR;
+        fs::mkdirat(self, component(name)?, mode).map_err(|_| Error::Failed)?;
+        let child = Self::open(self, name)?;
+        fs::fchmod(&child, mode).map_err(|_| Error::Failed)?;
+        child.sync()?;
+        self.sync()?;
+        Ok(child)
+    }
+
+    #[cfg(any(test, feature = "trust-fixture"))]
+    pub(super) fn archive_if_present(&self, name: &str) -> Result<(), Error> {
+        let mut dir = match Self::open(self, name) {
+            Ok(dir) => dir,
+            Err(Error::NotFound) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        dir.lock_exclusive()?;
+        let stat = fs::fstat(&dir).map_err(|_| Error::Failed)?;
+        if stat.st_mode & 0o7777 != 0o700 {
+            return Err(Error::Conflict);
+        }
+        let archive = format!("{name}.saved-{}-{}", stat.st_dev, stat.st_ino);
+        fs::renameat_with(self, name, self, archive.as_str(), fs::RenameFlags::NOREPLACE)
+            .map_err(|_| Error::Conflict)?;
+        self.sync()
+    }
+
+    #[cfg(any(test, feature = "trust-fixture"))]
     pub(super) fn lock_root(root: &impl AsFd) -> Result<Self, Error> {
         let mut dir = Self::open_at(root, ".")?;
         dir.lock_exclusive()?;
