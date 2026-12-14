@@ -26,7 +26,6 @@
 | PKCS#12 при новом импорте | секрет | анонимный `memfd` на время извлечения (§2.3) | `niti-helper` (root), OpenSSL | без постоянной копии | stdin `content_b64`; пароль — отдельно через stdin OpenSSL |
 | Пароль Wi-Fi для `backend.py` | секрет в пути | память процесса, при активации через `nmcli` также memfd | Клиент и Python | UID сессии | stdin или Secret Service |
 | Пользовательский Wi-Fi PSK | секрет | Secret Service (`ksecretd`, `org.freedesktop.secrets`), схема `org.kde.niti.Secret`, атрибуты `application/profile/key` | сессия пользователя | хранилище Secret Service | D-Bus Secret Service API (не argv) |
-| Системные секреты «до входа» (EAP для Always On VPN) | секрет | штатное хранилище strongSwan (`/etc/swanctl/...`), не Secret Service | `niti-helper`/strongSwan | `0600` | через helper, stdin |
 | Клиентские/CA сертификаты | публичные | `/etc/swanctl/x509`, `/etc/swanctl/x509ca`, якоря `/etc/ca-certificates/trust-source/anchors` | `niti-helper` (root) | `0644` (якоря `0644`), `update-ca-trust extract` | метаданные в stdout листинга, без секретов |
 | Отпечатки `cert_id`/`ca_id` в профиле | ссылка (не материал) | внутри `niti-<id>.conf` (`connections.<id>`, `local { certs = ... }`) | `niti-helper` | `0644` | публичный идентификатор `sha256:<64hex>` |
 
@@ -170,12 +169,15 @@ stdin (`-passin stdin`); NUL, CR и LF в нём отклоняются до в�
   методы `get/store/delete`. Никакого собственного хранилища секретов Niti не
   создаётся (комментарий в `secrets.py`). Это контур **сессии пользователя**,
   зависит от входа и от доступности Secret Service.
-- **Системный контур**: EAP-секрет для Always On VPN остаётся в штатном
-  хранилище strongSwan (`/etc/swanctl/...`), не в Secret Service — независимо
-  от входа пользователя.
-- Контуры **изолированы по назначению** (разные хранилища, разные процессы),
-  но **не изолированы как привилегированные компоненты**: оба пишут/читают
-  через один root-helper `niti-helper`. Это переходное состояние (§4 п.2).
+- **Системный контур**: штатного хранилища паролей до входа пока нет
+  ([MED-126](https://linear.app/medusium/issue/MED-126)). Профили `cert`
+  и `eap-tls` используют ссылки на сертификаты. Прежние файлы EAP-секретов
+  не являются действующим хранилищем Niti (см. K-1).
+- **Secret API**: диспетчеризация проверена с двумя тестовыми брокерами.
+  Доступ Python к Secret Service не означает подключения штатного брокера
+  ([MED-127](https://linear.app/medusium/issue/MED-127)). В поставке
+  `AuthorizeSecret` после авторизации возвращает `NotInstalled` до подключения
+  политики операций ([MED-128](https://linear.app/medusium/issue/MED-128)).
 
 ## 3. Целевые требования (ТРЕБОВАНИЕ, не реализовано; реализация — M3/M4, ADR 0005)
 
@@ -247,10 +249,11 @@ stdin (`-passin stdin`); NUL, CR и LF в нём отклоняются до в�
   буфер.
   Полное затирание копий в памяти Qt не гарантируется.
 - `niti/secrets.py`: Secret Service (`org.freedesktop.secrets`, `ksecretd`),
-  схема `org.kde.niti.Secret`; нет собственного хранилища; системные секреты
-  до входа — strongSwan, не здесь.
-- Не подтверждено (нет кода/файла): аппаратные/неэкспортируемые ключи,
-  Credential Broker, `systemd credentials`/TPM системного контура, провайдеры
+  схема `org.kde.niti.Secret`; нет собственного хранилища и доступа к системным секретам.
+- `sfera/machine_pkcs11.cpp`: машинная подпись через PKCS#11 без извлечения
+  ключа проверена с тестовым модулем. Это не хранилище паролей.
+- Не подтверждены: работа с физическим токеном,
+  `systemd credentials`/TPM системного контура, провайдеры
   PKCS#11/TPM/p11-kit как процессы с контрактом изоляции, постоянный журнал
   операций с сертификатами, фильтрация секретов в диагностике. Это целевые требования
   (M3/M4, ADR 0004, ADR 0005), не выполненные работы.
