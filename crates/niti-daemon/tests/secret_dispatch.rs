@@ -58,6 +58,70 @@ async fn client(bus: &private_bus::PrivateBus) -> Connection {
 }
 
 #[tokio::test]
+async fn user_broker_hands_only_the_writer_to_the_bound_daemon_once() {
+    use niti_secrets::{user::{Broker, INTERFACE, PATH}, Authorization, Failure};
+    let Some(marker) = leaks::Marker::isolated() else { return };
+    let bus = private_bus::PrivateBus::start();
+    let daemon = client(&bus).await;
+    let broker = client(&bus).await;
+    let user = client(&bus).await;
+    let login = client(&bus).await;
+    let uid = rustix::process::getuid().as_raw();
+    login_fixture::serve(&login, uid).await;
+    daemon.request_name(WELL_KNOWN_NAME).await.unwrap();
+    let grant = Authorization::granted();
+    let sender = user.unique_name().unwrap();
+    let wrong = Broker::register(&client(&bus).await, uid.wrapping_add(1)).await.unwrap();
+    assert!(matches!(wrong.admit("wifi", sender.clone(), &grant, 10000).await,
+                     Err(Failure::AuthRequired)));
+    let service = Broker::register(&broker, uid).await.unwrap();
+    let destination = broker.unique_name().unwrap().as_str();
+    let owner = Proxy::new(&daemon, destination, PATH, INTERFACE).await.unwrap();
+    let stranger = Proxy::new(&user, destination, PATH, INTERFACE).await.unwrap();
+    let denied = |reply: zbus::Result<zbus::OwnedFd>| {
+        let Err(zbus::Error::MethodError(name, _, message)) = reply else {
+            panic!("expected user broker refusal");
+        };
+        assert!(name.as_str() == "org.niti.UserSecret1.Error.Denied");
+        assert!(message.data().fds().is_empty());
+        marker.check("user broker refusal", message.data().bytes());
+    };
+    for case in ["revoked", "commit", "restart"] {
+        let (registration, receiver) = service.admit("wifi", sender.clone(), &grant, 10000).await.unwrap();
+        let request = (registration.slot(), "wifi");
+        denied(stranger.call("Open", &request).await);
+        denied(owner.call("Open", &(registration.slot(), "other")).await);
+        if case == "revoked" {
+            drop(registration);
+            denied(owner.call("Open", &request).await);
+            assert!(receiver.await.is_err());
+            continue;
+        }
+        let fd: zbus::OwnedFd = owner.call("Open", &request).await.unwrap();
+        denied(owner.call("Open", &request).await);
+        let channel = receiver.await.unwrap();
+        let mut writer = std::fs::File::from(OwnedFd::from(fd));
+        writer.write_all(marker.bytes()).unwrap();
+        if case == "restart" {
+            daemon.release_name(WELL_KNOWN_NAME).await.unwrap();
+            daemon.request_name(WELL_KNOWN_NAME).await.unwrap();
+        }
+        drop(writer);
+        let mut received = false;
+        let result = channel.receive(|bytes| {
+            assert!(bytes == marker.bytes());
+            received = true;
+            Ok(())
+        }).await;
+        assert_eq!(received, case == "commit");
+        assert_eq!(result, if received { Ok(()) } else { Err(Failure::AuthRequired) });
+    }
+    marker.tree(bus.dir().path());
+    marker.process();
+    marker.complete();
+}
+
+#[tokio::test]
 async fn user_channel_requires_the_same_active_local_session_through_commit() {
     use niti_secrets::{user::UserChannel, Authorization, Failure};
     use std::sync::atomic::Ordering::SeqCst;

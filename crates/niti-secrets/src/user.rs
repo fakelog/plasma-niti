@@ -5,6 +5,8 @@ use zbus::{fdo::DBusProxy, names::OwnedUniqueName, Connection, OwnedObjectPath, 
 
 #[cfg(feature = "secret-service")]
 pub mod store;
+mod service;
+pub use service::{Broker, Registration, INTERFACE, PATH};
 
 pub struct UserChannel {
     pending: Pending,

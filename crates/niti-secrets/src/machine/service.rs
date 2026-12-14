@@ -1,15 +1,12 @@
-use super::{Failure, Grant, Operation, Purpose, Store};
-use std::{
-    collections::HashMap,
-    sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex, Weak},
-};
+use super::{Failure, Grant, Operation, Permit, Purpose, Store};
+use std::sync::{Arc, Weak};
 use zbus::{interface, message::Header, Connection};
 
 pub const INTERFACE: &str = "org.niti.MachineSecret1";
 pub const PATH: &str = "/org/niti/MachineSecret1";
 
 type Provider = Box<dyn FnOnce(&[u8]) -> Result<(), Failure> + Send>;
-type Table = Mutex<HashMap<u64, (Operation, Provider)>>;
+type Table = crate::operation::Table<(Permit, Arc<Store>, Provider)>;
 
 pub struct Broker {
     connection: Connection,
@@ -34,8 +31,7 @@ impl Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         if let Some(table) = self.table.upgrade() {
-            let entry = table.lock().unwrap().remove(&self.slot);
-            drop(entry);
+            table.revoke(self.slot);
         }
     }
 }
@@ -46,7 +42,7 @@ impl Broker {
         daemon_uid: u32,
         store: Store,
     ) -> Result<Self, Failure> {
-        let table = Arc::new(Table::default());
+        let table = Arc::new(Table::new());
         let service = Service(Arc::downgrade(&table));
         if connection.object_server().at(PATH, service).await
             .map_err(|_| Failure::ServiceUnavailable)?.is_some()
@@ -65,14 +61,9 @@ impl Broker {
         reference: [u8; 32],
         provider: impl FnOnce(&[u8]) -> Result<(), Failure> + Send + 'static,
     ) -> Result<Registration, Failure> {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
         let (grant, permit) = Grant::issue(purpose, reference);
-        let operation = Operation::bind(
-            &self.connection, self.daemon_uid, id, self.store.clone(), permit,
-        ).await?;
-        let slot = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| Failure::ServiceUnavailable)?;
-        self.table.lock().unwrap().insert(slot, (operation, Box::new(provider)));
+        let operation = Operation::bind(&self.connection, self.daemon_uid, id).await?;
+        let slot = self.table.insert(operation, (permit, self.store.clone(), Box::new(provider)))?;
         Ok(Registration { table: Arc::downgrade(&self.table), slot, _grant: grant })
     }
 }
@@ -96,16 +87,9 @@ impl Service {
     ) -> Result<(), Error> {
         let denied = || Error::Denied(String::new());
         let sender = header.sender().ok_or_else(denied)?;
-        let (operation, provider) = {
-            let table = self.0.upgrade().ok_or_else(denied)?;
-            let mut entries = table.lock().unwrap();
-            let (operation, _) = entries.get(&slot).ok_or_else(denied)?;
-            if !operation.matches(sender, operation_id) {
-                return Err(denied());
-            }
-            entries.remove(&slot).unwrap()
-        };
-        operation.apply(provider).await.map_err(|failure| match failure {
+        let (operation, (permit, store, provider)) = self.0.upgrade()
+            .and_then(|table| table.take(slot, sender, operation_id)).ok_or_else(denied)?;
+        operation.apply(store, permit, provider).await.map_err(|failure| match failure {
             Failure::AuthRequired | Failure::Cancelled => denied(),
             _ => Error::Unavailable(String::new()),
         })

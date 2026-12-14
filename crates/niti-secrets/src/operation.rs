@@ -1,18 +1,44 @@
-use super::{Failure, Permit, Store};
+use crate::Failure;
 use futures::{FutureExt, Stream, StreamExt};
-use std::{pin::Pin, sync::Arc};
+use std::{collections::HashMap, pin::Pin, sync::{atomic::{AtomicU64, Ordering}, Mutex}};
 use zbus::{fdo::DBusProxy, names::{OwnedUniqueName, UniqueName}, Connection};
 
 const DAEMON: &str = "org.niti.v1";
 
-/// A machine policy decision is valid for one operation and one daemon ownership epoch.
-pub struct Operation {
+pub(crate) struct Table<T>(Mutex<HashMap<u64, (Operation, T)>>);
+
+impl<T> Table<T> {
+    pub fn new() -> Self {
+        Self(Mutex::new(HashMap::new()))
+    }
+
+    pub fn insert(&self, operation: Operation, entry: T) -> Result<u64, Failure> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let slot = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Failure::ServiceUnavailable)?;
+        self.0.lock().unwrap().insert(slot, (operation, entry));
+        Ok(slot)
+    }
+
+    pub fn take(&self, slot: u64, sender: &UniqueName<'_>, id: &str) -> Option<(Operation, T)> {
+        let mut entries = self.0.lock().unwrap();
+        if !entries.get(&slot)?.0.matches(sender, id) {
+            return None;
+        }
+        entries.remove(&slot)
+    }
+
+    pub fn revoke(&self, slot: u64) {
+        let entry = self.0.lock().unwrap().remove(&slot);
+        drop(entry);
+    }
+}
+
+pub(crate) struct Operation {
     id: String,
     owner: OwnedUniqueName,
     changes: Pin<Box<dyn Stream<Item = ()> + Send>>,
     connection: Connection,
-    permit: Permit,
-    store: Arc<Store>,
 }
 
 impl Operation {
@@ -20,8 +46,6 @@ impl Operation {
         connection: &Connection,
         daemon_uid: u32,
         operation: &str,
-        store: Arc<Store>,
-        permit: Permit,
     ) -> Result<Self, Failure> {
         if operation.is_empty() {
             return Err(Failure::InvalidArg);
@@ -41,8 +65,6 @@ impl Operation {
             owner,
             changes,
             connection: connection.clone(),
-            permit,
-            store,
         })
     }
 
@@ -50,20 +72,17 @@ impl Operation {
         sender.as_str() == self.owner.as_str() && operation == self.id
     }
 
-    pub(super) async fn apply(
-        mut self,
-        provider: impl FnOnce(&[u8]) -> Result<(), Failure> + Send,
-    ) -> Result<(), Failure> {
-        let permit = self.permit;
-        let store = self.store;
-        let prepared = tokio::task::spawn_blocking(move || store.prepare(permit)).await
-            .map_err(|_| Failure::ServiceUnavailable)?;
+    pub(crate) async fn verify(&mut self) -> Result<(), Failure> {
         let bus = DBusProxy::new(&self.connection).await.map_err(|_| Failure::ServiceUnavailable)?;
         if bus.get_name_owner(DAEMON.try_into().unwrap()).await.ok().as_ref() != Some(&self.owner)
             || self.changes.next().now_or_never().is_some()
         {
             return Err(Failure::AuthRequired);
         }
-        prepared?.dispatch(provider)
+        Ok(())
+    }
+
+    pub(crate) fn changes(self) -> impl Stream<Item = ()> + Send {
+        self.changes
     }
 }

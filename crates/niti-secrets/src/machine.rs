@@ -5,8 +5,7 @@ use rustix::fs::{openat, Mode, OFlags};
 use std::{fs::File, io::Read, os::unix::fs::MetadataExt};
 use tokio::sync::oneshot;
 
-mod operation;
-use operation::Operation;
+use crate::operation::Operation;
 mod service;
 pub use service::{Broker, Registration, INTERFACE, PATH};
 
@@ -117,5 +116,19 @@ impl Store {
             return Err(Failure::ServiceUnavailable);
         }
         Ok(Prepared { permit, buffer, size })
+    }
+}
+
+impl Operation {
+    async fn apply(
+        mut self,
+        store: std::sync::Arc<Store>,
+        permit: Permit,
+        provider: impl FnOnce(&[u8]) -> Result<(), Failure> + Send,
+    ) -> Result<(), Failure> {
+        let prepared = tokio::task::spawn_blocking(move || store.prepare(permit)).await
+            .map_err(|_| Failure::ServiceUnavailable)?;
+        self.verify().await?;
+        prepared?.dispatch(provider)
     }
 }

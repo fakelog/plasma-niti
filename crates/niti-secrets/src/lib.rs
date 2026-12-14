@@ -1,6 +1,7 @@
 //! Broker-side receiver for PUBLIC_API §9.2. The daemon only forwards the writer.
 
 pub mod machine;
+mod operation;
 pub mod session;
 pub mod user;
 
