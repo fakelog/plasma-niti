@@ -1,6 +1,6 @@
-"""NetworkManager Wi-Fi profile contract. No nmcli, bus or network is used:
-`run_cmd` is replaced by a fixed answer table, so only the arguments and the
-PSK passwd file are observed."""
+"""NetworkManager Wi-Fi profile contract with isolated provider doubles."""
+import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -20,7 +20,7 @@ class Nmcli:
         self.up_code = up_code
         self.passwd_files = []
 
-    def __call__(self, cmd, timeout=10, input_data=None):
+    def __call__(self, cmd, timeout=10, input_data=None, *, pass_fds=()):
         self.calls.append(list(cmd))
         if cmd[:5] == ["nmcli", "-g", "NAME", "connection", "show"]:
             name = cmd[5]
@@ -82,14 +82,13 @@ class NmWifiProfile(unittest.TestCase):
         arguments = up[up.index("ifname") + 1:]
         self.assertEqual(arguments[0], "wlan1")
         self.assertEqual(arguments[1], "passwd-file")
-        self.assertTrue(arguments[2].rsplit("/", 1)[-1].startswith("niti-secret-"))
 
     def test_psk_reaches_nmcli_only_through_the_passwd_file(self):
         self.connect("wlan0")
         for cmd in self.nmcli.calls:
-            self.assertNotIn(PSK, " ".join(cmd))
+            self.assertTrue(PSK not in " ".join(cmd))
         cmd, content = self.nmcli.passwd_files[0]
-        self.assertEqual(content, f"802-11-wireless-security.psk:{PSK}\n")
+        self.assertTrue(content == f"802-11-wireless-security.psk:{PSK}\n")
         self.assertFalse(Path(cmd[-1]).exists())
 
     def test_failed_activation_of_a_created_profile_deletes_it(self):
@@ -107,6 +106,51 @@ class NmWifiProfile(unittest.TestCase):
             self.connect("wlan0")
         self.assertEqual(self.nmcli.calls[-1][:3], ["nmcli", "connection", "add"])
         self.assertEqual(self.nmcli.passwd_files, [])
+
+
+class NmWifiSecretProcess(unittest.TestCase):
+    def test_activation_inherits_only_anonymous_password_file_and_never_relays_echo(self):
+        run = subprocess.run
+        probe = """
+import os, sys
+from pathlib import Path
+path = Path(sys.argv[-1])
+assert path.stat().st_nlink == 0
+record = path.read_bytes()
+key, value = record.rstrip(b'\\n').split(b':', 1)
+assert key == b'802-11-wireless-security.psk' and value
+assert value not in Path('/proc/self/cmdline').read_bytes()
+assert value not in Path('/proc/self/environ').read_bytes()
+sys.stdout.buffer.write(value)
+sys.stderr.buffer.write(value)
+sys.exit(int(sys.argv[1]))
+"""
+        for status in (0, 4):
+            observed = []
+
+            def provider(cmd, **kwargs):
+                if cmd[:3] == ["nmcli", "-g", "NAME"]:
+                    return subprocess.CompletedProcess(cmd, 0, "niti-Lab", "")
+                if cmd[:3] != ["nmcli", "connection", "up"]:
+                    observed.append(False)
+                    return subprocess.CompletedProcess(cmd, 1, "", "")
+                result = run([sys.executable, "-I", "-B", "-c", probe, str(status), *cmd], **kwargs)
+                observed.append(result.returncode == status and result.stdout == result.stderr == PSK)
+                return result
+
+            with patch.object(backend.subprocess, "run", provider):
+                reply = backend.nm_wifi_connect("Lab", PSK, "wlan0", Mock())
+            self.assertEqual(observed, [True])
+            self.assertTrue(PSK not in str(reply))
+            self.assertEqual(reply["success"], status == 0)
+
+    def test_password_file_failure_blocks_creation_and_activation(self):
+        for lookup in [(0, "niti-Lab", ""), (10, "", "not found")]:
+            with (patch.object(backend, "run_cmd", return_value=lookup) as command,
+                  patch.object(os, "memfd_create", side_effect=OSError)):
+                with self.assertRaises(OSError):
+                    backend.nm_wifi_connect("Lab", PSK, "wlan0", Mock())
+            self.assertEqual(command.call_count, 1)
 
 
 class NmLinkActions(unittest.TestCase):

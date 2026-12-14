@@ -24,7 +24,7 @@
 | EAP-секрет прежней версии | секрет | `/etc/swanctl/conf.d/niti-<id>.secrets.conf` | прежний helper | ранее `0600` | Сохранение и удаление профиля больше не меняют этот файл. См. K-1 |
 | Закрытый ключ (софт) | секрет | `/etc/swanctl/private/*.pem` (импорт PKCS#12/PEM) | `niti-helper` (root) | `0600`, temp+rename без замены | приходит внутри `content_b64` stdin; распаковка `openssl pkcs12 -passin stdin` |
 | PKCS#12 при новом импорте | секрет | анонимный `memfd` на время извлечения (§2.3) | `niti-helper` (root), OpenSSL | без постоянной копии | stdin `content_b64`; пароль — отдельно через stdin OpenSSL |
-| Пароль Wi-Fi для `backend.py` | секрет в пути | Память процесса | Клиент и Python | UID сессии | stdin или Secret Service |
+| Пароль Wi-Fi для `backend.py` | секрет в пути | память процесса, при активации через `nmcli` также memfd | Клиент и Python | UID сессии | stdin или Secret Service |
 | Пользовательский Wi-Fi PSK | секрет | Secret Service (`ksecretd`, `org.freedesktop.secrets`), схема `org.kde.niti.Secret`, атрибуты `application/profile/key` | сессия пользователя | хранилище Secret Service | D-Bus Secret Service API (не argv) |
 | Системные секреты «до входа» (EAP для Always On VPN) | секрет | штатное хранилище strongSwan (`/etc/swanctl/...`), не Secret Service | `niti-helper`/strongSwan | `0600` | через helper, stdin |
 | Клиентские/CA сертификаты | публичные | `/etc/swanctl/x509`, `/etc/swanctl/x509ca`, якоря `/etc/ca-certificates/trust-source/anchors` | `niti-helper` (root) | `0644` (якоря `0644`), `update-ca-trust extract` | метаданные в stdout листинга, без секретов |
@@ -48,11 +48,11 @@
 | Поверхность | Действующее состояние | Проверено |
 |:--|:--|:--|
 | argv helper | тело — только stdin, секретные поля в `vpn save` запрещены | `helper/src/main.rs`, `helper/src/profile.rs` |
-| argv дочерних процессов | `openssl pkcs12 -passin stdin`, stdin для `iwctl`, временный passwd-file для `nmcli` | `niti/network.py`, `backend.py`, helper |
+| argv дочерних процессов | stdin для `iwctl`, `passwd-file /proc/self/fd/N` для `nmcli` | `niti/network.py`, `backend.py` |
 | env helper | `run_helper` фильтрует `NITI_SECRET_B64` | `backend.py` |
 | env Python | `wifi_connect` и `vpn_save` отклоняют присутствие `NITI_SECRET_B64`; прежний KCM импорта не поставляется | `backend.py` |
 | Сетевой клиент M2 | Прямой запуск Python, удаление `NITI_SECRET_B64` из окружения, Wi-Fi через stdin, запрет передачи пароля VPN | `niticlient.cpp` |
-| stdout/stderr helper | модель профиля не содержит `eap_secret`; `redact()` подменяет `***` в ошибках `nmcli`/`iwctl` | `vpn.rs`, `backend.py` |
+| stdout/stderr helper | модель профиля не содержит `eap_secret`; при передаче PSK вывод `nmcli` и `iwctl` не возвращается клиенту | `vpn.rs`, `backend.py` |
 | журналы | Секреты исключены из сообщений сетевого клиента. Полнота очистки памяти Qt не подтверждена | `niticlient.cpp` |
 | diagnostics | `journalctl -u strongswan.service -n N -o json --no-pager`, `lines` 1..2000 | `vpn.rs` |
 
@@ -240,8 +240,9 @@ stdin (`-passin stdin`); NUL, CR и LF в нём отклоняются до в�
 - `helper/src/paths.rs`: пути строятся внутри helper; клиент передаёт только
   id (`check_id`: `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, `check_cert_id`:
   `sha256:`+64 hex).
-- `backend.py`: `run_helper` фильтрует `NITI_SECRET_B64` из env; `write_secret_file`
-  — `0600` temp, unlink после; `redact()` маскирует ошибки.
+- `backend.py`: `run_helper` фильтрует `NITI_SECRET_B64` из env; PSK для `nmcli` —
+  анонимный memfd через `/proc/self/fd/N`, наследуемый только при активации (без
+  именованного файла). Ответ об активации с PSK не содержит вывода `nmcli`.
 - `niticlient.cpp` передаёт пароль Wi-Fi в stdin и обнуляет локальный
   буфер.
   Полное затирание копий в памяти Qt не гарантируется.

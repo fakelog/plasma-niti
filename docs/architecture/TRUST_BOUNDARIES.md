@@ -183,7 +183,7 @@ flowchart TD
   subgraph TN["Переходное (CURRENT.md §4, §7)"]
     N1["присутствие NITI_SECRET_B64 для Wi-Fi/VPN-сохранений отклоняется до записи"]
     N2["niti_secrets: KWallet/Secret Service, только User-контур"]
-    N3["Wi-Fi PSK: временный passwd-file для nmcli или stdin для iwctl"]
+    N3["Wi-Fi PSK: memfd для nmcli или stdin для iwctl"]
   end
   subgraph TG["Целевое (TARGET.md §4, ADR 0005)"]
     T1["User Secrets: oo7 / KWallet / GNOME Keyring — изолированный контур"]
@@ -194,9 +194,11 @@ flowchart TD
 ```
 
 В переходном устройстве **нет** System-контура (systemd credentials/TPM) и нет
-broker: env→payload→файл 0600 для сохранений закрыт — присутствие
-`NITI_SECRET_B64` отклоняется до записи, файлы секретов не пишутся; Wi-Fi PSK —
-stdin или Secret Service. Это целевое направление, не выполненное (CURRENT.md §7).
+broker: env→payload закрыт — присутствие `NITI_SECRET_B64` отклоняется до
+записи, файлы секретов не пишутся; PSK для `nmcli` — анонимный memfd через
+`/proc/self/fd/N`, наследуемый только при активации (без именованного файла и
+fallback); Wi-Fi PSK от UI — stdin или Secret Service. Это целевое направление,
+не выполненное (CURRENT.md §7).
 
 ## 5. Чего нет (защита от «planned as implemented») — и что появилось в M1
 

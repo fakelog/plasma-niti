@@ -12,16 +12,15 @@ import shutil
 import os
 import re
 import time
-import tempfile
 
 from niti import paths, secrets as niti_secrets
 
 
-def run_cmd(cmd_list, timeout=10, input_data=None):
+def run_cmd(cmd_list, timeout=10, input_data=None, *, pass_fds=()):
     try:
         res = subprocess.run(
             cmd_list, capture_output=True, text=True, timeout=timeout,
-            input=input_data,
+            input=input_data, pass_fds=pass_fds,
         )
         return res.returncode, res.stdout.strip(), res.stderr.strip()
     except Exception as e:
@@ -424,38 +423,32 @@ def _nm_wifi_connect_with_secret(ssid, passphrase, iface, check_owner):
     code_exists, out_exists, _ = run_cmd(["nmcli", "-g", "NAME", "connection", "show", conn_name])
     created = not (code_exists == 0 and out_exists.strip())
 
-    if created:
-        check_owner()
-        code_add, out_add, err_add = run_cmd([
-            "nmcli", "connection", "add", "type", "wifi",
-            "con-name", conn_name, "ssid", ssid, "autoconnect", "no",
-            "wifi-sec.key-mgmt", "wpa-psk",
-        ])
-        if code_add != 0:
-            message = redact(err_add or out_add, passphrase)
-            return {"success": False, "message": message, "error": message}
+    with os.fdopen(os.memfd_create("niti-wifi"), "wb") as password_file:
+        password_file.write(f"802-11-wireless-security.psk:{passphrase}\n".encode("utf-8"))
+        password_file.seek(0)
+        fd = password_file.fileno()
+        if created:
+            check_owner()
+            code_add, _, _ = run_cmd([
+                "nmcli", "connection", "add", "type", "wifi",
+                "con-name", conn_name, "ssid", ssid, "autoconnect", "no",
+                "wifi-sec.key-mgmt", "wpa-psk",
+            ])
+            if code_add != 0:
+                return {"success": False, "error": "association_failed"}
 
-    path = None
-    try:
-        path = write_secret_file(f"802-11-wireless-security.psk:{passphrase}\n")
         check_owner()
-        code, out, err = run_cmd([
-            "nmcli", "connection", "up", "id", conn_name, "ifname", iface, "passwd-file", path,
-        ], timeout=20)
-    finally:
-        if path:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+        code, _, _ = run_cmd([
+            "nmcli", "connection", "up", "id", conn_name, "ifname", iface,
+            "passwd-file", f"/proc/self/fd/{fd}",
+        ], timeout=20, pass_fds=(fd,))
 
     if code == 0:
-        return {"success": True, "message": out}
+        return {"success": True}
     if created:
         check_owner()
         run_cmd(["nmcli", "connection", "delete", conn_name])
-    message = redact(err or out, passphrase)
-    return {"success": False, "message": message, "error": message}
+    return {"success": False, "error": "association_failed"}
 
 def nm_wifi_disconnect(iface=None):
     wlan = iface
@@ -787,25 +780,6 @@ def run_helper(group, action, payload=None, timeout=HELPER_TIMEOUT):
         return result
 
     return helper_error("failed", group, "Некорректный ответ helper.")
-
-
-def redact(text, *secrets):
-    if not text:
-        return text
-    for secret in secrets:
-        if secret:
-            text = text.replace(secret, "***")
-    return text
-
-
-def write_secret_file(content):
-    fd, path = tempfile.mkstemp(prefix="niti-secret-")
-    try:
-        os.fchmod(fd, 0o600)
-        os.write(fd, content.encode("utf-8"))
-    finally:
-        os.close(fd)
-    return path
 
 
 def valid_profile_id(profile_id):
