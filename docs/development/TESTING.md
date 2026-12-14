@@ -325,6 +325,7 @@ cargo test --offline --locked -p niti-daemon --test managed_trust_bus
 cargo test --offline --locked -p niti-core --lib state::tests::trust_journal
 cargo test --offline --locked -p niti-core --lib trust_store
 cargo test --offline --locked -p niti-system-agent --bin niti-trust-store
+cargo test --offline --locked -p niti-system-agent --features trust-arch --bin niti-trust-store
 ```
 
 Первые две команды входят в задание `workspace` в `.github/workflows/test.yml`.
@@ -366,7 +367,7 @@ Helper проверяет источник CA и сохранность якор
 копию `dbus/org.niti.TrustStore1.conf` в приватную шину, сопоставляя роль
 демона то с UID клиента, то с другой учётной записью без смены UID процесса.
 Сама заглушка принимает UID клиента. Шина разрешает роли демона только
-`ListManagedTrustCandidates` и `GetTrustOutcome`, а клиенту без этой роли запрещает
+`ListManagedTrustCandidates`, `IsReady` и `GetTrustOutcome`, а клиенту без этой роли запрещает
 все пять вызовов. Это проверка отправки сообщений, не владения именем,
 системных учётных записей или прав записи в файловую систему. Поставляемый
 `niti-trust-store` по-прежнему работает только на чтение.

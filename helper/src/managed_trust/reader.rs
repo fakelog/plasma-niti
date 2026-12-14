@@ -69,9 +69,18 @@ fn legacy_ca_at(root: &impl AsFd, id: &str) -> Result<Vec<u8>, Error> {
 }
 
 fn read_from_root(root: OwnedFd, source: Source) -> Result<Vec<ManagedCandidate>, Error> {
-    let source_dir = open_source(&root, source.path())?;
+    inventory_at(&root, source)
+}
+
+#[cfg(any(test, feature = "trust-backend"))]
+pub(super) fn provider_at(root: &impl AsFd) -> Result<Vec<ManagedCandidate>, Error> {
+    inventory_at(root, Source::Provider)
+}
+
+fn inventory_at(root: &impl AsFd, source: Source) -> Result<Vec<ManagedCandidate>, Error> {
+    let source_dir = open_source(root, source.path())?;
     let anchor_dir =
-        open_directory(&root, Source::Anchors.path()).map_err(|_| Error::ServiceUnavailable)?;
+        open_directory(root, Source::Anchors.path()).map_err(|_| Error::ServiceUnavailable)?;
     read_directories(source, source_dir.as_ref(), &anchor_dir)
 }
 

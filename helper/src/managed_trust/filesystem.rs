@@ -87,6 +87,15 @@ pub fn read_arch_receipt(root: &File, change: &Change) -> Result<Option<Finished
     Journal::read_receipt(arch_state(&store)?, change)
 }
 
+pub fn read_arch_inventory(root: &File) -> Result<Vec<super::ManagedCandidate>, Error> {
+    let store = lock_arch_store(root)?;
+    let journal = Journal::open(arch_state(&store)?)?;
+    if journal.pending()?.is_some() {
+        return Err(Error::ServiceUnavailable);
+    }
+    super::reader::provider_at(root)
+}
+
 enum Outputs {
     Copies([Directory; 2]),
     Generate(Generator),

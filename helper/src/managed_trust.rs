@@ -47,6 +47,11 @@ pub fn read_system_receipt(change: &transaction::Change) -> Result<Option<transa
 }
 
 #[cfg(feature = "trust-arch")]
+pub fn read_system_arch_inventory() -> Result<Vec<ManagedCandidate>, Error> {
+    filesystem::read_arch_inventory(&std::fs::File::from(reader::system_root()?))
+}
+
+#[cfg(feature = "trust-arch")]
 pub fn initialize_system_journal() -> Result<(), Error> {
     use nix::unistd::{Group, User};
 

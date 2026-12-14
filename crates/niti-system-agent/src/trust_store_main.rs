@@ -12,7 +12,11 @@ use niti_core::trust_store::{TrustCandidateRow, TrustReceiptWire, OBJECT_PATH, S
 use niti_helper::errors::Error as HelperError;
 use niti_helper::managed_trust::dispatch;
 use niti_helper::managed_trust::transaction::{Change, Finished};
-use niti_helper::managed_trust::{read_system_inventory, read_system_receipt, ManagedCandidate};
+use niti_helper::managed_trust::{read_system_receipt, ManagedCandidate};
+#[cfg(not(feature = "trust-arch"))]
+use niti_helper::managed_trust::read_system_inventory;
+#[cfg(feature = "trust-arch")]
+use niti_helper::managed_trust::read_system_arch_inventory as read_system_inventory;
 use nix::unistd::User;
 use tokio::signal::ctrl_c;
 use zbus::{connection::Builder, interface, message::Header, Connection};
@@ -50,12 +54,13 @@ fn unavailable() -> TrustStoreError {
 
 pub struct TrustStoreService {
     daemon_uid: u32,
+    inventory: fn() -> Result<Vec<ManagedCandidate>, HelperError>,
     read_outcome: fn(&Change) -> Result<Option<Finished>, HelperError>,
 }
 
 impl TrustStoreService {
     pub fn new(daemon_uid: u32) -> Self {
-        Self { daemon_uid, read_outcome: read_system_receipt }
+        Self { daemon_uid, inventory: read_system_inventory, read_outcome: read_system_receipt }
     }
 
     /// Deny by default: a missing sender UID (no sender, failed lookup) is a
@@ -93,13 +98,23 @@ async fn sender_uid(connection: &Connection, header: &Header<'_>) -> Option<u32>
 
 #[interface(name = "org.niti.TrustStore1")]
 impl TrustStoreService {
+    async fn is_ready(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<bool, TrustStoreError> {
+        self.authorize(sender_uid(connection, &header).await)?;
+        Ok(cfg!(feature = "trust-arch")
+            && tokio::task::spawn_blocking(self.inventory).await.is_ok_and(|rows| rows.is_ok()))
+    }
+
     async fn list_managed_trust_candidates(
         &self,
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<Vec<TrustCandidateRow>, TrustStoreError> {
         self.authorize(sender_uid(connection, &header).await)?;
-        tokio::task::spawn_blocking(read_system_inventory)
+        tokio::task::spawn_blocking(self.inventory)
             .await
             .map_err(|_| unavailable())?
             .map(rows)

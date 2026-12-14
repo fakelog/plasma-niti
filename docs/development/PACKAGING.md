@@ -84,8 +84,8 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
 - **Trust Store (M3)**: для `org.niti.TrustStore1` задана активация через
   `niti-trust-store.service` (`ExecStart=/usr/lib/niti/niti-trust-store`,
   `User=niti-trust`, `Group=niti-trust`). Имя принадлежит `niti-trust`.
-  Политика шины разрешает демону `niti` только `ListManagedTrustCandidates`
-  и `GetTrustOutcome` на `/org/niti/TrustStore1`, интерфейс `org.niti.TrustStore1`. Исполнитель
+  Политика шины разрешает демону `niti` только `ListManagedTrustCandidates`,
+  `IsReady` и `GetTrustOutcome` на `/org/niti/TrustStore1`, интерфейс `org.niti.TrustStore1`. Исполнитель
   отдельно сверяет UID отправителя с UID демона и отказывает при ошибке.
   Это [чтение снимка](../api/PUBLIC_API.md#4-объекты-и-интерфейсы), а не
   право записи доверия по [ADR 0009](../adr/0009-system-trust-store-provider.md).

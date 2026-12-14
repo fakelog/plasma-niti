@@ -21,6 +21,9 @@ path = "src/trust_store_main.rs"
 name = "niti-trust-session"
 path = "src/trust_session_main.rs"
 
+[features]
+trust-arch = ["niti-helper/trust-arch"]
+
 [dependencies]
 async-trait = "0.1"
 niti-core = { path = "../niti-core" }

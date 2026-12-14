@@ -438,7 +438,10 @@ UID демона, а не pkexec-группой (§2.1.5). `helper/PROTOCOL.md` 
   [ADR 0009](../adr/0009-system-trust-store-provider.md) (M3). Для
   [MED-7](https://linear.app/medusium/issue/MED-7) поставляемая служба
   также читает квитанции из [журнала Arch](../development/PACKAGING.md)
-  через `GetTrustOutcome`, не создавая журнал. Снимок кандидатов не
+  через `GetTrustOutcome`, не создавая журнал. В штатной сборке `IsReady`
+  возвращает `false`. В отдельной сборке `trust-arch` готовность и чтение
+  независимого источника CA требуют корректного журнала без незавершённых
+  изменений под блокировкой писателя. Снимок кандидатов не
   подтверждает эффективное доверие приложений и не включает `SetTrust`.
 - **Нет Routing/DNS Framework** как отдельных компонентов: DNS — только
   `resolvectl flush-caches` и чтение `resolvectl status --json=short` в M0-пути.

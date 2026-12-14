@@ -530,6 +530,7 @@ async fn production_store_distinguishes_missing_receipts_from_failed_reads() {
         let client = connect(&bus.address()).await;
         let store = super::TrustStoreService {
             daemon_uid,
+            inventory: || Ok(Vec::new()),
             read_outcome: |change| match change.operation_id.as_str() {
                 "saved" => Ok(Some(Finished { change: change.clone(), outcome: Ok(Outcome::Applied) })),
                 "missing" => Ok(None),
@@ -542,8 +543,10 @@ async fn production_store_distinguishes_missing_receipts_from_failed_reads() {
         let outcome = proxy.get_trust_outcome("saved", CA_ID, true).await;
         if daemon_uid != uid {
             assert_denied(outcome);
+            assert_denied(proxy.is_ready().await);
             continue;
         }
+        assert_eq!(proxy.is_ready().await.unwrap(), cfg!(feature = "trust-arch"));
         assert_eq!(outcome.unwrap(), ("saved".into(), CA_ID.into(), true, "Applied".into()));
         for (op, expected) in [("missing", "org.niti.error.TrustUnresolved"), ("failed", UNAVAILABLE)] {
             assert_eq!(error_name(proxy.get_trust_outcome(op, CA_ID, true).await.unwrap_err()), expected);
@@ -569,7 +572,12 @@ async fn check_store_access(bus: PrivateBus, accepted_uid: u32, can_list: bool) 
         .await
         .expect("the store proxy binds");
 
-    assert_denied(store_proxy.call::<_, _, bool>("IsReady", &()).await);
+    let ready = store_proxy.call::<_, _, bool>("IsReady", &()).await;
+    if can_list {
+        assert!(ready.unwrap());
+    } else {
+        assert_denied(ready);
+    }
     let candidates = store_proxy
         .call::<_, _, Vec<TrustCandidateRow>>("ListManagedTrustCandidates", &())
         .await;

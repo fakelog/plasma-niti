@@ -17,7 +17,7 @@ use std::process::Command;
 use niti_helper::errors::Error;
 use niti_helper::managed_trust::arch::Publication;
 use niti_helper::managed_trust::{
-    filesystem::{read_arch_receipt, ArchBackend, FixtureBackend},
+    filesystem::{read_arch_inventory, read_arch_receipt, ArchBackend, FixtureBackend},
     transaction::{resolve, set_trust, Backend, Change, Outcome, Pending},
 };
 use tempfile::TempDir;
@@ -356,12 +356,14 @@ fn journal_decides_arch_recovery_after_process_exit() {
         fs::rename(moved, &candidates).unwrap();
         let root = File::open(base).unwrap();
         assert_eq!(read_arch_receipt(&root, &change), Err(Error::ServiceUnavailable));
+        assert_eq!(read_arch_inventory(&root), Err(Error::ServiceUnavailable));
         for resolve_only in [false, true] {
             assert!(ArchBackend::for_claim(&root, &change, resolve_only).is_err());
             assert!(!base.join(STATE).join("journal.json").try_exists().unwrap());
         }
         let mut failed = generator(base, true).unwrap();
         assert_eq!(read_arch_receipt(&root, &change), Err(Error::ServiceUnavailable));
+        assert_eq!(read_arch_inventory(&root), Err(Error::ServiceUnavailable));
         assert_eq!(base.join(WORK).metadata().unwrap().permissions().mode() & 0o7777, 0o700);
         let denied_output = base.join(WORK).join("next");
         fs::set_permissions(&denied_output, fs::Permissions::from_mode(0o500)).unwrap();
@@ -374,6 +376,10 @@ fn journal_decides_arch_recovery_after_process_exit() {
         fs::set_permissions(denied_output, fs::Permissions::from_mode(0o700)).unwrap();
         drop(failed);
         assert_eq!(read_arch_receipt(&root, &change), Ok(None));
+        let rows = read_arch_inventory(&root).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].credential_id, change.credential_id);
+        assert!(rows[0].source_available && !rows[0].managed_anchor);
         let canceled = Change { operation_id: "canceled".into(), ..change.clone() };
         let mut resolver = ArchBackend::for_claim(&root, &canceled, true).unwrap();
         assert_eq!(resolve(&mut resolver, &canceled).unwrap().outcome, Ok(Outcome::NotApplied));
@@ -410,7 +416,11 @@ fn journal_decides_arch_recovery_after_process_exit() {
         let result = read_arch_receipt(&root, &change).unwrap();
         if stage == "pending" {
             assert_eq!(result, None);
+            assert_eq!(read_arch_inventory(&root), Err(Error::ServiceUnavailable));
         } else {
+            let rows = read_arch_inventory(&root).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].source_available && rows[0].managed_anchor);
             let receipt = result.unwrap();
             assert_eq!(receipt.change, change);
             assert_eq!(receipt.outcome, Ok(Outcome::Applied));

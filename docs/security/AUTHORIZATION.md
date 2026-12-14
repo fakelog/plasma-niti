@@ -27,8 +27,8 @@
 
 Сервис `org.niti.TrustStore1` (`niti-trust-store`,
 systemd `User=niti-trust`, `Group=niti-trust`, `NoNewPrivileges=yes`, пустой
-`CapabilityBoundingSet`) обслуживает только `ListManagedTrustCandidates`
-и `GetTrustOutcome`. Оба вызова разрешены только UID демона `niti`
+`CapabilityBoundingSet`) обслуживает только `ListManagedTrustCandidates`,
+`IsReady` и `GetTrustOutcome`. Вызовы разрешены только UID демона `niti`
 (ADR 0009). Для `Credential.SetTrust` демон уже
 проверяет `org.niti.v1.credential.trust` через polkit и фиксирует результат в
 аудите.
