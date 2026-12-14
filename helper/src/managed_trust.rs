@@ -12,8 +12,8 @@ pub mod transaction;
 pub use reader::{read_provider_inventory, read_system_inventory};
 pub(crate) use reader::read_legacy_ca;
 
-#[cfg(test)]
-mod filesystem;
+#[cfg(any(test, feature = "trust-fixture"))]
+pub mod filesystem;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ManagedCandidate {

@@ -26,6 +26,7 @@ tokio = { workspace = true, features = ["signal"] }
 zbus.workspace = true
 
 [dev-dependencies]
+niti-helper = { path = "../../helper", features = ["trust-fixture"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 tempfile = "3"
 niti-daemon = { path = "../niti-daemon" }

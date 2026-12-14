@@ -5,6 +5,8 @@
 //! `NotApplied` survive verbatim.
 
 use std::{collections::BTreeMap, sync::{Arc, Mutex}};
+use std::fs::{self, File};
+use niti_helper::managed_trust::filesystem::FixtureBackend;
 
 use niti_core::{
     trust_store::{TrustCandidateRow, TrustReceipt, TrustReceiptWire, OBJECT_PATH, SERVICE},
@@ -259,6 +261,42 @@ impl TestTrustStore {
     }
 }
 
+struct FileStore {
+    service: TrustStoreService,
+    root: Arc<File>,
+}
+
+#[interface(name = "org.niti.TrustStore1")]
+impl FileStore {
+    async fn is_ready(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<bool, TrustStoreError> {
+        self.service.authorize(sender_uid(connection, &header).await)?;
+        Ok(matches!(FixtureBackend::open(&self.root, false).and_then(|mut b| b.pending()), Ok(None)))
+    }
+
+    async fn get_trust_outcome(
+        &self,
+        operation_id: &str,
+        credential_id: &str,
+        trusted: bool,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<TrustReceiptWire, TrustStoreError> {
+        self.service.authorize(sender_uid(connection, &header).await)?;
+        let mut backend = FixtureBackend::open(&self.root, false).map_err(|_| unavailable())?;
+        if backend.pending().map_err(|_| unavailable())?.is_some() {
+            return Err(unavailable());
+        }
+        let record = backend.finished(operation_id).map_err(|_| unavailable())?
+            .filter(|r| r.change.credential_id == credential_id && r.change.trusted == trusted)
+            .ok_or_else(unavailable)?;
+        Ok(TrustReceipt::try_from(record).map_err(|_| unavailable())?.into())
+    }
+}
+
 /// Per-user `org.niti.TrustLauncher1` fixture served on the private bus.
 ///
 /// `Ready` answers the coordinator's pre-flight probe and `Launch` performs
@@ -266,6 +304,7 @@ impl TestTrustStore {
 /// connections, so the coordinator's session launch path is exercised end to
 /// end.
 struct TrustLauncherFixture {
+    files: Option<Arc<File>>,
     daemon_uid: u32,
     execute_daemon_uid: u32,
     backend: Arc<Mutex<SyntheticBackend>>,
@@ -283,6 +322,19 @@ impl TrustLauncherFixture {
         let arm = Proxy::new(&self.arm, "org.niti.v1", "/org/niti/TrustDispatch1",
             "org.niti.TrustDispatch1").await.unwrap();
         arm.call::<_, _, ()>("Arm", &(&launch_id,)).await.unwrap();
+        if let Some(root) = &self.files {
+            let _ = niti_core::trust_store::dispatch::execute(
+                &self.worker, self.execute_daemon_uid, self.daemon_uid, &launch_id,
+                || {
+                    let mut controls = self.backend.lock().unwrap();
+                    controls.apply_trust_calls += 1;
+                    let mut writer = FixtureBackend::open(root, false).map_err(|_| ApiError::ServiceUnavailable)?;
+                    writer.fail_receipt_read = std::mem::take(&mut controls.lose_reply);
+                    Ok(Box::new(writer))
+                },
+            ).await;
+            return;
+        }
         let _ = niti_core::trust_store::dispatch::execute(
             &self.worker, self.execute_daemon_uid, self.daemon_uid, &launch_id,
             || {
@@ -314,6 +366,10 @@ impl TestEnv {
     }
 
     async fn with_dispatch(mismatch_uid: Option<bool>) -> Self {
+        Self::configured(mismatch_uid, None).await
+    }
+
+    async fn configured(mismatch_uid: Option<bool>, files: Option<Arc<File>>) -> Self {
         let bus = PrivateBus::start();
         let address = bus.address();
         let store_conn = connect(&address).await;
@@ -337,12 +393,13 @@ impl TestEnv {
             .expect("the daemon uid resolves");
 
         let backend = Arc::new(Mutex::new(SyntheticBackend::new()));
-        let store = TestTrustStore::new(daemon_uid, backend.clone());
-        store_conn
-            .object_server()
-            .at(OBJECT_PATH, store)
-            .await
-            .expect("the store object registers");
+        if let Some(root) = &files {
+            let store = FileStore { service: TrustStoreService::new(daemon_uid), root: root.clone() };
+            store_conn.object_server().at(OBJECT_PATH, store).await.unwrap();
+        } else {
+            let store = TestTrustStore::new(daemon_uid, backend.clone());
+            store_conn.object_server().at(OBJECT_PATH, store).await.unwrap();
+        }
         store_conn.request_name(SERVICE).await.expect("the store name is owned");
 
         let api = Arc::new(DaemonApi::new(state.clone()));
@@ -358,6 +415,7 @@ impl TestEnv {
             let dispatch = TrustDispatch::new(daemon_uid);
             daemon_conn.object_server().at("/org/niti/TrustDispatch1", dispatch.clone()).await.unwrap();
             let launcher = TrustLauncherFixture {
+                files,
                 daemon_uid,
                 execute_daemon_uid: daemon_uid ^ u32::from(mismatch),
                 backend: backend.clone(),
@@ -585,6 +643,51 @@ async fn one_shot_wrong_daemon_uid_never_opens_the_writer() {
     assert!(env.state.drain_events(0).await.unwrap().is_empty());
     let backend = env.backend.lock().unwrap();
     assert_eq!((backend.apply_trust_calls, backend.writes), (0, 0));
+}
+
+#[tokio::test]
+async fn one_shot_recovers_a_lost_file_receipt_without_republishing() {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+    let tree = tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(std::env::temp_dir()).unwrap();
+    let name = format!("niti-{}.pem", CA_ID.strip_prefix("sha256:").unwrap());
+    let path = |dir: &str| tree.path().join(dir).join(&name);
+    for dir in ["source", "anchors", "effective", "secondary", "state"] {
+        fs::DirBuilder::new().mode(0o700).create(tree.path().join(dir)).unwrap();
+    }
+    File::options().write(true).create_new(true).mode(0o600)
+        .open(path("source")).unwrap().write_all(CA_PEM).unwrap();
+    let root = Arc::new(File::open(tree.path()).unwrap());
+    drop(FixtureBackend::open(&root, true).unwrap());
+    let env = TestEnv::configured(Some(false), Some(root.clone())).await;
+    env.backend.lock().unwrap().lose_reply = true;
+    assert_eq!(error_name(env.set_trust(CA_ID, true, "file-add").await.unwrap_err()), UNAVAILABLE);
+    assert!(env.state.pending_trust().await.unwrap().is_some());
+    assert!(env.state.drain_events(0).await.unwrap().is_empty());
+    for dir in ["anchors", "effective", "secondary"] {
+        assert_eq!(fs::read(path(dir)).unwrap(), CA_PEM);
+    }
+    assert_eq!(error_name(env.set_trust(CA_ID, false, "file-remove").await.unwrap_err()), UNAVAILABLE);
+    env.trust.recover_pending().await.unwrap();
+    assert!(env.state.pending_trust().await.unwrap().is_none());
+    assert_eq!(env.set_trust(CA_ID, true, "file-add").await.unwrap(), "file-add");
+    assert_eq!(env.state.drain_events(0).await.unwrap().len(), 1);
+    assert_eq!(env.backend.lock().unwrap().apply_trust_calls, 1);
+    assert_eq!(env.set_trust(CA_ID, false, "file-remove").await.unwrap(), "file-remove");
+    for dir in ["anchors", "effective", "secondary"] {
+        assert!(!path(dir).try_exists().unwrap());
+    }
+    assert_eq!(fs::read(path("source")).unwrap(), CA_PEM);
+    let mut reopened = FixtureBackend::open(&root, false).unwrap();
+    assert!(reopened.pending().unwrap().is_none());
+    for (token, trusted) in [("file-add", true), ("file-remove", false)] {
+        let record = reopened.finished(token).unwrap().unwrap();
+        let receipt: TrustReceiptWire = TrustReceipt::try_from(record).unwrap().into();
+        assert_eq!(receipt, (token.into(), CA_ID.into(), trusted, "Applied".into()));
+    }
+    assert_eq!(env.backend.lock().unwrap().apply_trust_calls, 2);
 }
 
 #[tokio::test]

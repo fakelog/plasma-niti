@@ -1,26 +1,26 @@
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-#[cfg(test)]
+#[cfg(any(test, feature = "trust-fixture"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, RawMode, Stat};
-#[cfg(test)]
+#[cfg(any(test, feature = "trust-fixture"))]
 use rustix::fs::FlockOperation;
 use rustix::io::Errno;
 
 use crate::errors::Error;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "trust-fixture"))]
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 /// Operations stay relative to the validated directory descriptor.
 pub(super) struct Directory {
     dir: OwnedFd,
     owner: u32,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "trust-fixture"))]
     locked: bool,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "trust-fixture"))]
 impl Drop for Directory {
     fn drop(&mut self) {
         if self.locked {
@@ -41,7 +41,7 @@ impl Directory {
         Self::open_at(parent, component(name)?)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "trust-fixture"))]
     pub(super) fn lock_root(root: &impl AsFd) -> Result<Self, Error> {
         let mut dir = Self::open_at(root, ".")?;
         dir.lock_exclusive()?;
@@ -78,12 +78,12 @@ impl Directory {
         Ok(Directory {
             dir,
             owner: stat.st_uid,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "trust-fixture"))]
             locked: false,
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "trust-fixture"))]
     pub(super) fn lock_exclusive(&mut self) -> Result<(), Error> {
         fs::flock(&self.dir, FlockOperation::NonBlockingLockExclusive)
             .map_err(|_| Error::ServiceUnavailable)?;
@@ -91,7 +91,7 @@ impl Directory {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "trust-fixture"))]
     pub(super) fn sync(&self) -> Result<(), Error> {
         fs::fsync(&self.dir).map_err(|_| Error::Failed)
     }
@@ -139,7 +139,7 @@ impl Directory {
         Ok(names)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "trust-fixture"))]
     pub(super) fn replace(&self, name: &str, content: &[u8]) -> Result<(), Error> {
         let name = component(name)?;
         self.managed_target(name)?;
@@ -158,7 +158,7 @@ impl Directory {
         replaced
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "trust-fixture"))]
     pub(super) fn remove(&self, name: &str) -> Result<(), Error> {
         let name = component(name)?;
         match fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -180,7 +180,7 @@ impl Directory {
 
     /// Writes are never opened through the managed name, so the only target
     /// that may already exist there is a complete managed file.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "trust-fixture"))]
     fn managed_target(&self, name: &str) -> Result<(), Error> {
         match fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => self.managed(&stat),
@@ -189,7 +189,7 @@ impl Directory {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "trust-fixture"))]
     fn commit(
         &self,
         file: &OwnedFd,
@@ -235,7 +235,7 @@ fn same_inode(left: &Stat, right: &Stat) -> bool {
     left.st_dev == right.st_dev && left.st_ino == right.st_ino
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "trust-fixture"))]
 fn temp_name() -> String {
     format!(
         ".niti-temp-{}-{}",
@@ -257,7 +257,7 @@ fn read_bytes(file: &OwnedFd) -> Result<Vec<u8>, Error> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "trust-fixture"))]
 fn write_all(file: &OwnedFd, mut content: &[u8]) -> Result<(), Error> {
     while !content.is_empty() {
         let written = rustix::io::retry_on_intr(|| rustix::io::write(file, content))

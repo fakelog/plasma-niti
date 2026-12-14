@@ -1,35 +1,45 @@
 mod journal;
 
-use std::fs::{self, File};
+use std::fs::File;
+#[cfg(test)]
+use std::fs;
+#[cfg(test)]
 use std::os::unix::fs::{symlink, PermissionsExt};
+#[cfg(test)]
 use std::path::Path;
 
 use crate::{errors::Error, paths, trust::decode_anchor_pem};
 
 use super::{
     directory::Directory,
-    transaction::{self, Backend, Change, Finished, Outcome, Pending},
+    transaction::{Backend, Finished, Pending},
     validate_signing_ca,
 };
 use journal::Journal;
+#[cfg(test)]
+use super::transaction::{self, Change, Outcome};
 
+#[cfg(test)]
 const ID: &str = "sha256:1fdc8ae486e5de0d35de46ef47d4c3490b4b593c2bc44907fc9d03afb248870a";
+#[cfg(test)]
 const CA: &[u8] = include_bytes!("../../tests/fixtures/ca.pem");
+#[cfg(test)]
 const OTHER_CERT: &[u8] = include_bytes!("../../tests/fixtures/client.pem");
 
-struct FixtureBackend {
+pub struct FixtureBackend {
     source: Directory,
     anchors: Directory,
     outputs: [Directory; 2],
     journal: Journal,
     refresh_target: Option<String>,
     reject_refresh: bool,
+    pub fail_receipt_read: bool,
     refreshes: usize,
     _root_lock: Directory,
 }
 
 impl FixtureBackend {
-    fn open(root: &File, initialize: bool) -> Result<Self, Error> {
+    pub fn open(root: &File, initialize: bool) -> Result<Self, Error> {
         let root_lock = Directory::lock_root(root)?;
         let source = Directory::open(root, "source")?;
         let anchors = Directory::open(root, "anchors")?;
@@ -56,6 +66,7 @@ impl FixtureBackend {
             journal,
             refresh_target: None,
             reject_refresh: false,
+            fail_receipt_read: false,
             refreshes: 0,
             _root_lock: root_lock,
         })
@@ -83,7 +94,11 @@ impl Backend for FixtureBackend {
     }
 
     fn finished(&mut self, id: &str) -> Result<Option<Finished>, Error> {
-        self.journal.finished(id)
+        let record = self.journal.finished(id)?;
+        if record.is_some() && self.fail_receipt_read {
+            return Err(Error::ServiceUnavailable);
+        }
+        Ok(record)
     }
 
     fn anchor(&mut self, id: &str) -> Result<Option<Vec<u8>>, Error> {
@@ -136,6 +151,7 @@ impl Backend for FixtureBackend {
     }
 }
 
+#[cfg(test)]
 fn fixture() -> (tempfile::TempDir, File) {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     for name in ["source", "anchors", "effective", "secondary", "state"] {
@@ -145,10 +161,12 @@ fn fixture() -> (tempfile::TempDir, File) {
     (dir, root)
 }
 
+#[cfg(test)]
 fn anchor_file(root: &Path, directory: &str) -> std::path::PathBuf {
     root.join(directory).join(managed_name(ID).unwrap())
 }
 
+#[cfg(test)]
 fn change(token: &str, trusted: bool) -> Change {
     Change {
         operation_id: token.to_owned(),
