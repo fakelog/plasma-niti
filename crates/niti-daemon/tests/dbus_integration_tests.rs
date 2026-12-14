@@ -167,7 +167,7 @@ async fn test_save_profile_a_sv_dictionary() {
         authorizer: Authorizer::mock(true),
         emitter: emitter.clone(),
         publisher: publisher.clone(),
-        cancellation_registry: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        cancellation_registry: niti_daemon::connection::Registry::default(),
     };
 
     let connection_api = ConnectionApi {
@@ -176,7 +176,7 @@ async fn test_save_profile_a_sv_dictionary() {
         authorizer: Authorizer::mock(true),
         milestone: "M1".to_string(),
         publisher: publisher.clone(),
-        cancellation_registry: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        cancellation_registry: niti_daemon::connection::Registry::default(),
     };
 
     connection
@@ -339,7 +339,7 @@ async fn test_profile_changed_signal_exactly_once() {
         authorizer: Authorizer::mock(true),
         emitter: emitter.clone(),
         publisher: publisher.clone(),
-        cancellation_registry: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        cancellation_registry: niti_daemon::connection::Registry::default(),
     };
 
     let connection_api = ConnectionApi {
@@ -348,7 +348,7 @@ async fn test_profile_changed_signal_exactly_once() {
         authorizer: Authorizer::mock(true),
         milestone: "M1".to_string(),
         publisher: publisher.clone(),
-        cancellation_registry: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        cancellation_registry: niti_daemon::connection::Registry::default(),
     };
 
     connection
@@ -538,7 +538,7 @@ async fn test_delete_profile_signal() {
         authorizer: Authorizer::mock(true),
         emitter: emitter.clone(),
         publisher: publisher.clone(),
-        cancellation_registry: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        cancellation_registry: niti_daemon::connection::Registry::default(),
     };
 
     let connection_api = ConnectionApi {
@@ -547,7 +547,7 @@ async fn test_delete_profile_signal() {
         authorizer: Authorizer::mock(true),
         milestone: "M1".to_string(),
         publisher: publisher.clone(),
-        cancellation_registry: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        cancellation_registry: niti_daemon::connection::Registry::default(),
     };
 
     connection
@@ -747,7 +747,7 @@ async fn test_cancel_exactly_one_disconnected_reason_cancelled() {
         authorizer,
         milestone: "M1".to_string(),
         publisher: publisher.clone(),
-        cancellation_registry: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        cancellation_registry: niti_daemon::connection::Registry::default(),
     };
 
     connection
@@ -904,7 +904,7 @@ async fn test_failed_agent_does_not_commit_profile_no_false_disconnected() {
         authorizer: Authorizer::mock(true),
         emitter: emitter.clone(),
         publisher: publisher.clone(),
-        cancellation_registry: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        cancellation_registry: niti_daemon::connection::Registry::default(),
     };
 
     let connection_api = ConnectionApi {
@@ -913,7 +913,7 @@ async fn test_failed_agent_does_not_commit_profile_no_false_disconnected() {
         authorizer: Authorizer::mock(true),
         milestone: "M1".to_string(),
         publisher: publisher.clone(),
-        cancellation_registry: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        cancellation_registry: niti_daemon::connection::Registry::default(),
     };
 
     connection
@@ -1063,7 +1063,7 @@ async fn test_full_lifecycle_each_transition_exactly_once() {
         authorizer: Authorizer::mock(true),
         emitter: emitter.clone(),
         publisher: publisher.clone(),
-        cancellation_registry: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        cancellation_registry: niti_daemon::connection::Registry::default(),
     };
 
     let connection_api = ConnectionApi {
@@ -1072,7 +1072,7 @@ async fn test_full_lifecycle_each_transition_exactly_once() {
         authorizer: Authorizer::mock(true),
         milestone: "M1".to_string(),
         publisher: publisher.clone(),
-        cancellation_registry: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        cancellation_registry: niti_daemon::connection::Registry::default(),
     };
 
     connection
@@ -1204,7 +1204,7 @@ async fn test_authorization_denied_org_niti_error_authrequired() {
         authorizer: Authorizer::mock(false), // Always deny
         emitter: emitter.clone(),
         publisher: publisher.clone(),
-        cancellation_registry: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        cancellation_registry: niti_daemon::connection::Registry::default(),
     };
 
     let connection_api = ConnectionApi {
@@ -1213,7 +1213,7 @@ async fn test_authorization_denied_org_niti_error_authrequired() {
         authorizer: Authorizer::mock(true),
         milestone: "M1".to_string(),
         publisher: publisher.clone(),
-        cancellation_registry: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        cancellation_registry: niti_daemon::connection::Registry::default(),
     };
 
     connection
@@ -1356,7 +1356,7 @@ async fn test_unknown_method_org_freedesktop_dbus_error_unknownmethod() {
         authorizer: Authorizer::mock(true),
         emitter: emitter.clone(),
         publisher: publisher.clone(),
-        cancellation_registry: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        cancellation_registry: niti_daemon::connection::Registry::default(),
     };
 
     let connection_api = ConnectionApi {
@@ -1365,7 +1365,7 @@ async fn test_unknown_method_org_freedesktop_dbus_error_unknownmethod() {
         authorizer: Authorizer::mock(true),
         milestone: "M1".to_string(),
         publisher: publisher.clone(),
-        cancellation_registry: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        cancellation_registry: niti_daemon::connection::Registry::default(),
     };
 
     connection
@@ -1473,7 +1473,7 @@ async fn test_introspection_signatures() {
         authorizer: Authorizer::mock(true),
         emitter: emitter.clone(),
         publisher: publisher.clone(),
-        cancellation_registry: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        cancellation_registry: niti_daemon::connection::Registry::default(),
     };
 
     let connection_api = ConnectionApi {
@@ -1482,7 +1482,7 @@ async fn test_introspection_signatures() {
         authorizer: Authorizer::mock(true),
         milestone: "M1".to_string(),
         publisher: publisher.clone(),
-        cancellation_registry: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        cancellation_registry: niti_daemon::connection::Registry::default(),
     };
 
     connection

@@ -75,7 +75,7 @@ pub async fn register_interfaces(
         }
     }
 
-    let cancellation_registry = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    let cancellation_registry = connection::Registry::new(operations.clone());
 
     let profile = ProfileApi {
         api: api.clone(),

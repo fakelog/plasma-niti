@@ -1213,6 +1213,44 @@ impl StateManager {
         })
     }
 
+    // Caller verifies the active connect within this transaction.
+    fn rollback_connect_failed(
+        &self,
+        tx: &Transaction,
+        link_name: &str,
+        operation_id: &OperationId,
+        error: ApiError,
+        profile_id: Option<ProfileId>,
+    ) -> Result<ConnectResult> {
+        tx.execute(
+            "UPDATE connection_states SET state = 'Disconnected', operation_id = ?, reason = 'failed', error = ?, updated_at = datetime('now') WHERE link_name = ?",
+            params![operation_id.as_str(), error.code(), link_name],
+        )
+        .map_err(|_| ApiError::Failed)?;
+        tx.execute(
+            "UPDATE operations SET status = 'completed', completed_at = datetime('now'), error = 'failed' WHERE id = ?",
+            params![operation_id.as_str()],
+        )
+        .map_err(|_| ApiError::Failed)?;
+        self.record_event(
+            tx,
+            "ConnectionStateChanged",
+            &StateChange {
+                link_name: link_name.to_string(),
+                profile_id,
+                state: ConnectionState::Disconnected,
+                operation_id: Some(operation_id.clone()),
+                reason: Some(DisconnectReason::Failed),
+                error: Some(error),
+            },
+        )?;
+        Ok(ConnectResult {
+            operation_id: operation_id.clone(),
+            state: ConnectionState::Disconnected,
+            changed: true,
+        })
+    }
+
     /// Start a disconnect operation (idempotent by operation_id)
     /// If token belongs to running connect on same link, rolls back that connect to Disconnected
     /// with the given reason, marks connect operation completed, records one event.
@@ -1288,34 +1326,15 @@ impl StateManager {
                 if reason != DisconnectReason::Failed {
                     return Err(ApiError::Conflict);
                 }
-                tx.execute(
-                    "UPDATE connection_states SET state = 'Disconnected', operation_id = ?, reason = 'failed', error = ?, updated_at = datetime('now') WHERE link_name = ?",
-                    params![operation_id.as_str(), ApiError::Failed.code(), link_name],
-                )
-                .map_err(|_| ApiError::Failed)?;
-                tx.execute(
-                    "UPDATE operations SET status = 'completed', completed_at = datetime('now'), error = 'failed' WHERE id = ?",
-                    params![operation_id.as_str()],
-                )
-                .map_err(|_| ApiError::Failed)?;
-                self.record_event(
+                let result = self.rollback_connect_failed(
                     &tx,
-                    "ConnectionStateChanged",
-                    &StateChange {
-                        link_name: link_name.to_string(),
-                        profile_id: event_profile_id,
-                        state: ConnectionState::Disconnected,
-                        operation_id: Some(operation_id.clone()),
-                        reason: Some(DisconnectReason::Failed),
-                        error: Some(ApiError::Failed),
-                    },
+                    link_name,
+                    operation_id,
+                    ApiError::Failed,
+                    event_profile_id,
                 )?;
                 tx.commit().map_err(|_| ApiError::Failed)?;
-                return Ok(ConnectResult {
-                    operation_id: operation_id.clone(),
-                    state: ConnectionState::Disconnected,
-                    changed: true,
-                });
+                return Ok(result);
             }
 
             if kind == "connect"
@@ -1419,6 +1438,90 @@ impl StateManager {
             state: ConnectionState::Disconnected,
             changed: true,
         })
+    }
+
+    /// A late broker failure cannot roll back a different or completed operation.
+    pub async fn fail_credentials(
+        &self,
+        link_name: &str,
+        operation_id: &OperationId,
+        error: ApiError,
+    ) -> Result<ConnectResult> {
+        if !matches!(
+            error,
+            ApiError::InvalidArg
+                | ApiError::ServiceUnavailable
+                | ApiError::AuthRequired
+                | ApiError::Failed
+        ) {
+            return Err(ApiError::InvalidArg);
+        }
+
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
+
+        let link_exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM links WHERE name = ?",
+                params![link_name],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?
+            .is_some();
+        if !link_exists {
+            return Err(ApiError::NotFound);
+        }
+
+        let (current_state, current_operation_id, profile): (ConnectionState, Option<String>, Option<String>) = tx
+            .query_row(
+                "SELECT state, operation_id, profile_id FROM connection_states WHERE link_name = ?",
+                params![link_name],
+                |row| {
+                    let state: String = row.get(0)?;
+                    Ok((state.parse().map_err(|_| rusqlite::Error::InvalidQuery)?, row.get(1)?, row.get(2)?))
+                },
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?
+            .unwrap_or((ConnectionState::Disconnected, None, None));
+        let event_profile_id = profile.map(ProfileId::new).transpose().map_err(|_| ApiError::Failed)?;
+
+        let existing: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT status, operation_kind, target_id FROM operations WHERE id = ?",
+                params![operation_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+
+        let (status, kind, target_id) = match existing {
+            Some(v) => v,
+            None => return Err(ApiError::NotFound),
+        };
+
+        // Token belongs to a different target or a non-connect operation.
+        if kind != "connect" || target_id != link_name {
+            return Err(ApiError::Conflict);
+        }
+
+        let active = status == "running"
+            && current_operation_id.as_deref() == Some(operation_id.as_str())
+            && current_state == ConnectionState::PreparingCredentials;
+        if !active {
+            tx.commit().map_err(|_| ApiError::Failed)?;
+            return Ok(ConnectResult {
+                operation_id: operation_id.clone(),
+                state: current_state,
+                changed: false,
+            });
+        }
+
+        let result =
+            self.rollback_connect_failed(&tx, link_name, operation_id, error, event_profile_id)?;
+        tx.commit().map_err(|_| ApiError::Failed)?;
+        Ok(result)
     }
 
     /// Cancel a running connect/disconnect operation
@@ -3957,5 +4060,442 @@ mod tests {
             "Different profile on busy link should Conflict, got {:?}",
             result
         );
+    }
+
+    async fn save_test_profile(manager: &StateManager, profile_id: &ProfileId) {
+        save_test_profile_with_op(manager, profile_id, &OperationId::new()).await;
+    }
+
+    async fn save_test_profile_with_op(
+        manager: &StateManager,
+        profile_id: &ProfileId,
+        operation_id: &OperationId,
+    ) {
+        let profile = Profile {
+            id: profile_id.clone(),
+            name: "Test VPN".to_string(),
+            enabled: true,
+            gateway: "vpn.example.com".to_string(),
+            server_id: "vpn.example.com".to_string(),
+            auth: "cert".to_string(),
+            local_id: "user@example.com".to_string(),
+            cert_id: CredentialId::new("sha256:".to_string() + &"a".repeat(64)).unwrap(),
+            ca_id: CredentialId::new("sha256:".to_string() + &"c".repeat(64)).unwrap(),
+            eap_id: String::new(),
+            proposals_ike: "aes256-sha256-modp2048".to_string(),
+            proposals_esp: "aes256-sha256".to_string(),
+            mode: "full".to_string(),
+            remote_ts: vec![],
+            dns: vec![],
+            dpd_delay: "30s".to_string(),
+            always_on: false,
+        };
+        manager.save_profile(&profile, operation_id).await.unwrap();
+    }
+
+    async fn start_connect_preparing_credentials(
+        manager: &StateManager,
+        link_name: &str,
+        profile_id: &ProfileId,
+        operation_id: &OperationId,
+    ) {
+        manager
+            .start_connect(link_name, profile_id, operation_id)
+            .await
+            .unwrap();
+        manager
+            .advance_state(link_name, ConnectionState::PreparingCredentials, operation_id)
+            .await
+            .unwrap();
+    }
+
+    async fn operation_status(manager: &StateManager, operation_id: &OperationId) -> Option<String> {
+        let conn = manager.conn.lock().await;
+        conn.query_row(
+            "SELECT status FROM operations WHERE id = ?",
+            params![operation_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    async fn link_state(manager: &StateManager, link_name: &str) -> (String, String, String) {
+        let conn = manager.conn.lock().await;
+        conn.query_row(
+            "SELECT state, COALESCE(reason, ''), COALESCE(error, '')
+             FROM connection_states WHERE link_name = ?",
+            params![link_name],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    async fn connection_state_events_since(
+        manager: &StateManager,
+        since_id: i64,
+    ) -> Vec<CommittedEvent> {
+        manager
+            .drain_events(since_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.event_type == "ConnectionStateChanged")
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn fail_credentials_typed_errors_roll_back_preparing_credentials() {
+        let (manager, _dir) = create_test_manager().await;
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+        save_test_profile(&manager, &profile_id).await;
+
+        let typed_errors = [
+            ApiError::InvalidArg,
+            ApiError::ServiceUnavailable,
+            ApiError::AuthRequired,
+            ApiError::Failed,
+        ];
+        let expected_names = ["InvalidArg", "ServiceUnavailable", "AuthRequired", "Failed"];
+
+        for (error, expected_name) in typed_errors.iter().zip(expected_names.iter()) {
+            let link_name = "wlan0";
+            let operation_id = OperationId::new();
+            start_connect_preparing_credentials(&manager, link_name, &profile_id, &operation_id)
+                .await;
+
+            let before_id = manager.latest_event_id().await.unwrap();
+            let result = manager
+                .fail_credentials(link_name, &operation_id, *error)
+                .await
+                .unwrap();
+            assert_eq!(result.state, ConnectionState::Disconnected);
+            assert!(result.changed, "typed rollback must report changed:true");
+
+            let (state, reason, error_code) = link_state(&manager, link_name).await;
+            assert_eq!(state, "Disconnected", "link must roll back to Disconnected");
+            assert_eq!(reason, "failed", "rollback reason must be failed");
+            assert_eq!(
+                error_code,
+                error.code(),
+                "connection_states.error must carry the typed name"
+            );
+            assert_eq!(
+                operation_status(&manager, &operation_id).await,
+                Some("completed".to_string()),
+                "connect operation must be marked completed"
+            );
+
+            let events =
+                connection_state_events_since(&manager, before_id).await;
+            assert_eq!(
+                events.len(),
+                1,
+                "exactly one terminal event for typed error {:?}",
+                error
+            );
+            assert_eq!(events[0].payload["state"], "Disconnected");
+            assert_eq!(events[0].payload["reason"], "failed");
+            assert_eq!(
+                events[0].payload["error"].as_str().unwrap(),
+                *expected_name,
+                "event error must be the exact typed name"
+            );
+            assert_eq!(
+                events[0].operation_id.as_deref(),
+                Some(operation_id.as_str()),
+                "terminal event must carry the rolled-back operation_id"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fail_credentials_idempotent_replay_no_second_event() {
+        let (manager, _dir) = create_test_manager().await;
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+        save_test_profile(&manager, &profile_id).await;
+
+        let link_name = "wlan0";
+        let operation_id = OperationId::new();
+        start_connect_preparing_credentials(&manager, link_name, &profile_id, &operation_id)
+            .await;
+
+        let first = manager
+            .fail_credentials(link_name, &operation_id, ApiError::InvalidArg)
+            .await
+            .unwrap();
+        assert!(first.changed);
+
+        // Replay with a different allowed typed name must still be a no-op:
+        // the first error sticks and no second event is published.
+        let before_id = manager.latest_event_id().await.unwrap();
+        let second = manager
+            .fail_credentials(link_name, &operation_id, ApiError::ServiceUnavailable)
+            .await
+            .unwrap();
+        assert!(!second.changed, "idempotent replay must report changed:false");
+        assert_eq!(second.state, ConnectionState::Disconnected);
+
+        let (state, reason, error_code) = link_state(&manager, link_name).await;
+        assert_eq!(state, "Disconnected");
+        assert_eq!(reason, "failed");
+        assert_eq!(error_code, ApiError::InvalidArg.code(), "first typed error must stick");
+
+        let events = connection_state_events_since(&manager, before_id).await;
+        assert_eq!(
+            events.len(),
+            0,
+            "idempotent replay must not publish another terminal event"
+        );
+    }
+
+    #[tokio::test]
+    async fn fail_credentials_no_effect_on_cancelled_operation() {
+        let (manager, _dir) = create_test_manager().await;
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+        save_test_profile(&manager, &profile_id).await;
+
+        let link_name = "wlan0";
+        let operation_id = OperationId::new();
+        start_connect_preparing_credentials(&manager, link_name, &profile_id, &operation_id)
+            .await;
+        assert!(manager.cancel_operation(&operation_id).await.unwrap());
+
+        let before_id = manager.latest_event_id().await.unwrap();
+        let result = manager
+            .fail_credentials(link_name, &operation_id, ApiError::AuthRequired)
+            .await
+            .unwrap();
+        assert!(!result.changed, "cancelled operation must have no effect");
+        assert_eq!(result.state, ConnectionState::Disconnected);
+
+        assert_eq!(
+            operation_status(&manager, &operation_id).await,
+            Some("cancelled".to_string()),
+            "cancelled operation must stay cancelled"
+        );
+        let after_id = manager.latest_event_id().await.unwrap();
+        assert_eq!(
+            after_id, before_id,
+            "cancelled operation must not publish an event"
+        );
+    }
+
+    #[tokio::test]
+    async fn fail_credentials_no_effect_on_superseding_operation() {
+        let (manager, _dir) = create_test_manager().await;
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+        save_test_profile(&manager, &profile_id).await;
+
+        let link_name = "wlan0";
+        let superseded_op = OperationId::new();
+        let superseding_op = OperationId::new();
+        start_connect_preparing_credentials(&manager, link_name, &profile_id, &superseded_op)
+            .await;
+        manager.cancel_operation(&superseded_op).await.unwrap();
+        // A newer connect now owns the link in PreparingCredentials.
+        start_connect_preparing_credentials(&manager, link_name, &profile_id, &superseding_op)
+            .await;
+
+        let before_id = manager.latest_event_id().await.unwrap();
+        let result = manager
+            .fail_credentials(link_name, &superseded_op, ApiError::ServiceUnavailable)
+            .await
+            .unwrap();
+        assert!(!result.changed, "superseded operation must have no effect");
+        assert_eq!(result.state, ConnectionState::PreparingCredentials);
+
+        let (state, reason, _error_code) = link_state(&manager, link_name).await;
+        assert_eq!(
+            state, "PreparingCredentials",
+            "superseding connect must keep its link state"
+        );
+        assert_ne!(reason, "failed", "no failed rollback on the superseding connect");
+        assert_eq!(
+            operation_status(&manager, &superseding_op).await,
+            Some("running".to_string()),
+            "superseding connect operation must stay running"
+        );
+        let after_id = manager.latest_event_id().await.unwrap();
+        assert_eq!(
+            after_id, before_id,
+            "superseded operation must not publish an event"
+        );
+    }
+
+    #[tokio::test]
+    async fn fail_credentials_no_effect_outside_preparing_credentials() {
+        let (manager, _dir) = create_test_manager().await;
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+        save_test_profile(&manager, &profile_id).await;
+
+        let link_name = "wlan0";
+        let operation_id = OperationId::new();
+        manager
+            .start_connect(link_name, &profile_id, &operation_id)
+            .await
+            .unwrap();
+        // start_connect leaves the link in Validating, not PreparingCredentials.
+
+        let before_id = manager.latest_event_id().await.unwrap();
+        let result = manager
+            .fail_credentials(link_name, &operation_id, ApiError::ServiceUnavailable)
+            .await
+            .unwrap();
+        assert!(!result.changed, "non-matching state must have no effect");
+        assert_eq!(result.state, ConnectionState::Validating);
+
+        let (state, reason, _error_code) = link_state(&manager, link_name).await;
+        assert_eq!(state, "Validating", "link state must not be rolled back");
+        assert_ne!(reason, "failed");
+        assert_eq!(
+            operation_status(&manager, &operation_id).await,
+            Some("running".to_string()),
+            "connect operation must stay running"
+        );
+        let after_id = manager.latest_event_id().await.unwrap();
+        assert_eq!(after_id, before_id, "no-effect call must not publish an event");
+    }
+
+    #[tokio::test]
+    async fn fail_credentials_rejects_untyped_error_name() {
+        let (manager, _dir) = create_test_manager().await;
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+        save_test_profile(&manager, &profile_id).await;
+
+        let link_name = "wlan0";
+        let operation_id = OperationId::new();
+        start_connect_preparing_credentials(&manager, link_name, &profile_id, &operation_id)
+            .await;
+
+        let before_id = manager.latest_event_id().await.unwrap();
+        let result = manager
+            .fail_credentials(link_name, &operation_id, ApiError::NotFound)
+            .await;
+        assert!(
+            matches!(result, Err(ApiError::InvalidArg)),
+            "untyped error name must be rejected as InvalidArg, got {:?}",
+            result
+        );
+
+        let (state, reason, _error_code) = link_state(&manager, link_name).await;
+        assert_eq!(
+            state, "PreparingCredentials",
+            "rejected call must not roll back the link"
+        );
+        assert_ne!(reason, "failed");
+        assert_eq!(
+            operation_status(&manager, &operation_id).await,
+            Some("running".to_string()),
+            "rejected call must leave the operation running"
+        );
+        let after_id = manager.latest_event_id().await.unwrap();
+        assert_eq!(after_id, before_id, "rejected call must not publish an event");
+    }
+
+    #[tokio::test]
+    async fn fail_credentials_unknown_operation_and_missing_link_return_not_found() {
+        let (manager, _dir) = create_test_manager().await;
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+        save_test_profile(&manager, &profile_id).await;
+
+        let unknown = OperationId::new();
+        let result = manager
+            .fail_credentials("wlan0", &unknown, ApiError::InvalidArg)
+            .await;
+        assert!(
+            matches!(result, Err(ApiError::NotFound)),
+            "unknown operation must be NotFound, got {:?}",
+            result
+        );
+
+        let link_only_op = OperationId::new();
+        manager
+            .start_connect("wlan0", &profile_id, &link_only_op)
+            .await
+            .unwrap();
+        let result = manager
+            .fail_credentials("wlan1", &link_only_op, ApiError::Failed)
+            .await;
+        assert!(
+            matches!(result, Err(ApiError::NotFound)),
+            "missing link must be NotFound, got {:?}",
+            result
+        );
+    }
+
+    #[tokio::test]
+    async fn fail_credentials_wrong_target_or_kind_conflicts() {
+        let (manager, _dir) = create_test_manager().await;
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+        save_test_profile(&manager, &profile_id).await;
+
+        // Connect operation owned by wlan0; wlan1 exists via a different-link connect.
+        let wlan0_op = OperationId::new();
+        let wlan1_op = OperationId::new();
+        manager
+            .start_connect("wlan0", &profile_id, &wlan0_op)
+            .await
+            .unwrap();
+        manager
+            .start_connect("wlan1", &profile_id, &wlan1_op)
+            .await
+            .unwrap();
+
+        let result = manager
+            .fail_credentials("wlan1", &wlan0_op, ApiError::InvalidArg)
+            .await;
+        assert!(
+            matches!(result, Err(ApiError::Conflict)),
+            "wrong target link must Conflict, got {:?}",
+            result
+        );
+
+        // A non-connect operation (save_profile) token must Conflict too.
+        let save_op = OperationId::new();
+        let other_profile_id = ProfileId::new("other-vpn".to_string()).unwrap();
+        save_test_profile_with_op(&manager, &other_profile_id, &save_op).await;
+        let result = manager
+            .fail_credentials("wlan0", &save_op, ApiError::Failed)
+            .await;
+        assert!(
+            matches!(result, Err(ApiError::Conflict)),
+            "non-connect operation must Conflict, got {:?}",
+            result
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_running_connect_failed_still_hardcodes_failed() {
+        let (manager, _dir) = create_test_manager().await;
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+        save_test_profile(&manager, &profile_id).await;
+
+        let link_name = "wlan0";
+        let operation_id = OperationId::new();
+        start_connect_preparing_credentials(&manager, link_name, &profile_id, &operation_id)
+            .await;
+
+        let before_id = manager.latest_event_id().await.unwrap();
+        let result = manager
+            .disconnect(link_name, DisconnectReason::Failed, &operation_id)
+            .await
+            .unwrap();
+        assert!(result.changed);
+        assert_eq!(result.state, ConnectionState::Disconnected);
+
+        let (state, reason, error_code) = link_state(&manager, link_name).await;
+        assert_eq!(state, "Disconnected");
+        assert_eq!(reason, "failed");
+        assert_eq!(
+            error_code,
+            ApiError::Failed.code(),
+            "shared rollback must keep the hardcoded Failed behaviour"
+        );
+
+        let events = connection_state_events_since(&manager, before_id).await;
+        assert_eq!(events.len(), 1, "disconnect rollback must record one event");
+        assert_eq!(events[0].payload["error"].as_str().unwrap(), "Failed");
     }
 }

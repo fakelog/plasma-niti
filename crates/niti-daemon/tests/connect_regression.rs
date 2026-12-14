@@ -180,6 +180,13 @@ struct Harness {
 
 impl Harness {
     async fn start(agent: Arc<RecordingAgent>) -> Self {
+        Self::with_secrets(agent, None).await
+    }
+
+    async fn with_secrets(
+        agent: Arc<RecordingAgent>,
+        operations: Option<niti_daemon::other::secrets::Operations>,
+    ) -> Self {
         let (connection, bus) = start_private_bus().await;
         let state_dir = tempfile::tempdir().unwrap();
         let state = Arc::new(
@@ -193,7 +200,11 @@ impl Harness {
         let publisher = Arc::new(EventPublisher::new(api.clone(), emitter.clone()));
         publisher.initialize().await.unwrap();
 
-        let registry = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+        let registry = niti_daemon::connection::Registry::new(operations.clone());
+        connection.object_server().at(
+            "/org/niti/v1",
+            niti_daemon::other::SecretApi { authorizer: Authorizer::mock(true), operations },
+        ).await.unwrap();
         let agent_client: Arc<dyn AgentClient> = Arc::new(niti_core::SystemAgentClient::new(
             AgentClientConfig::default(),
             agent.clone(),
@@ -331,6 +342,9 @@ fn agent_payload_id(payload: &str) -> String {
     let value: serde_json::Value = serde_json::from_str(payload).unwrap();
     value["id"].as_str().unwrap_or_default().to_string()
 }
+
+#[path = "connect_regression/credentials.rs"]
+mod credentials;
 
 #[tokio::test]
 async fn connect_link_reports_link_name_and_calls_agent_with_profile_id() {

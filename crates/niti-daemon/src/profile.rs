@@ -22,8 +22,7 @@ pub struct ProfileApi {
     pub authorizer: Authorizer,
     pub emitter: SignalEmitter<'static>,
     pub publisher: Arc<EventPublisher>,
-    pub cancellation_registry:
-        Arc<tokio::sync::Mutex<std::collections::HashMap<String, (String, String)>>>,
+    pub cancellation_registry: crate::connection::Registry,
 }
 
 #[interface(name = "org.niti.v1.Profile")]
@@ -88,7 +87,7 @@ impl ProfileApi {
             .begin(connection, &header, "org.niti.v1.profile.connect", None)
             .await?;
         let result = self
-            .connect_profile_inner(profile_id, operation_id, &mut attempt)
+            .connect_profile_inner(profile_id, operation_id, &mut attempt, &header)
             .await;
         attempt.finish(result, "Accepted")
     }
@@ -307,37 +306,29 @@ impl ProfileApi {
         profile_id: &str,
         operation_id: String,
         attempt: &mut crate::audit::Attempt,
+        header: &Header<'_>,
     ) -> Result<Dictionary> {
         let id = parse_profile_id(profile_id).map_err(error)?;
         attempt.profile(&id);
-        let _ = self.api.get_profile(&id).await.map_err(error)?;
+        let profile = self.api.get_profile(&id).await.map_err(error)?;
         let operation = parse_operation_id(operation_id).unwrap_or_default();
         let link_name = id.as_str();
-        let result = self
-            .api
-            .start_connect(link_name, &id, Some(operation.clone()))
-            .await
-            .map_err(error)?;
-        let _current_state = result.state;
-        let op_for_api = operation.clone();
-        self.cancellation_registry.lock().await.insert(
-            op_for_api.as_str().to_string(),
-            (link_name.to_string(), id.as_str().to_string()),
-        );
+        let started = self.cancellation_registry
+            .start(&self.api, link_name, &profile, &operation, header, attempt.uid()).await?;
 
         // Initial Validating state is already recorded by StateManager via record_event
         // Publish it immediately for D-Bus
         let _ = self.publisher.publish_new().await;
 
         // Spawn the connection lifecycle that calls the system agent at StartingProvider
-        let op_for_lifecycle = op_for_api.clone();
+        let op_for_lifecycle = operation.clone();
         let api_clone = self.api.clone();
         let agent_clone = self.agent.clone();
         let publisher_clone = self.publisher.clone();
         let link_name_for_lifecycle = link_name.to_string();
         let profile_id_for_lifecycle = id.clone();
         // Only spawn lifecycle if this is a new operation (changed=true)
-        if result.changed {
+        if let Some(admission) = started {
             tokio::spawn(run_connection_lifecycle(
                 api_clone,
                 agent_clone,
@@ -345,10 +336,12 @@ impl ProfileApi {
                 link_name_for_lifecycle,
                 profile_id_for_lifecycle,
                 op_for_lifecycle,
+                self.cancellation_registry.clone(),
+                admission,
             ));
         }
 
-        operation_result(&op_for_api).map_err(error)
+        operation_result(&operation).map_err(error)
     }
 
     async fn disconnect_profile_inner(
@@ -438,14 +431,17 @@ impl ProfileApi {
     }
 }
 
-pub async fn run_connection_lifecycle(
+pub(crate) async fn run_connection_lifecycle(
     api: Arc<DaemonApi>,
     agent: Arc<dyn AgentClient>,
     publisher: Arc<EventPublisher>,
     link_name: String,
     profile_id: niti_core::ProfileId,
     operation: OperationId,
+    registry: crate::connection::Registry,
+    admission: crate::connection::Preparation,
 ) {
+    let mut admission = Some(admission);
     // Define lifecycle states in order (Validating is already set by start_connect)
     let lifecycle_states = [
         ConnectionState::PreparingCredentials,
@@ -470,7 +466,25 @@ pub async fn run_connection_lifecycle(
             .await;
 
         match result {
+            Ok(progress) if !progress.changed => return,
             Ok(_) => {
+                if state == ConnectionState::PreparingCredentials {
+                    let _ = publisher.publish_new().await;
+                    let outcome = admission.take().unwrap().wait().await;
+                    if !registry.finish_credentials(&operation).await {
+                        return;
+                    }
+                    if let Err(error) = outcome {
+                        let error = match error {
+                            ApiError::InvalidArg | ApiError::AuthRequired | ApiError::ServiceUnavailable => error,
+                            _ => ApiError::Failed,
+                        };
+                        let _ = api.state().fail_credentials(&link_name, &operation, error).await;
+                        let _ = publisher.publish_new().await;
+                        return;
+                    }
+                    continue;
+                }
                 // Check if we just transitioned to Disconnected (cancelled)
                 if let Ok(current_state) = api.get_connection_state(&link_name).await {
                     if current_state == ConnectionState::Disconnected {

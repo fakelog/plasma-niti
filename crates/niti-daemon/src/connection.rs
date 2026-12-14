@@ -15,7 +15,97 @@ use crate::{
     api::{dictionary, parse_operation_id, text, Dictionary},
     authorization::{error, Authorizer, NitiResult as Result},
     events::EventPublisher,
+    other::secrets::{Admission, Operations, Registration, Request},
 };
+
+#[derive(Clone, Default)]
+pub struct Registry {
+    targets: Arc<tokio::sync::Mutex<HashMap<String, Target>>>,
+    secrets: Option<Operations>,
+}
+
+struct Target {
+    link: String,
+    profile: ProfileId,
+    registration: Option<Registration>,
+    cancel: tokio::sync::oneshot::Sender<()>,
+}
+
+pub(crate) struct Preparation {
+    admission: niti_core::Result<Option<Admission>>,
+    cancelled: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl Preparation {
+    pub(crate) async fn wait(self) -> niti_core::Result<()> {
+        let Some(grant) = self.admission? else { return Ok(()) };
+        tokio::select! {
+            biased;
+            _ = self.cancelled => Err(ApiError::Cancelled),
+            _ = tokio::time::sleep_until(grant.deadline) => Err(ApiError::ServiceUnavailable),
+            result = grant.outcome => result.unwrap_or(Err(ApiError::ServiceUnavailable)),
+        }
+    }
+}
+
+impl Registry {
+    pub fn new(secrets: Option<Operations>) -> Self {
+        Self { secrets, ..Self::default() }
+    }
+
+    pub(crate) async fn start(
+        &self,
+        api: &DaemonApi,
+        link: &str,
+        profile: &niti_core::Profile,
+        operation: &OperationId,
+        header: &Header<'_>,
+        uid: Option<u32>,
+    ) -> Result<Option<Preparation>> {
+        let mut targets = self.targets.lock().await;
+        let started = api.start_connect(link, &profile.id, Some(operation.clone())).await.map_err(error)?;
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        let mut target = Target {
+            link: link.to_owned(),
+            profile: profile.id.clone(),
+            registration: None,
+            cancel,
+        };
+        if !started.changed {
+            // A replay may recover a cancellation target, never a credential grant.
+            if !matches!(started.state, ConnectionState::Connected | ConnectionState::Disconnected) {
+                targets.entry(operation.to_string()).or_insert(target);
+            }
+            return Ok(None);
+        }
+        let admission = (|| {
+            let Some(ops) = &self.secrets else { return Ok(None) };
+            let Some(policy) = &ops.policy else { return Ok(None) };
+            let sender = header.sender().ok_or(ApiError::AuthRequired)?;
+            let uid = uid.ok_or(ApiError::AuthRequired)?;
+            let Some(grant) = policy.prepare(profile, operation, sender, uid)? else {
+                return Ok(None);
+            };
+            target.registration = Some(ops.register_until(Request {
+                operation: operation.clone(),
+                sender: sender.to_owned().into(),
+                uid,
+                scope: grant.scope.clone(),
+                usage: grant.usage,
+            }, Some(grant.deadline))?);
+            Ok(Some(grant))
+        })();
+        targets.insert(operation.to_string(), target);
+        Ok(Some(Preparation { admission, cancelled }))
+    }
+
+    pub(crate) async fn finish_credentials(&self, id: &OperationId) -> bool {
+        let mut targets = self.targets.lock().await;
+        let Some(target) = targets.get_mut(id.as_str()) else { return false };
+        target.registration.take();
+        true
+    }
+}
 
 fn string_array<'a>(values: impl Iterator<Item = &'a String>) -> OwnedVariant {
     let str_sig = Signature::from_bytes(b"s").unwrap();
@@ -66,8 +156,7 @@ pub struct ConnectionApi {
     pub authorizer: Authorizer,
     pub milestone: String,
     pub publisher: Arc<EventPublisher>,
-    pub cancellation_registry:
-        Arc<tokio::sync::Mutex<std::collections::HashMap<String, (String, String)>>>, // operation_id -> (link_name, profile_id)
+    pub cancellation_registry: Registry,
 }
 
 #[interface(name = "org.niti.v1.Connection")]
@@ -277,7 +366,7 @@ impl ConnectionApi {
             .begin(connection, &header, "org.niti.v1.connection.connect", None)
             .await?;
         let result = self
-            .connect_link_inner(link_name, operation_id, &mut attempt)
+            .connect_link_inner(link_name, operation_id, &mut attempt, &header)
             .await;
         attempt.finish(result, "Accepted")
     }
@@ -368,6 +457,7 @@ impl ConnectionApi {
         link_name: &str,
         operation_id: String,
         attempt: &mut crate::audit::Attempt,
+        header: &Header<'_>,
     ) -> Result<Dictionary> {
         let op_id = parse_operation_id(operation_id).unwrap_or_default();
 
@@ -376,30 +466,19 @@ impl ConnectionApi {
 
         // If link has no profile, we can't connect it - NotFound
         let profile_id = link.profile_id.ok_or_else(|| error(ApiError::NotFound))?;
-        let _ = self.api.get_profile(&profile_id).await.map_err(error)?;
+        let profile = self.api.get_profile(&profile_id).await.map_err(error)?;
         attempt.profile(&profile_id);
 
         // Start connect using the profile - all state ops by link_name
-        let result = self
-            .api
-            .start_connect(link_name, &profile_id, Some(op_id.clone()))
-            .await
-            .map_err(error)?;
-
-        // Register operation for cancellation
-        {
-            let mut registry = self.cancellation_registry.lock().await;
-            registry.insert(
-                op_id.as_str().to_string(),
-                (link_name.to_string(), profile_id.as_str().to_string()),
-            );
-        }
+        let started = self.cancellation_registry
+            .start(&self.api, link_name, &profile, &op_id, header, attempt.uid()).await?;
 
         // Publish initial Validating state (already recorded by StateManager)
         let _ = self.publisher.publish_new().await;
 
         // Only spawn lifecycle if this is a new operation (changed=true)
-        if result.changed {
+        if let Some(admission) = started {
+            let registry = self.cancellation_registry.clone();
             let api_clone = self.api.clone();
             let agent_clone = self.agent.clone();
             let publisher_clone = self.publisher.clone();
@@ -414,6 +493,8 @@ impl ConnectionApi {
                     link_for_lifecycle,
                     profile_id_for_lifecycle,
                     op_for_lifecycle,
+                    registry,
+                    admission,
                 )
                 .await;
             });
@@ -510,8 +591,8 @@ impl ConnectionApi {
 
         // Remove from cancellation registry
         {
-            let mut registry = self.cancellation_registry.lock().await;
-            registry.retain(|_, (ln, _)| ln != link_name);
+            let mut registry = self.cancellation_registry.targets.lock().await;
+            registry.retain(|_, target| target.link != link_name);
         }
 
         // Publish the disconnect event
@@ -527,29 +608,28 @@ impl ConnectionApi {
         &self,
         operation_id: &str,
     ) -> Result<(Dictionary, bool, Option<niti_core::ProfileId>)> {
+        let mut targets = self.cancellation_registry.targets.lock().await;
+        let pending = targets.get_mut(operation_id)
+            .and_then(|target| target.registration.take()).is_some();
         let accepted = self
             .api
             .cancel_operation(&OperationId::from_string(operation_id.to_string()))
             .await
             .map_err(error)?;
 
-        let mut typed_profile_id: Option<niti_core::ProfileId> = None;
+        let target = if accepted { targets.remove(operation_id) } else { None };
+        drop(targets);
+        let typed_profile_id = target.map(|target| {
+            let _ = target.cancel.send(());
+            target.profile
+        });
         if accepted {
-            let target = self
-                .cancellation_registry
-                .lock()
-                .await
-                .get(operation_id)
-                .cloned();
-
-            if let Some((_, ref profile_id)) = target {
-                typed_profile_id = ProfileId::new(profile_id.clone()).ok();
+            if let Some(profile_id) = typed_profile_id.as_ref().filter(|_| !pending) {
                 let _ = self
                     .agent
-                    .execute("vpn", "disconnect", serde_json::json!({"id": profile_id}))
+                    .execute("vpn", "disconnect", serde_json::json!({"id": profile_id.as_str()}))
                     .await;
             }
-            self.cancellation_registry.lock().await.remove(operation_id);
             let _ = self.publisher.publish_new().await;
         }
 

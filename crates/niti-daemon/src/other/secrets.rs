@@ -41,6 +41,24 @@ pub struct Request {
 
 pub type Channel = (OwnedFd, String, u64);
 
+pub struct Admission {
+    pub scope: Scope,
+    pub usage: Use,
+    pub deadline: tokio::time::Instant,
+    pub outcome: tokio::sync::oneshot::Receiver<Result<()>>,
+}
+
+pub trait Policy: Send + Sync {
+    /// Bind the broker's outcome to this operation, never to a client-supplied scope.
+    fn prepare(
+        &self,
+        profile: &niti_core::Profile,
+        operation: &OperationId,
+        sender: &UniqueName<'_>,
+        uid: u32,
+    ) -> Result<Option<Admission>>;
+}
+
 pub trait Broker: Send + Sync {
     /// Nonblocking handoff. The broker owns the reader and revalidates scope before commit.
     fn open(&self, request: &Request) -> Result<Channel>;
@@ -52,6 +70,7 @@ struct Entry {
     request: Request,
     broker: Arc<dyn Broker>,
     claimed_until: Option<std::time::Instant>,
+    operation_deadline: Option<tokio::time::Instant>,
 }
 
 type Table = Arc<Mutex<HashMap<String, Ticket>>>;
@@ -61,6 +80,7 @@ pub struct Operations {
     table: Table,
     user: Arc<dyn Broker>,
     machine: Arc<dyn Broker>,
+    pub(crate) policy: Option<Arc<dyn Policy>>,
 }
 
 #[must_use]
@@ -73,7 +93,7 @@ impl Drop for Registration {
     fn drop(&mut self) {
         let ticket = self.table.lock().unwrap().get(&self.id).cloned().unwrap();
         let entry = ticket.0.lock().unwrap().take().unwrap();
-        if entry.claimed_until.is_some() {
+        if entry.claimed_until.is_some() || entry.operation_deadline.is_some() {
             entry.broker.revoke(&entry.request);
         }
         self.table.lock().unwrap().remove(&self.id);
@@ -86,10 +106,24 @@ impl Operations {
             table: Table::default(),
             user,
             machine,
+            policy: None,
         }
     }
 
+    pub fn with_policy(mut self, policy: Arc<dyn Policy>) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+
     pub fn register(&self, request: Request) -> Result<Registration> {
+        self.register_until(request, None)
+    }
+
+    pub(crate) fn register_until(
+        &self,
+        request: Request,
+        operation_deadline: Option<tokio::time::Instant>,
+    ) -> Result<Registration> {
         let broker = match &request.scope {
             Scope::User { uid, session } if *uid == request.uid && !session.is_empty() => &self.user,
             Scope::User { .. } => return Err(ApiError::InvalidArg),
@@ -107,6 +141,7 @@ impl Operations {
             request,
             broker: broker.clone(),
             claimed_until: None,
+            operation_deadline,
         };
         table.insert(id.clone(), Ticket(Arc::new(Mutex::new(Some(entry)))));
         Ok(Registration {
@@ -138,6 +173,9 @@ impl Ticket {
             || sender.map(|name| name.as_str()) != Some(request.sender.as_str())
             || purpose != request.usage.purpose()
         {
+            return Err(ApiError::InvalidArg);
+        }
+        if entry.operation_deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
             return Err(ApiError::InvalidArg);
         }
         if let Some(deadline) = entry.claimed_until {

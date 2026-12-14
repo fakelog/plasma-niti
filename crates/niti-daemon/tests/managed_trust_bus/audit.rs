@@ -168,7 +168,7 @@ impl AuditFixture {
         let executor: Option<Arc<dyn TrustExecutor>> = store
             .clone()
             .map(|store| -> Arc<dyn TrustExecutor> { store });
-        let registry = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        let registry = niti_daemon::connection::Registry::default();
 
         daemon
             .object_server()
