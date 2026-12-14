@@ -489,6 +489,8 @@ dependencies = [
 name = "niti-secrets"
 version = "0.1.0"
 dependencies = [
+ "rustix",
+ "tempfile",
  "tokio",
 ]
 

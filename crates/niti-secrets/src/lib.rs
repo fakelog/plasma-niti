@@ -1,5 +1,7 @@
 //! Broker-side receiver for PUBLIC_API §9.2. The daemon only forwards the writer.
 
+pub mod machine;
+
 use std::{os::fd::OwnedFd, time::Duration};
 use tokio::{
     io::AsyncReadExt,

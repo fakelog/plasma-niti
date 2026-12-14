@@ -6,7 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+rustix = { version = "1.1", features = ["fs", "process"] }
 tokio = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
+tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
