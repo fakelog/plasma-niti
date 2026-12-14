@@ -1,6 +1,6 @@
 use super::{activation::Activation, Failure, Profile, Settings, UserChannel, SECURITY};
 use crate::user::store::WifiPsk;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::oneshot;
 use zbus::{interface, message::Header, names::OwnedUniqueName, Connection, OwnedObjectPath, Proxy, Str};
@@ -50,12 +50,30 @@ impl Agent {
         uuid: &str,
         ssid: &str,
         device: OwnedObjectPath,
-        mut channel: UserChannel,
+        channel: UserChannel,
         confirmation: Confirmation,
     ) -> Result<(Self, oneshot::Receiver<Outcome>), Failure> {
+        Self::register_checked(connection, provider_uid, uuid, ssid, device, channel, confirmation,
+            |_, _, _| std::future::ready(Ok(()))).await
+    }
+
+    pub(super) async fn register_checked<F>(
+        connection: Connection,
+        provider_uid: u32,
+        uuid: &str,
+        ssid: &str,
+        device: OwnedObjectPath,
+        mut channel: UserChannel,
+        confirmation: Confirmation,
+        authorize: impl FnOnce(OwnedUniqueName, OwnedObjectPath, OwnedObjectPath) -> F,
+    ) -> Result<(Self, oneshot::Receiver<Outcome>), Failure>
+    where
+        F: std::future::Future<Output = Outcome>,
+    {
         let mut profile = Profile::bind(&connection, provider_uid, uuid, ssid).await?;
-        let activation = Activation::bind(&connection, &profile, device).await?;
         let owner = profile.owner.clone();
+        authorize(owner.clone(), profile.path.clone(), device.clone()).await?;
+        let activation = Activation::bind(&connection, &profile, device).await?;
         let state = Arc::new(Mutex::new(State::Finished));
         let service = Service {
             owner: owner.clone(),
@@ -72,6 +90,10 @@ impl Agent {
             .await.map_err(|_| Failure::ServiceUnavailable)?;
         manager.call::<_, _, ()>("RegisterWithCapabilities", &("ru.medusa.niti.wifi", 0u32))
             .await.map_err(|_| Failure::ServiceUnavailable)?;
+        UserChannel::revalidate(&channel.connection, &channel.sender, channel.uid, &channel.session).await?;
+        if channel.changes.next().now_or_never().is_some() {
+            return Err(Failure::AuthRequired);
+        }
         profile.unchanged()?;
         channel.pending.check_live()?;
         let store = WifiPsk::new(&profile.ssid)?;

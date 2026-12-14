@@ -40,20 +40,20 @@ impl WifiOperation {
         self.registration.slot()
     }
 
-    /// The activation callback belongs to the trusted owner of this interface.
+    /// The trusted policy must hold exclusive ownership until the operation ends.
     pub async fn run<F>(
         mut self,
         dedicated: Connection,
-        activate: impl FnOnce(OwnedUniqueName, OwnedObjectPath, OwnedObjectPath) -> F,
+        authorize: impl FnOnce(OwnedUniqueName, OwnedObjectPath, OwnedObjectPath) -> F,
     ) -> Result<(), Failure>
     where
-        F: Future<Output = Result<OwnedObjectPath, Failure>>,
+        F: Future<Output = Result<(), Failure>>,
     {
         let (confirm, confirmation) = oneshot::channel();
         let prepare = async {
             let channel = self.channel.await.map_err(|_| Failure::AuthRequired)?;
-            Agent::register(dedicated, self.target.provider_uid, &self.target.uuid,
-                &self.target.ssid, self.target.device.clone(), channel, confirmation).await
+            Agent::register_checked(dedicated.clone(), self.target.provider_uid, &self.target.uuid,
+                &self.target.ssid, self.target.device.clone(), channel, confirmation, authorize).await
         };
         let (agent, mut result) = tokio::select! {
             biased;
@@ -61,10 +61,19 @@ impl WifiOperation {
             _ = tokio::time::sleep_until(self.registration.deadline) => return Err(Failure::ServiceUnavailable),
             ready = prepare => ready?,
         };
+        let activate = async {
+            let any_ap = zbus::ObjectPath::try_from("/").unwrap();
+            let reply = dedicated.call_method(Some(agent.owner.as_str()),
+                "/org/freedesktop/NetworkManager", Some(super::NM), "ActivateConnection",
+                &(&agent.path, &self.target.device, any_ap)).await.map_err(|_| Failure::ServiceUnavailable)?;
+            reply.body().deserialize::<OwnedObjectPath>().map_err(|_| Failure::ServiceUnavailable)
+        };
         let outcome = tokio::select! {
             biased;
+            _ = self.authorization.changed() => Err(Failure::AuthRequired),
+            _ = tokio::time::sleep_until(self.registration.deadline) => Err(Failure::ServiceUnavailable),
             finished = &mut result => finished.map_err(|_| Failure::ServiceUnavailable)?,
-            activation = activate(agent.owner.clone(), agent.path.clone(), self.target.device) => {
+            activation = activate => {
                 match activation {
                     Err(failure) => Err(failure),
                     Ok(path) => {

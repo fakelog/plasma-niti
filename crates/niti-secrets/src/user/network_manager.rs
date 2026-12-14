@@ -50,6 +50,9 @@ impl Profile {
         let settings = Proxy::new(bus, owner.as_str(), SETTINGS, "org.freedesktop.NetworkManager.Settings")
             .await.map_err(unavailable)?;
         let path: OwnedObjectPath = settings.call("GetConnectionByUuid", &(uuid,)).await.map_err(unavailable)?;
+        if path.as_str() == "/" {
+            return Err(Failure::AuthRequired);
+        }
         let profile = Proxy::new_owned(bus.clone(), owner.clone(), path.clone(),
             "org.freedesktop.NetworkManager.Settings.Connection").await.map_err(unavailable)?;
         let updated = profile.receive_signal("Updated").await.map_err(unavailable)?;

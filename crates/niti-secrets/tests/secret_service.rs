@@ -150,6 +150,30 @@ impl Active {
     }
 }
 
+struct NetworkManager(tokio::sync::mpsc::UnboundedSender<(
+    String, oneshot::Sender<zbus::fdo::Result<zbus::OwnedObjectPath>>,
+)>);
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager")]
+impl NetworkManager {
+    async fn activate_connection(
+        &self,
+        profile: zbus::OwnedObjectPath,
+        device: zbus::OwnedObjectPath,
+        specific: zbus::OwnedObjectPath,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(connection)] bus: &zbus::Connection,
+    ) -> zbus::fdo::Result<zbus::OwnedObjectPath> {
+        assert_eq!(profile.as_str(), network_manager::PATH);
+        assert_eq!(device.as_str(), network_manager::DEVICE);
+        assert_eq!(specific.as_str(), "/");
+        assert_eq!(header.destination().unwrap().as_str(), bus.unique_name().unwrap().as_str());
+        let (send, reply) = oneshot::channel();
+        self.0.send((header.sender().unwrap().to_string(), send)).unwrap();
+        reply.await.unwrap_or_else(|_| Err(zbus::fdo::Error::Failed(String::new())))
+    }
+}
+
 async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus::Connection,
                           session: &login_fixture::Session, store: &WifiPsk) {
     use network_manager::*;
@@ -158,6 +182,8 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
     let device = Device::default();
     let (registered, mut registrations) = tokio::sync::mpsc::unbounded_channel();
     let server = provider.object_server();
+    let (calls, mut activations) = tokio::sync::mpsc::unbounded_channel();
+    server.at("/org/freedesktop/NetworkManager", NetworkManager(calls)).await.unwrap();
     server.at("/org/freedesktop/NetworkManager/AgentManager", Registry(registered)).await.unwrap();
     server.at("/org/freedesktop/NetworkManager/Settings", Manager).await.unwrap();
     server.at(PATH, Saved).await.unwrap();
@@ -263,7 +289,7 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
         case: "ok", state: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(2)),
         observed: std::sync::Mutex::new(None),
     }).await.unwrap();
-    for id in ["revoked", "expiry", "after-open", "pending", "failed", "connected"] {
+    for id in ["revoked", "expiry", "after-open", "conflict", "pending", "failed", "connected"] {
         *device.active.lock().unwrap() = None;
         let grant = Authorization::granted();
         let operation = service.admit_wifi(id, user.unique_name().unwrap().clone(), &grant, 10000,
@@ -299,13 +325,11 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
             }).await, Err(Failure::AuthRequired));
             continue;
         }
-        if id == "pending" {
-            let result = operation.run(dedicated, |_, _, _| async move {
-                drop(grant);
-                std::future::pending().await
-            }).await;
+        if id == "conflict" {
+            let result = operation.run(dedicated, |_, _, _| async { Err(Failure::AuthRequired) }).await;
             assert_eq!(result, Err(Failure::AuthRequired));
-            registrations.try_recv().unwrap();
+            assert!(registrations.try_recv().is_err());
+            assert!(activations.try_recv().is_err());
             continue;
         }
         let mut before = Vec::new();
@@ -314,25 +338,37 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
             before.extend_from_slice(bytes);
             Ok(())
         }).unwrap();
-        let provider = &provider;
-        let registrations = &mut registrations;
-        let device = &device;
-        let outcome = operation.run(dedicated, |owner, path, selected| async move {
-            assert_eq!(owner.as_str(), provider.unique_name().unwrap().as_str());
+        let expected_owner = provider.unique_name().unwrap().clone();
+        let run = operation.run(dedicated, |owner, path, selected| async move {
+            assert_eq!(owner, expected_owner);
             assert_eq!(path.as_str(), PATH);
             assert_eq!(selected.as_str(), DEVICE);
-            let name = registrations.try_recv().unwrap();
-            if id == "failed" {
-                return Err(Failure::ServiceUnavailable);
-            }
-            let agent = zbus::Proxy::new(provider, name.as_str(), "/org/freedesktop/NetworkManager/SecretAgent",
+            Ok(())
+        });
+        tokio::pin!(run);
+        let (name, response) = tokio::select! {
+            outcome = &mut run => panic!("activation missing: {outcome:?}"),
+            call = activations.recv() => call.unwrap(),
+        };
+        assert_eq!(name, registrations.try_recv().unwrap());
+        if id == "pending" {
+            drop(grant);
+            assert_eq!(run.await, Err(Failure::AuthRequired));
+            continue;
+        }
+        if id == "failed" {
+            response.send(Err(zbus::fdo::Error::AccessDenied(String::new()))).unwrap();
+        } else {
+            let agent = zbus::Proxy::new(&provider, name.as_str(), "/org/freedesktop/NetworkManager/SecretAgent",
                 "org.freedesktop.NetworkManager.SecretAgent").await.unwrap();
+            let path: zbus::OwnedObjectPath = PATH.try_into().unwrap();
             let data: Reply = agent.call("GetSecrets", &(Saved.get_settings(), path, SECURITY,
                 Vec::<String>::new(), 1u32)).await.unwrap();
             assert!(data[SECURITY]["psk"].downcast_ref::<&str>().unwrap() == "synthetic-confirmed");
             *device.active.lock().unwrap() = Some("/a10");
-            Ok("/a10".try_into().unwrap())
-        }).await;
+            response.send(Ok("/a10".try_into().unwrap())).unwrap();
+        }
+        let outcome = run.await;
         if id == "failed" {
             assert_eq!(outcome, Err(Failure::ServiceUnavailable));
             store.apply(|bytes| {
