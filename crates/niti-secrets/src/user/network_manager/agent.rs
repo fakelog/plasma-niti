@@ -73,7 +73,7 @@ impl Agent {
         let mut profile = Profile::bind(&connection, provider_uid, uuid, ssid).await?;
         let owner = profile.owner.clone();
         authorize(owner.clone(), profile.path.clone(), device.clone()).await?;
-        let activation = Activation::bind(&connection, &profile, device).await?;
+        let (activation, initial, mut changes) = Activation::bind(&connection, &profile, device).await?;
         let state = Arc::new(Mutex::new(State::Finished));
         let service = Service {
             owner: owner.clone(),
@@ -91,6 +91,11 @@ impl Agent {
         manager.call::<_, _, ()>("RegisterWithCapabilities", &("ru.medusa.niti.wifi", 0u32))
             .await.map_err(|_| Failure::ServiceUnavailable)?;
         UserChannel::revalidate(&channel.connection, &channel.sender, channel.uid, &channel.session).await?;
+        let (current, ownership) = activation.ownership(false).await?;
+        if current != initial || changes.next().now_or_never().is_some() {
+            return Err(Failure::AuthRequired);
+        }
+        channel.changes = Box::pin(futures::stream::select(channel.changes, ownership));
         if channel.changes.next().now_or_never().is_some() {
             return Err(Failure::AuthRequired);
         }

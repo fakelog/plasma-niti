@@ -43,7 +43,9 @@ fn path(fields: &Fields, name: &str) -> Option<OwnedObjectPath> {
 }
 
 impl Activation {
-    pub async fn bind(bus: &Connection, profile: &Profile, device: OwnedObjectPath) -> Result<Self, Failure> {
+    pub async fn bind(bus: &Connection, profile: &Profile, device: OwnedObjectPath)
+        -> Result<(Self, super::ownership::Snapshot, Changes), Failure>
+    {
         let activation = Self {
             bus: bus.clone(),
             owner: profile.owner.clone(),
@@ -51,14 +53,30 @@ impl Activation {
             profile: profile.path.clone(),
             uuid: profile.uuid.clone(),
         };
-        let (fields, mut changes) = activation.device_state().await?;
+        let (snapshot, changes) = activation.ownership(true).await?;
+        Ok((activation, snapshot, changes))
+    }
+
+    pub async fn ownership(&self, before_registration: bool) -> Result<(super::ownership::Snapshot, Changes), Failure> {
+        let keys: &'static [&str] = if before_registration {
+            &["Interface", "DeviceType", "Managed", "State", "ActiveConnection"]
+        } else {
+            &["Interface", "DeviceType", "Managed"]
+        };
+        let (fields, mut changes) = self.device_state(keys).await?;
         if number(&fields, "State") != Some(DISCONNECTED)
             || path(&fields, "ActiveConnection").as_deref().map(|p| p.as_str()) != Some("/")
             || changes.next().now_or_never().is_some()
         {
             return Err(Failure::AuthRequired);
         }
-        Ok(activation)
+        let iface = fields.get("Interface").and_then(|v| v.downcast_ref::<&str>().ok())
+            .filter(|name| !name.is_empty()).ok_or(Failure::AuthRequired)?;
+        let (snapshot, ownership) = super::ownership::observe(&self.bus, iface).await?;
+        if changes.next().now_or_never().is_some() {
+            return Err(Failure::AuthRequired);
+        }
+        Ok((snapshot, futures::stream::select(ownership, changes).boxed()))
     }
 
     async fn snapshot(
@@ -83,9 +101,8 @@ impl Activation {
         Ok((fields, changes))
     }
 
-    async fn device_state(&self) -> Result<(Fields, Changes), Failure> {
-        let (fields, changes) = self.snapshot(&self.device, DEVICE,
-            &["DeviceType", "Managed", "State", "ActiveConnection"]).await?;
+    async fn device_state(&self, keys: &'static [&'static str]) -> Result<(Fields, Changes), Failure> {
+        let (fields, changes) = self.snapshot(&self.device, DEVICE, keys).await?;
         if number(&fields, "DeviceType") != Some(WIFI)
             || fields.get("Managed").and_then(|v| v.downcast_ref::<bool>().ok()) != Some(true)
         {
@@ -129,7 +146,8 @@ impl Activation {
         {
             return Err(Failure::AuthRequired);
         }
-        let (device, changes) = self.device_state().await?;
+        let (device, changes) = self.device_state(
+            &["Interface", "DeviceType", "Managed", "State", "ActiveConnection"]).await?;
         if number(&device, "State") != Some(DEVICE_ACTIVATED)
             || path(&device, "ActiveConnection").as_ref() != Some(active)
         {

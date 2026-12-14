@@ -544,6 +544,9 @@ stdout/stderr, аудит, журнал событий, SQLite и дерево �
 дескриптор `UserSecret1.Open` одноразовому агенту, затем сверяет сохранённую
 запись. Проверяются отказ политики до регистрации, адресат и аргументы
 `ActivateConnection`, отзыв до открытия и во время вызова, отказ провайдера.
+На заглушках networkd и iwd проверяются отказ при конкурирующем владельце
+Wi-Fi, допустимость networkd на другом интерфейсе и отзыв при изменении
+`AdministrativeState` во время активации.
 Требуются `pkg-config`, заголовки
 `libsecret-1`, `dbus-daemon`, Python с `dbus.mainloop.glib`, GLib и libcrypto.
 Это не проверка реального KWallet или GNOME Keyring.

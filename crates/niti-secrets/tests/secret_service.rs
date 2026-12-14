@@ -150,6 +150,35 @@ impl Active {
     }
 }
 
+struct Links;
+
+#[zbus::interface(name = "org.freedesktop.network1.Manager")]
+impl Links {
+    fn list_links(&self) -> Vec<(i32, String, zbus::OwnedObjectPath)> {
+        vec![(2, "wlan0".into(), "/link2".try_into().unwrap()),
+             (3, "eth0".into(), "/link3".try_into().unwrap())]
+    }
+}
+
+#[derive(Clone, Default)]
+struct Link(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+#[zbus::interface(name = "org.freedesktop.network1.Link")]
+impl Link {
+    #[zbus(property)]
+    fn administrative_state(&self) -> &str {
+        if self.0.load(SeqCst) { "configured" } else { "unmanaged" }
+    }
+}
+
+struct Station;
+
+#[zbus::interface(name = "net.connman.iwd.Device")]
+impl Station {
+    #[zbus(property)]
+    fn name(&self) -> &str { "wlan0" }
+}
+
 struct NetworkManager(tokio::sync::mpsc::UnboundedSender<(
     String, oneshot::Sender<zbus::fdo::Result<zbus::OwnedObjectPath>>,
 )>);
@@ -281,6 +310,17 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
 
     use niti_secrets::user::{self, network_manager::Target};
     let service = user::Broker::register(broker, uid).await.unwrap();
+    let networkd = Builder::address(address).build().await.unwrap();
+    let link = Link::default();
+    let ethernet = Link::default();
+    ethernet.0.store(true, SeqCst);
+    networkd.object_server().at("/org/freedesktop/network1", Links).await.unwrap();
+    networkd.object_server().at("/link2", link.clone()).await.unwrap();
+    networkd.object_server().at("/link3", ethernet).await.unwrap();
+    networkd.request_name("org.freedesktop.network1").await.unwrap();
+    let iwd = Builder::address(address).build().await.unwrap();
+    iwd.object_server().at("/", zbus::fdo::ObjectManager).await.unwrap();
+    iwd.object_server().at("/station", Station).await.unwrap();
     let daemon = Builder::address(address).build().await.unwrap();
     daemon.request_name("org.niti.v1").await.unwrap();
     let api = zbus::Proxy::new(&daemon, broker.unique_name().unwrap(), user::PATH, user::INTERFACE)
@@ -289,7 +329,8 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
         case: "ok", state: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(2)),
         observed: std::sync::Mutex::new(None),
     }).await.unwrap();
-    for id in ["revoked", "expiry", "after-open", "conflict", "pending", "failed", "connected"] {
+    for id in ["revoked", "expiry", "after-open", "conflict", "networkd", "iwd", "takeover",
+               "pending", "failed", "connected"] {
         *device.active.lock().unwrap() = None;
         let grant = Authorization::granted();
         let operation = service.admit_wifi(id, user.unique_name().unwrap().clone(), &grant, 10000,
@@ -332,6 +373,23 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
             assert!(activations.try_recv().is_err());
             continue;
         }
+        if id == "networkd" || id == "iwd" {
+            if id == "networkd" {
+                link.0.store(true, SeqCst);
+            } else {
+                iwd.request_name("net.connman.iwd").await.unwrap();
+            }
+            let result = operation.run(dedicated, |_, _, _| async { Ok(()) }).await;
+            assert_eq!(result, Err(Failure::AuthRequired), "{id}");
+            assert!(registrations.try_recv().is_err());
+            assert!(activations.try_recv().is_err());
+            if id == "networkd" {
+                link.0.store(false, SeqCst);
+            } else {
+                iwd.release_name("net.connman.iwd").await.unwrap();
+            }
+            continue;
+        }
         let mut before = Vec::new();
         store.apply(|bytes| {
             assert!(bytes != b"synthetic-confirmed");
@@ -351,6 +409,14 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
             call = activations.recv() => call.unwrap(),
         };
         assert_eq!(name, registrations.try_recv().unwrap());
+        if id == "takeover" {
+            link.0.store(true, SeqCst);
+            let emitter = zbus::object_server::SignalEmitter::new(&networkd, "/link2").unwrap();
+            link.administrative_state_changed(&emitter).await.unwrap();
+            assert_eq!(run.await, Err(Failure::AuthRequired));
+            link.0.store(false, SeqCst);
+            continue;
+        }
         if id == "pending" {
             drop(grant);
             assert_eq!(run.await, Err(Failure::AuthRequired));

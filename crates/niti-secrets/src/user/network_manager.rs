@@ -19,6 +19,8 @@ pub use agent::Agent;
 #[cfg(feature = "secret-service")]
 mod operation;
 #[cfg(feature = "secret-service")]
+mod ownership;
+#[cfg(feature = "secret-service")]
 pub use operation::{Target, WifiOperation};
 
 pub struct Profile {

@@ -82,6 +82,8 @@ impl Default for Device {
 #[interface(name = "org.freedesktop.NetworkManager.Device")]
 impl Device {
     #[zbus(property)]
+    fn interface(&self) -> &str { "wlan0" }
+    #[zbus(property)]
     fn device_type(&self) -> u32 { self.kind }
     #[zbus(property)]
     fn managed(&self) -> bool { self.managed }
