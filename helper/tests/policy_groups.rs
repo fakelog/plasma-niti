@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tempfile::tempdir;
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/polkit-actions.json");
 const BINARY: &str = env!("CARGO_BIN_EXE_niti-helper");
@@ -54,14 +56,26 @@ fn call(argv1: &str, action: &str) -> Value {
 }
 
 fn call_body(argv1: &str, action: &str, body: &str) -> Value {
+    let tree = tempdir().expect("isolated working directory");
     let mut child = Command::new(BINARY)
         .arg(argv1)
         .env_clear()
+        .current_dir(tree.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("helper binary starts");
+    if (argv1, action) == ("vpn", "save") {
+        // Require a read by the exec'd helper before sampling /proc, without sending the marker.
+        let stdin = child.stdin.as_mut().unwrap();
+        let capacity = rustix::pipe::fcntl_getpipe_size(&*stdin).unwrap();
+        stdin.write_all(&vec![b' '; capacity + 1]).unwrap();
+        let cmdline = fs::read(format!("/proc/{}/cmdline", child.id())).expect("helper argv");
+        let environ = fs::read(format!("/proc/{}/environ", child.id())).expect("helper environment");
+        assert!(cmdline == format!("{BINARY}\0vpn\0").as_bytes(), "unexpected helper argv");
+        assert!(environ.is_empty(), "unexpected helper environment");
+    }
     child
         .stdin
         .take()
@@ -69,7 +83,8 @@ fn call_body(argv1: &str, action: &str, body: &str) -> Value {
         .write_all(body.as_bytes())
         .expect("request body is written");
     let output = child.wait_with_output().expect("helper exits");
-    let stdout = String::from_utf8(output.stdout).expect("helper stdout is UTF-8");
+    assert!(fs::read_dir(tree.path()).unwrap().next().is_none(), "unexpected helper artifact");
+    let stdout = std::str::from_utf8(&output.stdout).expect("helper stdout is UTF-8");
     let stderr = String::from_utf8_lossy(&output.stderr);
     let reply: Value = serde_json::from_str(stdout.trim())
         .unwrap_or_else(|_| panic!("{argv1}/{action}: stdout is not one JSON reply"));
@@ -83,7 +98,7 @@ fn call_body(argv1: &str, action: &str, body: &str) -> Value {
         "{argv1}/{action}: exit status disagrees with ok"
     );
     assert!(
-        !stdout.contains(SENTINEL) && !stderr.contains(SENTINEL),
+        !stdout.contains(SENTINEL) && !stderr.contains(SENTINEL) && !reply.to_string().contains(SENTINEL),
         "{argv1}/{action}: reply leaks the request payload"
     );
     reply
@@ -178,5 +193,15 @@ fn unknown_actions_and_groups_are_invalid_requests() {
     for action in &actions {
         let reply = call(UNKNOWN_GROUP, action);
         assert_refused(UNKNOWN_GROUP, action, "invalid_request", &reply);
+    }
+}
+
+#[test]
+fn vpn_save_refuses_documented_secret_fields_via_stdin() {
+    for field in ["eap_secret", "password", "content_b64", "private_key", "key_pem"] {
+        let body = json!({"action":"save", "payload":{(field): SENTINEL}});
+        let reply = call_body("vpn", "save", &body.to_string());
+        assert_refused("vpn", "save", "invalid_arg", &reply);
+        assert!(reply["detail"] == format!("Поле {field} не принимается."));
     }
 }

@@ -35,4 +35,5 @@ base64 = "0.22"
 rustix = { version = "1.1", features = ["fs", "process"] }
 
 [dev-dependencies]
+rustix = { version = "1.1", features = ["pipe"] }
 tempfile = "3"
