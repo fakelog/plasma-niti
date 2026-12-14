@@ -5,6 +5,9 @@ use rustix::fs::{openat, Mode, OFlags};
 use std::{fs::File, io::Read, os::unix::fs::MetadataExt};
 use tokio::sync::oneshot;
 
+mod operation;
+pub use operation::Operation;
+
 #[derive(Clone, Copy)]
 pub enum Purpose {
     WifiPsk,
@@ -17,6 +20,28 @@ pub struct Store(File);
 pub struct Permit {
     name: String,
     revoked: oneshot::Receiver<()>,
+}
+
+struct Prepared {
+    permit: Permit,
+    buffer: Box<Buffer>,
+    size: usize,
+}
+
+impl Permit {
+    fn check(&mut self) -> Result<(), Failure> {
+        match self.revoked.try_recv() {
+            Err(oneshot::error::TryRecvError::Empty) => Ok(()),
+            _ => Err(Failure::AuthRequired),
+        }
+    }
+}
+
+impl Prepared {
+    fn dispatch(mut self, provider: impl FnOnce(&[u8]) -> Result<(), Failure>) -> Result<(), Failure> {
+        self.permit.check()?;
+        provider(&self.buffer.0[..self.size])
+    }
 }
 
 #[must_use = "dropping the grant revokes the operation before dispatch"]
@@ -62,12 +87,14 @@ impl Store {
     /// Synchronous: run on the broker's blocking worker, never in the daemon.
     pub fn apply(
         &self,
-        mut permit: Permit,
+        permit: Permit,
         provider: impl FnOnce(&[u8]) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
-        if !matches!(permit.revoked.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
-            return Err(Failure::AuthRequired);
-        }
+        self.prepare(permit)?.dispatch(provider)
+    }
+
+    fn prepare(&self, mut permit: Permit) -> Result<Prepared, Failure> {
+        permit.check()?;
         let fd = openat(
             &self.0,
             permit.name.as_str(),
@@ -87,10 +114,6 @@ impl Store {
         if file.read(&mut buffer.0[size..=size]).map_err(|_| Failure::ServiceUnavailable)? != 0 {
             return Err(Failure::ServiceUnavailable);
         }
-        // A closed sender also revokes the grant. Sample it at the dispatch boundary.
-        if !matches!(permit.revoked.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
-            return Err(Failure::AuthRequired);
-        }
-        provider(&buffer.0[..size])
+        Ok(Prepared { permit, buffer, size })
     }
 }

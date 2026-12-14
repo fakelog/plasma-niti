@@ -489,9 +489,11 @@ dependencies = [
 name = "niti-secrets"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "rustix",
  "tempfile",
  "tokio",
+ "zbus",
 ]
 
 [[package]]
