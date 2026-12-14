@@ -107,6 +107,19 @@ impl Directory {
     }
 
     fn read_inspected(&self, name: &str, entry: &Stat) -> Result<Vec<u8>, Error> {
+        read_bytes(&self.open_inspected(name, entry)?)
+    }
+
+    #[cfg(any(test, feature = "trust-fixture"))]
+    pub(super) fn read_synced(&self, name: &str) -> Result<Vec<u8>, Error> {
+        let entry = fs::statat(&self.dir, component(name)?, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|_| Error::Conflict)?;
+        let file = self.open_inspected(name, &entry)?;
+        fs::fsync(&file).map_err(|_| Error::Failed)?;
+        read_bytes(&file)
+    }
+
+    fn open_inspected(&self, name: &str, entry: &Stat) -> Result<OwnedFd, Error> {
         self.managed(entry)?;
         // O_NONBLOCK keeps a swapped-in FIFO from blocking the open; the
         // descriptor is then re-checked against the entry that was inspected.
@@ -125,7 +138,7 @@ impl Directory {
         if !same_inode(entry, &opened) {
             return Err(Error::Conflict);
         }
-        read_bytes(&file)
+        Ok(file)
     }
 
     pub(super) fn names(&self) -> Result<Vec<String>, Error> {

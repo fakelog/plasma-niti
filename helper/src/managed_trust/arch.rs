@@ -6,6 +6,9 @@ use rustix::io::Errno;
 use super::directory::Directory;
 use crate::errors::Error;
 
+mod publication;
+pub use publication::Publication;
+
 const CADIR: &str = "../../ca-certificates/extracted/cadir";
 
 fn names(dir: &Directory) -> Result<Vec<String>, Error> {
@@ -81,36 +84,62 @@ impl LinkPlan {
         let next = Directory::lock_root(next)?;
         let certs = Directory::lock_root(certs)?;
         let staging = Directory::lock_root(staging)?;
-        if !names(&staging)?.is_empty() {
-            return Err(Error::Conflict);
-        }
+        Self::build(previous, next, certs, staging, false)
+    }
+
+    fn build(previous: Directory, next: Directory, certs: Directory, staging: Directory, reopen: bool) -> Result<Self, Error> {
         let old = snapshot(&previous)?;
         let new = snapshot(&next)?;
         let mut changes = Vec::new();
         for name in old.keys().chain(new.keys().filter(|name| !old.contains_key(*name))) {
             let before = old.get(name);
             let after = new.get(name);
-            if link(&certs, name)?.as_ref() != before {
+            if (!reopen || before == after) && link(&certs, name)?.as_ref() != before {
                 return Err(Error::Conflict);
             }
             if before != after {
                 changes.push(Change { name: name.clone(), before: before.cloned(), after: after.cloned() });
             }
         }
-        for change in &changes {
-            if let Some(target) = &change.after {
-                fs::symlinkat(target.as_str(), &staging, change.name.as_str()).map_err(|_| Error::Failed)?;
+        for name in names(&staging)? {
+            let change = changes.iter().find(|entry| entry.name == name).ok_or(Error::Conflict)?;
+            if !reopen && (change.after.is_none() || link(&staging, &name)? != change.after) {
+                return Err(Error::Conflict);
             }
         }
-        staging.sync()?;
-        Ok(Self { _snapshots: [previous, next], certs, staging, changes })
+        if !reopen {
+            for change in &changes {
+                if let Some(target) = &change.after {
+                    if link(&staging, &change.name)?.is_none() {
+                        fs::symlinkat(target.as_str(), &staging, change.name.as_str()).map_err(|_| Error::Failed)?;
+                    }
+                }
+            }
+            staging.sync()?;
+        }
+        let plan = Self { _snapshots: [previous, next], certs, staging, changes };
+        plan.validate()?;
+        Ok(plan)
     }
 
-    pub fn publish(&self) -> Result<(), Error> {
+    fn validate(&self) -> Result<(), Error> {
+        for change in &self.changes {
+            let live = link(&self.certs, &change.name)?;
+            let staged = link(&self.staging, &change.name)?;
+            if !(live == change.before && staged == change.after
+                || live == change.after && staged == change.before)
+            {
+                return Err(Error::Conflict);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn publish(&mut self) -> Result<(), Error> {
         self.transition(false)
     }
 
-    pub fn rollback(&self) -> Result<(), Error> {
+    pub fn rollback(&mut self) -> Result<(), Error> {
         self.transition(true)
     }
 
@@ -178,7 +207,12 @@ mod tests {
         assert!(matches!(LinkPlan::prepare(&old, &new, &certs, &stage), Err(Error::Conflict)));
         assert_eq!(std::fs::read_link(at("certs/b.pem")).unwrap(), std::path::Path::new("foreign"));
         std::fs::remove_file(at("certs/b.pem")).unwrap();
-        let plan = LinkPlan::prepare(&old, &new, &certs, &stage).unwrap();
+        symlink("foreign", at("stage/unknown")).unwrap();
+        assert!(matches!(LinkPlan::prepare(&old, &new, &certs, &stage), Err(Error::Conflict)));
+        assert_eq!(std::fs::read_link(at("stage/unknown")).unwrap(), std::path::Path::new("foreign"));
+        std::fs::remove_file(at("stage/unknown")).unwrap();
+        symlink(format!("{CADIR}/b.pem"), at("stage/b.pem")).unwrap();
+        let mut plan = LinkPlan::prepare(&old, &new, &certs, &stage).unwrap();
         for snapshot in [&old, &new] {
             assert!(matches!(Directory::lock_root(snapshot), Err(Error::ServiceUnavailable)));
         }

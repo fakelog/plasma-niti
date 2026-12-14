@@ -1,0 +1,153 @@
+use super::{link, names, Directory, Error, File, LinkPlan};
+use rustix::fs::{self, AtFlags, FileType, RawMode, RenameFlags};
+use sha2::{Digest, Sha256};
+
+const JAVA: &str = "../../../ca-certificates/extracted/java-cacerts.jks";
+const OUTPUTS: [&str; 6] = [
+    "tls-ca-bundle.pem",
+    "email-ca-bundle.pem",
+    "objsign-ca-bundle.pem",
+    "ca-bundle.trust.crt",
+    "edk2-cacerts.bin",
+    "java-cacerts.jks",
+];
+const RECORD: &str = "exchange-v1.json";
+
+fn locked(parent: &Directory, name: &str) -> Result<Directory, Error> {
+    let mut dir = Directory::open(parent, name)?;
+    dir.lock_exclusive()?;
+    Ok(dir)
+}
+
+fn identity(dir: &Directory) -> Result<(u64, u64), Error> {
+    let stat = fs::fstat(dir).map_err(|_| Error::Failed)?;
+    Ok((stat.st_dev, stat.st_ino))
+}
+
+fn signature(dir: &Directory, cadir: &Directory) -> Result<[u8; 32], Error> {
+    let mut hash = Sha256::new();
+    hash.update(identity(dir)?.1.to_le_bytes());
+    if names(dir)?.len() != OUTPUTS.len() + 1 {
+        return Err(Error::Conflict);
+    }
+    for name in OUTPUTS {
+        let data = dir.read_synced(name)?;
+        hash.update(Sha256::digest(data));
+    }
+    let mut entries = names(cadir)?;
+    entries.sort();
+    for name in entries {
+        hash.update(Sha256::digest(name.as_bytes()));
+        let stat = fs::statat(cadir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(|_| Error::Conflict)?;
+        match FileType::from_raw_mode(stat.st_mode as RawMode) {
+            FileType::RegularFile => {
+                hash.update(b"f");
+                hash.update(Sha256::digest(cadir.read_synced(&name)?));
+            }
+            FileType::Symlink => {
+                hash.update(b"l");
+                hash.update(Sha256::digest(link(cadir, &name)?.ok_or(Error::Conflict)?));
+            }
+            _ => return Err(Error::Conflict),
+        }
+    }
+    cadir.sync()?;
+    dir.sync()?;
+    Ok(hash.finalize().into())
+}
+
+pub struct Publication {
+    ca: Directory,
+    work: Directory,
+    previous: Directory,
+    next: Directory,
+    links: LinkPlan,
+}
+
+impl Publication {
+    pub fn prepare(ca: &File, certs: &File, work: &File) -> Result<Self, Error> {
+        Self::open(ca, certs, work, false)
+    }
+
+    pub fn reopen(ca: &File, certs: &File, work: &File) -> Result<Self, Error> {
+        Self::open(ca, certs, work, true)
+    }
+
+    fn open(ca: &File, certs: &File, work: &File, reopen: bool) -> Result<Self, Error> {
+        let ca = Directory::lock_root(ca)?;
+        let work = Directory::lock_root(work)?;
+        let certs = Directory::lock_root(certs)?;
+        let staging = locked(&work, "links")?;
+        if identity(&ca)?.0 != identity(&work)?.0 || identity(&certs)?.0 != identity(&staging)?.0 {
+            return Err(Error::Conflict);
+        }
+        Self::check_java(&certs)?;
+        let mut previous = locked(&ca, "extracted")?;
+        let mut next = locked(&work, "next")?;
+        let mut old = locked(&previous, "cadir")?;
+        let mut new = locked(&next, "cadir")?;
+        let pair = [signature(&previous, &old)?, signature(&next, &new)?];
+        let record = work.read(RECORD)?;
+        if reopen {
+            let saved: [[u8; 32]; 2] = serde_json::from_slice(&record.ok_or(Error::ServiceUnavailable)?)
+                .map_err(|_| Error::ServiceUnavailable)?;
+            if saved == [pair[1], pair[0]] {
+                std::mem::swap(&mut previous, &mut next);
+                std::mem::swap(&mut old, &mut new);
+            } else if saved != pair {
+                return Err(Error::Conflict);
+            }
+        } else if record.is_some() {
+            return Err(Error::Conflict);
+        }
+        let links = LinkPlan::build(old, new, certs, staging, reopen)?;
+        if !reopen {
+            ca.sync()?;
+            work.replace(RECORD, &serde_json::to_vec(&pair).map_err(|_| Error::Failed)?)?;
+        }
+        Ok(Self { ca, work, previous, next, links })
+    }
+
+    fn check_java(certs: &Directory) -> Result<(), Error> {
+        let java = Directory::open(certs, "java")?;
+        if link(&java, "cacerts")?.as_deref() != Some(JAVA) {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
+    fn published(&self) -> Result<bool, Error> {
+        let live = Directory::open(&self.ca, "extracted")?;
+        let backup = Directory::open(&self.work, "next")?;
+        if live.same_as(&self.previous)? && backup.same_as(&self.next)? {
+            Ok(false)
+        } else if live.same_as(&self.next)? && backup.same_as(&self.previous)? {
+            Ok(true)
+        } else {
+            Err(Error::Conflict)
+        }
+    }
+
+    pub fn publish(&mut self) -> Result<(), Error> {
+        self.transition(true)
+    }
+
+    pub fn rollback(&mut self) -> Result<(), Error> {
+        self.transition(false)
+    }
+
+    fn transition(&mut self, publish: bool) -> Result<(), Error> {
+        Self::check_java(&self.links.certs)?;
+        self.links.validate()?;
+        if self.published()? != publish {
+            fs::renameat_with(&self.ca, "extracted", &self.work, "next", RenameFlags::EXCHANGE)
+                .map_err(|_| Error::Failed)?;
+        }
+        self.ca.sync()?;
+        self.work.sync()?;
+        if self.published()? != publish {
+            return Err(Error::Conflict);
+        }
+        self.links.transition(!publish)
+    }
+}

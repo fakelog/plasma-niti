@@ -1,9 +1,7 @@
-#![cfg(feature = "trust-fixture")]
-
-//! MED-118: opt-in Arch integration test for `niti_helper::managed_trust::arch::LinkPlan`.
+//! Opt-in Arch integration test for `niti_helper::managed_trust::arch::Publication`.
 //!
 //! Run only in the dedicated Arch KVM with `bwrap`, OpenSSL and `update-ca-trust`:
-//! `cargo test --offline --locked -p niti-helper --features trust-fixture --test arch_links`.
+//! `cargo test --offline --locked -p niti-helper --features arch-integration --test arch_links`.
 //!
 //! The whole file is compiled out without the feature, so the unprivileged `bwrap`
 //! fixture never runs on a host that did not opt in. No real `/etc` is touched:
@@ -17,7 +15,7 @@ use std::path::Path;
 use std::process::Command;
 
 use niti_helper::errors::Error;
-use niti_helper::managed_trust::arch::LinkPlan;
+use niti_helper::managed_trust::arch::Publication;
 use tempfile::TempDir;
 
 const CADIR: &str = "../../ca-certificates/extracted/cadir";
@@ -84,6 +82,24 @@ fn verify_leaf(certs_dir: &Path) -> bool {
 
 #[test]
 fn link_plan_publish_and_rollback_against_update_ca_trust_cadir() {
+    const CHILD: &str = "NITI_TEST_ARCH_EXCHANGE";
+    if let Ok(stage) = std::env::var(CHILD) {
+        let ca = File::open("etc/ca-certificates").unwrap();
+        let certs = File::open("etc/ssl/certs").unwrap();
+        let work = File::open("work").unwrap();
+        let mut plan = Publication::reopen(&ca, &certs, &work).unwrap();
+        if stage == "partial" {
+            use rustix::fs::{renameat_with, RenameFlags};
+            renameat_with(&ca, "extracted", &work, "next", RenameFlags::EXCHANGE).unwrap();
+            let staging = File::open("work/links").unwrap();
+            let name = fs::read_dir("work/links").unwrap().next().unwrap().unwrap().file_name();
+            renameat_with(&staging, &name, &certs, &name, RenameFlags::NOREPLACE).unwrap();
+        } else {
+            assert_eq!(stage, "full");
+            plan.publish().unwrap();
+        }
+        std::process::exit(0);
+    }
     let ca_pem = fs::read(FIXTURE_CA).unwrap();
 
     // Scratch root: the live certs dir, the real cadir, the previous snapshot
@@ -104,13 +120,23 @@ fn link_plan_publish_and_rollback_against_update_ca_trust_cadir() {
     fs::write(fixture_etc_ca.join("trust-source/anchors/ca.pem"), ca_pem.clone())
         .expect("fixture ca anchor");
 
-    let previous = root_path.join("previous");
-    let extracted = root_path.join("etc/ca-certificates/extracted");
-    extract(&previous, &fixture_etc_empty, &empty_share);
-    extract(&extracted, &fixture_etc_ca, &empty_share);
-    let previous_cadir = previous.join("cadir");
-    assert!(fs::read_dir(&previous_cadir).unwrap().next().is_none());
+    let ca = root_path.join("etc/ca-certificates");
+    let work = root_path.join("work");
+    let extracted = ca.join("extracted");
+    let next = work.join("next");
+    for dir in [&ca, &work, &extracted, &next] {
+        fs::DirBuilder::new().recursive(true).mode(0o755).create(dir).unwrap();
+    }
+    extract(&extracted, &fixture_etc_empty, &empty_share);
+    extract(&next, &fixture_etc_ca, &empty_share);
     let real_cadir = extracted.join("cadir");
+    assert!(fs::read_dir(&real_cadir).unwrap().next().is_none());
+    let bundles = ["tls-ca-bundle.pem", "email-ca-bundle.pem", "objsign-ca-bundle.pem",
+        "ca-bundle.trust.crt", "edk2-cacerts.bin", "java-cacerts.jks"];
+    let read_outputs = |dir: &Path| bundles.map(|name| fs::read(dir.join(name)).unwrap());
+    let old_outputs = read_outputs(&extracted);
+    let new_outputs = read_outputs(&next);
+    assert_ne!(old_outputs, new_outputs);
 
     let certs_dir = root_path.join("etc/ssl/certs");
     fs::DirBuilder::new().recursive(true).mode(0o700).create(&certs_dir).unwrap();
@@ -118,34 +144,66 @@ fn link_plan_publish_and_rollback_against_update_ca_trust_cadir() {
     symlink("nonexistent-foreign-target", certs_dir.join("foreign-broken"))
         .expect("foreign broken link");
 
-    let staging_dir = root_path.join("staging");
+    let staging_dir = work.join("links");
     fs::DirBuilder::new().mode(0o700).create(&staging_dir).unwrap();
 
-    let previous_file = File::open(&previous_cadir).expect("previous snapshot dir");
-    let next_file = File::open(&real_cadir).expect("next snapshot dir at live location");
+    let java = certs_dir.join("java/cacerts");
+    fs::DirBuilder::new().mode(0o755).create(certs_dir.join("java")).unwrap();
+    let ca_file = File::open(&ca).unwrap();
+    let work_file = File::open(&work).unwrap();
     let certs_file = File::open(&certs_dir).expect("live certs dir");
-    let staging_file = File::open(&staging_dir).expect("staging dir");
-
-    // Before publish the live directory matches the empty snapshot: no CA visible.
-    assert_eq!(
-        fs::read_dir(&certs_dir).expect("certs readable").count(),
-        1,
-        "only the foreign broken link is present before publish"
-    );
+    let prepare = || Publication::prepare(&ca_file, &certs_file, &work_file);
+    let reopen = || Publication::reopen(&ca_file, &certs_file, &work_file).unwrap();
+    symlink("foreign", &java).unwrap();
+    assert!(matches!(prepare(), Err(Error::Conflict)));
+    assert_eq!(fs::read_link(&java).unwrap(), Path::new("foreign"));
+    fs::remove_file(&java).unwrap();
+    symlink("../../../ca-certificates/extracted/java-cacerts.jks", &java).unwrap();
+    fs::write(next.join("unexpected"), b"foreign").unwrap();
+    assert!(matches!(prepare(), Err(Error::Conflict)));
+    fs::remove_file(next.join("unexpected")).unwrap();
     assert!(!verify_leaf(&certs_dir), "CA is not visible before publish");
 
-    let plan = LinkPlan::prepare(&previous_file, &next_file, &certs_file, &staging_file)
-        .expect("link plan against the two cadir snapshots");
-
-    plan.publish().expect("publish applies the forward link transition");
+    let prepared_name = cadir_pem_name(&next.join("cadir"));
+    let expected_target = format!("{CADIR}/{prepared_name}");
+    symlink(&expected_target, staging_dir.join(&prepared_name)).unwrap();
+    let expected_names: Vec<_> = fs::read_dir(next.join("cadir")).unwrap()
+        .map(|entry| entry.unwrap().file_name()).collect();
+    let check_links = |published: bool| {
+        let (populated, empty) = if published { (&certs_dir, &staging_dir) } else { (&staging_dir, &certs_dir) };
+        for name in &expected_names {
+            assert_eq!(fs::read_link(populated.join(name)).unwrap(), Path::new(&expected_target));
+            assert_eq!(fs::symlink_metadata(empty.join(name)).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        }
+        assert_eq!(fs::read_dir(&certs_dir).unwrap().count(), 2 + if published { expected_names.len() } else { 0 });
+        assert_eq!(fs::read_dir(&staging_dir).unwrap().count(), if published { 0 } else { expected_names.len() });
+        assert_eq!(fs::read_link(certs_dir.join("foreign-broken")).unwrap(), Path::new("nonexistent-foreign-target"));
+    };
+    drop(prepare().unwrap());
+    check_links(false);
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child.current_dir(root_path).env_clear().env(CHILD, "partial")
+        .args(["--exact", std::thread::current().name().unwrap()]);
+    if let Some(path) = std::env::var_os("LD_LIBRARY_PATH") {
+        child.env("LD_LIBRARY_PATH", path);
+    }
+    assert!(child.status().unwrap().success());
+    assert_eq!(read_outputs(&extracted), new_outputs);
+    assert_eq!(fs::read_dir(&certs_dir).unwrap().count(), 3);
+    reopen().rollback().unwrap();
+    check_links(false);
+    assert_eq!(read_outputs(&extracted), old_outputs);
+    assert!(!verify_leaf(&certs_dir));
+    assert!(child.env(CHILD, "full").status().unwrap().success());
+    check_links(true);
+    assert_eq!(read_outputs(&extracted), new_outputs);
+    assert_eq!(read_outputs(&next), old_outputs);
+    assert_eq!(fs::read(&java).unwrap(), new_outputs[5]);
+    let mut plan = reopen();
     plan.publish().expect("publish is idempotent after the first application");
 
     let pem_name = cadir_pem_name(&real_cadir);
-    let expected_target = format!("{CADIR}/{pem_name}");
-    for entry in fs::read_dir(&real_cadir).unwrap() {
-        let link_path = certs_dir.join(entry.unwrap().file_name());
-        assert_eq!(fs::read_link(link_path).unwrap(), Path::new(&expected_target));
-    }
+    check_links(true);
     assert_eq!(
         fs::read(real_cadir.join(&pem_name)).expect("resolved cadir pem"),
         ca_pem,
@@ -183,8 +241,14 @@ fn link_plan_publish_and_rollback_against_update_ca_trust_cadir() {
         "publish succeeds again once the managed link is restored"
     );
 
-    plan.rollback().expect("rollback reverses the link transition");
-    plan.rollback().expect("rollback is idempotent after the reversal");
+    drop(plan);
+    reopen().rollback().expect("rollback reverses the link transition");
+    check_links(false);
+    reopen().rollback().expect("rollback is idempotent after the reversal");
+    check_links(false);
+    assert_eq!(read_outputs(&extracted), old_outputs);
+    assert_eq!(fs::read(&java).unwrap(), old_outputs[5]);
+    assert!(fs::read_dir(&real_cadir).unwrap().next().is_none());
 
     let mut after_rollback: Vec<String> = fs::read_dir(&certs_dir)
         .expect("certs readable")
@@ -194,7 +258,7 @@ fn link_plan_publish_and_rollback_against_update_ca_trust_cadir() {
     after_rollback.sort();
     assert_eq!(
         after_rollback,
-        vec!["foreign-broken".to_owned()],
+        vec!["foreign-broken".to_owned(), "java".to_owned()],
         "certs returns to the empty snapshot after rollback"
     );
     assert!(
@@ -206,4 +270,9 @@ fn link_plan_publish_and_rollback_against_update_ca_trust_cadir() {
         "foreign broken link still points nowhere after rollback"
     );
     assert!(!verify_leaf(&certs_dir), "CA is not visible after rollback");
+    fs::rename(next.join("java-cacerts.jks"), work.join("saved-jks")).unwrap();
+    fs::write(next.join("java-cacerts.jks"), b"changed").unwrap();
+    fs::set_permissions(next.join("java-cacerts.jks"), fs::metadata(work.join("saved-jks")).unwrap().permissions()).unwrap();
+    assert!(matches!(Publication::reopen(&ca_file, &certs_file, &work_file), Err(Error::Conflict)));
+    assert_eq!(read_outputs(&extracted), old_outputs);
 }
