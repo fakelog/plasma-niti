@@ -14,6 +14,8 @@ pub(crate) use reader::read_legacy_ca;
 
 #[cfg(any(test, feature = "trust-fixture"))]
 pub mod filesystem;
+#[cfg(any(test, feature = "trust-fixture"))]
+pub mod arch;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ManagedCandidate {
