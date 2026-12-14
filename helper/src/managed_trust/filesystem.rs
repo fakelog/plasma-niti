@@ -43,7 +43,7 @@ struct Generator {
     ca: Directory,
     certs: Directory,
     work: File,
-    extract: Box<dyn Fn() -> Result<(), Error> + Send + Sync>,
+    root: File,
 }
 
 impl Generator {
@@ -85,7 +85,9 @@ impl Generator {
             check_ca(id, pem)?;
             projection.replace(&target, pem)?;
         }
-        (self.extract)()?;
+        let local = Directory::open(&self.ca, "trust-source")?;
+        let vendor = open_directory(&self.root, "/usr/share/ca-certificates")?;
+        super::arch::extract(&vendor, &local, &projection, &output)?;
         Publication::prepare(&self.ca, &self.certs, &self.work, &pending.change)
     }
 }
@@ -107,15 +109,12 @@ impl FixtureBackend {
         Self::open_with(root, initialize, None)
     }
 
-    pub fn generate_arch(
-        root: &File, initialize: bool, work: File,
-        extract: impl Fn() -> Result<(), Error> + Send + Sync + 'static,
-    ) -> Result<Self, Error> {
+    pub fn generate_arch(root: &File, initialize: bool, work: File) -> Result<Self, Error> {
         let generator = Generator {
             ca: open_directory(root, "/etc/ca-certificates")?,
             certs: open_directory(root, "/etc/ssl/certs")?,
             work,
-            extract: Box::new(extract),
+            root: root.try_clone().map_err(|_| Error::Failed)?,
         };
         let mut backend = Self::open_with(root, initialize, Some(Outputs::Generate(generator)))?;
         if backend.pending()?.is_some() {

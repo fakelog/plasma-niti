@@ -9,6 +9,53 @@ use crate::errors::Error;
 mod publication;
 pub use publication::Publication;
 
+pub(super) fn extract(
+    vendor: &Directory, local: &Directory, projection: &Directory, output: &Directory,
+) -> Result<(), Error> {
+    use rustix::io::{fcntl_setfd, FdFlags};
+    use std::os::fd::AsFd;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let mut sandbox = Command::new("/usr/bin/bwrap");
+    sandbox.env_clear().current_dir("/")
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .args(["--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL"])
+        .args(["--clearenv", "--setenv", "PATH", "/usr/bin"])
+        .args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"])
+        .args(["--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin"])
+        .args(["--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64"]);
+    let mounts = [
+        (vendor, "--ro-bind-fd", "/usr/share/ca-certificates"),
+        (local, "--ro-bind-fd", "/etc/ca-certificates/trust-source"),
+        (projection, "--ro-bind-fd", "/etc/ca-certificates/trust-source/anchors"),
+        (output, "--bind-fd", "/out"),
+    ];
+    let mut inherited = Vec::new();
+    for (dir, flag, destination) in mounts {
+        let fd = dir.as_fd().try_clone_to_owned().map_err(|_| Error::Failed)?;
+        sandbox.arg(flag).arg(fd.as_raw_fd().to_string()).arg(destination);
+        inherited.push(fd);
+    }
+    // Only the child may inherit these descriptors. fcntl is async-signal-safe.
+    unsafe {
+        sandbox.pre_exec(move || {
+            for fd in &inherited {
+                fcntl_setfd(fd, FdFlags::empty())?;
+            }
+            Ok(())
+        });
+    }
+    let status = sandbox
+        .args(["/usr/bin/bash", "-c", "umask 022; exec /usr/bin/update-ca-trust extract -o /out"])
+        .status().map_err(|_| Error::Failed)?;
+    if !status.success() {
+        return Err(Error::Failed);
+    }
+    fs::fchmod(output, fs::Mode::from_raw_mode(0o755)).map_err(|_| Error::Failed)
+}
+
 const CADIR: &str = "../../ca-certificates/extracted/cadir";
 
 pub(super) fn names(dir: &Directory) -> Result<Vec<String>, Error> {
