@@ -345,6 +345,8 @@ fn agent_payload_id(payload: &str) -> String {
 
 #[path = "connect_regression/credentials.rs"]
 mod credentials;
+#[path = "common/leaks.rs"]
+mod leaks;
 
 #[tokio::test]
 async fn connect_link_reports_link_name_and_calls_agent_with_profile_id() {

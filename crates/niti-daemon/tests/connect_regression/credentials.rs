@@ -52,6 +52,7 @@ impl Broker for Gate {
 
 #[tokio::test]
 async fn only_committed_credentials_advance_to_provider() {
+    let Some(marker) = leaks::Marker::isolated() else { return };
     for case in ["cancel", "oversize", "commit"] {
         let gate = Arc::new(Gate {
             grant: niti_secrets::Authorization::granted(),
@@ -62,7 +63,10 @@ async fn only_committed_credentials_advance_to_provider() {
         let harness = Harness::with_secrets(RecordingAgent::plain(), Some(operations)).await;
         harness.save_profile("pending").await;
         let connection = harness.connection_proxy().await;
-        let mut events = Box::pin(connection.receive_signal("ConnectionStateChanged").await.unwrap());
+        let signals = connection.receive_signal("ConnectionStateChanged").await.unwrap();
+        let mut events = Box::pin(signals.inspect(|message| {
+            marker.check("ConnectionStateChanged", message.data().bytes());
+        }));
         let profile = harness.profile_proxy().await;
         let secret = zbus::Proxy::new(
             &harness.connection, "org.niti.v1", "/org/niti/v1", "org.niti.v1.Secret",
@@ -73,7 +77,8 @@ async fn only_committed_credentials_advance_to_provider() {
         }
         let (fd, _, _): Channel = secret.call("AuthorizeSecret", &(case, "eap_secret")).await.unwrap();
         let mut writer = File::from(OwnedFd::from(fd));
-        writer.write_all(&[1]).unwrap();
+        writer.write_all(marker.bytes()).unwrap();
+        marker.process();
         profile.call_method("ConnectProfile", &("pending", case)).await.unwrap();
         assert!(harness.agent.calls_of("vpn", "connect").is_empty());
         match case {
@@ -83,7 +88,8 @@ async fn only_committed_credentials_advance_to_provider() {
                 assert!(gate.lease.lock().unwrap().is_none());
             }
             "oversize" => {
-                tokio::task::spawn_blocking(move || writer.write_all(&[2; 4096])).await.unwrap().unwrap();
+                let padding = vec![2; 4097 - marker.bytes().len()];
+                tokio::task::spawn_blocking(move || writer.write_all(&padding)).await.unwrap().unwrap();
             }
             _ => drop(writer),
         }
@@ -104,5 +110,14 @@ async fn only_committed_credentials_advance_to_provider() {
             assert!(harness.agent.calls_of("vpn", "disconnect").is_empty());
         }
         assert!(secret.call::<_, _, Channel>("AuthorizeSecret", &(case, "eap_secret")).await.is_err());
+        let journal = harness.api.drain_events(0).await.unwrap();
+        assert!(journal.iter().any(|event| event.operation_id.as_deref() == Some(case)));
+        marker.check("event journal", &serde_json::to_vec(&journal).unwrap());
+        let calls = harness.agent.calls.lock().unwrap();
+        marker.check("agent requests", &serde_json::to_vec(&*calls).unwrap());
+        let root = harness._state_dir.path();
+        assert!(root.join("state.sqlite3").is_file());
+        marker.tree(root);
     }
+    marker.complete();
 }
