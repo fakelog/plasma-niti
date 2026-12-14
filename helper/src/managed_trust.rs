@@ -10,6 +10,34 @@ pub mod dispatch;
 mod reader;
 pub mod transaction;
 
+#[cfg(test)]
+mod fixture_fs {
+    use std::fs::{DirBuilder, File};
+    use std::io::{self, Write};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    use std::path::Path;
+
+    pub fn root() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .expect("private fixture root")
+    }
+
+    pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
+        DirBuilder::new().mode(0o700).create(path)
+    }
+
+    pub fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
+        DirBuilder::new().recursive(true).mode(0o700).create(path)
+    }
+
+    pub fn write(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> io::Result<()> {
+        File::options().create(true).write(true).truncate(true).mode(0o600)
+            .open(path)?.write_all(bytes.as_ref())
+    }
+}
+
 pub use reader::{read_provider_inventory, read_system_inventory};
 pub(crate) use reader::read_legacy_ca;
 

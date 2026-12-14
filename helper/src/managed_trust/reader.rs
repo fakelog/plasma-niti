@@ -145,6 +145,7 @@ fn read_entries(
 
 #[cfg(test)]
 mod tests {
+    use crate::managed_trust::fixture_fs;
     use std::{fs, os::unix::fs::symlink, path::PathBuf};
 
     use super::*;
@@ -167,8 +168,8 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let fixture = Self(tempfile::tempdir_in("/tmp").unwrap());
-            fs::create_dir_all(fixture.at(paths::TRUST_ANCHORS)).unwrap();
+            let fixture = Self(fixture_fs::root());
+            fixture_fs::create_dir_all(fixture.at(paths::TRUST_ANCHORS)).unwrap();
             fixture
         }
 
@@ -188,9 +189,9 @@ mod tests {
         /// the public DER, plus a managed PEM name as bait for a PEM fallback.
         fn sfera_catalog(&self) {
             let catalog = self.at(SFERA_CERTIFICATES);
-            fs::create_dir_all(&catalog).unwrap();
-            fs::write(catalog.join(SFERA_LEAF), decode_anchor_pem(CA).unwrap()).unwrap();
-            fs::write(catalog.join(MANAGED), CA).unwrap();
+            fixture_fs::create_dir_all(&catalog).unwrap();
+            fixture_fs::write(catalog.join(SFERA_LEAF), decode_anchor_pem(CA).unwrap()).unwrap();
+            fixture_fs::write(catalog.join(MANAGED), CA).unwrap();
         }
     }
 
@@ -200,14 +201,14 @@ mod tests {
         let root = fs::File::open(fixture.0.path()).unwrap();
         let personal = fixture.at(paths::X509);
         let sources = fixture.at(paths::X509CA);
-        fs::create_dir_all(&personal).unwrap();
-        fs::create_dir_all(&sources).unwrap();
-        fs::write(personal.join(MANAGED), CA).unwrap();
+        fixture_fs::create_dir_all(&personal).unwrap();
+        fixture_fs::create_dir_all(&sources).unwrap();
+        fixture_fs::write(personal.join(MANAGED), CA).unwrap();
         assert_eq!(legacy_ca_at(&root, ID), Err(Error::NotFound));
         symlink(personal.join(MANAGED), sources.join(MANAGED)).unwrap();
         assert_eq!(legacy_ca_at(&root, ID), Err(Error::Conflict));
         fs::remove_file(sources.join(MANAGED)).unwrap();
-        fs::write(sources.join(MANAGED), CA).unwrap();
+        fixture_fs::write(sources.join(MANAGED), CA).unwrap();
         assert_eq!(legacy_ca_at(&root, ID).unwrap(), CA);
     }
 
@@ -215,15 +216,15 @@ mod tests {
     fn snapshot_keeps_orphans_and_ignores_nonmanaged_names() {
         let fixture = Fixture::new();
         let anchors = fixture.at(paths::TRUST_ANCHORS);
-        fs::write(anchors.join(MANAGED), CA).unwrap();
+        fixture_fs::write(anchors.join(MANAGED), CA).unwrap();
         symlink("missing", anchors.join("foreign.pem")).unwrap();
         let rows = fixture.read().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].credential_id, ID);
         assert!(rows[0].managed_anchor && !rows[0].source_available);
         let sources = fixture.at(paths::X509CA);
-        fs::create_dir_all(&sources).unwrap();
-        fs::write(sources.join(MANAGED), CA).unwrap();
+        fixture_fs::create_dir_all(&sources).unwrap();
+        fixture_fs::write(sources.join(MANAGED), CA).unwrap();
         let rows = fixture.read().unwrap();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].managed_anchor && rows[0].source_available);
@@ -233,7 +234,7 @@ mod tests {
     fn a_managed_symlink_is_not_a_valid_snapshot() {
         let fixture = Fixture::new();
         let ca = fixture.at("/ca.pem");
-        fs::write(&ca, CA).unwrap();
+        fixture_fs::write(&ca, CA).unwrap();
         symlink(ca, fixture.at(paths::TRUST_ANCHORS).join(MANAGED)).unwrap();
         assert_eq!(fixture.read(), Err(Error::ServiceUnavailable));
     }
@@ -242,7 +243,7 @@ mod tests {
     fn a_symlinked_source_directory_is_not_a_missing_source() {
         let fixture = Fixture::new();
         let sources = fixture.at(paths::X509CA);
-        fs::create_dir_all(sources.parent().unwrap()).unwrap();
+        fixture_fs::create_dir_all(sources.parent().unwrap()).unwrap();
         symlink(fixture.at(paths::TRUST_ANCHORS), sources).unwrap();
         assert_eq!(fixture.read(), Err(Error::ServiceUnavailable));
     }
@@ -250,7 +251,7 @@ mod tests {
     #[test]
     fn source_directory_cannot_also_supply_managed_anchors() {
         let fixture = Fixture::new();
-        fs::write(fixture.at(paths::TRUST_ANCHORS).join(MANAGED), CA).unwrap();
+        fixture_fs::write(fixture.at(paths::TRUST_ANCHORS).join(MANAGED), CA).unwrap();
         let root = fs::File::open(fixture.0.path()).unwrap();
         let source = open_directory(&root, paths::TRUST_ANCHORS).unwrap();
         let anchor = open_directory(&root, paths::TRUST_ANCHORS).unwrap();
@@ -264,8 +265,8 @@ mod tests {
     fn only_provider_candidates_may_disappear_between_listing_and_reading() {
         let fixture = Fixture::new();
         let candidates = fixture.at(CANDIDATES);
-        fs::create_dir_all(&candidates).unwrap();
-        fs::write(candidates.join(MANAGED), CA).unwrap();
+        fixture_fs::create_dir_all(&candidates).unwrap();
+        fixture_fs::write(candidates.join(MANAGED), CA).unwrap();
         let root = fs::File::open(fixture.0.path()).unwrap();
         let directory = open_directory(&root, CANDIDATES).unwrap();
         let names = directory.names().unwrap();
@@ -283,8 +284,8 @@ mod tests {
     fn provider_source_never_falls_back_to_the_legacy_directory() {
         let fixture = Fixture::new();
         let legacy = fixture.at(paths::X509CA);
-        fs::create_dir_all(&legacy).unwrap();
-        fs::write(legacy.join(MANAGED), CA).unwrap();
+        fixture_fs::create_dir_all(&legacy).unwrap();
+        fixture_fs::write(legacy.join(MANAGED), CA).unwrap();
         assert_eq!(fixture.read_provider().unwrap(), Vec::new());
     }
 
@@ -296,17 +297,32 @@ mod tests {
     }
 
     #[test]
+    fn provider_fixture_keeps_candidate_and_parent_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new();
+        let candidates = fixture.at(CANDIDATES);
+        fixture_fs::create_dir_all(&candidates).unwrap();
+        let file = candidates.join(MANAGED);
+        fixture_fs::write(&file, CA).unwrap();
+        for path in [fixture.0.path(), &candidates, &file] {
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
+        assert!(fixture.read_provider().unwrap()[0].source_available);
+    }
+
+    #[test]
     fn provider_source_supplies_verified_ca_and_retains_orphan() {
         let fixture = Fixture::new();
         fixture.sfera_catalog();
         let candidates = fixture.at(CANDIDATES);
-        fs::create_dir_all(&candidates).unwrap();
-        fs::write(candidates.join(MANAGED), CA).unwrap();
+        fixture_fs::create_dir_all(&candidates).unwrap();
+        fixture_fs::write(candidates.join(MANAGED), CA).unwrap();
         let rows = fixture.read_provider().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].credential_id, ID);
         assert!(rows[0].source_available && !rows[0].managed_anchor);
-        fs::write(fixture.at(paths::TRUST_ANCHORS).join(MANAGED), CA).unwrap();
+        fixture_fs::write(fixture.at(paths::TRUST_ANCHORS).join(MANAGED), CA).unwrap();
         let rows = fixture.read_provider().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].credential_id, ID);
@@ -322,8 +338,8 @@ mod tests {
     fn provider_snapshot_is_unavailable_on_an_unsafe_entry() {
         let fixture = Fixture::new();
         let candidates = fixture.at(CANDIDATES);
-        fs::create_dir_all(&candidates).unwrap();
-        fs::write(candidates.join(MANAGED), CA).unwrap();
+        fixture_fs::create_dir_all(&candidates).unwrap();
+        fixture_fs::write(candidates.join(MANAGED), CA).unwrap();
         symlink(fixture.at("/ca.pem"), candidates.join(ORPHAN)).unwrap();
         assert_eq!(fixture.read_provider(), Err(Error::ServiceUnavailable));
     }

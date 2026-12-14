@@ -349,6 +349,7 @@ fn decode(image: &[u8]) -> Result<State, Error> {
 
 #[cfg(test)]
 mod tests {
+    use crate::managed_trust::fixture_fs;
     use std::fs::{self, File};
 
     use super::*;
@@ -359,8 +360,8 @@ mod tests {
     const CA: &[u8] = include_bytes!("../../../tests/fixtures/ca.pem");
 
     fn fixture() -> (tempfile::TempDir, File) {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
-        fs::create_dir(dir.path().join("state")).unwrap();
+        let dir = fixture_fs::root();
+        fixture_fs::create_dir(dir.path().join("state")).unwrap();
         let root = File::open(dir.path()).unwrap();
         (dir, root)
     }
@@ -374,11 +375,11 @@ mod tests {
     }
 
     fn write_image(dir: &tempfile::TempDir, image: &Value) {
-        fs::write(image_path(dir), serde_json::to_vec(image).unwrap()).unwrap();
+        fixture_fs::write(image_path(dir), serde_json::to_vec(image).unwrap()).unwrap();
     }
 
     fn write_raw(dir: &tempfile::TempDir, image: &[u8]) {
-        fs::write(image_path(dir), image).unwrap();
+        fixture_fs::write(image_path(dir), image).unwrap();
     }
 
     fn image_of(pending: Value, finished: Value) -> Value {

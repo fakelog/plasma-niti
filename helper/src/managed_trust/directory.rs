@@ -286,6 +286,7 @@ fn write_all(file: &OwnedFd, mut content: &[u8]) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::managed_trust::fixture_fs;
     use std::fs as std_fs;
     use std::fs::File;
     use std::os::unix::fs::{symlink, PermissionsExt};
@@ -297,8 +298,8 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let root = tempfile::tempdir_in("/tmp").expect("fixture root");
-            std_fs::create_dir(root.path().join("managed")).expect("managed");
+            let root = fixture_fs::root();
+            fixture_fs::create_dir(root.path().join("managed")).expect("managed");
             Fixture { root }
         }
 
@@ -326,7 +327,7 @@ mod tests {
         for name in ["", ".", "..", "../escape", "managed/../managed", "niti\0"] {
             assert_eq!(Directory::open(&parent, name).err(), Some(Error::InvalidArg));
         }
-        std_fs::write(fixture.root.path().join("file"), b"x").expect("file");
+        fixture_fs::write(fixture.root.path().join("file"), b"x").expect("file");
         symlink(fixture.managed(), fixture.root.path().join("link")).expect("link");
         assert_eq!(Directory::open(&parent, "missing").err(), Some(Error::NotFound));
         assert_eq!(Directory::open(&parent, "file").err(), Some(Error::Conflict));
@@ -355,10 +356,10 @@ mod tests {
         let fixture = Fixture::new();
         let dir = fixture.open("managed");
         let sentinel = fixture.root.path().join("sentinel");
-        std_fs::write(&sentinel, b"sentinel").expect("sentinel");
+        fixture_fs::write(&sentinel, b"sentinel").expect("sentinel");
         symlink(&sentinel, fixture.path("pinned.pem")).expect("symlink");
         std_fs::hard_link(&sentinel, fixture.path("linked.pem")).expect("hardlink");
-        std_fs::create_dir(fixture.path("nested")).expect("directory");
+        fixture_fs::create_dir(fixture.path("nested")).expect("directory");
         rustix::fs::mkfifoat(&dir.dir, "fifo", Mode::RUSR | Mode::WUSR).expect("fifo");
 
         for name in ["pinned.pem", "linked.pem", "nested", "fifo"] {
@@ -377,7 +378,7 @@ mod tests {
         let fixture = Fixture::new();
         let dir = fixture.open("managed");
         let name = "candidate.pem";
-        std_fs::write(fixture.path(name), b"candidate").unwrap();
+        fixture_fs::write(fixture.path(name), b"candidate").unwrap();
         let entry = fs::statat(&dir.dir, name, AtFlags::SYMLINK_NOFOLLOW).unwrap();
         std_fs::remove_file(fixture.path(name)).unwrap();
         assert_eq!(dir.read_inspected(name, &entry), Err(Error::NotFound));
@@ -403,7 +404,7 @@ mod tests {
     #[test]
     fn directory_namespace_is_identified_by_the_open_descriptor() {
         let fixture = Fixture::new();
-        std_fs::create_dir(fixture.root.path().join("other")).expect("other");
+        fixture_fs::create_dir(fixture.root.path().join("other")).expect("other");
         let mut first = fixture.open("managed");
         let mut second = fixture.open("managed");
         let other = fixture.open("other");

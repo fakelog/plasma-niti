@@ -4,6 +4,8 @@ use std::fs::File;
 #[cfg(test)]
 use std::fs;
 #[cfg(test)]
+use super::fixture_fs;
+#[cfg(test)]
 use std::os::unix::fs::{symlink, PermissionsExt};
 #[cfg(test)]
 use std::path::Path;
@@ -306,9 +308,9 @@ impl Backend for FixtureBackend {
 
 #[cfg(test)]
 fn fixture() -> (tempfile::TempDir, File) {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = fixture_fs::root();
     for name in ["source", "anchors", "effective", "secondary", "state"] {
-        fs::create_dir(dir.path().join(name)).unwrap();
+        fixture_fs::create_dir(dir.path().join(name)).unwrap();
     }
     let root = File::open(dir.path()).unwrap();
     (dir, root)
@@ -346,7 +348,7 @@ fn receipt_lookup_never_repairs_or_bypasses_an_unsettled_journal() {
     let pending = fs::read(&path).unwrap();
     assert_eq!(read_receipt(&root, &request), Err(Error::ServiceUnavailable));
     assert_eq!(fs::read(&path).unwrap(), pending);
-    fs::write(&path, b"{").unwrap();
+    fixture_fs::write(&path, b"{").unwrap();
     assert_eq!(read_receipt(&root, &request), Err(Error::ServiceUnavailable));
     assert_eq!(fs::read(&path).unwrap(), b"{");
 }
@@ -377,7 +379,7 @@ fn process_exit_preserves_only_committed_publications() {
 
     for phase in ["pending", "committed"] {
         let (dir, root) = fixture();
-        fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
+        fixture_fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap());
         child.env_clear();
         if let Some(search_path) = std::env::var_os("LD_LIBRARY_PATH") {
@@ -418,7 +420,7 @@ fn published_but_uncommitted_anchor_is_not_trusted_after_reopen() {
     // Closing handles models restart, not loss of the freshly created namespace.
     for completed_steps in 0..=3 {
         let (dir, root) = fixture();
-        fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
+        fixture_fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
         let mut backend = FixtureBackend::open(&root, true).unwrap();
         let add = change("interrupted", true);
         if completed_steps >= 1 {
@@ -457,7 +459,7 @@ fn published_but_uncommitted_anchor_is_not_trusted_after_reopen() {
 fn finished_write_replays_after_reopen_without_reapplying() {
     let (dir, root) = fixture();
     let source = anchor_file(dir.path(), "source");
-    fs::write(&source, CA).unwrap();
+    fixture_fs::write(&source, CA).unwrap();
     let add = change("../opaque-token", true);
     let mut backend = FixtureBackend::open(&root, true).unwrap();
     assert_eq!(transaction::set_trust(&mut backend, &add), Ok(Outcome::Applied));
@@ -489,7 +491,7 @@ fn finished_write_replays_after_reopen_without_reapplying() {
         Err(Error::NotFound)
     );
     drop(reopened);
-    fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
+    fixture_fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
     let mut reopened = FixtureBackend::open(&root, false).unwrap();
     assert_eq!(
         transaction::set_trust(&mut reopened, &change("missing", true)),
@@ -504,8 +506,8 @@ fn failed_orphan_removal_restores_exact_bytes_and_persists_failure() {
     let previous = [CA, b"\n"].concat();
     let anchor = anchor_file(dir.path(), "anchors");
     let effective = anchor_file(dir.path(), "effective");
-    fs::write(&anchor, &previous).unwrap();
-    fs::write(&effective, &previous).unwrap();
+    fixture_fs::write(&anchor, &previous).unwrap();
+    fixture_fs::write(&effective, &previous).unwrap();
     let mut backend = FixtureBackend::open(&root, true).unwrap();
     backend.reject_refresh = true;
     let remove = change("remove", false);
@@ -523,7 +525,7 @@ fn denied_output_write_blocks_new_changes_until_recovery() {
     let source = anchor_file(dir.path(), "source");
     let anchor = anchor_file(dir.path(), "anchors");
     let effective = anchor_file(dir.path(), "effective");
-    fs::write(&source, CA).unwrap();
+    fixture_fs::write(&source, CA).unwrap();
     fs::set_permissions(&source, fs::Permissions::from_mode(0o400)).unwrap();
     fs::set_permissions(source.parent().unwrap(), fs::Permissions::from_mode(0o500)).unwrap();
     let mut backend = FixtureBackend::open(&root, true).unwrap();
@@ -567,10 +569,10 @@ fn partial_removal_blocks_writes_until_both_outputs_recover_without_touching_for
     let independent = output.join("independent.pem");
     let link = output.join("other.0");
     let broken = output.join("missing.0");
-    fs::write(&independent, CA).unwrap();
+    fixture_fs::write(&independent, CA).unwrap();
     symlink("independent.pem", &link).unwrap();
     symlink("missing.pem", &broken).unwrap();
-    fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
+    fixture_fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
     let mut backend = FixtureBackend::open(&root, true).unwrap();
     assert_eq!(transaction::set_trust(&mut backend, &change("add", true)), Ok(Outcome::Applied));
     let previous = fs::read(anchor_file(dir.path(), "anchors")).unwrap();
@@ -614,8 +616,8 @@ fn interrupted_rollback_refuses_unsafe_output_until_repaired() {
     let anchor = anchor_file(dir.path(), "anchors");
     let effective = anchor_file(dir.path(), "effective");
     let sentinel = dir.path().join("sentinel");
-    fs::write(&anchor, CA).unwrap();
-    fs::write(&sentinel, b"unrelated").unwrap();
+    fixture_fs::write(&anchor, CA).unwrap();
+    fixture_fs::write(&sentinel, b"unrelated").unwrap();
     symlink(&sentinel, &effective).unwrap();
     let remove = change("remove", false);
     let mut backend = FixtureBackend::open(&root, true).unwrap();
@@ -644,11 +646,11 @@ fn refresh_does_not_replace_or_remove_a_different_certificate() {
         let (dir, root) = fixture();
         let anchor = anchor_file(dir.path(), "anchors");
         let effective = anchor_file(dir.path(), "effective");
-        fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
+        fixture_fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
         if !trusted {
-            fs::write(&anchor, CA).unwrap();
+            fixture_fs::write(&anchor, CA).unwrap();
         }
-        fs::write(&effective, OTHER_CERT).unwrap();
+        fixture_fs::write(&effective, OTHER_CERT).unwrap();
         let mut backend = FixtureBackend::open(&root, true).unwrap();
         assert_eq!(
             transaction::set_trust(&mut backend, &change("change", trusted)),
@@ -665,7 +667,7 @@ fn replacing_state_directory_does_not_allow_another_writer() {
     let backend = FixtureBackend::open(&root, true).unwrap();
     let state = dir.path().join("state");
     fs::rename(&state, dir.path().join("old-state")).unwrap();
-    fs::create_dir(&state).unwrap();
+    fixture_fs::create_dir(&state).unwrap();
     assert_eq!(
         FixtureBackend::open(&root, true).err(),
         Some(Error::ServiceUnavailable)
@@ -678,7 +680,7 @@ fn replacing_state_directory_does_not_allow_another_writer() {
 #[test]
 fn fence_late_dispatch_mismatch_new_token_serialized() {
     let (dir, root) = fixture();
-    fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
+    fixture_fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
     let add = change("fence", true);
     let mismatched = change("fence", false);
     let other = change("other", true);
@@ -707,7 +709,7 @@ fn fence_late_dispatch_mismatch_new_token_serialized() {
 #[test]
 fn committed_receipt_replays_exact_applied_zero_refresh_on_resolve() {
     let (dir, root) = fixture();
-    fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
+    fixture_fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
     let add = change("committed", true);
 
     let mut backend = FixtureBackend::open(&root, true).unwrap();
@@ -728,10 +730,10 @@ fn committed_receipt_replays_exact_applied_zero_refresh_on_resolve() {
 #[test]
 fn interrupted_removal_resolve_returns_stored_failed_after_compensation() {
     let (dir, root) = fixture();
-    fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
+    fixture_fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
     let previous = [CA, b"\n"].concat();
-    fs::write(anchor_file(dir.path(), "anchors"), &previous).unwrap();
-    fs::write(anchor_file(dir.path(), "effective"), &previous).unwrap();
+    fixture_fs::write(anchor_file(dir.path(), "anchors"), &previous).unwrap();
+    fixture_fs::write(anchor_file(dir.path(), "effective"), &previous).unwrap();
 
     let mut backend = FixtureBackend::open(&root, true).unwrap();
     let remove = change("remove", false);
@@ -761,7 +763,7 @@ fn interrupted_removal_resolve_returns_stored_failed_after_compensation() {
 #[test]
 fn resolve_unavailable_journal_fails_closed_no_second_writer_while_locked() {
     let (dir, root) = fixture();
-    fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
+    fixture_fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
     let missing = change("missing-journal", true);
 
     let mut backend = FixtureBackend::open(&root, true).unwrap();
