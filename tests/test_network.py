@@ -1,9 +1,11 @@
-"""M2 contract fixtures. No bus, provider process or network is used."""
+"""M2 contract fixtures. No real bus, provider or network is used."""
 import io
 import json
+import secrets
+import subprocess
 import sys
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import ANY, Mock, call, patch
 
@@ -386,24 +388,45 @@ class Contracts(unittest.TestCase):
 
     def test_unconfirmed_association_does_not_save_a_password_or_report_success(self):
         self.api.link.update(READY)
-        output = io.StringIO()
+        marker = secrets.token_hex(16)
+        run = subprocess.run
+        probe = """
+import sys
+from pathlib import Path
+data = sys.stdin.buffer.read()
+value = data.rstrip(b'\\n')
+assert value and data == value + b'\\n'
+assert value not in Path('/proc/self/cmdline').read_bytes()
+assert value not in Path('/proc/self/environ').read_bytes()
+sys.stdout.buffer.write(value)
+sys.stderr.buffer.write(value)
+sys.exit(int(sys.argv[1]))
+"""
 
         def associate(cmd, **kwargs):
-            self.assertEqual(cmd, ["iwctl", "station", "wlan0", "connect", "Lab"])
-            self.api.station_props.update(State="connected", ConnectedNetwork="/net")
-            self.api.dhcp_state = "bound"
-            return 0, "", ""
+            result = run([sys.executable, "-I", "-B", "-c", probe, str(status), *cmd], **kwargs)
+            observed.append(cmd == ["iwctl", "station", "wlan0", "connect", "Lab"]
+                            and result.returncode == status and result.stdout == result.stderr == marker)
+            if result.returncode == 0:
+                self.api.station_props.update(State="connected", ConnectedNetwork="/net")
+                self.api.dhcp_state = "bound"
+            return result
 
-        with (patch("niti.network.Providers", return_value=self.api),
-              patch.object(backend, "run_cmd", side_effect=associate),
-              patch.object(backend, "niti_secrets") as store,
-              patch.object(sys, "argv", ["backend.py", "wifi_connect", "Lab", "wlan0", "--stdin"]),
-              patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"fixture"))),
-              redirect_stdout(output)):
-            store.available.return_value = True
-            backend.main()
-        self.assertEqual(json.loads(output.getvalue()), {"success": False, "error": "dhcp_unconfirmed"})
-        store.store.assert_not_called()
+        for status, error in [(4, "association_failed"), (0, "dhcp_unconfirmed")]:
+            observed = []
+            output, diagnostics = io.StringIO(), io.StringIO()
+            with (patch("niti.network.Providers", return_value=self.api),
+                  patch.object(backend.subprocess, "run", associate),
+                  patch.object(backend, "niti_secrets") as store,
+                  patch.object(sys, "argv", ["backend.py", "wifi_connect", "Lab", "wlan0", "--stdin"]),
+                  patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(marker.encode()))),
+                  redirect_stdout(output), redirect_stderr(diagnostics)):
+                store.available.return_value = True
+                backend.main()
+            self.assertEqual(observed, [True])
+            self.assertFalse(diagnostics.getvalue())
+            self.assertTrue(json.loads(output.getvalue()) == {"success": False, "error": error})
+            self.assertFalse(store.store.called)
 
     def test_address_without_routable_state_is_not_readiness(self):
         self.api.steps = [{"AdministrativeState": "configured", "OperationalState": "routable",
