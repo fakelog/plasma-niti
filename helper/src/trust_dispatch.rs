@@ -4,6 +4,15 @@ use niti_helper::{
 };
 use nix::unistd::{geteuid, getuid, User};
 
+pub(super) fn initialize() -> Result<(), Error> {
+    if std::env::args_os().len() != 2 || std::env::var_os("PKEXEC_UID").is_some()
+        || !getuid().is_root() || !geteuid().is_root()
+    {
+        return Err(Error::Failed);
+    }
+    niti_helper::managed_trust::initialize_system_journal()
+}
+
 fn initiator(raw: &str) -> Result<u32, Error> {
     let uid = raw.parse::<u32>().map_err(|_| Error::Failed)?;
     if uid == 0 || uid == u32::MAX || uid.to_string() != raw {

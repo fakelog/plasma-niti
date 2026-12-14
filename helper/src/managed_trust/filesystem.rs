@@ -39,6 +39,37 @@ fn lock_arch_store(root: &File) -> Result<Directory, Error> {
     Ok(store)
 }
 
+#[cfg(any(test, feature = "trust-arch"))]
+pub(super) fn initialize_arch(root: &File, gid: rustix::process::Gid) -> Result<(), Error> {
+    use rustix::fs::{fchmod, fchown, fgetxattr, Mode};
+    use rustix::io::Errno;
+
+    let parent = open_directory(root, "/var/lib")?;
+    // With inherited ACLs the group mode bits control the mask, not the reader.
+    match fgetxattr(&parent, "system.posix_acl_default", &mut [0u8; 1][..]) {
+        Err(Errno::NODATA | Errno::NOTSUP) => {}
+        _ => return Err(Error::Conflict),
+    }
+    let ca = open_directory(root, "/etc/ca-certificates")?;
+    match Directory::open(&ca, WORK) {
+        Err(Error::NotFound) => {}
+        _ => return Err(Error::Conflict),
+    }
+    // Exclusive creation is the first-install boundary. An interrupted setup
+    // must never turn into permission to recreate a lost journal.
+    let mut store = parent.create_private("niti-trust")?;
+    store.lock_exclusive()?;
+    let state = store.create_private("state")?;
+    for dir in [&store, &state] {
+        fchown(dir, None, Some(gid)).map_err(|_| Error::Failed)?;
+    }
+    fchmod(&state, Mode::from_raw_mode(0o2750)).map_err(|_| Error::Failed)?;
+    state.sync()?;
+    Journal::initialize(state)?;
+    fchmod(&store, Mode::from_raw_mode(0o750)).map_err(|_| Error::Failed)?;
+    store.sync()
+}
+
 fn arch_state(store: &Directory) -> Result<Directory, Error> {
     let state = Directory::open(store, "state")?;
     let parent = rustix::fs::fstat(store).map_err(|_| Error::ServiceUnavailable)?;
@@ -464,6 +495,58 @@ fn receipt_lookup_never_repairs_or_bypasses_an_unsettled_journal() {
     fixture_fs::write(&path, b"{").unwrap();
     assert_eq!(read_receipt(&root, &request), Err(Error::ServiceUnavailable));
     assert_eq!(fs::read(&path).unwrap(), b"{");
+}
+
+#[test]
+#[cfg(feature = "arch-integration")]
+fn inherited_acl_cannot_redirect_journal_access() {
+    let tree = fixture_fs::root();
+    let base = tree.path();
+    let parent = base.join("var/lib");
+    fixture_fs::create_dir_all(&parent).unwrap();
+    fixture_fs::create_dir_all(base.join("etc/ca-certificates")).unwrap();
+    assert!(std::process::Command::new("/usr/bin/setfacl")
+        .args(["-m", "d:g::---,d:g:0:r-x"])
+        .arg(&parent).status().unwrap().success());
+    let root = File::open(base).unwrap();
+    assert_eq!(initialize_arch(&root, rustix::process::getegid()), Err(Error::Conflict));
+    assert!(!parent.join("niti-trust").try_exists().unwrap());
+}
+
+#[test]
+fn initial_arch_setup_never_repairs_a_lost_or_interrupted_store() {
+    use std::os::unix::fs::MetadataExt;
+
+    let tree = fixture_fs::root();
+    let base = tree.path();
+    let root = File::open(base).unwrap();
+    let gid = rustix::process::getegid();
+    fixture_fs::create_dir_all(base.join("var/lib")).unwrap();
+    fixture_fs::create_dir_all(base.join("etc/ca-certificates")).unwrap();
+    let store = base.join("var/lib/niti-trust");
+    let state = store.join("state");
+    let journal = state.join("journal.json");
+    let work = base.join("etc/ca-certificates/.niti-work");
+    fixture_fs::create_dir(&work).unwrap();
+    assert_eq!(initialize_arch(&root, gid), Err(Error::Conflict));
+    assert!(!store.try_exists().unwrap());
+    fs::rename(&work, base.join("old-work")).unwrap();
+    initialize_arch(&root, gid).unwrap();
+    for (path, mode) in [(&store, 0o750), (&state, 0o2750), (&journal, 0o640)] {
+        let metadata = path.metadata().unwrap();
+        assert_eq!(metadata.mode() & 0o7777, mode);
+        assert_eq!(metadata.gid(), gid.as_raw());
+    }
+    assert_eq!(read_arch_receipt(&root, &change("new", true)), Ok(None));
+    let original = journal.metadata().unwrap().ino();
+    assert!(initialize_arch(&root, gid).is_err());
+    assert_eq!(journal.metadata().unwrap().ino(), original);
+    fs::rename(&journal, base.join("saved")).unwrap();
+    assert!(initialize_arch(&root, gid).is_err());
+    assert!(!journal.try_exists().unwrap());
+    fs::rename(&state, base.join("old-state")).unwrap();
+    assert!(initialize_arch(&root, gid).is_err());
+    assert!(!state.try_exists().unwrap());
 }
 
 #[test]

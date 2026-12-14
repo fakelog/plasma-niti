@@ -47,6 +47,25 @@ pub fn read_system_receipt(change: &transaction::Change) -> Result<Option<transa
 }
 
 #[cfg(feature = "trust-arch")]
+pub fn initialize_system_journal() -> Result<(), Error> {
+    use nix::unistd::{Group, User};
+
+    if !rustix::process::geteuid().is_root() || !rustix::process::getuid().is_root() {
+        return Err(Error::Failed);
+    }
+    let reader = User::from_name("niti-trust")
+        .map_err(|_| Error::ServiceUnavailable)?
+        .filter(|user| !user.uid.is_root())
+        .ok_or(Error::ServiceUnavailable)?;
+    let group = Group::from_name("niti-trust")
+        .map_err(|_| Error::ServiceUnavailable)?
+        .filter(|group| group.gid == reader.gid && group.gid.as_raw() != 0)
+        .ok_or(Error::ServiceUnavailable)?;
+    let gid = rustix::process::Gid::from_raw(group.gid.as_raw());
+    filesystem::initialize_arch(&std::fs::File::from(reader::system_root()?), gid)
+}
+
+#[cfg(feature = "trust-arch")]
 pub fn open_system_writer(change: &transaction::Change, resolve_only: bool) -> Result<Box<filesystem::ArchBackend>, Error> {
     if !rustix::process::geteuid().is_root() {
         return Err(Error::Failed);

@@ -17,6 +17,17 @@ fn main() -> ExitCode {
         }
     };
 
+    #[cfg(feature = "trust-arch")]
+    if group == "--initialize-trust" {
+        return match trust_dispatch::initialize() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => {
+                eprintln!("Не удалось создать начальный журнал доверия.");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let mut raw = String::new();
     if std::io::stdin().read_to_string(&mut raw).is_err() {
         print_reply(Reply::err(Error::InvalidRequest, "Не удалось прочитать тело запроса."));
