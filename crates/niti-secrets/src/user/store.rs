@@ -1,5 +1,6 @@
 //! Blocking libsecret adapter for the per-user worker, not the system daemon.
 use crate::{Buffer, Failure, LIMIT};
+use futures::{FutureExt, StreamExt};
 use std::ffi::{c_char, c_int, CString};
 use tokio::sync::oneshot;
 
@@ -32,9 +33,26 @@ impl WifiPsk {
     /// The provider reports confirmed connectivity, not merely association or launch.
     pub async fn connect(
         self,
-        mut channel: super::UserChannel,
+        channel: super::UserChannel,
         start: impl FnOnce(&[u8]) -> Result<oneshot::Receiver<Result<(), Failure>>, Failure>,
     ) -> Result<(), Failure> {
+        self.connect_checked(channel, |value| {
+            let result = start(value)?;
+            Ok(async move {
+                result.await.map_err(|_| Failure::ServiceUnavailable)??;
+                Ok(None)
+            })
+        }).await
+    }
+
+    pub(super) async fn connect_checked<F>(
+        self,
+        mut channel: super::UserChannel,
+        start: impl FnOnce(&[u8]) -> Result<F, Failure>,
+    ) -> Result<(), Failure>
+    where
+        F: std::future::Future<Output = Result<Option<super::network_manager::activation::Verified>, Failure>>,
+    {
         let (buffer, size) = channel.read().await?;
         if !valid(&buffer.0[..size]) {
             return Err(Failure::InvalidArg);
@@ -42,24 +60,32 @@ impl WifiPsk {
         let confirmation = start(&buffer.0[..size])?;
         let worker = tokio::runtime::Handle::current();
         let (ready, waiting) = oneshot::channel();
-        let (send, receive) = oneshot::channel();
+        let (send, receive) = oneshot::channel::<(super::UserChannel, futures::stream::BoxStream<'static, ()>)>();
         let save = async {
-            confirmation.await.map_err(|_| Failure::ServiceUnavailable)??;
+            let verified = confirmation.await?;
             // Reserve a worker before the final authorization check, not after it.
             let task = worker.spawn_blocking(move || {
                 ready.send(()).map_err(|_| Failure::Cancelled)?;
-                let (bytes, len): (Box<Buffer>, usize) =
-                    receive.blocking_recv().map_err(|_| Failure::Cancelled)?;
-                self.save(&bytes.0[..len])
+                let (mut channel, mut changes) = receive.blocking_recv().map_err(|_| Failure::Cancelled)?;
+                channel.pending.check_live()?;
+                if channel.changes.next().now_or_never().is_some()
+                    || changes.next().now_or_never().is_some()
+                {
+                    return Err(Failure::AuthRequired);
+                }
+                self.save(&buffer.0[..size])
             });
             waiting.await.map_err(|_| Failure::ServiceUnavailable)?;
             super::UserChannel::revalidate(
                 &channel.connection, &channel.sender, channel.uid, &channel.session,
             ).await?;
-            Ok::<_, Failure>(task)
+            let changes = match verified {
+                Some(activation) => activation.recheck().await?,
+                None => futures::stream::pending().boxed(),
+            };
+            Ok::<_, Failure>((task, changes))
         };
-        use futures::{FutureExt, StreamExt};
-        let task = tokio::select! {
+        let (task, provider_changes) = tokio::select! {
             biased;
             _ = &mut channel.pending.cancelled => return Err(Failure::Cancelled),
             _ = channel.changes.next() => return Err(Failure::AuthRequired),
@@ -67,11 +93,7 @@ impl WifiPsk {
             _ = tokio::time::sleep_until(channel.pending.deadline) => return Err(Failure::ServiceUnavailable),
             result = save => result?,
         };
-        channel.pending.check_live()?;
-        if channel.changes.next().now_or_never().is_some() {
-            return Err(Failure::AuthRequired);
-        }
-        send.send((buffer, size)).map_err(|_| Failure::ServiceUnavailable)?;
+        send.send((channel, provider_changes)).map_err(|_| Failure::ServiceUnavailable)?;
         task.await.map_err(|_| Failure::ServiceUnavailable)?
     }
 

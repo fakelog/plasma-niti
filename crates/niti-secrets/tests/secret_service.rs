@@ -6,6 +6,8 @@ use zbus::connection::Builder;
 
 #[path = "../../niti-daemon/tests/common/login_fixture.rs"]
 mod login_fixture;
+#[path = "common/network_manager.rs"]
+mod network_manager;
 use std::{
     fs,
     io::{BufRead, BufReader},
@@ -99,8 +101,9 @@ fn main() {
         assert_eq!(run(b"synthetic-failed", "failed").await, Err(Failure::ServiceUnavailable));
         assert_eq!(run(b"synthetic-cancel", "cancel").await, Err(Failure::Cancelled));
         assert_eq!(run(b"synthetic-inactive", "inactive").await, Err(Failure::AuthRequired));
+        check_activation(&address, &connection, &user, &session, &store).await;
         store.apply(|bytes| {
-            assert!(bytes == "synthetic-замена".as_bytes());
+            assert!(bytes == b"synthetic-confirmed");
             Ok(())
         }).unwrap();
         let control = zbus::Proxy::new(&connection, "org.freedesktop.secrets",
@@ -117,4 +120,106 @@ fn main() {
         assert_eq!(run(b"synthetic-rejected", "ok").await, Err(Failure::ServiceUnavailable));
     });
     assert_eq!(store.apply(reject), Err(Failure::ServiceUnavailable));
+}
+
+struct Active(&'static str);
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Connection.Active")]
+impl Active {
+    #[zbus(property)]
+    fn state(&self) -> u32 { if self.0 == "activating" { 1 } else { 2 } }
+    #[zbus(property)]
+    fn connection(&self) -> zbus::OwnedObjectPath {
+        (if self.0 == "profile" { "/other" } else { network_manager::PATH }).try_into().unwrap()
+    }
+    #[zbus(property)]
+    fn uuid(&self) -> &str { if self.0 == "uuid" { "other" } else { network_manager::UUID } }
+    #[zbus(property)]
+    fn devices(&self) -> Vec<zbus::OwnedObjectPath> {
+        vec![(if self.0 == "device" { "/other" } else { network_manager::DEVICE }).try_into().unwrap()]
+    }
+}
+
+async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus::Connection,
+                          session: &login_fixture::Session, store: &WifiPsk) {
+    use network_manager::*;
+    use niti_secrets::user::network_manager::Agent;
+    let provider = Builder::address(address).build().await.unwrap();
+    let device = Device::default();
+    let (registered, mut registrations) = tokio::sync::mpsc::unbounded_channel();
+    let server = provider.object_server();
+    server.at("/org/freedesktop/NetworkManager/AgentManager", Registry(registered)).await.unwrap();
+    server.at("/org/freedesktop/NetworkManager/Settings", Manager).await.unwrap();
+    server.at(PATH, Saved).await.unwrap();
+    server.at(DEVICE, device.clone()).await.unwrap();
+    provider.request_name(NAME).await.unwrap();
+    let uid = rustix::process::getuid().as_raw();
+    for (path, invalid) in [
+        ("/wired", Device { kind: 1, ..Device::default() }),
+        ("/unmanaged", Device { managed: false, ..Device::default() }),
+        ("/busy", Device { active: std::sync::Mutex::new(Some("/existing")).into(), ..Device::default() }),
+    ] {
+        server.at(path, invalid).await.unwrap();
+        let grant = Authorization::granted();
+        let (_fd, _lease, channel) = UserChannel::open(
+            broker, user.unique_name().unwrap().clone(), uid, &grant, 10000,
+        ).await.unwrap();
+        let dedicated = Builder::address(address).build().await.unwrap();
+        let result = Agent::register(dedicated, uid, UUID, "Lab", path.try_into().unwrap(),
+            channel, oneshot::channel().1).await;
+        assert!(matches!(result, Err(Failure::AuthRequired)), "{path}");
+        assert!(registrations.try_recv().is_err());
+    }
+    for (case, active) in [("activating", "/a1"), ("profile", "/a2"), ("uuid", "/a3"),
+                           ("device", "/a4"), ("replaced", "/a5"), ("lost", "/a6"),
+                           ("invalidated", "/a7"), ("ok", "/a8")] {
+        server.at(active, Active(case)).await.unwrap();
+        *device.active.lock().unwrap() = None;
+        let grant = Authorization::granted();
+        let (writer, _lease, channel) = UserChannel::open(
+            broker, user.unique_name().unwrap().clone(), uid, &grant, 10000,
+        ).await.unwrap();
+        let (confirm, confirmation) = oneshot::channel();
+        let dedicated = Builder::address(address).build().await.unwrap();
+        let (agent, result) = Agent::register(dedicated, uid, UUID, "Lab", DEVICE.try_into().unwrap(),
+            channel, confirmation).await.unwrap();
+        let name = registrations.try_recv().unwrap();
+        let proxy = zbus::Proxy::new(&provider, name.as_str(), "/org/freedesktop/NetworkManager/SecretAgent",
+            "org.freedesktop.NetworkManager.SecretAgent").await.unwrap();
+        let value = if case == "ok" { "synthetic-confirmed" } else { "synthetic-rejected" };
+        fs::File::from(writer).write_all(value.as_bytes()).unwrap();
+        let path: zbus::OwnedObjectPath = PATH.try_into().unwrap();
+        let data: Reply = proxy.call("GetSecrets", &(Saved.get_settings(), path, SECURITY,
+            Vec::<String>::new(), 1u32)).await.unwrap();
+        assert!(data[SECURITY]["psk"].downcast_ref::<&str>().unwrap() == value);
+        *device.active.lock().unwrap() = Some(if case == "replaced" { "/other" } else { active });
+        let (entered, paused) = oneshot::channel();
+        let (resume, waiting) = oneshot::channel();
+        let pause = matches!(case, "lost" | "invalidated");
+        if pause {
+            *session.pause.lock().unwrap() = Some((entered, waiting));
+        }
+        confirm.send(Ok(active.try_into().unwrap())).unwrap();
+        if pause {
+            tokio::time::timeout(std::time::Duration::from_secs(10), paused).await.unwrap().unwrap();
+            if case == "lost" {
+                *device.active.lock().unwrap() = None;
+            } else {
+                let changed = std::collections::HashMap::<String, zbus::OwnedVariant>::new();
+                provider.emit_signal(None::<&str>, active, "org.freedesktop.DBus.Properties",
+                    "PropertiesChanged", &("org.freedesktop.NetworkManager.Connection.Active",
+                    changed, vec!["State"])).await.unwrap();
+            }
+            let _ = resume.send(());
+        }
+        let expected = if case == "ok" { Ok(()) } else { Err(Failure::AuthRequired) };
+        assert_eq!(result.await.unwrap(), expected, "{case}");
+        agent.close().await;
+        if case != "ok" {
+            store.apply(|bytes| {
+                assert!(bytes == "synthetic-замена".as_bytes());
+                Ok(())
+            }).unwrap();
+        }
+    }
 }

@@ -1,4 +1,4 @@
-use super::{Failure, Profile, Settings, UserChannel, SECURITY};
+use super::{activation::Activation, Failure, Profile, Settings, UserChannel, SECURITY};
 use crate::user::store::WifiPsk;
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::oneshot;
@@ -11,11 +11,13 @@ const REQUEST_NEW: u32 = 2;
 const USER_REQUESTED: u32 = 4;
 
 type Outcome = Result<(), Failure>;
+type Confirmation = oneshot::Receiver<Result<OwnedObjectPath, Failure>>;
 
 struct Request {
     profile: Profile,
     channel: UserChannel,
-    confirmation: oneshot::Receiver<Outcome>,
+    activation: Activation,
+    confirmation: Confirmation,
     finished: oneshot::Sender<Outcome>,
 }
 
@@ -47,10 +49,12 @@ impl Agent {
         provider_uid: u32,
         uuid: &str,
         ssid: &str,
+        device: OwnedObjectPath,
         channel: UserChannel,
-        confirmation: oneshot::Receiver<Outcome>,
+        confirmation: Confirmation,
     ) -> Result<(Self, oneshot::Receiver<Outcome>), Failure> {
         let mut profile = Profile::bind(&connection, provider_uid, uuid, ssid).await?;
+        let activation = Activation::bind(&connection, &profile, device).await?;
         let owner = profile.owner.clone();
         let state = Arc::new(Mutex::new(State::Finished));
         let service = Service {
@@ -71,7 +75,7 @@ impl Agent {
         profile.unchanged()?;
         let (finished, result) = oneshot::channel();
         *state.lock().unwrap() = State::Waiting(Box::new(Request {
-            profile, channel, confirmation, finished,
+            profile, channel, activation, confirmation, finished,
         }));
         Ok((Self { connection, state }, result))
     }
@@ -133,14 +137,14 @@ impl Service {
         }
         let state = self.state.upgrade().ok_or_else(denied)?;
         let (cancel, cancelled) = oneshot::channel();
-        let (store, channel, confirmation, finished) = {
+        let (store, channel, activation, confirmation, finished) = {
             let mut guard = state.lock().unwrap();
             let State::Waiting(request) = &*guard else { return Err(denied()) };
             request.profile.validate(&connection).map_err(|_| denied())?;
             let sender = header.sender().ok_or_else(denied)?;
             let State::Waiting(request) = std::mem::replace(&mut *guard, State::Finished)
                 else { unreachable!() };
-            let Request { profile, channel, confirmation, finished } = *request;
+            let Request { profile, channel, activation, confirmation, finished } = *request;
             let prepared = WifiPsk::new(&profile.ssid).and_then(|store| {
                 profile.authorize(sender, &connection_path, &connection, channel)
                     .map(|channel| (store, channel))
@@ -148,7 +152,7 @@ impl Service {
             match prepared {
                 Ok((store, channel)) => {
                     *guard = State::Reading(cancel);
-                    (store, channel, confirmation, finished)
+                    (store, channel, activation, confirmation, finished)
                 }
                 Err(failure) => {
                     let _ = finished.send(Err(failure));
@@ -161,7 +165,7 @@ impl Service {
             let outcome = tokio::select! {
                 biased;
                 _ = cancelled => Err(Failure::Cancelled),
-                result = store.connect(channel, |value| {
+                result = store.connect_checked(channel, |value| {
                     let text = std::str::from_utf8(value).map_err(|_| Failure::InvalidArg)?;
                     let fields = [
                         ("name".to_owned(), Str::from(SECURITY).into()),
@@ -173,7 +177,10 @@ impl Service {
                     }
                     send.send(Settings::from([(SECURITY.to_owned(), fields.into())]))
                         .map_err(|_| Failure::Cancelled)?;
-                    Ok(confirmation)
+                    Ok(async move {
+                        let active = confirmation.await.map_err(|_| Failure::ServiceUnavailable)??;
+                        activation.verify(active).await.map(Some)
+                    })
                 }) => result,
             };
             *state.lock().unwrap() = State::Finished;

@@ -1,65 +1,10 @@
 use super::{client, login_fixture, private_bus::PrivateBus};
-use niti_daemon::api::{text, Dictionary};
+use niti_daemon::api::text;
 use niti_secrets::{user::{network_manager::Profile, UserChannel}, Authorization, Failure};
-use std::{collections::HashMap, io::Write};
-use zbus::{interface, Array, OwnedObjectPath, OwnedVariant, Signature, Variant};
-
-const NAME: &str = "org.freedesktop.NetworkManager";
-const PATH: &str = "/org/freedesktop/NetworkManager/Settings/4";
-const UUID: &str = "ba90ad7e-3c6d-472d-b4cb-8d6bb0218c64";
-const SECURITY: &str = "802-11-wireless-security";
-
-struct Manager;
-
-#[interface(name = "org.freedesktop.NetworkManager.Settings")]
-impl Manager {
-    fn get_connection_by_uuid(&self, _uuid: &str) -> OwnedObjectPath {
-        PATH.try_into().unwrap()
-    }
-}
-
-struct Saved;
-
-#[cfg(feature = "secret-service")]
-struct Registry(tokio::sync::mpsc::UnboundedSender<String>);
-
-#[cfg(feature = "secret-service")]
-#[interface(name = "org.freedesktop.NetworkManager.AgentManager")]
-impl Registry {
-    fn register_with_capabilities(&self, identifier: &str, capabilities: u32,
-                                  #[zbus(header)] header: zbus::message::Header<'_>) {
-        assert!(!identifier.is_empty());
-        assert_eq!(capabilities, 0);
-        self.0.send(header.sender().unwrap().to_string()).unwrap();
-    }
-}
-
-#[interface(name = "org.freedesktop.NetworkManager.Settings.Connection")]
-impl Saved {
-    fn get_settings(&self) -> HashMap<String, Dictionary> {
-        let mut ssid = Array::new(&Signature::from_bytes(b"y").unwrap());
-        for byte in b"Lab" {
-            ssid.append(Variant::from(*byte)).unwrap();
-        }
-        HashMap::from([
-            ("connection".into(), Dictionary::from([
-                ("uuid".into(), text(UUID)), ("type".into(), text("802-11-wireless")),
-            ])),
-            ("802-11-wireless".into(), Dictionary::from([
-                ("ssid".into(), OwnedVariant::try_from(ssid).unwrap()),
-            ])),
-            (SECURITY.into(), Dictionary::from([
-                ("key-mgmt".into(), text("wpa-psk")), ("psk-flags".into(), 1u32.into()),
-            ])),
-        ])
-    }
-
-    #[zbus(signal)]
-    async fn updated(emitter: &zbus::object_server::SignalEmitter<'_>) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    async fn removed(emitter: &zbus::object_server::SignalEmitter<'_>) -> zbus::Result<()>;
-}
+use std::io::Write;
+#[path = "../../../niti-secrets/tests/common/network_manager.rs"]
+mod fixture;
+use fixture::*;
 
 #[tokio::test]
 async fn wifi_secret_is_bound_to_the_selected_profile_and_provider_epoch() {
@@ -129,10 +74,9 @@ async fn wifi_secret_is_bound_to_the_selected_profile_and_provider_epoch() {
 async fn only_network_manager_can_claim_or_cancel_a_single_interactive_request() {
     use niti_secrets::user::network_manager::Agent;
     use tokio::sync::oneshot;
-    use zbus::Proxy;
+    use zbus::{OwnedObjectPath, Proxy};
     const OBJECT: &str = "/org/freedesktop/NetworkManager/SecretAgent";
     const INTERFACE: &str = "org.freedesktop.NetworkManager.SecretAgent";
-    type Reply = HashMap<String, Dictionary>;
     let bus = PrivateBus::start();
     let broker = client(&bus).await;
     let provider = client(&bus).await;
@@ -141,6 +85,7 @@ async fn only_network_manager_can_claim_or_cancel_a_single_interactive_request()
     let login = login_fixture::serve(&broker, uid).await;
     let (registered, mut registrations) = tokio::sync::mpsc::unbounded_channel();
     provider.object_server().at("/org/freedesktop/NetworkManager/AgentManager", Registry(registered)).await.unwrap();
+    provider.object_server().at(DEVICE, Device::default()).await.unwrap();
     provider.object_server().at("/org/freedesktop/NetworkManager/Settings", Manager).await.unwrap();
     provider.object_server().at(PATH, Saved).await.unwrap();
     provider.request_name(NAME).await.unwrap();
@@ -152,7 +97,8 @@ async fn only_network_manager_can_claim_or_cancel_a_single_interactive_request()
             &broker, user.unique_name().unwrap().clone(), uid, &grant, 10000,
         ).await.unwrap();
         let (confirm, confirmation) = oneshot::channel();
-        let (agent, result) = Agent::register(client(&bus).await, uid, UUID, "Lab", channel, confirmation).await.unwrap();
+        let (agent, result) = Agent::register(client(&bus).await, uid, UUID, "Lab",
+            DEVICE.try_into().unwrap(), channel, confirmation).await.unwrap();
         let name = registrations.try_recv().unwrap();
         let nm = Proxy::new(&provider, name.as_str(), OBJECT, INTERFACE).await.unwrap();
         let other = Proxy::new(&user, name.as_str(), OBJECT, INTERFACE).await.unwrap();

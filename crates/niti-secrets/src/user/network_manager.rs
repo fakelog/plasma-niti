@@ -13,6 +13,8 @@ type Settings = HashMap<String, HashMap<String, OwnedVariant>>;
 #[cfg(feature = "secret-service")]
 mod agent;
 #[cfg(feature = "secret-service")]
+pub(super) mod activation;
+#[cfg(feature = "secret-service")]
 pub use agent::Agent;
 
 pub struct Profile {
