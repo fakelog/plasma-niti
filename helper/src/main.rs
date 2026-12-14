@@ -5,6 +5,9 @@ use niti_helper::{cert, errors, trust, vpn};
 
 use errors::{Error, Reply};
 
+#[cfg(feature = "trust-arch")]
+mod trust_dispatch;
+
 fn main() -> ExitCode {
     let group = match std::env::args().nth(1) {
         Some(g) => g,
@@ -21,6 +24,17 @@ fn main() -> ExitCode {
     }
 
     let reply = match errors::parse_request(&raw) {
+        #[cfg(feature = "trust-arch")]
+        Ok(request) if group == "trust" => {
+            if request.action != "trust_dispatch" || std::env::args_os().len() != 2 {
+                Reply::from_error(Error::InvalidRequest)
+            } else {
+                match trust_dispatch::run(&raw) {
+                    Ok(()) => Reply::ok(serde_json::json!({})),
+                    Err(err) => Reply::from_error(err),
+                }
+            }
+        }
         Ok(request) => dispatch(&group, request),
         Err(err) => Reply::err(err, "Тело запроса не является корректным JSON-объектом."),
     };
@@ -40,6 +54,7 @@ fn dispatch(group: &str, request: errors::Request) -> Reply {
         "vpn-read" => vpn::handle_read(request),
         "cert" => cert::handle(request),
         "cert-read" => cert::handle_read(request),
+        #[cfg(not(feature = "trust-arch"))]
         "trust" => trust::handle(request),
         "trust-read" => trust::handle_read(request),
         _ => Reply::err(Error::InvalidRequest, "Неизвестная группа операций."),

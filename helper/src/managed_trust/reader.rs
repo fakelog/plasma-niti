@@ -10,6 +10,19 @@ use super::{directory::Directory, inventory, ManagedCandidate};
 /// Fixed provider input for verified CAs; Niti never writes into this tree.
 pub(super) const PROVIDER_CANDIDATES: &str = "/etc/niti/providers.d/trust-store/candidates";
 
+pub(super) fn system_root() -> Result<OwnedFd, Error> {
+    let root = fs::open(
+        "/",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| Error::ServiceUnavailable)?;
+    if fs::fstat(&root).map_err(|_| Error::ServiceUnavailable)?.st_uid != 0 {
+        return Err(Error::ServiceUnavailable);
+    }
+    Ok(root)
+}
+
 #[derive(Clone, Copy)]
 enum Source {
     Legacy,
@@ -38,19 +51,6 @@ pub fn read_system_inventory() -> Result<Vec<ManagedCandidate>, Error> {
 /// grant authority to change a matching anchor.
 pub fn read_provider_inventory() -> Result<Vec<ManagedCandidate>, Error> {
     read_inventory(Source::Provider)
-}
-
-fn system_root() -> Result<OwnedFd, Error> {
-    let root = fs::open(
-        "/",
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|_| Error::ServiceUnavailable)?;
-    if fs::fstat(&root).map_err(|_| Error::ServiceUnavailable)?.st_uid != 0 {
-        return Err(Error::ServiceUnavailable);
-    }
-    Ok(root)
 }
 
 fn read_inventory(source: Source) -> Result<Vec<ManagedCandidate>, Error> {

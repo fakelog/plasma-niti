@@ -112,31 +112,48 @@ impl Generator {
     }
 }
 
-pub struct FixtureBackend {
+#[cfg(any(test, feature = "trust-fixture"))]
+pub type FixtureBackend = ArchBackend;
+
+pub struct ArchBackend {
     source: Option<Directory>,
     anchors: Directory,
     outputs: Outputs,
     journal: Journal,
     refresh_target: Option<String>,
     reject_refresh: bool,
+    #[cfg(any(test, feature = "trust-fixture"))]
     pub fail_receipt_read: bool,
     refreshes: usize,
     _root_lock: Directory,
 }
 
-impl FixtureBackend {
+impl ArchBackend {
+    #[cfg(any(test, feature = "trust-fixture"))]
     pub fn open(root: &File, initialize: bool) -> Result<Self, Error> {
-        Self::open_with(root, initialize, None)
+        Self::open_with(root, initialize, None, None)
     }
 
+    pub fn for_claim(root: &File, change: &Change, resolve_only: bool) -> Result<Self, Error> {
+        Self::generator(root, false, resolve_only.then_some(change))
+    }
+
+    #[cfg(any(test, feature = "trust-fixture"))]
     pub fn generate_arch(root: &File, initialize: bool) -> Result<Self, Error> {
+        Self::generator(root, initialize, None)
+    }
+
+    fn generator(root: &File, initialize: bool, resolution: Option<&Change>) -> Result<Self, Error> {
         let generator = Generator {
             ca: open_directory(root, "/etc/ca-certificates")?,
             certs: open_directory(root, "/etc/ssl/certs")?,
             root: root.try_clone().map_err(|_| Error::Failed)?,
             fresh: None,
         };
-        let mut backend = Self::open_with(root, initialize, Some(Outputs::Generate(generator)))?;
+        let mut backend = Self::open_with(root, initialize, Some(Outputs::Generate(generator)), resolution)?;
+        if resolution.is_some() {
+            return Ok(backend);
+        }
         if backend.pending()?.is_some() {
             return Err(Error::ServiceUnavailable);
         }
@@ -150,12 +167,13 @@ impl FixtureBackend {
         Ok(backend)
     }
 
+    #[cfg(any(test, feature = "trust-fixture"))]
     pub fn open_arch(root: &File, change: &Change) -> Result<Self, Error> {
         let ca = open_directory(root, "/etc/ca-certificates")?;
         let certs = open_directory(root, "/etc/ssl/certs")?;
         let work = Directory::open(&ca, WORK)?;
         let publication = Publication::reopen(&ca, &certs, &work, change)?;
-        let mut backend = Self::open_with(root, false, Some(Outputs::Arch(Box::new(publication))))?;
+        let mut backend = Self::open_with(root, false, Some(Outputs::Arch(Box::new(publication))), None)?;
         if let Some(pending) = backend.pending()? {
             if pending.change != *change {
                 return Err(Error::Conflict);
@@ -183,8 +201,8 @@ impl FixtureBackend {
         Ok(backend)
     }
 
-    fn open_with(root: &File, initialize: bool, outputs: Option<Outputs>) -> Result<Self, Error> {
-        let (root_lock, source, anchors, outputs) = match outputs {
+    fn open_with(root: &File, initialize: bool, outputs: Option<Outputs>, resolution: Option<&Change>) -> Result<Self, Error> {
+        let (root_lock, source, anchors, mut outputs) = match outputs {
             Some(outputs) => {
                 let mut store = open_directory(root, "/var/lib/niti-trust")?;
                 store.lock_exclusive()?;
@@ -217,6 +235,17 @@ impl FixtureBackend {
         } else {
             Journal::open(state)?
         };
+        if let Some(change) = resolution {
+            if let Some(pending) = journal.pending()? {
+                if pending.change != *change {
+                    return Err(Error::Conflict);
+                }
+                let Outputs::Generate(generator) = &outputs else { return Err(Error::Conflict) };
+                let work = Directory::open(&generator.ca, WORK)?;
+                let plan = Publication::reopen(&generator.ca, &generator.certs, &work, change)?;
+                outputs = Outputs::Arch(Box::new(plan));
+            }
+        }
         journal.check_exchange(match &outputs {
             Outputs::Arch(plan) => Some(plan.fingerprint),
             Outputs::Copies(_) | Outputs::Generate(_) => None,
@@ -228,6 +257,7 @@ impl FixtureBackend {
             journal,
             refresh_target: None,
             reject_refresh: false,
+            #[cfg(any(test, feature = "trust-fixture"))]
             fail_receipt_read: false,
             refreshes: 0,
             _root_lock: root_lock,
@@ -250,13 +280,14 @@ fn check_ca(id: &str, pem: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-impl Backend for FixtureBackend {
+impl Backend for ArchBackend {
     fn pending(&mut self) -> Result<Option<Pending>, Error> {
         self.journal.pending()
     }
 
     fn finished(&mut self, id: &str) -> Result<Option<Finished>, Error> {
         let record = self.journal.finished(id)?;
+        #[cfg(any(test, feature = "trust-fixture"))]
         if record.is_some() && self.fail_receipt_read {
             return Err(Error::ServiceUnavailable);
         }

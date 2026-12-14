@@ -27,7 +27,12 @@ struct Row {
 fn rows() -> Vec<Row> {
     let raw = std::fs::read_to_string(FIXTURE).expect("polkit action fixture is readable");
     let fixture: Fixture = serde_json::from_str(&raw).expect("polkit action fixture is JSON");
-    let rows: Vec<Row> = fixture.helper.into_values().collect();
+    let rows: Vec<Row> = fixture.helper.into_values().map(|mut row| {
+        if cfg!(feature = "trust-arch") && row.argv1 == "trust" {
+            row.protected = vec!["trust_dispatch".into()];
+        }
+        row
+    }).collect();
     assert!(!rows.is_empty(), "fixture declares no helper group");
     rows
 }
@@ -48,6 +53,10 @@ fn call(argv1: &str, action: &str) -> Value {
         "payload": {"id": UNSAFE_ID, "lines": 0, "filename": SENTINEL, "content_b64": SENTINEL},
     })
     .to_string();
+    call_body(argv1, action, &body)
+}
+
+fn call_body(argv1: &str, action: &str, body: &str) -> Value {
     let mut child = Command::new(BINARY)
         .arg(argv1)
         .env_clear()
@@ -105,6 +114,20 @@ fn assert_refused(argv1: &str, action: &str, expected: &str, reply: &Value) {
             .is_some_and(|detail| !detail.trim().is_empty()),
         "{argv1}/{action}: refusal has no detail"
     );
+}
+
+#[test]
+fn trust_dispatch_never_falls_back_to_direct_writes() {
+    let body = r#"{"action":"trust_dispatch","payload":{"launch_id":"c45dc20c-ae92-4e42-a4bf-079676034cbc"}}"#;
+    let expected = if cfg!(feature = "trust-arch") { "failed" } else { "invalid_request" };
+    assert_refused("trust", "trust_dispatch", expected, &call_body("trust", "trust_dispatch", body));
+    if cfg!(feature = "trust-arch") {
+        for action in ["add", "remove", "list"] {
+            assert_refused("trust", action, "invalid_request", &call("trust", action));
+        }
+        let duplicate = body.replace("\"payload\":", "\"payload\":{},\"payload\":");
+        assert_refused("trust", "trust_dispatch", "invalid_arg", &call_body("trust", "trust_dispatch", &duplicate));
+    }
 }
 
 #[test]

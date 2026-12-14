@@ -17,8 +17,8 @@ use std::process::Command;
 use niti_helper::errors::Error;
 use niti_helper::managed_trust::arch::Publication;
 use niti_helper::managed_trust::{
-    filesystem::FixtureBackend,
-    transaction::{set_trust, Backend, Change, Outcome, Pending},
+    filesystem::{ArchBackend, FixtureBackend},
+    transaction::{resolve, set_trust, Backend, Change, Outcome, Pending},
 };
 use tempfile::TempDir;
 
@@ -305,7 +305,7 @@ fn journal_decides_arch_recovery_after_process_exit() {
     const STAGE: &str = "NITI_ARCH_JOURNAL_CHILD";
     let change = addition();
     if let Ok(stage) = std::env::var(STAGE) {
-        let mut writer = generator(&std::env::current_dir().unwrap(), true).unwrap();
+        let mut writer = ArchBackend::for_claim(&File::open(".").unwrap(), &change, false).unwrap();
         if stage == "pending" {
             let pem = writer.source(&change.credential_id).unwrap().unwrap();
             writer.prepare_change(&Pending { change: change.clone(), previous_anchor: None }, Some(&pem)).unwrap();
@@ -347,6 +347,11 @@ fn journal_decides_arch_recovery_after_process_exit() {
         assert!(!base.join(STATE).join("journal.json").try_exists().unwrap());
         fs::remove_file(&candidates).unwrap();
         fs::rename(moved, &candidates).unwrap();
+        let root = File::open(base).unwrap();
+        for resolve_only in [false, true] {
+            assert!(ArchBackend::for_claim(&root, &change, resolve_only).is_err());
+            assert!(!base.join(STATE).join("journal.json").try_exists().unwrap());
+        }
         let mut failed = generator(base, true).unwrap();
         assert_eq!(base.join(WORK).metadata().unwrap().permissions().mode() & 0o7777, 0o700);
         let denied_output = base.join(WORK).join("next");
@@ -359,6 +364,15 @@ fn journal_decides_arch_recovery_after_process_exit() {
         assert!(!verify_leaf(&certs));
         fs::set_permissions(denied_output, fs::Permissions::from_mode(0o700)).unwrap();
         drop(failed);
+        let canceled = Change { operation_id: "canceled".into(), ..change.clone() };
+        let mut resolver = ArchBackend::for_claim(&root, &canceled, true).unwrap();
+        assert_eq!(resolve(&mut resolver, &canceled).unwrap().outcome, Ok(Outcome::NotApplied));
+        drop(resolver);
+        let mut replay = ArchBackend::for_claim(&root, &canceled, false).unwrap();
+        assert_eq!(set_trust(&mut replay, &canceled), Err(Error::Failed));
+        assert_eq!(replay.finished("canceled").unwrap().unwrap().outcome, Ok(Outcome::NotApplied));
+        assert!(!anchor.try_exists().unwrap());
+        drop(replay);
         let sentinel = base.join(WORK).join("foreign");
         fs::write(&sentinel, b"preserve").unwrap();
         fs::write(base.join(WORK).join(".niti-temp-1-0"), b"partial").unwrap();
@@ -405,6 +419,17 @@ fn journal_decides_arch_recovery_after_process_exit() {
         let applied = stage == "applied";
         if !applied {
             assert!(FixtureBackend::generate_arch(&store, false).is_err());
+            assert!(ArchBackend::for_claim(&store, &change, false).is_err());
+            assert!(ArchBackend::for_claim(&store, &canceled, true).is_err());
+            let offline = base.join("offline-candidates");
+            fs::rename(&candidates, &offline).unwrap();
+            symlink(base.join(ANCHORS), &candidates).unwrap();
+            assert!(matches!(ArchBackend::for_claim(&store, &change, true), Err(Error::ServiceUnavailable)));
+            assert_eq!(fs::read(&anchor).unwrap(), pem);
+            assert_eq!(fs::read(offline.join(&name)).unwrap(), pem);
+            fs::remove_file(&candidates).unwrap();
+            drop(ArchBackend::for_claim(&store, &change, true).unwrap());
+            fs::rename(offline, &candidates).unwrap();
             assert!(!retired.try_exists().unwrap());
             let ssl = base.join("etc/ssl");
             let moved = base.join("moved-ssl");
@@ -440,7 +465,15 @@ fn journal_decides_arch_recovery_after_process_exit() {
         assert_eq!(fs::read(&anchor).unwrap(), pem);
         fs::rename(saved, jks).unwrap();
         let expected = if applied { Ok(Outcome::Applied) } else { Err(Error::Failed) };
-        let mut writer = reopen(&change).unwrap();
+        let mut writer = if applied {
+            reopen(&change).unwrap()
+        } else {
+            let mut resolver = ArchBackend::for_claim(&store, &change, true).unwrap();
+            assert!(resolver.pending().unwrap().is_some());
+            assert!(verify_leaf(&certs));
+            assert_eq!(resolve(&mut resolver, &change).unwrap().outcome, expected);
+            resolver
+        };
         assert!(writer.pending().unwrap().is_none());
         assert_eq!(writer.finished(&change.operation_id).unwrap().unwrap().outcome, expected);
         assert_eq!(verify_leaf(&certs), applied);

@@ -13,7 +13,9 @@ name = "niti-helper"
 path = "src/main.rs"
 
 [features]
-trust-fixture = []
+trust-backend = []
+trust-fixture = ["trust-backend"]
+trust-arch = ["trust-backend", "dep:nix", "dep:tokio"]
 arch-integration = ["trust-fixture"]
 
 [[test]]
@@ -21,6 +23,8 @@ name = "arch_links"
 required-features = ["arch-integration"]
 
 [dependencies]
+nix = { version = "0.27", features = ["user"], optional = true }
+tokio = { workspace = true, optional = true }
 uuid = "1"
 zbus.workspace = true
 serde = { version = "1", features = ["derive"] }

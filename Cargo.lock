@@ -472,11 +472,13 @@ name = "niti-helper"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "nix",
  "rustix",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "tokio",
  "uuid",
  "x509-parser",
  "zbus",

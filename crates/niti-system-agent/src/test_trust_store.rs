@@ -313,7 +313,7 @@ impl SessionRunner for TrustLauncherFixture {
         if let Some(root) = &self.files {
             return niti_helper::managed_trust::dispatch::execute(
                 &self.worker, self.execute_daemon_uid, self.daemon_uid, &launch_id,
-                || {
+                |_, _| {
                     let mut controls = self.backend.lock().unwrap();
                     controls.apply_trust_calls += 1;
                     let mut writer = FixtureBackend::open(root, false)?;
@@ -324,7 +324,7 @@ impl SessionRunner for TrustLauncherFixture {
         }
         niti_helper::managed_trust::dispatch::execute(
             &self.worker, self.execute_daemon_uid, self.daemon_uid, &launch_id,
-            || {
+            |_, _| {
                 let mut backend = self.backend.lock().unwrap();
                 backend.apply_trust_calls += 1;
                 Ok(backend)

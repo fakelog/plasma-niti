@@ -81,7 +81,7 @@ pub async fn execute<B: Backend, G: std::ops::DerefMut<Target = B>>(
     daemon_uid: u32,
     initiator_uid: u32,
     launch_id: &str,
-    open: impl FnOnce() -> Result<G, Error>,
+    open: impl FnOnce(&Change, bool) -> Result<G, Error>,
 ) -> Result<(), Error> {
     let bus = DBusProxy::new(connection).await.map_err(unavailable)?;
     let name = BusName::try_from(DAEMON).map_err(unavailable)?;
@@ -95,7 +95,7 @@ pub async fn execute<B: Backend, G: std::ops::DerefMut<Target = B>>(
         return Err(Error::ServiceUnavailable);
     }
     let change = Change { operation_id, credential_id, trusted };
-    let receipt = execute_change(&mut *open()?, &change, resolve_only)?;
+    let receipt = execute_change(&mut *open(&change, resolve_only)?, &change, resolve_only)?;
     proxy.call("Complete", &(launch_id, receipt)).await.map_err(unavailable)
 }
 

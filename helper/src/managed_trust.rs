@@ -41,9 +41,18 @@ mod fixture_fs {
 pub use reader::{read_provider_inventory, read_system_inventory};
 pub(crate) use reader::read_legacy_ca;
 
-#[cfg(any(test, feature = "trust-fixture"))]
+#[cfg(feature = "trust-arch")]
+pub fn open_system_writer(change: &transaction::Change, resolve_only: bool) -> Result<Box<filesystem::ArchBackend>, Error> {
+    if !rustix::process::geteuid().is_root() {
+        return Err(Error::Failed);
+    }
+    let root = std::fs::File::from(reader::system_root()?);
+    Ok(Box::new(filesystem::ArchBackend::for_claim(&root, change, resolve_only)?))
+}
+
+#[cfg(any(test, feature = "trust-backend"))]
 pub mod filesystem;
-#[cfg(any(test, feature = "trust-fixture"))]
+#[cfg(any(test, feature = "trust-backend"))]
 pub mod arch;
 
 #[derive(Debug, PartialEq, Eq)]

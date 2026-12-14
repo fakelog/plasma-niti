@@ -1,26 +1,26 @@
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-#[cfg(any(test, feature = "trust-fixture"))]
+#[cfg(any(test, feature = "trust-backend"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, RawMode, Stat};
-#[cfg(any(test, feature = "trust-fixture"))]
+#[cfg(any(test, feature = "trust-backend"))]
 use rustix::fs::FlockOperation;
 use rustix::io::Errno;
 
 use crate::errors::Error;
 
-#[cfg(any(test, feature = "trust-fixture"))]
+#[cfg(any(test, feature = "trust-backend"))]
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 /// Operations stay relative to the validated directory descriptor.
 pub(super) struct Directory {
     dir: OwnedFd,
     owner: u32,
-    #[cfg(any(test, feature = "trust-fixture"))]
+    #[cfg(any(test, feature = "trust-backend"))]
     locked: bool,
 }
 
-#[cfg(any(test, feature = "trust-fixture"))]
+#[cfg(any(test, feature = "trust-backend"))]
 impl Drop for Directory {
     fn drop(&mut self) {
         if self.locked {
@@ -41,7 +41,7 @@ impl Directory {
         Self::open_at(parent, component(name)?)
     }
 
-    #[cfg(any(test, feature = "trust-fixture"))]
+    #[cfg(any(test, feature = "trust-backend"))]
     pub(super) fn create_private(&self, name: &str) -> Result<Self, Error> {
         let mode = Mode::RUSR | Mode::WUSR | Mode::XUSR;
         fs::mkdirat(self, component(name)?, mode).map_err(|_| Error::Failed)?;
@@ -52,7 +52,7 @@ impl Directory {
         Ok(child)
     }
 
-    #[cfg(any(test, feature = "trust-fixture"))]
+    #[cfg(any(test, feature = "trust-backend"))]
     pub(super) fn archive_if_present(&self, name: &str) -> Result<(), Error> {
         let mut dir = match Self::open(self, name) {
             Ok(dir) => dir,
@@ -89,7 +89,7 @@ impl Directory {
         self.sync()
     }
 
-    #[cfg(any(test, feature = "trust-fixture"))]
+    #[cfg(any(test, feature = "trust-backend"))]
     pub(super) fn lock_root(root: &impl AsFd) -> Result<Self, Error> {
         let mut dir = Self::open_at(root, ".")?;
         dir.lock_exclusive()?;
@@ -126,12 +126,12 @@ impl Directory {
         Ok(Directory {
             dir,
             owner: stat.st_uid,
-            #[cfg(any(test, feature = "trust-fixture"))]
+            #[cfg(any(test, feature = "trust-backend"))]
             locked: false,
         })
     }
 
-    #[cfg(any(test, feature = "trust-fixture"))]
+    #[cfg(any(test, feature = "trust-backend"))]
     pub(super) fn lock_exclusive(&mut self) -> Result<(), Error> {
         fs::flock(&self.dir, FlockOperation::NonBlockingLockExclusive)
             .map_err(|_| Error::ServiceUnavailable)?;
@@ -139,7 +139,7 @@ impl Directory {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "trust-fixture"))]
+    #[cfg(any(test, feature = "trust-backend"))]
     pub(super) fn sync(&self) -> Result<(), Error> {
         fs::fsync(&self.dir).map_err(|_| Error::Failed)
     }
@@ -158,7 +158,7 @@ impl Directory {
         read_bytes(&self.open_inspected(name, entry)?)
     }
 
-    #[cfg(any(test, feature = "trust-fixture"))]
+    #[cfg(any(test, feature = "trust-backend"))]
     pub(super) fn read_synced(&self, name: &str) -> Result<Vec<u8>, Error> {
         let entry = fs::statat(&self.dir, component(name)?, AtFlags::SYMLINK_NOFOLLOW)
             .map_err(|_| Error::Conflict)?;
@@ -200,12 +200,12 @@ impl Directory {
         Ok(names)
     }
 
-    #[cfg(any(test, feature = "trust-fixture"))]
+    #[cfg(any(test, feature = "trust-backend"))]
     pub(super) fn replace(&self, name: &str, content: &[u8]) -> Result<(), Error> {
         self.replace_file(name, content, None)
     }
 
-    #[cfg(any(test, feature = "trust-fixture"))]
+    #[cfg(any(test, feature = "trust-backend"))]
     pub(super) fn anchor_mode(&self, name: &str) -> Result<u32, Error> {
         let entry = fs::statat(&self.dir, component(name)?, AtFlags::SYMLINK_NOFOLLOW)
             .map_err(|_| Error::Conflict)?;
@@ -213,7 +213,7 @@ impl Directory {
         Ok(entry.st_mode as u32 & 0o7777)
     }
 
-    #[cfg(any(test, feature = "trust-fixture"))]
+    #[cfg(any(test, feature = "trust-backend"))]
     pub(super) fn replace_file(&self, name: &str, content: &[u8], mode: Option<u32>) -> Result<(), Error> {
         if mode.is_some_and(|bits| bits & !0o644 != 0) {
             return Err(Error::Conflict);
@@ -235,7 +235,7 @@ impl Directory {
         replaced
     }
 
-    #[cfg(any(test, feature = "trust-fixture"))]
+    #[cfg(any(test, feature = "trust-backend"))]
     pub(super) fn remove(&self, name: &str) -> Result<(), Error> {
         let name = component(name)?;
         match fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -257,7 +257,7 @@ impl Directory {
 
     /// Writes are never opened through the managed name, so the only target
     /// that may already exist there is a complete managed file.
-    #[cfg(any(test, feature = "trust-fixture"))]
+    #[cfg(any(test, feature = "trust-backend"))]
     fn managed_target(&self, name: &str) -> Result<(), Error> {
         match fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => self.managed(&stat),
@@ -266,7 +266,7 @@ impl Directory {
         }
     }
 
-    #[cfg(any(test, feature = "trust-fixture"))]
+    #[cfg(any(test, feature = "trust-backend"))]
     fn commit(
         &self,
         file: &OwnedFd,
@@ -316,7 +316,7 @@ fn same_inode(left: &Stat, right: &Stat) -> bool {
     left.st_dev == right.st_dev && left.st_ino == right.st_ino
 }
 
-#[cfg(any(test, feature = "trust-fixture"))]
+#[cfg(any(test, feature = "trust-backend"))]
 fn temp_name() -> String {
     format!(
         ".niti-temp-{}-{}",
@@ -338,7 +338,7 @@ fn read_bytes(file: &OwnedFd) -> Result<Vec<u8>, Error> {
     }
 }
 
-#[cfg(any(test, feature = "trust-fixture"))]
+#[cfg(any(test, feature = "trust-backend"))]
 fn write_all(file: &OwnedFd, mut content: &[u8]) -> Result<(), Error> {
     while !content.is_empty() {
         let written = rustix::io::retry_on_intr(|| rustix::io::write(file, content))

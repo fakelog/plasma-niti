@@ -118,7 +118,7 @@ async fn session_launch_replaces_stdin_before_exec_and_claims_once() {
         let tree = std::env::current_dir().unwrap();
         assert_eq!(format!("unix:path={}/bus", tree.parent().unwrap().display()), address);
         assert_eq!(tree.file_name().unwrap(), "writer");
-        execute(&connection, uid, uid, &id, || {
+        execute(&connection, uid, uid, &id, |_, _| {
             let root = File::open(&tree).unwrap();
             Ok(Box::new(FixtureBackend::open(&root, false).unwrap()))
         }).await.unwrap();
