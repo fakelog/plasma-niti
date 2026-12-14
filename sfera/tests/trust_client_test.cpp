@@ -34,11 +34,26 @@ public:
     QString error;
     bool delay = false;
     std::optional<QDBusMessage> pending;
+    QList<QDBusMessage> writes;
+    QString writeError;
+    bool badToken = false;
 
     QString introspect(const QString &) const override { return {}; }
 
     bool handleMessage(const QDBusMessage &call, const QDBusConnection &bus) override
     {
+        if (call.interface() == "org.niti.v1.Credential" && call.member() == "SetTrust") {
+            writes.append(call);
+            if (delay) {
+                call.setDelayedReply(true);
+                pending = call;
+                return true;
+            }
+            if (!writeError.isEmpty())
+                return bus.send(call.createErrorReply(writeError, "fixture"));
+            const auto token = badToken ? QStringLiteral("wrong") : call.arguments().value(2).toString();
+            return bus.send(call.createReply(QVariant::fromValue(QVariantMap{{"operation_id", token}})));
+        }
         if (call.interface() != "org.niti.v1.Credential"
             || call.member() != m_method
             || !call.arguments().isEmpty())
@@ -61,6 +76,86 @@ class TrustClientTest : public QObject {
     Q_OBJECT
 
 private slots:
+    void writesOnlyFromCurrentSnapshot()
+    {
+        using Outcome = TrustClient::Outcome;
+        const auto address = privateAddress();
+        QVERIFY(!address.isEmpty());
+        auto server = QDBusConnection::connectToBus(address, "sfera-write-server");
+        auto bus = QDBusConnection::connectToBus(address, "sfera-write-client");
+        CredentialDouble fixture("ListManagedTrustCandidates");
+        QVERIFY(server.registerVirtualObject("/org/niti/v1", &fixture));
+        QVERIFY(server.registerService("org.niti.v1"));
+        const auto release = qScopeGuard([&] { server.unregisterService("org.niti.v1"); });
+        qDBusRegisterMetaType<QList<QVariantMap>>();
+        TrustClient client(bus);
+        const auto id = QStringLiteral("sha256:") + QString(64, 'a');
+        const auto refresh = [&](bool present) {
+            fixture.answer = QVariant::fromValue(QList<QVariantMap>{{
+                {"credential_id", id}, {"subject", QStringLiteral("CA")}, {"issuer", QStringLiteral("CA")},
+                {"source_available", !present}, {"managed_anchor", present}}});
+            client.refreshManaged([](const auto &, bool ok) { QVERIFY(ok); });
+            QTRY_VERIFY(client.snapshot());
+        };
+        std::optional<Outcome> result;
+        const auto done = [&](Outcome value) { result = value; };
+        refresh(false);
+        const auto stale = client.snapshot();
+        client.invalidateSnapshot();
+        client.setTrust(stale, id, true, done);
+        QVERIFY(result == Outcome::Unavailable);
+        refresh(false);
+        client.setTrust(client.snapshot(), id.toUpper(), true, done);
+        QVERIFY(result == Outcome::Unavailable);
+        client.setTrust(client.snapshot(), id, false, done);
+        QVERIFY(result == Outcome::Unavailable);
+        QVERIFY(fixture.writes.isEmpty());
+        const auto write = [&](bool trusted, Outcome expected) {
+            const int count = fixture.writes.size();
+            const auto snapshot = client.snapshot();
+            result.reset();
+            client.setTrust(snapshot, id, trusted, done);
+            client.setTrust(snapshot, id, trusted, [](Outcome value) { QVERIFY(value == Outcome::Unavailable); });
+            QTRY_VERIFY(result.has_value());
+            QCOMPARE(int(*result), int(expected));
+            QCOMPARE(fixture.writes.size(), count + 1);
+            const auto &call = fixture.writes.last();
+            QCOMPARE(call.signature(), "sbs");
+            QCOMPARE(call.arguments().at(0).toString(), id);
+            QCOMPARE(call.arguments().at(1).toBool(), trusted);
+            QVERIFY(!call.arguments().at(2).toString().isEmpty());
+            QVERIFY(!client.snapshot());
+        };
+        write(true, Outcome::Success);
+        refresh(true);
+        write(false, Outcome::Success);
+        fixture.badToken = true;
+        refresh(false);
+        write(true, Outcome::Unknown);
+        fixture.badToken = false;
+        for (const auto &[name, expected] : QList<QPair<QString, Outcome>>{
+                 {"org.niti.error.AuthRequired", Outcome::Denied},
+                 {"org.niti.error.NotInstalled", Outcome::NotInstalled},
+                 {"org.freedesktop.DBus.Error.UnknownMethod", Outcome::NotInstalled},
+                 {"org.niti.error.ServiceUnavailable", Outcome::Unknown},
+                 {"org.niti.error.Failed", Outcome::Failed}}) {
+            fixture.writeError = name;
+            refresh(false);
+            write(true, expected);
+        }
+        refresh(false);
+        fixture.delay = true;
+        result.reset();
+        client.setTrust(client.snapshot(), id, true, done);
+        QTRY_VERIFY(fixture.pending.has_value());
+        QVERIFY(server.unregisterService("org.niti.v1"));
+        QVERIFY(server.registerService("org.niti.v1"));
+        const auto token = fixture.pending->arguments().at(2);
+        QVERIFY(server.send(fixture.pending->createReply(QVariant::fromValue(QVariantMap{{"operation_id", token}}))));
+        QTRY_VERIFY(result.has_value());
+        QVERIFY(result == Outcome::Unknown);
+    }
+
     void rejectsLateSnapshot_data()
     {
         QTest::addColumn<bool>("managed");

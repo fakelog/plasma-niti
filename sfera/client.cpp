@@ -1251,7 +1251,8 @@ public:
     {
         auto *layout = new QVBoxLayout(this);
         auto *description = new QLabel(
-            text("This view is read-only. Managed CA metadata does not show which certificates applications trust."),
+            text("Select a CA to add or remove a Niti-managed system trust anchor. "
+                 "The list does not show which certificates applications trust."),
             this);
         description->setTextFormat(Qt::PlainText);
         description->setWordWrap(true);
@@ -1281,11 +1282,25 @@ public:
         m_candidates->verticalHeader()->hide();
         m_candidates->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
         m_candidates->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        m_candidates->setSelectionBehavior(QAbstractItemView::SelectRows);
+        m_candidates->setSelectionMode(QAbstractItemView::SingleSelection);
         m_candidates->setWordWrap(false);
         managedLayout->addWidget(m_candidates);
+        auto *actions = new QHBoxLayout;
+        m_add = new QPushButton(text("&Add Anchor…"), managedSection);
+        m_remove = new QPushButton(text("Re&move Anchor…"), managedSection);
+        actions->addWidget(m_add);
+        actions->addWidget(m_remove);
+        actions->addStretch();
+        managedLayout->addLayout(actions);
+        m_writeStatus = addStatus(managedLayout, managedSection);
         layout->addWidget(managedSection, 1);
 
-        connect(m_refresh, &QPushButton::clicked, this, [this] { refresh(); });
+        connect(m_refresh, &QPushButton::clicked, this, [this] { refresh(Refresh::Explicit); });
+        connect(m_candidates, &QTableWidget::itemSelectionChanged, this, &TrustPanel::updateActions);
+        connect(m_add, &QPushButton::clicked, this, [this] { confirmTrust(true); });
+        connect(m_remove, &QPushButton::clicked, this, [this] { confirmTrust(false); });
+        updateActions();
     }
 
     void activate()
@@ -1298,12 +1313,15 @@ public:
             QDBusServiceWatcher::WatchForOwnerChange, this);
         connect(ownerWatcher, &QDBusServiceWatcher::serviceOwnerChanged, this,
             [this](const QString &, const QString &, const QString &newOwner) {
-                refresh(!newOwner.isEmpty());
+                m_writerUnavailable = false;
+                refresh(newOwner.isEmpty() ? Refresh::Offline : Refresh::Automatic);
             });
-        refresh();
+        refresh(Refresh::Automatic);
     }
 
 private:
+    enum class Refresh { Automatic, Explicit, Offline };
+
     static QLabel *addStatus(QVBoxLayout *layout, QWidget *parent)
     {
         auto *label = new QLabel(parent);
@@ -1313,17 +1331,22 @@ private:
         return label;
     }
 
-    void refresh(bool requestSnapshots = true)
+    void refresh(Refresh reason)
     {
         const auto generation = ++m_refreshGeneration;
-        m_refresh->setEnabled(false);
+        if (m_confirmation)
+            std::exchange(m_confirmation, nullptr)->reject();
+        m_snapshot = 0;
+        m_rows.clear();
+        m_pendingSnapshots = reason == Refresh::Offline ? 0 : 2;
+        updateActions();
         m_anchors->clear();
         m_candidates->setRowCount(0);
-        m_pendingSnapshots = requestSnapshots ? 2 : 0;
-        if (!requestSnapshots) {
+        if (!m_outcomeUnknown && !m_writing && !m_writerUnavailable)
+            m_writeStatus->clear();
+        if (reason == Refresh::Offline) {
             showStatus(m_systemStatus, text("System trust is unavailable."));
             showStatus(m_managedStatus, text("Managed CA metadata is unavailable."));
-            m_refresh->setEnabled(true);
             return;
         }
 
@@ -1343,14 +1366,20 @@ private:
             }
             finishSnapshot();
         });
-        m_client->refreshManaged([this, generation](const QList<ManagedTrustCandidate> &candidates, bool available) {
+        m_client->refreshManaged([this, generation, reason](const QList<ManagedTrustCandidate> &candidates, bool available) {
             if (generation != m_refreshGeneration)
                 return;
-            if (!available) {
+            m_snapshot = available ? m_client->snapshot() : 0;
+            if (m_snapshot && m_outcomeUnknown && reason == Refresh::Explicit) {
+                m_outcomeUnknown = false;
+                m_writeStatus->clear();
+            }
+            if (!m_snapshot) {
                 showStatus(m_managedStatus, text("Managed CA metadata is unavailable."));
             } else if (candidates.isEmpty()) {
                 showStatus(m_managedStatus, text("No managed CA candidates or anchors found."));
             } else {
+                m_rows = candidates;
                 m_candidates->setRowCount(candidates.size());
                 int row = 0;
                 for (const auto &candidate : candidates) {
@@ -1372,7 +1401,106 @@ private:
     void finishSnapshot()
     {
         if (--m_pendingSnapshots == 0)
-            m_refresh->setEnabled(true);
+            updateActions();
+    }
+
+    const ManagedTrustCandidate *selectedCandidate() const
+    {
+        if (!m_snapshot || m_snapshot != m_client->snapshot() || m_pendingSnapshots || m_confirmation
+            || m_writing || m_outcomeUnknown || m_writerUnavailable)
+            return nullptr;
+        const auto selection = m_candidates->selectionModel()->selectedRows();
+        if (selection.size() != 1)
+            return nullptr;
+        return &m_rows.at(selection.first().row());
+    }
+
+    void updateActions()
+    {
+        m_refresh->setEnabled(m_client && !m_pendingSnapshots && !m_confirmation && !m_writing);
+        const auto *row = selectedCandidate();
+        m_add->setEnabled(row && row->sourceAvailable);
+        m_remove->setEnabled(row && row->managedAnchor);
+    }
+
+    void confirmTrust(bool trusted)
+    {
+        const auto *row = selectedCandidate();
+        if (!row || !(trusted ? row->sourceAvailable : row->managedAnchor))
+            return;
+        const auto id = row->credentialId;
+        const auto question = trusted
+            ? text("Add this CA as a system trust anchor? Applications using system trust may accept "
+                   "certificates issued by this CA.\n\nFingerprint: %1")
+            : text("Remove this Niti-managed system trust anchor? Other stores may still trust this CA."
+                   "\n\nFingerprint: %1");
+        auto *dialog = new QMessageBox(QMessageBox::Warning, text("Change System Trust"),
+            question.arg(id), QMessageBox::Cancel, this);
+        dialog->setTextFormat(Qt::PlainText);
+        auto *accept = trusted ? dialog->addButton(text("&Add Anchor"), QMessageBox::AcceptRole)
+                               : dialog->addButton(text("Re&move Anchor"), QMessageBox::DestructiveRole);
+        dialog->setDefaultButton(QMessageBox::Cancel);
+        dialog->setEscapeButton(QMessageBox::Cancel);
+        m_confirmation = dialog;
+        updateActions();
+        connect(dialog, &QDialog::finished, this, [this, dialog, accept, id, trusted, snapshot = m_snapshot](int) {
+            dialog->deleteLater();
+            if (dialog != m_confirmation)
+                return;
+            m_confirmation = nullptr;
+            m_snapshot = 0;
+            if (dialog->clickedButton() != accept || snapshot != m_client->snapshot()) {
+                m_client->invalidateSnapshot();
+                updateActions();
+                showStatus(m_writeStatus, text("No request was sent. Refresh before changing system trust."));
+                return;
+            }
+            m_writing = true;
+            updateActions();
+            showStatus(m_writeStatus, text("Waiting for authorization and the system trust result…"));
+            m_client->setTrust(snapshot, id, trusted, [this, generation = m_refreshGeneration](TrustClient::Outcome outcome) {
+                finishTrust(generation, outcome);
+            });
+        });
+        dialog->open();
+    }
+
+    void finishTrust(quint64 generation, TrustClient::Outcome outcome)
+    {
+        using Outcome = TrustClient::Outcome;
+        m_writing = false;
+        if (generation != m_refreshGeneration && outcome != Outcome::Unknown) {
+            m_writeStatus->clear();
+            updateActions();
+            return;
+        }
+        QString status;
+        switch (outcome) {
+        case Outcome::Success:
+            status = text("Request succeeded. The anchor may already have been in this state. "
+                          "Refresh to see current system trust.");
+            break;
+        case Outcome::Unavailable:
+            status = text("System trust is unavailable. No request was sent. Refresh to read the list again.");
+            break;
+        case Outcome::Denied:
+            status = text("Authorization denied. System trust was not changed. Refresh to read the list again.");
+            break;
+        case Outcome::NotInstalled:
+            m_writerUnavailable = true;
+            status = text("This Niti service cannot change system trust. Changes are disabled.");
+            break;
+        case Outcome::Unknown:
+            m_outcomeUnknown = true;
+            status = text("The result is unknown. Use Refresh to read the current anchors before making "
+                          "another change. The list cannot confirm the result of this request.");
+            break;
+        case Outcome::Failed:
+            status = text("The system trust request failed. Refresh to read the list again.");
+            break;
+        }
+        updateActions();
+        showStatus(m_writeStatus, status);
     }
 
     static void showStatus(QLabel *label, const QString &status)
@@ -1390,10 +1518,19 @@ private:
 
     TrustClient *m_client = nullptr;
     QPushButton *m_refresh;
+    QPushButton *m_add;
+    QPushButton *m_remove;
     QLabel *m_systemStatus;
     QLabel *m_managedStatus;
+    QLabel *m_writeStatus;
     QListWidget *m_anchors;
     QTableWidget *m_candidates;
+    QList<ManagedTrustCandidate> m_rows;
+    QMessageBox *m_confirmation = nullptr;
+    quint64 m_snapshot = 0;
+    bool m_writing = false;
+    bool m_outcomeUnknown = false;
+    bool m_writerUnavailable = false;
     quint64 m_refreshGeneration = 0;
     int m_pendingSnapshots = 0;
 };
