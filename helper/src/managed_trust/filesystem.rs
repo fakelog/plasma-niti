@@ -33,6 +33,29 @@ pub fn read_receipt(root: &File, change: &Change) -> Result<Option<Finished>, Er
     Journal::read_receipt(Directory::open(root, "state")?, change)
 }
 
+fn lock_arch_store(root: &File) -> Result<Directory, Error> {
+    let mut store = open_directory(root, "/var/lib/niti-trust")?;
+    store.lock_exclusive()?;
+    Ok(store)
+}
+
+fn arch_state(store: &Directory) -> Result<Directory, Error> {
+    let state = Directory::open(store, "state")?;
+    let parent = rustix::fs::fstat(store).map_err(|_| Error::ServiceUnavailable)?;
+    let child = rustix::fs::fstat(&state).map_err(|_| Error::ServiceUnavailable)?;
+    if parent.st_mode & 0o7777 != 0o750 || child.st_mode & 0o7777 != 0o2750
+        || parent.st_gid != child.st_gid
+    {
+        return Err(Error::ServiceUnavailable);
+    }
+    Ok(state)
+}
+
+pub fn read_arch_receipt(root: &File, change: &Change) -> Result<Option<Finished>, Error> {
+    let store = lock_arch_store(root)?;
+    Journal::read_receipt(arch_state(&store)?, change)
+}
+
 enum Outputs {
     Copies([Directory; 2]),
     Generate(Generator),
@@ -204,8 +227,7 @@ impl ArchBackend {
     fn open_with(root: &File, initialize: bool, outputs: Option<Outputs>, resolution: Option<&Change>) -> Result<Self, Error> {
         let (root_lock, source, anchors, mut outputs) = match outputs {
             Some(outputs) => {
-                let mut store = open_directory(root, "/var/lib/niti-trust")?;
-                store.lock_exclusive()?;
+                let store = lock_arch_store(root)?;
                 let source = open_source(root, PROVIDER_CANDIDATES)?;
                 let anchors = open_directory(root, paths::TRUST_ANCHORS)?;
                 (store, source, anchors, outputs)
@@ -217,7 +239,10 @@ impl ArchBackend {
                 Outputs::Copies([Directory::open(root, "effective")?, Directory::open(root, "secondary")?]),
             ),
         };
-        let state = Directory::open(&root_lock, "state")?;
+        let state = match &outputs {
+            Outputs::Copies(_) => Directory::open(&root_lock, "state")?,
+            _ => arch_state(&root_lock)?,
+        };
         let mut dirs = vec![&root_lock, &anchors, &state];
         dirs.extend(source.iter());
         if let Outputs::Copies(copies) = &outputs {

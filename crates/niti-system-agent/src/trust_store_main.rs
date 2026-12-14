@@ -8,8 +8,11 @@
 
 use std::error::Error;
 
-use niti_core::trust_store::{TrustCandidateRow, OBJECT_PATH, SERVICE};
-use niti_helper::managed_trust::{read_system_inventory, ManagedCandidate};
+use niti_core::trust_store::{TrustCandidateRow, TrustReceiptWire, OBJECT_PATH, SERVICE};
+use niti_helper::errors::Error as HelperError;
+use niti_helper::managed_trust::dispatch;
+use niti_helper::managed_trust::transaction::{Change, Finished};
+use niti_helper::managed_trust::{read_system_inventory, read_system_receipt, ManagedCandidate};
 use nix::unistd::User;
 use tokio::signal::ctrl_c;
 use zbus::{connection::Builder, interface, message::Header, Connection};
@@ -47,11 +50,12 @@ fn unavailable() -> TrustStoreError {
 
 pub struct TrustStoreService {
     daemon_uid: u32,
+    read_outcome: fn(&Change) -> Result<Option<Finished>, HelperError>,
 }
 
 impl TrustStoreService {
     pub fn new(daemon_uid: u32) -> Self {
-        Self { daemon_uid }
+        Self { daemon_uid, read_outcome: read_system_receipt }
     }
 
     /// Deny by default: a missing sender UID (no sender, failed lookup) is a
@@ -100,6 +104,33 @@ impl TrustStoreService {
             .map_err(|_| unavailable())?
             .map(rows)
             .map_err(|_| unavailable())
+    }
+
+    async fn get_trust_outcome(
+        &self,
+        operation_id: &str,
+        credential_id: &str,
+        trusted: bool,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<TrustReceiptWire, TrustStoreError> {
+        self.authorize(sender_uid(connection, &header).await)?;
+        let reader = self.read_outcome;
+        let change = Change {
+            operation_id: operation_id.to_owned(),
+            credential_id: credential_id.to_owned(),
+            trusted,
+        };
+        let finished = tokio::task::spawn_blocking(move || reader(&change))
+            .await
+            .map_err(|_| unavailable())?
+            .map_err(|_| unavailable())?;
+        match finished {
+            Some(record) => dispatch::receipt(record).map_err(|_| unavailable()),
+            None => Err(TrustStoreError::TrustUnresolved(
+                "Нет подтверждённого результата.".to_string(),
+            )),
+        }
     }
 }
 

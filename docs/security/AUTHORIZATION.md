@@ -26,10 +26,12 @@
    описывает гранулярность и границы.
 
 Сервис `org.niti.TrustStore1` (`niti-trust-store`,
-systemd `User=niti-trust`, `NoNewPrivileges=yes`, пустой `CapabilityBoundingSet`)
-обслуживает только `ListManagedTrustCandidates` и принимает вызовы только
-с UID демона `niti` (ADR 0009). Для `Credential.SetTrust` демон уже проверяет
-`org.niti.v1.credential.trust` через polkit и фиксирует результат в аудите.
+systemd `User=niti-trust`, `Group=niti-trust`, `NoNewPrivileges=yes`, пустой
+`CapabilityBoundingSet`) обслуживает только `ListManagedTrustCandidates`
+и `GetTrustOutcome`. Оба вызова разрешены только UID демона `niti`
+(ADR 0009). Для `Credential.SetTrust` демон уже
+проверяет `org.niti.v1.credential.trust` через polkit и фиксирует результат в
+аудите.
 В поставляемой конфигурации исполнитель записи не подключён, поэтому после
 успешной авторизации метод возвращает `NotInstalled`.
 

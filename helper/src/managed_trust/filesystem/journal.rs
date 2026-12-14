@@ -29,6 +29,12 @@ pub(super) struct Journal {
 }
 
 impl Journal {
+    fn persist(dir: &Directory, image: &[u8]) -> Result<(), Error> {
+        let stat = rustix::fs::fstat(dir).map_err(|_| Error::Failed)?;
+        let mode = if stat.st_mode & 0o7777 == 0o2750 { 0o640 } else { 0o600 };
+        dir.replace_file(IMAGE, image, Some(mode))
+    }
+
     pub(super) fn read_receipt(mut dir: Directory, change: &Change) -> Result<Option<Finished>, Error> {
         validate_change(change)?;
         dir.lock_exclusive()?;
@@ -53,7 +59,7 @@ impl Journal {
             }
             None => {
                 let image = encode(&State::default())?;
-                dir.replace(IMAGE, &image)?;
+                Self::persist(&dir, &image)?;
             }
         }
         Ok(Self { dir })
@@ -107,7 +113,7 @@ impl Journal {
         state.pending = Some(pending.clone());
         state.exchange = exchange;
         let image = encode(&state)?;
-        self.dir.replace(IMAGE, &image)
+        Self::persist(&self.dir, &image)
     }
 
     pub(super) fn finish(&self, finished: &Finished) -> Result<(), Error> {
@@ -140,7 +146,7 @@ impl Journal {
             .finished
             .insert(finished.change.operation_id.clone(), finished.clone());
         let image = encode(&state)?;
-        self.dir.replace(IMAGE, &image)
+        Self::persist(&self.dir, &image)
     }
 
     fn state(&self) -> Result<State, Error> {

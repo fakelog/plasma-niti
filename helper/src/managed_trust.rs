@@ -41,6 +41,11 @@ mod fixture_fs {
 pub use reader::{read_provider_inventory, read_system_inventory};
 pub(crate) use reader::read_legacy_ca;
 
+#[cfg(feature = "trust-backend")]
+pub fn read_system_receipt(change: &transaction::Change) -> Result<Option<transaction::Finished>, Error> {
+    filesystem::read_arch_receipt(&std::fs::File::from(reader::system_root()?), change)
+}
+
 #[cfg(feature = "trust-arch")]
 pub fn open_system_writer(change: &transaction::Change, resolve_only: bool) -> Result<Box<filesystem::ArchBackend>, Error> {
     if !rustix::process::geteuid().is_root() {

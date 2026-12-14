@@ -17,7 +17,7 @@ use std::process::Command;
 use niti_helper::errors::Error;
 use niti_helper::managed_trust::arch::Publication;
 use niti_helper::managed_trust::{
-    filesystem::{ArchBackend, FixtureBackend},
+    filesystem::{read_arch_receipt, ArchBackend, FixtureBackend},
     transaction::{resolve, set_trust, Backend, Change, Outcome, Pending},
 };
 use tempfile::TempDir;
@@ -65,6 +65,12 @@ fn extract(out: &Path, fixture_etc: &Path, share: &Path) {
 
 fn generator(base: &Path, initialize: bool) -> Result<FixtureBackend, Error> {
     FixtureBackend::generate_arch(&File::open(base).unwrap(), initialize)
+}
+
+fn provision_state(base: &Path) {
+    let state = base.join(STATE);
+    fs::set_permissions(state.parent().unwrap(), fs::Permissions::from_mode(0o750)).unwrap();
+    fs::set_permissions(state, fs::Permissions::from_mode(0o2750)).unwrap();
 }
 
 fn cadir_pem_name(cadir: &Path) -> String {
@@ -327,6 +333,7 @@ fn journal_decides_arch_recovery_after_process_exit() {
             "empty/trust-source/anchors"] {
             fs::DirBuilder::new().recursive(true).mode(0o700).create(base.join(path)).unwrap();
         }
+        provision_state(base);
         let pem = fs::read(FIXTURE_CA).unwrap();
         File::options().write(true).create_new(true).mode(0o600)
             .open(base.join(CANDIDATES).join(&name)).unwrap().write_all(&pem).unwrap();
@@ -348,11 +355,13 @@ fn journal_decides_arch_recovery_after_process_exit() {
         fs::remove_file(&candidates).unwrap();
         fs::rename(moved, &candidates).unwrap();
         let root = File::open(base).unwrap();
+        assert_eq!(read_arch_receipt(&root, &change), Err(Error::ServiceUnavailable));
         for resolve_only in [false, true] {
             assert!(ArchBackend::for_claim(&root, &change, resolve_only).is_err());
             assert!(!base.join(STATE).join("journal.json").try_exists().unwrap());
         }
         let mut failed = generator(base, true).unwrap();
+        assert_eq!(read_arch_receipt(&root, &change), Err(Error::ServiceUnavailable));
         assert_eq!(base.join(WORK).metadata().unwrap().permissions().mode() & 0o7777, 0o700);
         let denied_output = base.join(WORK).join("next");
         fs::set_permissions(&denied_output, fs::Permissions::from_mode(0o500)).unwrap();
@@ -364,6 +373,7 @@ fn journal_decides_arch_recovery_after_process_exit() {
         assert!(!verify_leaf(&certs));
         fs::set_permissions(denied_output, fs::Permissions::from_mode(0o700)).unwrap();
         drop(failed);
+        assert_eq!(read_arch_receipt(&root, &change), Ok(None));
         let canceled = Change { operation_id: "canceled".into(), ..change.clone() };
         let mut resolver = ArchBackend::for_claim(&root, &canceled, true).unwrap();
         assert_eq!(resolve(&mut resolver, &canceled).unwrap().outcome, Ok(Outcome::NotApplied));
@@ -394,6 +404,18 @@ fn journal_decides_arch_recovery_after_process_exit() {
             child.env("LD_LIBRARY_PATH", path);
         }
         assert!(child.status().unwrap().success());
+        let image = base.join(STATE).join("journal.json");
+        let before = fs::read(&image).unwrap();
+        assert_eq!(image.metadata().unwrap().permissions().mode() & 0o7777, 0o640);
+        let result = read_arch_receipt(&root, &change).unwrap();
+        if stage == "pending" {
+            assert_eq!(result, None);
+        } else {
+            let receipt = result.unwrap();
+            assert_eq!(receipt.change, change);
+            assert_eq!(receipt.outcome, Ok(Outcome::Applied));
+        }
+        assert_eq!(fs::read(&image).unwrap(), before);
         assert!(!retired.try_exists().unwrap());
         let saved = fs::read_dir(&preserved).unwrap().next().unwrap().unwrap().path();
         assert_eq!(fs::read(saved.join("foreign")).unwrap(), b"preserve");
@@ -534,6 +556,7 @@ fn removing_niti_anchor_respects_vendor_trust_and_local_distrust() {
             "empty-share/trust-source"] {
             fs::DirBuilder::new().recursive(true).mode(0o700).create(base.join(path)).unwrap();
         }
+        provision_state(base);
         let certs = base.join("etc/ssl/certs");
         symlink("../../../ca-certificates/extracted/java-cacerts.jks", certs.join("java/cacerts")).unwrap();
         let ca = base.join("etc/ca-certificates");

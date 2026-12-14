@@ -435,7 +435,10 @@ UID демона, а не pkexec-группой (§2.1.5). `helper/PROTOCOL.md` 
 - **Чтение управляемого доверия:** `Credential.ListManagedTrustCandidates`
   читает метаданные переходных источников CA и управляемых якорей через
   отдельный непривилегированный `org.niti.TrustStore1` по
-  [ADR 0009](../adr/0009-system-trust-store-provider.md) (M3). Этот снимок не
+  [ADR 0009](../adr/0009-system-trust-store-provider.md) (M3). Для
+  [MED-7](https://linear.app/medusium/issue/MED-7) поставляемая служба
+  также читает квитанции из [журнала Arch](../development/PACKAGING.md)
+  через `GetTrustOutcome`, не создавая журнал. Снимок кандидатов не
   подтверждает эффективное доверие приложений и не включает `SetTrust`.
 - **Нет Routing/DNS Framework** как отдельных компонентов: DNS — только
   `resolvectl flush-caches` и чтение `resolvectl status --json=short` в M0-пути.

@@ -25,7 +25,7 @@ use niti_daemon::{
 };
 use niti_helper::{
     errors::Error as HelperError,
-    managed_trust::{ManagedCandidate, transaction::{Backend, Change, Finished, Pending, resolve, set_trust}},
+    managed_trust::{ManagedCandidate, transaction::{Backend, Change, Finished, Outcome, Pending, resolve, set_trust}},
 };
 use zbus::{connection::Builder, fdo::DBusProxy, interface, message::Header, Connection, Proxy};
 
@@ -506,7 +506,7 @@ async fn every_store_method_denies_a_mismatched_uid_on_the_private_bus() {
 }
 
 #[tokio::test]
-async fn packaged_bus_policy_only_allows_the_daemon_to_list_candidates() {
+async fn packaged_bus_policy_limits_the_daemon_to_read_methods() {
     let uid = nix::unistd::Uid::current().as_raw();
     // dbus-daemon drops policy blocks for unknown UIDs, even on a private bus.
     let other = if uid == 0 { "nobody" } else { "root" };
@@ -518,6 +518,36 @@ async fn packaged_bus_policy_only_allows_the_daemon_to_list_candidates() {
             .replace("user=\"niti-trust\"", &format!("user=\"{other}\""));
         // The backend accepts the caller so only the bus can deny these calls.
         check_store_access(PrivateBus::start_with_policy(Some(&policy)), uid, can_list).await;
+    }
+}
+
+#[tokio::test]
+async fn production_store_distinguishes_missing_receipts_from_failed_reads() {
+    let uid = nix::unistd::Uid::current().as_raw();
+    for daemon_uid in [uid, uid ^ 1] {
+        let bus = PrivateBus::start();
+        let server = connect(&bus.address()).await;
+        let client = connect(&bus.address()).await;
+        let store = super::TrustStoreService {
+            daemon_uid,
+            read_outcome: |change| match change.operation_id.as_str() {
+                "saved" => Ok(Some(Finished { change: change.clone(), outcome: Ok(Outcome::Applied) })),
+                "missing" => Ok(None),
+                _ => Err(HelperError::ServiceUnavailable),
+            },
+        };
+        server.object_server().at(OBJECT_PATH, store).await.unwrap();
+        server.request_name(SERVICE).await.unwrap();
+        let proxy = niti_core::trust_store::TrustStoreProxy::new(&client).await.unwrap();
+        let outcome = proxy.get_trust_outcome("saved", CA_ID, true).await;
+        if daemon_uid != uid {
+            assert_denied(outcome);
+            continue;
+        }
+        assert_eq!(outcome.unwrap(), ("saved".into(), CA_ID.into(), true, "Applied".into()));
+        for (op, expected) in [("missing", "org.niti.error.TrustUnresolved"), ("failed", UNAVAILABLE)] {
+            assert_eq!(error_name(proxy.get_trust_outcome(op, CA_ID, true).await.unwrap_err()), expected);
+        }
     }
 }
 
@@ -555,11 +585,14 @@ async fn check_store_access(bus: PrivateBus, accepted_uid: u32, can_list: bool) 
             .call::<_, _, TrustReceiptWire>("ApplyTrust", &("denied-op", CA_ID, true))
             .await,
     );
-    assert_denied(
-        store_proxy
-            .call::<_, _, TrustReceiptWire>("GetTrustOutcome", &("denied-op", CA_ID, true))
-            .await,
-    );
+    let outcome = store_proxy
+        .call::<_, _, TrustReceiptWire>("GetTrustOutcome", &("denied-op", CA_ID, true))
+        .await;
+    if can_list {
+        assert_eq!(error_name(outcome.expect_err("no receipt exists yet")), UNAVAILABLE);
+    } else {
+        assert_denied(outcome);
+    }
     assert_denied(
         store_proxy
             .call::<_, _, TrustReceiptWire>("ResolveTrust", &("denied-op", CA_ID, true))
@@ -568,7 +601,7 @@ async fn check_store_access(bus: PrivateBus, accepted_uid: u32, can_list: bool) 
     let backend = backend.lock().expect("the backend lock is not poisoned");
     assert_eq!(backend.writes, 0);
     assert_eq!(backend.apply_trust_calls, 0);
-    assert_eq!(backend.outcome_reads, 0);
+    assert_eq!(backend.outcome_reads, usize::from(can_list));
     assert_eq!(backend.resolve_calls, 0);
 }
 

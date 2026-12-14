@@ -85,7 +85,7 @@ graph LR
 | Член `wheel`/`sudo` | UID пользователя | [Сетевые действия без пароля](AUTHORIZATION.md#14-идентичность-вызывающего) доступны любому процессу члена группы, не только клиенту Niti |
 | `niti-helper` | root (через `pkexec`) | писать `/etc/swanctl/*`, `/etc/ca-certificates/...`, запускать `swanctl`/`openssl`/`trust`/`update-ca-trust`/`journalctl`, читать `/etc/swanctl/private` для сравнения публичных половин |
 | `backend.py` | UID сессии | читать Secret Service пользователя, порождать `pkexec`, держать декодированный секрет в памяти, писать временные `0600` файлы для `nmcli passwd-file` |
-| `niti-trust-store` (`org.niti.TrustStore1`) | `User=niti-trust` (systemd), `NoNewPrivileges`, пустой `CapabilityBoundingSet` | read-only: только `ListManagedTrustCandidates`; принимает вызовы только с UID демона `niti` (ADR 0009), не пишет якоря и не раскрывает материал ключей |
+| `niti-trust-store` (`org.niti.TrustStore1`) | `User=niti-trust` (systemd), `NoNewPrivileges`, пустой `CapabilityBoundingSet` | read-only: `ListManagedTrustCandidates` и `GetTrustOutcome`; принимает вызовы только с UID демона `niti` (ADR 0009), не пишет якоря и не раскрывает материал ключей |
 | Внешние провайдеры (strongSwan, systemd, NM, iwd) | системные службы | исполняют операции; **не** получают секретов в argv (проверено: `openssl pkcs12 -passin stdin`, `iwctl` stdin, `nmcli ... passwd-file`) |
 
 **Границы доверия (проверено и целевое)**

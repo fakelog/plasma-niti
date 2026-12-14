@@ -85,7 +85,7 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
   `niti-trust-store.service` (`ExecStart=/usr/lib/niti/niti-trust-store`,
   `User=niti-trust`, `Group=niti-trust`). Имя принадлежит `niti-trust`.
   Политика шины разрешает демону `niti` только `ListManagedTrustCandidates`
-  на `/org/niti/TrustStore1`, интерфейс `org.niti.TrustStore1`. Исполнитель
+  и `GetTrustOutcome` на `/org/niti/TrustStore1`, интерфейс `org.niti.TrustStore1`. Исполнитель
   отдельно сверяет UID отправителя с UID демона и отказывает при ошибке.
   Это [чтение снимка](../api/PUBLIC_API.md#4-объекты-и-интерфейсы), а не
   право записи доверия по [ADR 0009](../adr/0009-system-trust-store-provider.md).
@@ -179,7 +179,11 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
   Отсутствие каталога кандидатов не препятствует удалению оставшегося
   якоря. Отдельная блокировка писателя берётся на `/var/lib/niti-trust`,
   журнал размещён в его `state/`, не в доступном демону дереве `/var/lib/niti`.
-  Пакет пока не создаёт эти каталоги для записи.
+  Раскладка (MED-7): каталог `/var/lib/niti-trust` — `root:niti-trust 0750`,
+  `state/` — `root:niti-trust 2750` (setgid, журнал наследует группу
+  `niti-trust`), `state/journal.json` — `0640` с унаследованной группой после
+  каждой замены. Поиск `GetTrustOutcome` не создаёт и не инициализирует
+  отсутствующий журнал. Пакет пока не создаёт эти каталоги для записи.
 
   Генератор Arch в библиотеке helper вызывает `/usr/bin/bwrap` с
   `--ro-bind-fd` для `/usr/share/ca-certificates`, локального `trust-source`

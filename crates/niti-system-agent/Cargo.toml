@@ -24,7 +24,7 @@ path = "src/trust_session_main.rs"
 [dependencies]
 async-trait = "0.1"
 niti-core = { path = "../niti-core" }
-niti-helper = { path = "../../helper" }
+niti-helper = { path = "../../helper", features = ["trust-backend"] }
 nix = { version = "0.27", features = ["user"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["signal"] }
