@@ -154,6 +154,22 @@ impl Directory {
 
     #[cfg(any(test, feature = "trust-fixture"))]
     pub(super) fn replace(&self, name: &str, content: &[u8]) -> Result<(), Error> {
+        self.replace_file(name, content, None)
+    }
+
+    #[cfg(any(test, feature = "trust-fixture"))]
+    pub(super) fn anchor_mode(&self, name: &str) -> Result<u32, Error> {
+        let entry = fs::statat(&self.dir, component(name)?, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|_| Error::Conflict)?;
+        self.managed(&entry)?;
+        Ok(entry.st_mode as u32 & 0o7777)
+    }
+
+    #[cfg(any(test, feature = "trust-fixture"))]
+    pub(super) fn replace_file(&self, name: &str, content: &[u8], mode: Option<u32>) -> Result<(), Error> {
+        if mode.is_some_and(|bits| bits & !0o644 != 0) {
+            return Err(Error::Conflict);
+        }
         let name = component(name)?;
         self.managed_target(name)?;
         let temp = temp_name();
@@ -164,7 +180,7 @@ impl Directory {
             Mode::RUSR | Mode::WUSR,
         )
         .map_err(|_| Error::Failed)?;
-        let replaced = self.commit(&file, &temp, name, content);
+        let replaced = self.commit(&file, &temp, name, content, mode);
         if replaced.is_err() {
             let _ = fs::unlinkat(&self.dir, &temp, AtFlags::empty());
         }
@@ -209,9 +225,13 @@ impl Directory {
         temp: &str,
         name: &str,
         content: &[u8],
+        mode: Option<u32>,
     ) -> Result<(), Error> {
         write_all(file, content)?;
         self.managed(&fs::fstat(file).map_err(|_| Error::Failed)?)?;
+        if let Some(bits) = mode {
+            fs::fchmod(file, Mode::from_raw_mode(bits as RawMode)).map_err(|_| Error::Failed)?;
+        }
         fs::fsync(file).map_err(|_| Error::Failed)?;
         fs::renameat(&self.dir, temp, &self.dir, name).map_err(|_| Error::Failed)?;
         self.sync()

@@ -2,6 +2,7 @@ use super::{link, names, Directory, Error, File, LinkPlan};
 use crate::managed_trust::transaction::Change;
 use rustix::fs::{self, AtFlags, FileType, RawMode, RenameFlags};
 use sha2::{Digest, Sha256};
+use std::os::fd::AsFd;
 
 const JAVA: &str = "../../../ca-certificates/extracted/java-cacerts.jks";
 const OUTPUTS: [&str; 6] = [
@@ -12,7 +13,7 @@ const OUTPUTS: [&str; 6] = [
     "edk2-cacerts.bin",
     "java-cacerts.jks",
 ];
-const RECORD: &str = "exchange-v1.json";
+const RECORD: &str = "exchange-v2.json";
 
 fn locked(parent: &Directory, name: &str) -> Result<Directory, Error> {
     let mut dir = Directory::open(parent, name)?;
@@ -59,6 +60,7 @@ fn signature(dir: &Directory, cadir: &Directory) -> Result<[u8; 32], Error> {
 
 pub struct Publication {
     pub(crate) fingerprint: [u8; 32],
+    pub(crate) anchor_mode: u32,
     change: Change,
     ca: Directory,
     work: Directory,
@@ -68,7 +70,14 @@ pub struct Publication {
 }
 
 impl Publication {
-    pub fn prepare(ca: &File, certs: &File, work: &File, change: &Change) -> Result<Self, Error> {
+    pub(crate) fn check_locations(&self, ca: &Directory, certs: &Directory) -> Result<(), Error> {
+        if !self.ca.same_as(ca)? || !self.links.certs.same_as(certs)? {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
+    pub fn prepare(ca: &impl AsFd, certs: &impl AsFd, work: &File, change: &Change) -> Result<Self, Error> {
         Self::open(ca, certs, work, change, false)
     }
 
@@ -80,7 +89,7 @@ impl Publication {
         &self.change
     }
 
-    fn open(ca: &File, certs: &File, work: &File, change: &Change, reopen: bool) -> Result<Self, Error> {
+    fn open(ca: &impl AsFd, certs: &impl AsFd, work: &File, change: &Change, reopen: bool) -> Result<Self, Error> {
         let ca = Directory::lock_root(ca)?;
         let work = Directory::lock_root(work)?;
         let certs = Directory::lock_root(certs)?;
@@ -96,11 +105,12 @@ impl Publication {
         let pair = [signature(&previous, &old)?, signature(&next, &new)?];
         let binding = (&change.operation_id, &change.credential_id, change.trusted);
         let record = work.read(RECORD)?;
-        let image = if reopen {
+        let (image, anchor_mode) = if reopen {
             let record = record.ok_or(Error::ServiceUnavailable)?;
-            let (operation, saved): ((String, String, bool), [[u8; 32]; 2]) = serde_json::from_slice(&record)
+            let (operation, saved, mode): ((String, String, bool), [[u8; 32]; 2], u32) = serde_json::from_slice(&record)
                 .map_err(|_| Error::ServiceUnavailable)?;
-            if (&operation.0, &operation.1, operation.2) != binding {
+            if (&operation.0, &operation.1, operation.2) != binding || mode & !0o644 != 0
+                || (change.trusted && mode != 0o644) {
                 return Err(Error::Conflict);
             }
             if saved == [pair[1], pair[0]] {
@@ -109,12 +119,24 @@ impl Publication {
             } else if saved != pair {
                 return Err(Error::Conflict);
             }
-            record
+            (record, mode)
         } else {
             if record.is_some() {
                 return Err(Error::Conflict);
             }
-            serde_json::to_vec(&(binding, pair)).map_err(|_| Error::Failed)?
+            let mode = if change.trusted {
+                0o644
+            } else {
+                let trust = Directory::open(&ca, "trust-source")?;
+                let anchors = Directory::open(&trust, "anchors")?;
+                let name = crate::managed_trust::filesystem::managed_name(&change.credential_id)?;
+                let mode = anchors.anchor_mode(&name)?;
+                if mode & !0o644 != 0 {
+                    return Err(Error::Conflict);
+                }
+                mode
+            };
+            (serde_json::to_vec(&(binding, pair, mode)).map_err(|_| Error::Failed)?, mode)
         };
         let links = LinkPlan::build(old, new, certs, staging, reopen)?;
         if !reopen {
@@ -122,7 +144,7 @@ impl Publication {
             work.replace(RECORD, &image)?;
         }
         let fingerprint = Sha256::digest(image).into();
-        Ok(Self { fingerprint, change: change.clone(), ca, work, previous, next, links })
+        Ok(Self { fingerprint, anchor_mode, change: change.clone(), ca, work, previous, next, links })
     }
 
     fn check_java(certs: &Directory) -> Result<(), Error> {

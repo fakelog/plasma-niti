@@ -15,6 +15,7 @@ use crate::{errors::Error, paths, trust::decode_anchor_pem};
 use super::{
     arch::Publication,
     directory::Directory,
+    reader::{open_directory, open_source, PROVIDER_CANDIDATES},
     transaction::{self, Backend, Change, Finished, Outcome, Pending},
     validate_signing_ca,
 };
@@ -39,8 +40,8 @@ enum Outputs {
 }
 
 struct Generator {
-    ca: File,
-    certs: File,
+    ca: Directory,
+    certs: Directory,
     work: File,
     extract: Box<dyn Fn() -> Result<(), Error> + Send + Sync>,
 }
@@ -90,7 +91,7 @@ impl Generator {
 }
 
 pub struct FixtureBackend {
-    source: Directory,
+    source: Option<Directory>,
     anchors: Directory,
     outputs: Outputs,
     journal: Journal,
@@ -107,10 +108,15 @@ impl FixtureBackend {
     }
 
     pub fn generate_arch(
-        root: &File, initialize: bool, ca: File, certs: File, work: File,
+        root: &File, initialize: bool, work: File,
         extract: impl Fn() -> Result<(), Error> + Send + Sync + 'static,
     ) -> Result<Self, Error> {
-        let generator = Generator { ca, certs, work, extract: Box::new(extract) };
+        let generator = Generator {
+            ca: open_directory(root, "/etc/ca-certificates")?,
+            certs: open_directory(root, "/etc/ssl/certs")?,
+            work,
+            extract: Box::new(extract),
+        };
         let mut backend = Self::open_with(root, initialize, Some(Outputs::Generate(generator)))?;
         if backend.pending()?.is_some() {
             return Err(Error::ServiceUnavailable);
@@ -119,6 +125,10 @@ impl FixtureBackend {
     }
 
     pub fn open_arch(root: &File, initialize: bool, publication: Publication) -> Result<Self, Error> {
+        publication.check_locations(
+            &open_directory(root, "/etc/ca-certificates")?,
+            &open_directory(root, "/etc/ssl/certs")?,
+        )?;
         let change = publication.change().clone();
         let mut backend = Self::open_with(root, initialize, Some(Outputs::Arch(Box::new(publication))))?;
         if let Some(pending) = backend.pending()? {
@@ -149,15 +159,24 @@ impl FixtureBackend {
     }
 
     fn open_with(root: &File, initialize: bool, outputs: Option<Outputs>) -> Result<Self, Error> {
-        let root_lock = Directory::lock_root(root)?;
-        let source = Directory::open(root, "source")?;
-        let anchors = Directory::open(root, "anchors")?;
-        let state = Directory::open(root, "state")?;
-        let outputs = match outputs {
-            Some(outputs) => outputs,
-            None => Outputs::Copies([Directory::open(root, "effective")?, Directory::open(root, "secondary")?]),
+        let (root_lock, source, anchors, outputs) = match outputs {
+            Some(outputs) => {
+                let mut store = open_directory(root, "/var/lib/niti-trust")?;
+                store.lock_exclusive()?;
+                let source = open_source(root, PROVIDER_CANDIDATES)?;
+                let anchors = open_directory(root, paths::TRUST_ANCHORS)?;
+                (store, source, anchors, outputs)
+            }
+            None => (
+                Directory::lock_root(root)?,
+                Some(Directory::open(root, "source")?),
+                Directory::open(root, "anchors")?,
+                Outputs::Copies([Directory::open(root, "effective")?, Directory::open(root, "secondary")?]),
+            ),
         };
-        let mut dirs = vec![&source, &anchors, &state];
+        let state = Directory::open(&root_lock, "state")?;
+        let mut dirs = vec![&root_lock, &anchors, &state];
+        dirs.extend(source.iter());
         if let Outputs::Copies(copies) = &outputs {
             dirs.extend(copies);
         }
@@ -191,7 +210,7 @@ impl FixtureBackend {
     }
 }
 
-fn managed_name(id: &str) -> Result<String, Error> {
+pub(super) fn managed_name(id: &str) -> Result<String, Error> {
     let id = paths::check_cert_id(id)?;
     let hex = id.strip_prefix("sha256:").ok_or(Error::InvalidArg)?;
     if hex.bytes().any(|byte| byte.is_ascii_uppercase()) {
@@ -224,7 +243,11 @@ impl Backend for FixtureBackend {
     }
 
     fn source(&mut self, id: &str) -> Result<Option<Vec<u8>>, Error> {
-        self.source.read(&managed_name(id)?)
+        let name = managed_name(id)?;
+        match &self.source {
+            Some(source) => source.read(&name),
+            None => Ok(None),
+        }
     }
 
     fn prepare_change(&mut self, pending: &Pending, next: Option<&[u8]>) -> Result<(), Error> {
@@ -252,9 +275,10 @@ impl Backend for FixtureBackend {
             check_ca(id, bytes)?;
         }
         self.refresh_target = Some(id.to_owned());
-        match pem {
-            Some(bytes) => self.anchors.replace(&name, bytes),
-            None => self.anchors.remove(&name),
+        match (pem, &self.outputs) {
+            (Some(bytes), Outputs::Arch(plan)) => self.anchors.replace_file(&name, bytes, Some(plan.anchor_mode)),
+            (Some(bytes), _) => self.anchors.replace(&name, bytes),
+            (None, _) => self.anchors.remove(&name),
         }
     }
 

@@ -8,7 +8,7 @@ use crate::{errors::Error, paths};
 use super::{directory::Directory, inventory, ManagedCandidate};
 
 /// Fixed provider input for verified CAs; Niti never writes into this tree.
-const PROVIDER_CANDIDATES: &str = "/etc/niti/providers.d/trust-store/candidates";
+pub(super) const PROVIDER_CANDIDATES: &str = "/etc/niti/providers.d/trust-store/candidates";
 
 #[derive(Clone, Copy)]
 enum Source {
@@ -69,11 +69,7 @@ fn legacy_ca_at(root: &impl AsFd, id: &str) -> Result<Vec<u8>, Error> {
 }
 
 fn read_from_root(root: OwnedFd, source: Source) -> Result<Vec<ManagedCandidate>, Error> {
-    let source_dir = match open_directory(&root, source.path()) {
-        Ok(dir) => Some(dir),
-        Err(Error::NotFound) => None,
-        Err(_) => return Err(Error::ServiceUnavailable),
-    };
+    let source_dir = open_source(&root, source.path())?;
     let anchor_dir =
         open_directory(&root, Source::Anchors.path()).map_err(|_| Error::ServiceUnavailable)?;
     read_directories(source, source_dir.as_ref(), &anchor_dir)
@@ -99,7 +95,15 @@ fn read_directories(
     inventory(sources.iter().map(borrowed), anchors.iter().map(borrowed))
 }
 
-fn open_directory(root: &impl AsFd, path: &str) -> Result<Directory, Error> {
+pub(super) fn open_source(root: &impl AsFd, path: &str) -> Result<Option<Directory>, Error> {
+    match open_directory(root, path) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(Error::NotFound) => Ok(None),
+        Err(_) => Err(Error::ServiceUnavailable),
+    }
+}
+
+pub(super) fn open_directory(root: &impl AsFd, path: &str) -> Result<Directory, Error> {
     let mut current = None;
     for component in Path::new(path).components() {
         let name = match component {
