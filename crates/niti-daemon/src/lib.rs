@@ -6,6 +6,7 @@ pub mod connection;
 pub mod events;
 pub mod other;
 pub mod profile;
+pub mod sfera;
 
 use std::{env, error::Error, sync::Arc};
 

@@ -241,8 +241,25 @@ Qt в режиме offscreen. Шина приватная, без активац
 Отмена диалога не должна отправлять запрос, отказ `Denied` — менять каталог.
 Без флагов runner с помощью OpenSSL создаёт одноразовый ключ и PKCS#12
 в приватном временном каталоге. При их передаче по дескриптору ожидается
-`InvalidCertificate`. Вызов `Sign` должен вернуть `UnknownMethod` без
+`InvalidCertificate`. Вызов `Sign` на `MachineCertificates1` должен вернуть `UnknownMethod` без
 авторизации и аудита. Установленная служба и плагин KCM не запускаются.
+
+Отдельный [MachineKeys1](../api/SFERA_MACHINE_CERTIFICATES.md#machine-keys-v1)
+проверяется на той же приватной шине с временным провайдером OpenSSL.
+Для совместной проверки из корня репозитория в ВМ (каталог сборки Cargo
+указывается через `CARGO_TARGET_DIR`, клиент использует libcrypto OpenSSL 3):
+
+```sh
+cargo test --offline --locked -p niti-daemon --test machine_keys
+cargo build --offline --locked -p niti-daemon --example machine_key_check
+make -C sfera build/machine-service-test
+python3 -B sfera/tests/run-machine-service-test.py --joint sfera/build/machine-service-test \
+    "$CARGO_TARGET_DIR/debug/examples/machine_key_check"
+```
+
+Режим `--joint` не создаёт PKCS#12. Фикстура генерирует ключи в памяти,
+а клиент Niti получает DER, проверяет `cert_id` и независимо верифицирует
+RSA и ECDSA. Реальный провайдер и постоянные привязки этим не проверяются.
 
 `migrationRehearsalSyntheticCopies` работает на копиях открытых фикстур.
 Пока для личной записи не выбран отдельный путь замены, перенос не начинается.
@@ -312,7 +329,7 @@ python3 -B sfera/tests/run-machine-service-test.py sfera/build/machine-service-r
 с `-DSFERA_RUST_CATALOG` (цель `machine-service-rust-test` в `sfera/Makefile`):
 та же служба в процессе с временным Rust-каталогом, та же заглушка polkit и
 тот же пусковой сценарий без флага (одноразовые ключ и P12 от openssl CLI
-отклоняются по дескриптору, `Sign` → `org.freedesktop.DBus.Error.UnknownMethod`
+отклоняются по дескриптору, `Sign` на объекте каталога → `org.freedesktop.DBus.Error.UnknownMethod`
 без аудита), тот же аудит каждого вызова. Фикстуры не подтверждают поведение
 при потере питания, права установленного пакета или приёмку [M3](../README.md#linear).
 

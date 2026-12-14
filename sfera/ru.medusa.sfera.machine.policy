@@ -6,12 +6,7 @@
 
   <vendor>Sfera</vendor>
 
-  <!-- One action per authorized operation of the machine catalog. Reads are
-       authorized per call too: the catalog is not public data, and the machine
-       slice grants no standing read to Niti or to any local account. Every
-       action requires an active administrator to authenticate per operation
-       (auth_admin, not auth_admin_keep); inactive and remote callers never
-       succeed. The owner annotation lets the unprivileged sfera-machine
+  <!-- The owner annotation lets the unprivileged sfera-machine
        service ask polkit about its callers — it changes no decision. -->
 
   <action id="ru.medusa.sfera.machine.read">
@@ -52,6 +47,34 @@
       <allow_any>no</allow_any>
       <allow_inactive>no</allow_inactive>
       <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:sfera-machine</annotate>
+  </action>
+
+  <action id="ru.medusa.sfera.machine.binding">
+    <description>Get allowed signature schemes for a machine certificate</description>
+    <description xml:lang="ru">Получение разрешённых схем подписи для машинного сертификата</description>
+    <message>Authentication is required to query key binding</message>
+    <message xml:lang="ru">Для запроса привязки ключа требуется авторизация</message>
+    <icon_name>application-x-certificate</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>no</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:sfera-machine</annotate>
+  </action>
+
+  <action id="ru.medusa.sfera.machine.sign">
+    <description>Sign data with a machine certificate private key</description>
+    <description xml:lang="ru">Подписание данных закрытым ключом машинного сертификата</description>
+    <message>Authentication is required to sign with a machine key</message>
+    <message xml:lang="ru">Для подписи машинным ключом требуется авторизация</message>
+    <icon_name>application-x-certificate</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>no</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.owner">unix-user:sfera-machine</annotate>
   </action>

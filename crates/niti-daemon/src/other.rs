@@ -35,7 +35,7 @@ fn trust_anchor_labels(data: &serde_json::Value) -> Result<Vec<String>> {
 }
 
 /// Canonical form per PUBLIC_API §3.2 and §4.3: `sha256:` and 64 lowercase hex digits.
-fn is_canonical_credential_id(raw_id: &str) -> bool {
+pub(crate) fn is_canonical_credential_id(raw_id: &str) -> bool {
     CredentialId::is_valid(raw_id) && !raw_id.bytes().any(|byte| byte.is_ascii_uppercase())
 }
 

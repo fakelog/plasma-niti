@@ -19,6 +19,13 @@ from pathlib import Path
 
 BINARY = "binary"
 METADATA = "metadata"
+RULES = "49-sfera-niti.rules"
+RULES_DEST = "usr/share/polkit-1/rules.d/49-sfera-niti.rules"
+NITI_ACCOUNT = "niti"
+KEYS_INTERFACE = "ru.medusa.sfera.MachineKeys1"
+KEYS_PATH = "/ru/medusa/sfera/MachineKeys1"
+ALL_MACHINE_ACTIONS = {f"ru.medusa.sfera.machine.{op}" for op in ("read", "import", "delete", "binding", "sign")}
+MACHINE_NONINTERACTIVE = {f"ru.medusa.sfera.machine.{op}" for op in ("binding", "sign")}
 
 # (destination relative to DESTDIR, expected mode, kind, build basename / sfera source)
 DELIVERABLES = [
@@ -33,6 +40,7 @@ DELIVERABLES = [
     ("usr/lib/systemd/system/sfera-machine-certificates.service", 0o644, "metadata", "systemd/sfera-machine-certificates.service"),
     ("usr/lib/sysusers.d/sfera-machine.conf", 0o644, "metadata", "systemd/sfera-sysusers.conf"),
     ("usr/lib/tmpfiles.d/sfera-machine.conf", 0o644, "metadata", "systemd/sfera-tmpfiles.conf"),
+    (RULES_DEST, 0o644, METADATA, RULES),
 ]
 
 ACCOUNT = "sfera-machine"
@@ -137,11 +145,13 @@ def activation(text, machine):
 
 def bus_policy(text):
     root = ET.fromstring(text)
-    require(root.tag == "busconfig" and not root.attrib and len(root) == 2
+    require(root.tag == "busconfig" and not root.attrib and len(root) == 3
             and all(p.tag == "policy" for p in root), "unexpected bus policy scope")
     owner = root.find(f"policy[@user='{ACCOUNT}']")
     default = root.find("policy[@context='default']")
-    require(owner is not None and owner.attrib == {"user": ACCOUNT} and len(owner) == 1
+    niti = root.find(f"policy[@user='{NITI_ACCOUNT}']")
+    require(owner is not None and default is not None and niti is not None, "missing a required policy block")
+    require(owner.attrib == {"user": ACCOUNT} and len(owner) == 1
             and owner[0].tag == "allow" and owner[0].attrib == {"own": BUS_NAME}
             and not len(owner[0]), "only the machine account may own the bus name")
     require(default is not None and default.attrib == {"context": "default"} and len(default)
@@ -159,15 +169,30 @@ def bus_policy(text):
         }, "unexpected or duplicate machine bus grant")
         allowed.remove(method)
     require(not allowed, "missing machine bus method grant")
+    require(niti.attrib == {"user": NITI_ACCOUNT} and len(niti) == 2,
+            "niti bus policy must contain exactly the two MachineKeys1 grants")
+    keys_grants = set()
+    for rule in niti:
+        require(rule.tag == "allow" and not len(rule) and set(rule.attrib) == {
+            "send_destination", "send_path", "send_interface", "send_member",
+        }, "niti bus grants must name destination, path, interface and member only")
+        require(rule.attrib["send_destination"] == BUS_NAME, "niti grant must target the sfera bus name")
+        require(rule.attrib["send_path"] == KEYS_PATH, "niti grant must point at the MachineKeys1 object")
+        require(rule.attrib["send_interface"] == KEYS_INTERFACE, "niti grant must name the MachineKeys1 interface")
+        require(rule.attrib["send_member"] in ("GetBinding", "Sign"), "unexpected niti method grant")
+        keys_grants.add(rule.attrib["send_member"])
+    require(keys_grants == {"GetBinding", "Sign"}, "expected exactly the two MachineKeys1 method grants for niti")
 
 
 def polkit(text, machine):
     root = ET.fromstring(text)
     require(root.tag == "policyconfig" and not root.attrib, "invalid polkit policy")
     if machine:
-        actions = {f"ru.medusa.sfera.machine.{op}" for op in ("read", "import", "delete")}
+        actions = set(ALL_MACHINE_ACTIONS)
+        noninteractive = MACHINE_NONINTERACTIVE
     else:
         actions = {f"ru.medusa.sfera.{op}" for op in ("import", "sign", "delete")}
+        noninteractive = set()
     for action in root:
         if action.tag == "vendor" and not len(action):
             continue
@@ -181,7 +206,7 @@ def polkit(text, machine):
         defaults = action.findall("defaults")
         require(len(defaults) == 1 and not defaults[0].attrib, f"expected one defaults block for {name}")
         expected = {"allow_any": "no", "allow_inactive": "no",
-                    "allow_active": "auth_admin" if machine else "auth_self"}
+                    "allow_active": "no" if name in noninteractive else ("auth_admin" if machine else "auth_self")}
         for rule in defaults[0]:
             require(not rule.attrib and not len(rule) and rule.tag in expected
                     and (rule.text or "").strip() == expected.pop(rule.tag), f"unsafe defaults for {name}")

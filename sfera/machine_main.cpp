@@ -6,6 +6,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 
+#include <pwd.h>
 #include <unistd.h>
 
 int main(int argc, char **argv)
@@ -20,15 +21,17 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    const auto *niti = ::getpwnam("niti");
+    const std::optional<uint> nitiUid = niti && niti->pw_uid != 0
+        ? std::optional<uint>(niti->pw_uid) : std::nullopt;
     MachineCertificateService service(
         bus,
         MachineCatalog(QStringLiteral("/var/lib/niti/credentials/metadata/sfera"),
                        QStringLiteral("/var/lib/niti/credentials/certificates/sfera")),
         [](const QJsonObject &record) {
             qInfo().noquote() << "SferaAudit" << QJsonDocument(record).toJson(QJsonDocument::Compact);
-        });
-    if (!bus.registerObject(QStringLiteral("/ru/medusa/sfera/MachineCertificates1"), &service,
-                            QDBusConnection::ExportAllSlots)
+        }, nitiUid);
+    if (!service.registerObjects()
         || !bus.registerService(QStringLiteral("ru.medusa.sfera.MachineCertificates1"))) {
         qCritical("Sfera: could not register the machine certificate service");
         return 1;

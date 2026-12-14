@@ -1,7 +1,9 @@
 #include "certificate.h"
 #include "machine_catalog.h"
+#include "machine_keys.h"
 #include "machine_service.h"
 #include "machine_test_panel.h"
+#include "machine_test_keys.h"
 
 #include <QCryptographicHash>
 #include <QDBusArgument>
@@ -23,6 +25,7 @@
 #include <QJsonValue>
 #include <QMap>
 #include <QPointer>
+#include <QProcess>
 #include <QScopeGuard>
 #include <QStringList>
 #include <QTemporaryDir>
@@ -47,6 +50,10 @@ namespace {
 constexpr auto serviceName = "ru.medusa.sfera.MachineCertificates1";
 constexpr auto servicePath = "/ru/medusa/sfera/MachineCertificates1";
 constexpr auto serviceInterface = "ru.medusa.sfera.MachineCertificates1";
+constexpr auto keysPath = "/ru/medusa/sfera/MachineKeys1";
+constexpr auto keysInterface = "ru.medusa.sfera.MachineKeys1";
+constexpr auto bindingAction = "ru.medusa.sfera.machine.binding";
+constexpr auto signAction = "ru.medusa.sfera.machine.sign";
 constexpr auto personalInterface = "ru.medusa.sfera.Credentials1";
 constexpr auto authorityName = "org.freedesktop.PolicyKit1";
 constexpr auto authorityPath = "/org/freedesktop/PolicyKit1/Authority";
@@ -353,8 +360,10 @@ public:
     {
         if (!m_server.isConnected())
             return;
-        if (m_objectRegistered)
+        if (m_objectRegistered) {
             m_server.unregisterObject(QString::fromLatin1(servicePath));
+            m_server.unregisterObject(QString::fromLatin1(keysPath));
+        }
         m_service.reset();
         m_server.unregisterService(QString::fromLatin1(serviceName));
         dropAuthority();
@@ -389,11 +398,12 @@ public:
         return true;
     }
 
-    bool serve()
+    bool serve(std::optional<uint> nitiUid = std::nullopt, SferaMachineKeys::Provider *keys = nullptr)
     {
-        if (!m_server.registerObject(QString::fromLatin1(servicePath),
-                                     QString::fromLatin1(serviceInterface), &service(),
-                                     QDBusConnection::ExportAllSlots))
+        m_service = std::make_unique<MachineCertificateService>(
+            m_server, MachineCatalog(metadataDirectory(), certificatesDirectory()),
+            [this](const QJsonObject &record) { m_audit.append(record); }, nitiUid, keys);
+        if (!m_service->registerObjects())
             return false;
         m_objectRegistered = true;
         return m_server.registerService(QString::fromLatin1(serviceName));
@@ -430,6 +440,7 @@ public:
     QString clientName() const { return m_clientName; }
     QString serverName() const { return m_serverName; }
     QDBusConnection &server() { return m_server; }
+    QDBusConnection &client() { return m_client; }
     Authority &authority() { return m_authority; }
     const QList<QJsonObject> &audit() const { return m_audit; }
 
@@ -528,16 +539,6 @@ public:
     }
 
 private:
-    MachineCertificateService &service()
-    {
-        if (!m_service) {
-            m_service = std::make_unique<MachineCertificateService>(
-                m_server, MachineCatalog(metadataDirectory(), certificatesDirectory()),
-                [this](const QJsonObject &record) { m_audit.append(record); });
-        }
-        return *m_service;
-    }
-
     QDBusConnection m_server;
     QDBusConnection m_client;
     QDBusConnection m_authorityBus;
@@ -639,6 +640,8 @@ private:
             }
             if (check.action != QLatin1String(readAction)
                 && check.action != QLatin1String(importAction)
+                && check.action != QLatin1String(bindingAction)
+                && check.action != QLatin1String(signAction)
                 && check.action != QLatin1String(deleteAction)) {
                 qWarning("unknown action %s", qPrintable(check.action));
                 return false;
@@ -807,6 +810,112 @@ private slots:
         clientId = catalogId(clientDer);
         QVERIFY(caId != clientId);
         QVERIFY(!privateAddress().isEmpty());
+    }
+
+    void machineKeysRequireBothServiceOwnerAndUid()
+    {
+        for (bool rightUid : {false, true}) {
+            Fixture fixture(QStringLiteral("keys-identity"));
+            QVERIFY(fixture.prepare());
+            QVERIFY(fixture.serve(rightUid ? ::getuid() : ::getuid() + 1));
+            auto &owner = rightUid ? fixture.server() : fixture.client();
+            QVERIFY(owner.registerService("org.niti.v1"));
+            const auto release = qScopeGuard([&] { owner.unregisterService("org.niti.v1"); });
+            const auto id = QString::fromLatin1(clientId);
+            auto reply = fixture.callAt(keysPath, keysInterface, "GetBinding", {id}, true);
+            QVERIFY(expectError(reply, "Denied", "foreign binding lookup"));
+            reply = fixture.callAt(keysPath, keysInterface, "Sign",
+                                   {id, "rsa-pkcs1-sha256", QByteArray("challenge")}, true);
+            QVERIFY(expectError(reply, "Denied", "foreign signer"));
+            QCOMPARE(fixture.audit().size(), 2);
+            for (const auto &row : fixture.audit()) {
+                QCOMPARE(row.value("result").toString(), "Denied");
+                QVERIFY(!row.contains("credential_id"));
+            }
+        }
+    }
+
+    void machineKeysNeverPromptOrInferBindingFromImport()
+    {
+        Fixture fixture(QStringLiteral("keys-unbound"));
+        QVERIFY(fixture.prepare());
+        QVERIFY(fixture.serve(::getuid()));
+        QByteArray imported;
+        MachineCatalog catalog(fixture.metadataDirectory(), fixture.certificatesDirectory());
+        QCOMPARE(catalog.importCertificate(clientPem, imported), MachineCatalog::Error::None);
+        const auto id = QString::fromLatin1(imported);
+        QVERIFY(fixture.client().registerService("org.niti.v1"));
+        const auto release = qScopeGuard([&] { fixture.client().unregisterService("org.niti.v1"); });
+        auto reply = fixture.call("GetCertificate", {id}, true);
+        QVERIFY(expectSuccess(reply, "ay", "Niti read"));
+        QCOMPARE(reply.arguments().first().toByteArray(), clientDer);
+        reply = fixture.callAt(keysPath, keysInterface, "GetBinding", {id}, true);
+        QVERIFY(expectError(reply, "NotBound", "import without binding"));
+        const QVariantList args{id, "rsa-pkcs1-sha256", QByteArray("challenge")};
+        fixture.authority().setDecision(Authority::Decision::Deny);
+        reply = fixture.callAt(keysPath, keysInterface, "Sign", args, true);
+        QVERIFY(expectError(reply, "Denied", "read is not sign authority"));
+        fixture.authority().setDecision(Authority::Decision::Allow);
+        reply = fixture.callAt(keysPath, keysInterface, "Sign", args, true);
+        QVERIFY(expectError(reply, "NotBound", "sign without binding"));
+        reply = fixture.callAt(keysPath, keysInterface, "GetBinding", {QString::fromLatin1(caId)});
+        QVERIFY(expectError(reply, "NotFound", "absent certificate"));
+        QVERIFY(checkAuthorityChecks(fixture));
+        QVERIFY(hasAuthorityCheck(fixture, readAction, 0));
+        QVERIFY(hasAuthorityCheck(fixture, bindingAction, 0));
+        QVERIFY(hasAuthorityCheck(fixture, signAction, 0));
+        for (const auto &check : fixture.authority().checks())
+            QCOMPARE(check.flags, 0u);
+    }
+
+    void checksMachineSignatureAndInvalidatesOnDeletion()
+    {
+        for (bool rsa : {false, true}) {
+            FixtureProvider provider;
+            const auto der = provider.generate(rsa);
+            QVERIFY(!der.isEmpty());
+            Fixture fixture(QStringLiteral("sign"));
+            QVERIFY(fixture.prepare());
+            QVERIFY(fixture.serve(::getuid(), &provider));
+            MachineCatalog catalog(fixture.metadataDirectory(), fixture.certificatesDirectory());
+            QByteArray imported;
+            QCOMPARE(catalog.importCertificate(der, imported), MachineCatalog::Error::None);
+            const auto id = QString::fromLatin1(imported);
+            QVERIFY(fixture.client().registerService("org.niti.v1"));
+            const auto release = qScopeGuard([&] { fixture.client().unregisterService("org.niti.v1"); });
+            auto reply = fixture.getCertificate(id);
+            QVERIFY(expectSuccess(reply, "ay", "machine certificate"));
+            const auto cert = SferaCertificate::decodeCertificate(reply.arguments().first().toByteArray());
+            QVERIFY(cert);
+            const QString scheme = rsa ? "rsa-pkcs1-sha256" : "ecdsa-sha256";
+            reply = fixture.callAt(keysPath, keysInterface, "GetBinding", {id});
+            QVERIFY(expectSuccess(reply, "as", "binding"));
+            QCOMPARE(reply.arguments().first().toStringList(), QStringList{scheme});
+            const QByteArray message("machine challenge");
+            auto sign = [&] { return fixture.callAt(keysPath, keysInterface, "Sign", {id, scheme, message}); };
+            reply = sign();
+            QVERIFY(expectSuccess(reply, "ay", "machine signature"));
+            const auto signature = reply.arguments().first().toByteArray();
+            std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+            QVERIFY(ctx);
+            QCOMPARE(EVP_DigestVerifyInit(ctx.get(), nullptr, EVP_sha256(), nullptr, X509_get0_pubkey(cert.get())), 1);
+            QCOMPARE(EVP_DigestVerifyUpdate(ctx.get(), message.constData(), message.size()), 1);
+            QCOMPARE(EVP_DigestVerifyFinal(ctx.get(), reinterpret_cast<const unsigned char *>(signature.constData()),
+                                          signature.size()), 1);
+            QVERIFY(expectAudit(fixture, 2, reply, signAction, id, "machine signature"));
+            provider.corrupt = true;
+            QVERIFY(expectError(sign(), "Failed", "corrupted signature"));
+            provider.corrupt = false;
+            provider.available = false;
+            QVERIFY(expectError(sign(), "ProviderUnavailable", "missing provider"));
+            provider.available = true;
+            QVERIFY(expectError(fixture.callAt(keysPath, keysInterface, "Sign", {id, "unknown", message}),
+                                "UnsupportedScheme", "unknown scheme"));
+            QVERIFY(expectSuccess(fixture.deleteCertificate(id), "", "delete bound certificate"));
+            QVERIFY(expectError(sign(), "NotFound", "removed certificate"));
+            QCOMPARE(catalog.importCertificate(der, imported), MachineCatalog::Error::None);
+            QVERIFY(expectError(sign(), "NotBound", "reimport cannot restore binding"));
+        }
     }
 
     void onlyAcceptsTheSuppliedPrivateBus()
@@ -1664,11 +1773,41 @@ private slots:
     }
 };
 
+static int jointTest(const QString &client)
+{
+    for (bool rsa : {false, true}) {
+        FixtureProvider provider;
+        Fixture fixture(QStringLiteral("joint"));
+        if (!fixture.prepare() || !fixture.serve(::getuid(), &provider))
+            return 1;
+        MachineCatalog catalog(fixture.metadataDirectory(), fixture.certificatesDirectory());
+        QByteArray id;
+        if (catalog.importCertificate(provider.generate(rsa), id) != MachineCatalog::Error::None)
+            return 1;
+        QProcess process;
+        process.setProcessChannelMode(QProcess::ForwardedChannels);
+        QEventLoop loop;
+        QObject::connect(&process, &QProcess::finished, &loop, &QEventLoop::quit);
+        QObject::connect(&process, &QProcess::errorOccurred, &loop, &QEventLoop::quit);
+        QTimer::singleShot(3 * callTimeoutMs, &loop, &QEventLoop::quit);
+        process.start(client, {QString::fromLatin1(id), rsa ? "rsa" : "ec"});
+        loop.exec();
+        if (process.state() != QProcess::NotRunning || process.exitStatus() != QProcess::NormalExit
+            || process.exitCode() != 0 || fixture.audit().size() != 3
+            || fixture.audit().last().value("action").toString() != QLatin1String(signAction)
+            || fixture.audit().last().value("result").toString() != "Success")
+            return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (!validMachinePanelEnvironment())
         return 1;
     QApplication app(argc, argv);
+    if (argc == 3 && QByteArrayView(argv[1]) == "--joint")
+        return jointTest(QString::fromLocal8Bit(argv[2]));
     MachineServiceTest test;
     return QTest::qExec(&test, argc, argv);
 }

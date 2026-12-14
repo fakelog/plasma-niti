@@ -13,7 +13,7 @@ def interrupted(signum, _frame):
     raise SystemExit(128 + signum)
 
 
-def run(test, mode=None):
+def run(test, mode=None, client=None):
     with tempfile.TemporaryDirectory(prefix="sfera-machine-bus.", dir="/tmp") as directory:
         root = Path(directory)
         address = f"unix:path={root / 'bus'}"
@@ -67,7 +67,8 @@ def run(test, mode=None):
                     raise RuntimeError("private test bus reported an unexpected address")
                 if mode is None:
                     make_keypair(directory, "machine-service", "rsa")
-                return subprocess.run([test], cwd=root, env=env, check=False).returncode
+                command = [test, "--joint", client] if client else [test]
+                return subprocess.run(command, cwd=root, env=env, check=False).returncode
             finally:
                 bus.terminate()
                 bus.wait()
@@ -76,11 +77,14 @@ def run(test, mode=None):
 if __name__ == "__main__":
     mode = None
     arguments = sys.argv[1:]
-    if arguments and arguments[0] in ("--trust", "--client"):
+    client = None
+    if len(arguments) == 3 and arguments[0] == "--joint":
+        client = str(Path(arguments.pop()).resolve(strict=True))
+    if arguments and arguments[0] in ("--trust", "--client", "--joint"):
         mode = arguments[0]
         arguments = arguments[1:]
-    if len(arguments) != 1 or arguments[0].startswith("-"):
-        raise SystemExit("usage: run-machine-service-test.py [--trust|--client] /path/to/test-binary")
+    if len(arguments) != 1 or arguments[0].startswith("-") or (mode == "--joint" and not client):
+        raise SystemExit("usage: run-machine-service-test.py [--trust|--client] TEST or --joint TEST CLIENT")
     signal.signal(signal.SIGHUP, interrupted)
     signal.signal(signal.SIGTERM, interrupted)
-    raise SystemExit(run(str(Path(arguments[0]).resolve(strict=True)), mode=mode))
+    raise SystemExit(run(str(Path(arguments[0]).resolve(strict=True)), mode=mode, client=client))

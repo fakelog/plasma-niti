@@ -94,7 +94,9 @@ bool supportedAction(const char *action)
     return action != nullptr
         && (std::strcmp(action, SferaMachineAction::Read) == 0
             || std::strcmp(action, SferaMachineAction::Import) == 0
-            || std::strcmp(action, SferaMachineAction::Delete) == 0);
+            || std::strcmp(action, SferaMachineAction::Delete) == 0
+            || std::strcmp(action, SferaMachineAction::Binding) == 0
+            || std::strcmp(action, SferaMachineAction::Sign) == 0);
 }
 
 bool uniqueName(const QString &name)
@@ -126,13 +128,11 @@ void registerMachineTypes()
 class MachineCheck final : public QObject {
 public:
     MachineCheck(QDBusConnection bus, QString sender, QString action, bool interactive,
-                 std::function<void(Authorization)> done, QObject *parent)
+                 std::function<void(Authorization)> done, std::optional<uint32_t> nitiUid, QObject *parent)
         : QObject(parent), m_bus(std::move(bus)), m_sender(std::move(sender)), m_action(std::move(action)),
-          m_interactive(interactive), m_done(std::move(done))
+          m_interactive(interactive), m_done(std::move(done)), m_nitiUid(nitiUid)
     {
         registerMachineTypes();
-        // Subscribed before the first exchange: a sender that disappears at any point of
-        // it settles the check as a denial instead of leaving a decision pending.
         m_watcher.setConnection(m_bus);
         m_watcher.setWatchMode(QDBusServiceWatcher::WatchForUnregistration);
         m_watcher.addWatchedService(m_sender);
@@ -152,7 +152,7 @@ public:
     }
 
 private:
-    enum class Stage { Credentials, Policy, Liveness, Finished };
+    enum class Stage { Credentials, NitiPrecheck, Policy, Liveness, Finished };
 
     template<typename Ready>
     void await(const QDBusPendingCall &pending, Ready ready)
@@ -174,10 +174,21 @@ private:
         const QVariant uid = reply.value().value(QStringLiteral("UnixUserID"));
         if (uid.metaType() != QMetaType::fromType<quint32>())
             return settle();
-        // Kept before the decision so a denial still reports the verified UID.
         m_result.uid = uid.toUInt();
-        m_stage = Stage::Policy;
-        checkAuthorization();
+
+        const bool keyOperation = m_action == QLatin1String(SferaMachineAction::Binding)
+            || m_action == QLatin1String(SferaMachineAction::Sign);
+        const bool niti = m_nitiUid && m_result.uid == *m_nitiUid;
+        if (keyOperation && !niti)
+            return settle();
+        m_nitiRole = keyOperation || (niti && m_action == QLatin1String(SferaMachineAction::Read));
+        if (!m_nitiRole) {
+            m_stage = Stage::Policy;
+            return checkAuthorization();
+        }
+        m_interactive = false;
+        m_stage = Stage::NitiPrecheck;
+        verifyLiveness();
     }
 
     void checkAuthorization()
@@ -213,26 +224,21 @@ private:
             || arguments.constFirst().metaType() != QMetaType::fromType<QDBusArgument>())
             return settle();
         const QDBusArgument argument = arguments.constFirst().value<QDBusArgument>();
-        // Checked before demarshalling: libdbus aborts on a struct whose fields do not
-        // match the expected types, and that must fail closed here instead.
         if (argument.currentType() != QDBusArgument::StructureType
             || argument.currentSignature() != QLatin1String(decisionSignature))
             return settle();
         SferaMachineDecision decision;
         argument >> decision;
-        if (!decision.authorized)
+        if (!decision.authorized || (m_nitiRole && decision.challenge))
             return settle();
         m_stage = Stage::Liveness;
         verifyLiveness();
     }
 
-    // The authority's answer and the bus daemon's unregistration signal are sent by
-    // different peers, so the signal can still be in flight here. The decision is only
-    // granted after the daemon itself confirms the unique name is still owned.
     void verifyLiveness()
     {
         QDBusMessage owner = busMethod("GetNameOwner");
-        owner << m_sender;
+        owner << (m_nitiRole ? QStringLiteral("org.niti.v1") : m_sender);
         await(m_bus.asyncCall(owner), [this](QDBusPendingCallWatcher &watcher) {
             livenessReady(watcher);
         });
@@ -240,11 +246,15 @@ private:
 
     void livenessReady(QDBusPendingCallWatcher &watcher)
     {
-        if (m_stage != Stage::Liveness)
+        if (m_stage != Stage::Liveness && m_stage != Stage::NitiPrecheck)
             return;
         const QDBusPendingReply<QString> reply(watcher);
         if (reply.isError() || !reply.isValid() || reply.value() != m_sender)
             return settle();
+        if (m_stage == Stage::NitiPrecheck) {
+            m_stage = Stage::Policy;
+            return checkAuthorization();
+        }
         m_result.allowed = true;
         settle();
     }
@@ -258,8 +268,6 @@ private:
         const Authorization result = m_result;
         QObject *target = parent();
         deleteLater();
-        // Queued, so the caller is not re-entered from inside a pending-call handler; a
-        // destroyed lifetime context discards it before it runs.
         if (target && done)
             QMetaObject::invokeMethod(target, [done = std::move(done), result] { done(result); },
                                       Qt::QueuedConnection);
@@ -270,6 +278,8 @@ private:
     QString m_action;
     bool m_interactive;
     std::function<void(Authorization)> m_done;
+    std::optional<uint32_t> m_nitiUid;
+    bool m_nitiRole = false;
     QDBusServiceWatcher m_watcher;
     Authorization m_result;
     Stage m_stage = Stage::Credentials;
@@ -277,7 +287,8 @@ private:
 }
 
 void authorizeMachineSfera(const QDBusConnection &bus, const QDBusMessage &call, const char *action,
-                           QObject *context, std::function<void(Authorization)> done)
+                           QObject *context, std::function<void(Authorization)> done,
+                           std::optional<uint32_t> nitiUid)
 {
     if (!context || !done)
         return;
@@ -290,6 +301,6 @@ void authorizeMachineSfera(const QDBusConnection &bus, const QDBusMessage &call,
         return;
     }
     auto *check = new MachineCheck(bus, sender, QString::fromLatin1(action),
-                                   call.isInteractiveAuthorizationAllowed(), std::move(done), context);
+                                   call.isInteractiveAuthorizationAllowed(), std::move(done), nitiUid, context);
     check->start();
 }

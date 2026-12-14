@@ -5,9 +5,9 @@ import unittest
 from pathlib import Path
 
 if __package__:
-    from .verify_packaged_tree import BINARY, DELIVERABLES, check
+    from .verify_packaged_tree import BINARY, DELIVERABLES, RULES, check
 else:
-    from verify_packaged_tree import BINARY, DELIVERABLES, check
+    from verify_packaged_tree import BINARY, DELIVERABLES, RULES, check
 
 
 class PackagedCatalogTest(unittest.TestCase):
@@ -54,6 +54,21 @@ class PackagedCatalogTest(unittest.TestCase):
         (self.build / "alias").hardlink_to(policy)
         self.assert_rejected(policy)
 
+    def test_unsafe_rules_mode_parent_and_link(self):
+        _, rules = self.metadata[RULES]
+        for mode in (0o775, 0o750, 0o664):
+            with self.subTest(mode=mode):
+                rules.chmod(mode)
+                self.assert_rejected(rules)
+        rules.chmod(0o644)
+        for mode in (0o775, 0o750, 0o711):
+            with self.subTest(parent_mode=mode):
+                rules.parent.chmod(mode)
+                self.assert_rejected(rules.parent)
+        rules.parent.chmod(0o755)
+        (self.build / "rules-alias").hardlink_to(rules)
+        self.assert_rejected(rules)
+
     def test_staged_metadata_must_still_match_source(self):
         _, unit = self.metadata["systemd/sfera-machine-certificates.service"]
         unit.write_bytes(unit.read_bytes() + b"\n# same declarations, different package\n")
@@ -94,6 +109,15 @@ class PackagedCatalogTest(unittest.TestCase):
             (policy, "</defaults>", "<allow_active>yes</allow_active></defaults>"),
             (policy, "</action>", '<annotate key="org.freedesktop.policykit.imply">other</annotate></action>'),
             ("ru.medusa.sfera.policy", ">auth_self<", ">yes<"),
+            ("ru.medusa.sfera.MachineCertificates1.conf", '<policy user="niti">', '<policy user="sfera-machine">'),
+            ("ru.medusa.sfera.MachineCertificates1.conf", 'send_member="GetBinding"', 'send_member="ListCertificates"'),
+            ("ru.medusa.sfera.MachineCertificates1.conf", 'MachineKeys1"', 'MachineCertificates1"'),
+            ("ru.medusa.sfera.MachineCertificates1.conf", 'send_interface="ru.medusa.sfera.MachineKeys1"', 'send_interface="ru.medusa.sfera.MachineCertificates1"'),
+            ("ru.medusa.sfera.MachineCertificates1.conf", '<allow send_destination="ru.medusa.sfera.MachineCertificates1"', '<allow own="ru.medusa.sfera.MachineCertificates1"'),
+            ("ru.medusa.sfera.machine.policy", "machine.binding", "machine.import"),
+            ("ru.medusa.sfera.machine.policy", "machine.sign", "machine.delete"),
+            ("ru.medusa.sfera.machine.policy", "<allow_active>no", "<allow_active>yes"),
+            ("ru.medusa.sfera.machine.policy", "unix-user:sfera-machine", "unix-user:niti"),
         ):
             with self.subTest(reference=reference, replacement=new):
                 source, staged = self.metadata[reference]

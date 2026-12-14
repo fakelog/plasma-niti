@@ -245,9 +245,9 @@ polkit), `uid` (подтверждённый UID или `null`, если неи�
   [системного API Niti](PUBLIC_API.md) по [ADR 0009](../adr/0009-system-trust-store-provider.md).
 
 В M3 [машинный каталог](SFERA_MACHINE_CERTIFICATES.md) обслуживает только
-открытые сертификаты и не выдаёт Niti права автоматически. Импорт в каталог
+открытые сертификаты. Импорт в каталог
 не делает CA кандидатом для управления доверием. Для M4 определён
-[целевой контракт MachineKeys1](SFERA_MACHINE_CERTIFICATES.md#machine-keys-v1):
+[контракт MachineKeys1](SFERA_MACHINE_CERTIFICATES.md#machine-keys-v1):
 привязка к `cert_id`, полномочия системной идентичности Niti,
 сигнатуры и ошибки. Право читать каталог не даёт
 права использовать ключ.

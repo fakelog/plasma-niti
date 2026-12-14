@@ -104,11 +104,80 @@ void settle(const QDBusConnection &bus, const MachineCertificateService::Audit &
 }
 }
 
-MachineCertificateService::MachineCertificateService(QDBusConnection bus, MachineCatalog catalog, Audit audit)
+MachineCertificateService::MachineCertificateService(QDBusConnection bus, MachineCatalog catalog, Audit audit,
+                                                     std::optional<uint> nitiUid, SferaMachineKeys::Provider *keys)
     : m_bus(std::move(bus))
     , m_catalog(std::move(catalog))
     , m_audit(std::move(audit))
+    , m_nitiUid(nitiUid)
+    , m_keys(keys)
+    , m_keyService(*this)
 {
+}
+
+bool MachineCertificateService::registerObjects()
+{
+    return m_bus.registerObject(QStringLiteral("/ru/medusa/sfera/MachineCertificates1"),
+                                this, QDBusConnection::ExportAllSlots)
+        && m_bus.registerObject(QStringLiteral("/ru/medusa/sfera/MachineKeys1"),
+                                &m_keyService, QDBusConnection::ExportAllSlots);
+}
+
+MachineKeyService::MachineKeyService(MachineCertificateService &service)
+    : m_service(service)
+{
+}
+
+QStringList MachineKeyService::GetBinding(const QString &certId)
+{
+    dispatch(certId, std::nullopt, {});
+    return {};
+}
+
+QByteArray MachineKeyService::Sign(const QString &certId, const QString &scheme, const QByteArray &data)
+{
+    dispatch(certId, scheme, data);
+    return {};
+}
+
+void MachineKeyService::dispatch(const QString &certId, std::optional<QString> scheme, const QByteArray &data)
+{
+    const auto call = message();
+    setDelayedReply(true);
+    const auto *action = scheme ? SferaMachineAction::Sign : SferaMachineAction::Binding;
+    authorizeMachineSfera(m_service.m_bus, call, action, this,
+        [this, call, action, certId, scheme, data](Authorization authorization) {
+            Outcome outcome;
+            const auto finish = [&](const char *code) {
+                outcome.code = code;
+                settle(m_service.m_bus, m_service.m_audit, call, action, authorization, outcome);
+            };
+            if (!authorization.allowed)
+                return finish("Denied");
+            if (scheme && (scheme->isEmpty() || data.isEmpty() || data.size() > maxInputSize))
+                return finish("InvalidInput");
+            const auto id = certId.toUtf8();
+            QByteArray der;
+            if (const auto *error = errorCode(m_service.m_catalog.get(id, der)))
+                return finish(error);
+            outcome.confirmedId = certId;
+            if (!m_service.m_keys)
+                return finish("NotBound");
+            QString allowed;
+            QByteArray signature;
+            using KeyError = SferaMachineKeys::Error;
+            switch (SferaMachineKeys::execute(*m_service.m_keys, id, der, scheme, data, allowed, signature)) {
+            case KeyError::None:
+                outcome.reply = {scheme ? QVariant(signature) : QVariant(QStringList{allowed})};
+                return finish(nullptr);
+            case KeyError::NotBound: return finish("NotBound");
+            case KeyError::StorageUnavailable: return finish("StorageUnavailable");
+            case KeyError::ProviderUnavailable: return finish("ProviderUnavailable");
+            case KeyError::UnsupportedScheme: return finish("UnsupportedScheme");
+            case KeyError::Busy: return finish("Busy");
+            case KeyError::Failed: return finish("Failed");
+            }
+        }, m_service.m_nitiUid);
 }
 
 QStringList MachineCertificateService::ListCertificates(const QString &after, uint limit)
@@ -132,7 +201,7 @@ QStringList MachineCertificateService::ListCertificates(const QString &after, ui
             outcome.reply = {QVariant::fromValue(page)};
         }
         settle(m_bus, m_audit, call, SferaMachineAction::Read, authorization, outcome);
-    });
+    }, m_nitiUid);
     return {};
 }
 
@@ -154,7 +223,7 @@ QByteArray MachineCertificateService::GetCertificate(const QString &credentialId
             outcome.reply = {QVariant::fromValue(der)};
         }
         settle(m_bus, m_audit, call, SferaMachineAction::Read, authorization, outcome);
-    });
+    }, m_nitiUid);
     return {};
 }
 
@@ -201,8 +270,11 @@ void MachineCertificateService::DeleteCertificate(const QString &credentialId)
         }
         Outcome outcome;
         outcome.code = errorCode(m_catalog.remove(credentialId.toUtf8()));
-        if (!outcome.code)
+        if (!outcome.code) {
+            if (m_keys)
+                m_keys->invalidate(credentialId.toUtf8());
             outcome.confirmedId = credentialId;
+        }
         settle(m_bus, m_audit, call, SferaMachineAction::Delete, authorization, outcome);
     });
 }
