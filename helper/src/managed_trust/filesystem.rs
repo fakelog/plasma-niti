@@ -32,7 +32,59 @@ pub fn read_receipt(root: &File, change: &Change) -> Result<Finished, Error> {
 
 enum Outputs {
     Copies([Directory; 2]),
+    Generate(Generator),
     Arch(Box<Publication>),
+}
+
+struct Generator {
+    ca: File,
+    certs: File,
+    work: File,
+    extract: Box<dyn Fn() -> Result<(), Error> + Send + Sync>,
+}
+
+impl Generator {
+    fn generate(&self, anchors: &Directory, pending: &Pending, next: Option<&[u8]>) -> Result<Publication, Error> {
+        let input = Directory::open(&self.work, "input")?;
+        let trust = Directory::open(&input, "trust-source")?;
+        let projection = Directory::open(&trust, "anchors")?;
+        let output = Directory::open(&self.work, "next")?;
+        if super::arch::names(&trust)? != ["anchors"]
+            || !super::arch::names(&projection)?.is_empty()
+            || !super::arch::names(&output)?.is_empty()
+        {
+            return Err(Error::Conflict);
+        }
+        let id = &pending.change.credential_id;
+        let target = managed_name(id)?;
+        if anchors.read(&target)? != pending.previous_anchor || next.is_some() != pending.change.trusted {
+            return Err(Error::Conflict);
+        }
+        let mut retained = Vec::new();
+        for name in super::arch::names(anchors)? {
+            if name != target {
+                let data = anchors.read(&name)?.ok_or(Error::Conflict)?;
+                if name.starts_with("niti-") {
+                    let der = decode_anchor_pem(&data)?;
+                    let fingerprint = crate::cert::certificate_id(&der);
+                    if managed_name(&fingerprint)? != name {
+                        return Err(Error::Conflict);
+                    }
+                    validate_signing_ca(&fingerprint, &der)?;
+                }
+                retained.push((name, data));
+            }
+        }
+        for (name, data) in retained {
+            projection.replace(&name, &data)?;
+        }
+        if let Some(pem) = next {
+            check_ca(id, pem)?;
+            projection.replace(&target, pem)?;
+        }
+        (self.extract)()?;
+        Publication::prepare(&self.ca, &self.certs, &self.work, &pending.change)
+    }
 }
 
 pub struct FixtureBackend {
@@ -52,9 +104,21 @@ impl FixtureBackend {
         Self::open_with(root, initialize, None)
     }
 
+    pub fn generate_arch(
+        root: &File, initialize: bool, ca: File, certs: File, work: File,
+        extract: impl Fn() -> Result<(), Error> + Send + Sync + 'static,
+    ) -> Result<Self, Error> {
+        let generator = Generator { ca, certs, work, extract: Box::new(extract) };
+        let mut backend = Self::open_with(root, initialize, Some(Outputs::Generate(generator)))?;
+        if backend.pending()?.is_some() {
+            return Err(Error::ServiceUnavailable);
+        }
+        Ok(backend)
+    }
+
     pub fn open_arch(root: &File, initialize: bool, publication: Publication) -> Result<Self, Error> {
         let change = publication.change().clone();
-        let mut backend = Self::open_with(root, initialize, Some(publication))?;
+        let mut backend = Self::open_with(root, initialize, Some(Outputs::Arch(Box::new(publication))))?;
         if let Some(pending) = backend.pending()? {
             if pending.change != change {
                 return Err(Error::Conflict);
@@ -82,13 +146,13 @@ impl FixtureBackend {
         Ok(backend)
     }
 
-    fn open_with(root: &File, initialize: bool, publication: Option<Publication>) -> Result<Self, Error> {
+    fn open_with(root: &File, initialize: bool, outputs: Option<Outputs>) -> Result<Self, Error> {
         let root_lock = Directory::lock_root(root)?;
         let source = Directory::open(root, "source")?;
         let anchors = Directory::open(root, "anchors")?;
         let state = Directory::open(root, "state")?;
-        let outputs = match publication {
-            Some(plan) => Outputs::Arch(Box::new(plan)),
+        let outputs = match outputs {
+            Some(outputs) => outputs,
             None => Outputs::Copies([Directory::open(root, "effective")?, Directory::open(root, "secondary")?]),
         };
         let mut dirs = vec![&source, &anchors, &state];
@@ -109,7 +173,7 @@ impl FixtureBackend {
         };
         journal.check_exchange(match &outputs {
             Outputs::Arch(plan) => Some(plan.fingerprint),
-            Outputs::Copies(_) => None,
+            Outputs::Copies(_) | Outputs::Generate(_) => None,
         })?;
         Ok(Self {
             source,
@@ -161,8 +225,17 @@ impl Backend for FixtureBackend {
         self.source.read(&managed_name(id)?)
     }
 
+    fn prepare_change(&mut self, pending: &Pending, next: Option<&[u8]>) -> Result<(), Error> {
+        if let Outputs::Generate(generator) = &self.outputs {
+            let plan = generator.generate(&self.anchors, pending, next)?;
+            self.outputs = Outputs::Arch(Box::new(plan));
+        }
+        self.prepare(pending)
+    }
+
     fn prepare(&mut self, pending: &Pending) -> Result<(), Error> {
         let exchange = match &self.outputs {
+            Outputs::Generate(_) => return Err(Error::ServiceUnavailable),
             Outputs::Arch(plan) if plan.change() != &pending.change => return Err(Error::Conflict),
             Outputs::Arch(plan) => Some(plan.fingerprint),
             Outputs::Copies(_) => None,
@@ -189,6 +262,7 @@ impl Backend for FixtureBackend {
         let target = managed_name(id)?;
         let anchor = self.anchors.read(&target)?;
         let outputs = match &mut self.outputs {
+            Outputs::Generate(_) => return Err(Error::ServiceUnavailable),
             Outputs::Arch(plan) => {
                 let pending = self.journal.pending()?.ok_or(Error::ServiceUnavailable)?;
                 if &pending.change != plan.change() || pending.change.credential_id != id {

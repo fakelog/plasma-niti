@@ -49,6 +49,9 @@ pub trait Backend {
     fn source(&mut self, credential_id: &str) -> Result<Option<Vec<u8>>, Error>;
     /// Must persist the rollback state before returning success.
     fn prepare(&mut self, pending: &Pending) -> Result<(), Error>;
+    fn prepare_change(&mut self, pending: &Pending, _next: Option<&[u8]>) -> Result<(), Error> {
+        self.prepare(pending)
+    }
     fn replace_anchor(&mut self, credential_id: &str, pem: Option<&[u8]>) -> Result<(), Error>;
     /// Success confirms the replacement in the provider's managed trust state.
     fn refresh_trust(&mut self) -> Result<(), Error>;
@@ -105,9 +108,10 @@ pub fn set_trust(backend: &mut impl Backend, change: &Change) -> Result<Outcome,
         change: change.clone(),
         previous_anchor,
     };
-    available(backend.prepare(&pending))?;
+    let next = next_anchor.as_deref().map(str::as_bytes);
+    available(backend.prepare_change(&pending, next))?;
     let applied = backend
-        .replace_anchor(id, next_anchor.as_deref().map(str::as_bytes))
+        .replace_anchor(id, next)
         .and_then(|()| backend.refresh_trust());
     if applied.is_err() {
         restore(backend, &pending)?;

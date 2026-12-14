@@ -35,6 +35,10 @@ fn addition() -> Change {
 }
 
 fn extract(out: &Path, fixture_etc: &Path, empty_share: &Path) {
+    try_extract(out, fixture_etc, empty_share).unwrap();
+}
+
+fn try_extract(out: &Path, fixture_etc: &Path, empty_share: &Path) -> Result<(), Error> {
     fs::create_dir_all(out).unwrap();
     let status = Command::new("/usr/bin/bwrap")
         .args(["--unshare-all", "--die-with-parent", "--clearenv", "--setenv", "PATH", "/usr/bin"])
@@ -52,10 +56,23 @@ fn extract(out: &Path, fixture_etc: &Path, empty_share: &Path) {
         .arg("/out")
         .args(["/usr/bin/bash", "-c", "umask 022; exec /usr/bin/update-ca-trust extract -o /out"])
         .status()
-        .expect("bwrap starts");
-    if !status.success() {
-        panic!("update-ca-trust extract failed with {status:?}");
+        .map_err(|_| Error::Failed)?;
+    status.success().then_some(()).ok_or(Error::Failed)
+}
+
+fn generator(base: &Path, stage: &str, initialize: bool) -> Result<FixtureBackend, Error> {
+    let work = base.join(stage);
+    for dir in ["input/trust-source/anchors", "links", "next"] {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(work.join(dir)).unwrap();
     }
+    let share = base.join("share");
+    FixtureBackend::generate_arch(
+        &File::open(base.join("store")).unwrap(), initialize,
+        File::open(base.join("etc/ca-certificates")).unwrap(),
+        File::open(base.join("etc/ssl/certs")).unwrap(),
+        File::open(&work).unwrap(),
+        move || try_extract(&work.join("next"), &work.join("input"), &share),
+    )
 }
 
 fn cadir_pem_name(cadir: &Path) -> String {
@@ -292,19 +309,14 @@ fn link_plan_publish_and_rollback_against_update_ca_trust_cadir() {
 #[test]
 fn journal_decides_arch_recovery_after_process_exit() {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     const STAGE: &str = "NITI_ARCH_JOURNAL_CHILD";
     let change = addition();
     if let Ok(stage) = std::env::var(STAGE) {
-        let root = File::open("store").unwrap();
-        let ca = File::open("etc/ca-certificates").unwrap();
-        let certs = File::open("etc/ssl/certs").unwrap();
-        let work = File::open("work").unwrap();
-        let plan = Publication::prepare(&ca, &certs, &work, &change).unwrap();
-        let mut writer = FixtureBackend::open_arch(&root, true, plan).unwrap();
+        let mut writer = generator(&std::env::current_dir().unwrap(), "work", true).unwrap();
         if stage == "pending" {
-            writer.prepare(&Pending { change: change.clone(), previous_anchor: None }).unwrap();
             let pem = writer.source(&change.credential_id).unwrap().unwrap();
+            writer.prepare_change(&Pending { change: change.clone(), previous_anchor: None }, Some(&pem)).unwrap();
             writer.replace_anchor(&change.credential_id, Some(&pem)).unwrap();
             writer.refresh_trust().unwrap();
         } else {
@@ -318,23 +330,32 @@ fn journal_decides_arch_recovery_after_process_exit() {
         let tree = TempDir::new().unwrap();
         let base = tree.path();
         let name = format!("niti-{}.pem", change.credential_id.strip_prefix("sha256:").unwrap());
-        for path in ["store/source", "store/anchors", "store/state", "work/links", "work/next",
+        for path in ["store/source", "store/anchors", "store/state",
             "etc/ca-certificates/extracted", "etc/ssl/certs/java", "share/trust-source",
-            "empty/trust-source/anchors", "input/trust-source/anchors"] {
+            "empty/trust-source/anchors"] {
             fs::DirBuilder::new().recursive(true).mode(0o700).create(base.join(path)).unwrap();
         }
         let pem = fs::read(FIXTURE_CA).unwrap();
-        for dir in ["store/source", "input/trust-source/anchors"] {
-            File::options().write(true).create_new(true).mode(0o600)
-                .open(base.join(dir).join(&name)).unwrap().write_all(&pem).unwrap();
-        }
+        File::options().write(true).create_new(true).mode(0o600)
+            .open(base.join("store/source").join(&name)).unwrap().write_all(&pem).unwrap();
         let certs = base.join("etc/ssl/certs");
         let java = certs.join("java/cacerts");
         symlink("../../../ca-certificates/extracted/java-cacerts.jks", &java).unwrap();
         let extracted = base.join("etc/ca-certificates/extracted");
         extract(&extracted, &base.join("empty"), &base.join("share"));
-        extract(&base.join("work/next"), &base.join("input"), &base.join("share"));
         let original = fs::read(&java).unwrap();
+        let anchor = base.join("store/anchors").join(&name);
+        let mut failed = generator(base, "failed", true).unwrap();
+        let denied_output = base.join("failed/next");
+        fs::set_permissions(&denied_output, fs::Permissions::from_mode(0o500)).unwrap();
+        assert_eq!(set_trust(&mut failed, &change), Err(Error::ServiceUnavailable));
+        assert!(failed.pending().unwrap().is_none());
+        assert!(failed.finished(&change.operation_id).unwrap().is_none());
+        assert!(!anchor.try_exists().unwrap());
+        assert_eq!(fs::read(&java).unwrap(), original);
+        assert!(!verify_leaf(&certs));
+        fs::set_permissions(denied_output, fs::Permissions::from_mode(0o700)).unwrap();
+        drop(failed);
         let mut child = Command::new(std::env::current_exe().unwrap());
         child.current_dir(base).env_clear().env(STAGE, stage)
             .args(["--exact", std::thread::current().name().unwrap()]);
@@ -345,7 +366,6 @@ fn journal_decides_arch_recovery_after_process_exit() {
         assert!(verify_leaf(&certs));
         let published = fs::read(&java).unwrap();
         assert_ne!(published, original);
-        let anchor = base.join("store/anchors").join(&name);
         assert_eq!(fs::read(&anchor).unwrap(), pem);
         let store = File::open(base.join("store")).unwrap();
         let ca = File::open(base.join("etc/ca-certificates")).unwrap();
@@ -361,6 +381,7 @@ fn journal_decides_arch_recovery_after_process_exit() {
         }
         let applied = stage == "applied";
         if !applied {
+            assert!(generator(base, "blocked", false).is_err());
             let other = base.join("other-work");
             for dir in ["links", "next"] {
                 fs::DirBuilder::new().recursive(true).mode(0o700).create(other.join(dir)).unwrap();
@@ -390,6 +411,27 @@ fn journal_decides_arch_recovery_after_process_exit() {
         if applied {
             fs::rename(&anchor, base.join("missing-anchor")).unwrap();
             assert!(matches!(FixtureBackend::open_arch(&store, false, reopen(&change).unwrap()), Err(Error::Conflict)));
+            fs::rename(base.join("missing-anchor"), &anchor).unwrap();
+            let mut remove = generator(base, "remove", false).unwrap();
+            assert_eq!(set_trust(&mut remove, &change), Ok(Outcome::Applied));
+            assert!(!base.join("remove/next/cadir").try_exists().unwrap());
+            let removal = Change { operation_id: "arch-remove".into(), trusted: false, ..change.clone() };
+            let duplicate = base.join("store/anchors").join(format!("niti-{}.pem", "0".repeat(64)));
+            File::options().write(true).create_new(true).mode(0o600)
+                .open(&duplicate).unwrap().write_all(&pem).unwrap();
+            let journal = base.join("store/state/journal.json");
+            let before = fs::read(&journal).unwrap();
+            assert_eq!(set_trust(&mut remove, &removal), Err(Error::ServiceUnavailable));
+            assert_eq!(fs::read(&journal).unwrap(), before);
+            assert!(!base.join("remove/next/cadir").try_exists().unwrap());
+            assert_eq!(fs::read(&anchor).unwrap(), pem);
+            assert!(verify_leaf(&certs));
+            fs::remove_file(duplicate).unwrap();
+            assert_eq!(set_trust(&mut remove, &removal), Ok(Outcome::Applied));
+            assert!(!anchor.try_exists().unwrap());
+            assert!(!verify_leaf(&certs));
+            assert_eq!(fs::read(&java).unwrap(), fs::read(base.join("work/next/java-cacerts.jks")).unwrap());
+            assert_eq!(fs::read(base.join("store/source").join(&name)).unwrap(), pem);
         }
     }
 }

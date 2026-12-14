@@ -11,7 +11,7 @@ pub use publication::Publication;
 
 const CADIR: &str = "../../ca-certificates/extracted/cadir";
 
-fn names(dir: &Directory) -> Result<Vec<String>, Error> {
+pub(super) fn names(dir: &Directory) -> Result<Vec<String>, Error> {
     let mut names = Vec::new();
     for entry in fs::Dir::read_from(dir).map_err(|_| Error::Failed)? {
         let entry = entry.map_err(|_| Error::Failed)?;
