@@ -8,6 +8,7 @@ const ACTIVE: &str = "org.freedesktop.NetworkManager.Connection.Active";
 const WIFI: u32 = 2;
 const DISCONNECTED: u32 = 30;
 const DEVICE_ACTIVATED: u32 = 100;
+const CONNECTION_ACTIVATING: u32 = 1;
 const CONNECTION_ACTIVATED: u32 = 2;
 type Fields = HashMap<String, OwnedVariant>;
 type Changes = BoxStream<'static, ()>;
@@ -94,14 +95,30 @@ impl Activation {
     }
 
     pub async fn verify(self, active: OwnedObjectPath) -> Result<Verified, Failure> {
+        if active.as_str() == "/" {
+            return Err(Failure::AuthRequired);
+        }
+        let unavailable = |_| Failure::ServiceUnavailable;
+        let proxy = Proxy::new_owned(self.bus.clone(), self.owner.clone(), active.clone(), ACTIVE)
+            .await.map_err(unavailable)?;
+        let mut states = proxy.receive_signal("StateChanged").await.map_err(unavailable)?;
+        let properties = Proxy::new_owned(self.bus.clone(), self.owner.clone(), active.clone(),
+            "org.freedesktop.DBus.Properties").await.map_err(unavailable)?;
+        let state: OwnedVariant = properties.call("Get", &(ACTIVE, "State")).await.map_err(unavailable)?;
+        let mut state = state.downcast_ref::<u32>().map_err(|_| Failure::AuthRequired)?;
+        while state == CONNECTION_ACTIVATING {
+            let signal = states.next().await.ok_or(Failure::ServiceUnavailable)?;
+            let (next, _) = signal.body().deserialize::<(u32, u32)>().map_err(|_| Failure::AuthRequired)?;
+            state = next;
+        }
+        if state != CONNECTION_ACTIVATED {
+            return Err(Failure::AuthRequired);
+        }
         let changes = self.check(&active).await?;
         Ok(Verified { activation: self, active, changes })
     }
 
     async fn check(&self, active: &OwnedObjectPath) -> Result<Changes, Failure> {
-        if active.as_str() == "/" {
-            return Err(Failure::AuthRequired);
-        }
         let (connection, updates) = self.snapshot(active, ACTIVE,
             &["Connection", "Uuid", "Devices", "State"]).await?;
         let devices = connection.get("Devices").and_then(|v| Vec::<OwnedObjectPath>::try_from(v.clone()).ok());

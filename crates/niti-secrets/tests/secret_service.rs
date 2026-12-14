@@ -122,21 +122,31 @@ fn main() {
     assert_eq!(store.apply(reject), Err(Failure::ServiceUnavailable));
 }
 
-struct Active(&'static str);
+struct Active {
+    case: &'static str,
+    state: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    observed: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+}
 
 #[zbus::interface(name = "org.freedesktop.NetworkManager.Connection.Active")]
 impl Active {
     #[zbus(property)]
-    fn state(&self) -> u32 { if self.0 == "activating" { 1 } else { 2 } }
-    #[zbus(property)]
-    fn connection(&self) -> zbus::OwnedObjectPath {
-        (if self.0 == "profile" { "/other" } else { network_manager::PATH }).try_into().unwrap()
+    fn state(&self) -> u32 {
+        let state = self.state.load(SeqCst);
+        if let Some(sender) = self.observed.lock().unwrap().take() {
+            let _ = sender.send(());
+        }
+        state
     }
     #[zbus(property)]
-    fn uuid(&self) -> &str { if self.0 == "uuid" { "other" } else { network_manager::UUID } }
+    fn connection(&self) -> zbus::OwnedObjectPath {
+        (if self.case == "profile" { "/other" } else { network_manager::PATH }).try_into().unwrap()
+    }
+    #[zbus(property)]
+    fn uuid(&self) -> &str { if self.case == "uuid" { "other" } else { network_manager::UUID } }
     #[zbus(property)]
     fn devices(&self) -> Vec<zbus::OwnedObjectPath> {
-        vec![(if self.0 == "device" { "/other" } else { network_manager::DEVICE }).try_into().unwrap()]
+        vec![(if self.case == "device" { "/other" } else { network_manager::DEVICE }).try_into().unwrap()]
     }
 }
 
@@ -170,10 +180,15 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
         assert!(matches!(result, Err(Failure::AuthRequired)), "{path}");
         assert!(registrations.try_recv().is_err());
     }
-    for (case, active) in [("activating", "/a1"), ("profile", "/a2"), ("uuid", "/a3"),
+    for (case, active) in [("deactivated", "/a1"), ("profile", "/a2"), ("uuid", "/a3"),
                            ("device", "/a4"), ("replaced", "/a5"), ("lost", "/a6"),
-                           ("invalidated", "/a7"), ("ok", "/a8")] {
-        server.at(active, Active(case)).await.unwrap();
+                           ("invalidated", "/a7"), ("cancel", "/a8"), ("delayed", "/a9"), ("ok", "/a10")] {
+        let pending = matches!(case, "delayed" | "deactivated" | "cancel");
+        let (observed, read) = oneshot::channel();
+        let state = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(if pending { 1 } else { 2 }));
+        server.at(active, Active {
+            case, state: state.clone(), observed: std::sync::Mutex::new(Some(observed)),
+        }).await.unwrap();
         *device.active.lock().unwrap() = None;
         let grant = Authorization::granted();
         let (writer, _lease, channel) = UserChannel::open(
@@ -186,7 +201,11 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
         let name = registrations.try_recv().unwrap();
         let proxy = zbus::Proxy::new(&provider, name.as_str(), "/org/freedesktop/NetworkManager/SecretAgent",
             "org.freedesktop.NetworkManager.SecretAgent").await.unwrap();
-        let value = if case == "ok" { "synthetic-confirmed" } else { "synthetic-rejected" };
+        let value = match case {
+            "delayed" => "synthetic-delayed",
+            "ok" => "synthetic-confirmed",
+            _ => "synthetic-rejected",
+        };
         fs::File::from(writer).write_all(value.as_bytes()).unwrap();
         let path: zbus::OwnedObjectPath = PATH.try_into().unwrap();
         let data: Reply = proxy.call("GetSecrets", &(Saved.get_settings(), path, SECURITY,
@@ -200,6 +219,18 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
             *session.pause.lock().unwrap() = Some((entered, waiting));
         }
         confirm.send(Ok(active.try_into().unwrap())).unwrap();
+        if pending {
+            tokio::time::timeout(std::time::Duration::from_secs(10), read).await.unwrap().unwrap();
+            if case == "cancel" {
+                proxy.call::<_, _, ()>("CancelGetSecrets", &(zbus::ObjectPath::try_from(PATH).unwrap(), SECURITY))
+                    .await.unwrap();
+            } else {
+                let next = if case == "delayed" { 2u32 } else { 4u32 };
+                state.store(next, SeqCst);
+                provider.emit_signal(None::<&str>, active, "org.freedesktop.NetworkManager.Connection.Active",
+                    "StateChanged", &(next, 0u32)).await.unwrap();
+            }
+        }
         if pause {
             tokio::time::timeout(std::time::Duration::from_secs(10), paused).await.unwrap().unwrap();
             if case == "lost" {
@@ -212,14 +243,17 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
             }
             let _ = resume.send(());
         }
-        let expected = if case == "ok" { Ok(()) } else { Err(Failure::AuthRequired) };
+        let expected = match case {
+            "delayed" | "ok" => Ok(()),
+            "cancel" => Err(Failure::Cancelled),
+            _ => Err(Failure::AuthRequired),
+        };
         assert_eq!(result.await.unwrap(), expected, "{case}");
         agent.close().await;
-        if case != "ok" {
-            store.apply(|bytes| {
-                assert!(bytes == "synthetic-замена".as_bytes());
-                Ok(())
-            }).unwrap();
-        }
+        store.apply(|bytes| {
+            let saved = if expected.is_ok() { value } else { "synthetic-замена" };
+            assert!(bytes == saved.as_bytes());
+            Ok(())
+        }).unwrap();
     }
 }
