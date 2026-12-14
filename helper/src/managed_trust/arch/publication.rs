@@ -1,4 +1,4 @@
-use super::{link, names, Directory, Error, File, LinkPlan};
+use super::{link, names, Directory, Error, LinkPlan};
 use crate::managed_trust::transaction::Change;
 use rustix::fs::{self, AtFlags, FileType, RawMode, RenameFlags};
 use sha2::{Digest, Sha256};
@@ -70,18 +70,11 @@ pub struct Publication {
 }
 
 impl Publication {
-    pub(crate) fn check_locations(&self, ca: &Directory, certs: &Directory) -> Result<(), Error> {
-        if !self.ca.same_as(ca)? || !self.links.certs.same_as(certs)? {
-            return Err(Error::Conflict);
-        }
-        Ok(())
-    }
-
-    pub fn prepare(ca: &impl AsFd, certs: &impl AsFd, work: &File, change: &Change) -> Result<Self, Error> {
+    pub fn prepare(ca: &impl AsFd, certs: &impl AsFd, work: &impl AsFd, change: &Change) -> Result<Self, Error> {
         Self::open(ca, certs, work, change, false)
     }
 
-    pub fn reopen(ca: &File, certs: &File, work: &File, change: &Change) -> Result<Self, Error> {
+    pub fn reopen(ca: &impl AsFd, certs: &impl AsFd, work: &impl AsFd, change: &Change) -> Result<Self, Error> {
         Self::open(ca, certs, work, change, true)
     }
 
@@ -89,7 +82,7 @@ impl Publication {
         &self.change
     }
 
-    fn open(ca: &impl AsFd, certs: &impl AsFd, work: &File, change: &Change, reopen: bool) -> Result<Self, Error> {
+    fn open(ca: &impl AsFd, certs: &impl AsFd, work: &impl AsFd, change: &Change, reopen: bool) -> Result<Self, Error> {
         let ca = Directory::lock_root(ca)?;
         let work = Directory::lock_root(work)?;
         let certs = Directory::lock_root(certs)?;

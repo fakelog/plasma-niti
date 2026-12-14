@@ -42,16 +42,18 @@ enum Outputs {
 struct Generator {
     ca: Directory,
     certs: Directory,
-    work: File,
     root: File,
 }
 
+const WORK: &str = ".niti-work";
+
 impl Generator {
     fn generate(&self, anchors: &Directory, pending: &Pending, next: Option<&[u8]>) -> Result<Publication, Error> {
-        let input = Directory::open(&self.work, "input")?;
+        let work = Directory::open(&self.ca, WORK)?;
+        let input = Directory::open(&work, "input")?;
         let trust = Directory::open(&input, "trust-source")?;
         let projection = Directory::open(&trust, "anchors")?;
-        let output = Directory::open(&self.work, "next")?;
+        let output = Directory::open(&work, "next")?;
         if super::arch::names(&trust)? != ["anchors"]
             || !super::arch::names(&projection)?.is_empty()
             || !super::arch::names(&output)?.is_empty()
@@ -88,7 +90,7 @@ impl Generator {
         let local = Directory::open(&self.ca, "trust-source")?;
         let vendor = open_directory(&self.root, "/usr/share/ca-certificates")?;
         super::arch::extract(&vendor, &local, &projection, &output)?;
-        Publication::prepare(&self.ca, &self.certs, &self.work, &pending.change)
+        Publication::prepare(&self.ca, &self.certs, &work, &pending.change)
     }
 }
 
@@ -109,11 +111,10 @@ impl FixtureBackend {
         Self::open_with(root, initialize, None)
     }
 
-    pub fn generate_arch(root: &File, initialize: bool, work: File) -> Result<Self, Error> {
+    pub fn generate_arch(root: &File, initialize: bool) -> Result<Self, Error> {
         let generator = Generator {
             ca: open_directory(root, "/etc/ca-certificates")?,
             certs: open_directory(root, "/etc/ssl/certs")?,
-            work,
             root: root.try_clone().map_err(|_| Error::Failed)?,
         };
         let mut backend = Self::open_with(root, initialize, Some(Outputs::Generate(generator)))?;
@@ -123,21 +124,20 @@ impl FixtureBackend {
         Ok(backend)
     }
 
-    pub fn open_arch(root: &File, initialize: bool, publication: Publication) -> Result<Self, Error> {
-        publication.check_locations(
-            &open_directory(root, "/etc/ca-certificates")?,
-            &open_directory(root, "/etc/ssl/certs")?,
-        )?;
-        let change = publication.change().clone();
-        let mut backend = Self::open_with(root, initialize, Some(Outputs::Arch(Box::new(publication))))?;
+    pub fn open_arch(root: &File, change: &Change) -> Result<Self, Error> {
+        let ca = open_directory(root, "/etc/ca-certificates")?;
+        let certs = open_directory(root, "/etc/ssl/certs")?;
+        let work = Directory::open(&ca, WORK)?;
+        let publication = Publication::reopen(&ca, &certs, &work, change)?;
+        let mut backend = Self::open_with(root, false, Some(Outputs::Arch(Box::new(publication))))?;
         if let Some(pending) = backend.pending()? {
-            if pending.change != change {
+            if pending.change != *change {
                 return Err(Error::Conflict);
             }
             transaction::recover(&mut backend)?;
         }
         let outcome = match backend.finished(&change.operation_id)? {
-            Some(record) if record.change != change => return Err(Error::Conflict),
+            Some(record) if record.change != *change => return Err(Error::Conflict),
             Some(record) => Some(record.outcome),
             None => None,
         };

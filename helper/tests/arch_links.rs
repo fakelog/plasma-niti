@@ -26,6 +26,7 @@ const CADIR: &str = "../../ca-certificates/extracted/cadir";
 const CANDIDATES: &str = "etc/niti/providers.d/trust-store/candidates";
 const ANCHORS: &str = "etc/ca-certificates/trust-source/anchors";
 const STATE: &str = "var/lib/niti-trust/state";
+const WORK: &str = "etc/ca-certificates/.niti-work";
 
 fn system_tree() -> TempDir {
     tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700)).tempdir_in("/tmp").unwrap()
@@ -62,12 +63,12 @@ fn extract(out: &Path, fixture_etc: &Path, share: &Path) {
     assert!(status.success());
 }
 
-fn generator(base: &Path, stage: &str, initialize: bool) -> Result<FixtureBackend, Error> {
-    let work = base.join(stage);
+fn generator(base: &Path, initialize: bool) -> Result<FixtureBackend, Error> {
+    let work = base.join(WORK);
     for dir in ["input/trust-source/anchors", "links", "next"] {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(work.join(dir)).unwrap();
     }
-    FixtureBackend::generate_arch(&File::open(base).unwrap(), initialize, File::open(&work).unwrap())
+    FixtureBackend::generate_arch(&File::open(base).unwrap(), initialize)
 }
 
 fn cadir_pem_name(cadir: &Path) -> String {
@@ -308,7 +309,7 @@ fn journal_decides_arch_recovery_after_process_exit() {
     const STAGE: &str = "NITI_ARCH_JOURNAL_CHILD";
     let change = addition();
     if let Ok(stage) = std::env::var(STAGE) {
-        let mut writer = generator(&std::env::current_dir().unwrap(), "work", true).unwrap();
+        let mut writer = generator(&std::env::current_dir().unwrap(), true).unwrap();
         if stage == "pending" {
             let pem = writer.source(&change.credential_id).unwrap().unwrap();
             writer.prepare_change(&Pending { change: change.clone(), previous_anchor: None }, Some(&pem)).unwrap();
@@ -344,13 +345,13 @@ fn journal_decides_arch_recovery_after_process_exit() {
         let moved = base.join("moved-candidates");
         fs::rename(&candidates, &moved).unwrap();
         symlink(&moved, &candidates).unwrap();
-        assert!(matches!(generator(base, "unsafe", true), Err(Error::ServiceUnavailable)));
+        assert!(matches!(generator(base, true), Err(Error::ServiceUnavailable)));
         assert!(!anchor.try_exists().unwrap());
         assert!(!base.join(STATE).join("journal.json").try_exists().unwrap());
         fs::remove_file(&candidates).unwrap();
         fs::rename(moved, candidates).unwrap();
-        let mut failed = generator(base, "failed", true).unwrap();
-        let denied_output = base.join("failed/next");
+        let mut failed = generator(base, true).unwrap();
+        let denied_output = base.join(WORK).join("next");
         fs::set_permissions(&denied_output, fs::Permissions::from_mode(0o500)).unwrap();
         assert_eq!(set_trust(&mut failed, &change), Err(Error::ServiceUnavailable));
         assert!(failed.pending().unwrap().is_none());
@@ -360,6 +361,7 @@ fn journal_decides_arch_recovery_after_process_exit() {
         assert!(!verify_leaf(&certs));
         fs::set_permissions(denied_output, fs::Permissions::from_mode(0o700)).unwrap();
         drop(failed);
+        fs::rename(base.join(WORK), base.join("failed")).unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap());
         child.current_dir(base).env_clear().env(STAGE, stage)
             .args(["--exact", std::thread::current().name().unwrap()]);
@@ -376,8 +378,8 @@ fn journal_decides_arch_recovery_after_process_exit() {
         let store = File::open(base).unwrap();
         let ca = File::open(base.join("etc/ca-certificates")).unwrap();
         let links = File::open(&certs).unwrap();
-        let work = File::open(base.join("work")).unwrap();
-        let reopen = |request: &Change| Publication::reopen(&ca, &links, &work, request);
+        let work = base.join(WORK);
+        let reopen = |request: &Change| FixtureBackend::open_arch(&store, request);
         for wrong in [
             Change { operation_id: "other".into(), ..change.clone() },
             Change { trusted: false, ..change.clone() },
@@ -387,12 +389,12 @@ fn journal_decides_arch_recovery_after_process_exit() {
         }
         let applied = stage == "applied";
         if !applied {
-            assert!(generator(base, "blocked", false).is_err());
+            assert!(FixtureBackend::generate_arch(&store, false).is_err());
             let ssl = base.join("etc/ssl");
             let moved = base.join("moved-ssl");
             fs::rename(&ssl, &moved).unwrap();
             symlink(&moved, &ssl).unwrap();
-            assert!(matches!(FixtureBackend::open_arch(&store, false, reopen(&change).unwrap()), Err(Error::Conflict)));
+            assert!(matches!(reopen(&change), Err(Error::Conflict)));
             fs::remove_file(&ssl).unwrap();
             fs::rename(moved, ssl).unwrap();
             assert_eq!(fs::read(&anchor).unwrap(), pem);
@@ -402,8 +404,16 @@ fn journal_decides_arch_recovery_after_process_exit() {
                 fs::DirBuilder::new().recursive(true).mode(0o700).create(other.join(dir)).unwrap();
             }
             extract(&other.join("next"), &base.join("empty"), &base.join("usr/share/ca-certificates"));
-            let replacement = Publication::prepare(&ca, &links, &File::open(other).unwrap(), &change).unwrap();
-            assert!(matches!(FixtureBackend::open_arch(&store, false, replacement), Err(Error::Conflict)));
+            drop(Publication::prepare(&ca, &links, &File::open(&other).unwrap(), &change).unwrap());
+            let original_work = base.join("original-work");
+            fs::rename(&work, &original_work).unwrap();
+            symlink(&original_work, &work).unwrap();
+            assert!(matches!(reopen(&change), Err(Error::Conflict)));
+            fs::remove_file(&work).unwrap();
+            fs::rename(&other, &work).unwrap();
+            assert!(matches!(reopen(&change), Err(Error::Conflict)));
+            fs::rename(&work, other).unwrap();
+            fs::rename(original_work, &work).unwrap();
             assert_eq!(fs::read(&anchor).unwrap(), pem);
             assert!(verify_leaf(&certs));
         }
@@ -414,7 +424,7 @@ fn journal_decides_arch_recovery_after_process_exit() {
         assert_eq!(fs::read(&anchor).unwrap(), pem);
         fs::rename(saved, jks).unwrap();
         let expected = if applied { Ok(Outcome::Applied) } else { Err(Error::Failed) };
-        let mut writer = FixtureBackend::open_arch(&store, false, reopen(&change).unwrap()).unwrap();
+        let mut writer = reopen(&change).unwrap();
         assert!(writer.pending().unwrap().is_none());
         assert_eq!(writer.finished(&change.operation_id).unwrap().unwrap().outcome, expected);
         assert_eq!(verify_leaf(&certs), applied);
@@ -425,14 +435,15 @@ fn journal_decides_arch_recovery_after_process_exit() {
         drop(writer);
         if applied {
             fs::rename(&anchor, base.join("missing-anchor")).unwrap();
-            assert!(matches!(FixtureBackend::open_arch(&store, false, reopen(&change).unwrap()), Err(Error::Conflict)));
+            assert!(matches!(reopen(&change), Err(Error::Conflict)));
             fs::rename(base.join("missing-anchor"), &anchor).unwrap();
             let vendor = base.join("usr/share/ca-certificates");
             let offline = base.join("offline-vendor");
             fs::rename(&vendor, &offline).unwrap();
-            let mut remove = generator(base, "remove", false).unwrap();
+            fs::rename(&work, base.join("work")).unwrap();
+            let mut remove = generator(base, false).unwrap();
             assert_eq!(set_trust(&mut remove, &change), Ok(Outcome::Applied));
-            assert!(!base.join("remove/next/cadir").try_exists().unwrap());
+            assert!(!work.join("next/cadir").try_exists().unwrap());
             fs::rename(offline, vendor).unwrap();
             let removal = Change { operation_id: "arch-remove".into(), trusted: false, ..change.clone() };
             let duplicate = base.join(ANCHORS).join(format!("niti-{}.pem", "0".repeat(64)));
@@ -442,7 +453,7 @@ fn journal_decides_arch_recovery_after_process_exit() {
             let before = fs::read(&journal).unwrap();
             assert_eq!(set_trust(&mut remove, &removal), Err(Error::ServiceUnavailable));
             assert_eq!(fs::read(&journal).unwrap(), before);
-            assert!(!base.join("remove/next/cadir").try_exists().unwrap());
+            assert!(!work.join("next/cadir").try_exists().unwrap());
             assert_eq!(fs::read(&anchor).unwrap(), pem);
             assert!(verify_leaf(&certs));
             fs::remove_file(duplicate).unwrap();
@@ -479,7 +490,7 @@ fn removing_niti_anchor_respects_vendor_trust_and_local_distrust() {
         let pem = fs::read(FIXTURE_CA).unwrap();
         File::options().write(true).create_new(true).mode(0o600)
             .open(base.join(CANDIDATES).join(&name)).unwrap().write_all(&pem).unwrap();
-        let mut add = generator(base, "add", true).unwrap();
+        let mut add = generator(base, true).unwrap();
         assert_eq!(set_trust(&mut add, &change), Ok(Outcome::Applied));
         drop(add);
         assert!(verify_leaf(&certs));
@@ -487,7 +498,8 @@ fn removing_niti_anchor_respects_vendor_trust_and_local_distrust() {
         let anchor = base.join(ANCHORS).join(&name);
         fs::set_permissions(&anchor, fs::Permissions::from_mode(0o600)).unwrap();
         let interrupted = Change { operation_id: "interrupt-remove".into(), trusted: false, ..change.clone() };
-        let mut writer = generator(base, "interrupt", false).unwrap();
+        fs::rename(base.join(WORK), base.join("add")).unwrap();
+        let mut writer = generator(base, false).unwrap();
         writer.prepare_change(&Pending {
             change: interrupted.clone(), previous_anchor: Some(pem.clone()),
         }, None).unwrap();
@@ -495,11 +507,7 @@ fn removing_niti_anchor_respects_vendor_trust_and_local_distrust() {
             writer.replace_anchor(&change.credential_id, None).unwrap();
         }
         drop(writer);
-        let publication = Publication::reopen(
-            &File::open(&ca).unwrap(), &File::open(&certs).unwrap(),
-            &File::open(base.join("interrupt")).unwrap(), &interrupted,
-        ).unwrap();
-        let recovered = FixtureBackend::open_arch(&File::open(base).unwrap(), false, publication).unwrap();
+        let recovered = FixtureBackend::open_arch(&File::open(base).unwrap(), &interrupted).unwrap();
         drop(recovered);
         assert_eq!(fs::read(&anchor).unwrap(), pem);
         assert_eq!(anchor.metadata().unwrap().permissions().mode() & 0o777, 0o600);
@@ -512,7 +520,8 @@ fn removing_niti_anchor_respects_vendor_trust_and_local_distrust() {
         }
         let removal = Change { operation_id: "arch-remove".into(), trusted: false, ..change };
         fs::rename(base.join(CANDIDATES), base.join("offline")).unwrap();
-        let mut remove = generator(base, "remove", false).unwrap();
+        fs::rename(base.join(WORK), base.join("interrupt")).unwrap();
+        let mut remove = generator(base, false).unwrap();
         assert_eq!(set_trust(&mut remove, &removal), Ok(Outcome::Applied));
         assert!(!base.join(ANCHORS).join(&name).try_exists().unwrap());
         assert!(!base.join(CANDIDATES).try_exists().unwrap());
