@@ -2,6 +2,8 @@ use crate::{ApiError, CredentialId, Result, TrustOutcome};
 use niti_helper::managed_trust::transaction::{Finished, Outcome};
 use zbus::proxy;
 
+pub mod dispatch;
+
 pub const SERVICE: &str = "org.niti.TrustStore1";
 pub const OBJECT_PATH: &str = "/org/niti/TrustStore1";
 

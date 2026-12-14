@@ -15,7 +15,7 @@ use niti_daemon::{
     authorization::Authorizer,
     events::EventPublisher,
     other::{
-        trust::{BusTrustExecutor, TrustCoordinator, TrustExecutor},
+        trust::{dispatch::TrustDispatch, BusTrustExecutor, TrustCommand, TrustCoordinator, TrustExecutor},
         CredentialApi,
     },
     OBJECT_PATH as DAEMON_PATH,
@@ -92,6 +92,9 @@ impl Backend for SyntheticBackend {
     }
 
     fn finished(&mut self, operation_id: &str) -> Result<Option<Finished>, HelperError> {
+        if self.finished.contains_key(operation_id) && std::mem::take(&mut self.lose_reply) {
+            return Err(HelperError::ServiceUnavailable);
+        }
         Ok(self.finished.get(operation_id).cloned())
     }
 
@@ -256,6 +259,46 @@ impl TestTrustStore {
     }
 }
 
+struct OneShot {
+    store: BusTrustExecutor,
+    dispatch: TrustDispatch,
+    worker: Connection,
+    daemon_uid: u32,
+    backend: Arc<Mutex<SyntheticBackend>>,
+}
+
+#[async_trait::async_trait]
+impl TrustExecutor for OneShot {
+    async fn ready(&self) -> bool {
+        self.store.ready().await
+    }
+
+    async fn candidates(&self) -> Option<Vec<TrustCandidateRow>> {
+        self.store.candidates().await
+    }
+
+    async fn apply(&self, command: TrustCommand<'_>) -> Option<TrustReceipt> {
+        self.dispatch.run(command, |uid, launch| async move {
+            let _ = niti_core::trust_store::dispatch::execute(
+                &self.worker, self.daemon_uid, uid, &launch,
+                || {
+                    let mut backend = self.backend.lock().unwrap();
+                    backend.apply_trust_calls += 1;
+                    Ok(backend)
+                },
+            ).await;
+        }).await
+    }
+
+    async fn outcome(&self, command: TrustCommand<'_>) -> niti_core::Result<Option<TrustReceipt>> {
+        self.store.outcome(command).await
+    }
+
+    async fn resolve(&self, command: TrustCommand<'_>) -> niti_core::Result<Option<TrustReceipt>> {
+        self.store.resolve(command).await
+    }
+}
+
 struct TestEnv {
     _store_conn: Connection,
     daemon_conn: Connection,
@@ -269,6 +312,10 @@ struct TestEnv {
 
 impl TestEnv {
     async fn start() -> Self {
+        Self::with_dispatch(None).await
+    }
+
+    async fn with_dispatch(mismatch_uid: Option<bool>) -> Self {
         let bus = PrivateBus::start();
         let address = bus.address();
         let store_conn = connect(&address).await;
@@ -304,7 +351,20 @@ impl TestEnv {
         let emitter = zbus::object_server::SignalEmitter::new(&daemon_conn, DAEMON_PATH).expect("the signal emitter binds");
         let publisher = Arc::new(EventPublisher::new(api.clone(), emitter));
         publisher.initialize().await.expect("the event publisher initializes");
-        let executor: Arc<dyn TrustExecutor> = Arc::new(BusTrustExecutor::new(executor_conn));
+        let store = BusTrustExecutor::new(executor_conn);
+        let executor: Arc<dyn TrustExecutor> = if let Some(mismatch) = mismatch_uid {
+            let dispatch = TrustDispatch::new(daemon_uid);
+            daemon_conn.object_server().at("/org/niti/TrustDispatch1", dispatch.clone()).await.unwrap();
+            Arc::new(OneShot {
+                store,
+                dispatch,
+                worker: connect(&address).await,
+                daemon_uid: daemon_uid ^ u32::from(mismatch),
+                backend: backend.clone(),
+            })
+        } else {
+            Arc::new(store)
+        };
         let trust = Arc::new(TrustCoordinator::startup(api, publisher, Some(executor)).await);
         daemon_conn
             .object_server()
@@ -505,8 +565,26 @@ async fn executor_pending_alone_blocks_snapshots_and_new_tokens_until_resolved()
 /// The public `SetTrust` add/remove path dispatches to the store; both terminal
 /// receipts persist as exact `Applied` records and the row flags follow them.
 #[tokio::test]
+async fn one_shot_wrong_daemon_uid_never_opens_the_writer() {
+    let env = TestEnv::with_dispatch(Some(true)).await;
+    assert_eq!(error_name(env.set_trust(CA_ID, true, "bad-owner").await.unwrap_err()), UNAVAILABLE);
+    assert!(env.state.pending_trust().await.unwrap().is_some());
+    assert!(env.state.drain_events(0).await.unwrap().is_empty());
+    let backend = env.backend.lock().unwrap();
+    assert_eq!((backend.apply_trust_calls, backend.writes), (0, 0));
+}
+
+#[tokio::test]
+async fn one_shot_add_and_remove_persist_applied_receipts() {
+    check_add_and_remove(TestEnv::with_dispatch(Some(false)).await).await;
+}
+
+#[tokio::test]
 async fn public_add_and_remove_persist_applied_receipts() {
-    let env = TestEnv::start().await;
+    check_add_and_remove(TestEnv::start().await).await;
+}
+
+async fn check_add_and_remove(env: TestEnv) {
     let store = env.store_proxy().await;
 
     assert_eq!(env.set_trust(CA_ID, true, "add-op").await.expect("the add dispatches").as_str(), "add-op");
@@ -667,7 +745,15 @@ async fn missing_ca_persists_not_found_and_compensation_records_the_rollback_fen
 /// reservation closes on the replayed answer.
 #[tokio::test]
 async fn lost_commit_reply_recovers_by_lookup_without_redispatch() {
-    let env = TestEnv::start().await;
+    check_lost_reply(TestEnv::start().await).await;
+}
+
+#[tokio::test]
+async fn one_shot_cannot_confirm_from_memory_when_receipt_read_fails() {
+    check_lost_reply(TestEnv::with_dispatch(Some(false)).await).await;
+}
+
+async fn check_lost_reply(env: TestEnv) {
     let store = env.store_proxy().await;
 
     {
