@@ -158,6 +158,68 @@ fn change(token: &str, trusted: bool) -> Change {
 }
 
 #[test]
+fn process_exit_preserves_only_committed_publications() {
+    use std::os::fd::AsFd;
+    use std::process::{self, Command};
+
+    const PHASE: &str = "NITI_TEST_TRUST_EXIT_PHASE";
+    const EXIT_AFTER_PUBLICATION: i32 = 42;
+    let add = change("process-exit", true);
+    if let Ok(phase) = std::env::var(PHASE) {
+        let root = File::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+        let mut backend = FixtureBackend::open(&root, true).unwrap();
+        match phase.as_str() {
+            "pending" => {
+                backend.prepare(&Pending { change: add, previous_anchor: None }).unwrap();
+                backend.replace_anchor(ID, Some(CA)).unwrap();
+                backend.refresh_trust().unwrap();
+            }
+            "committed" => assert_eq!(transaction::set_trust(&mut backend, &add), Ok(Outcome::Applied)),
+            _ => panic!("unknown exit phase"),
+        }
+        // Exit while holding both locks, without running the Rust destructors.
+        process::exit(EXIT_AFTER_PUBLICATION);
+    }
+
+    for phase in ["pending", "committed"] {
+        let (dir, root) = fixture();
+        fs::write(anchor_file(dir.path(), "source"), CA).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.env_clear();
+        if let Some(search_path) = std::env::var_os("LD_LIBRARY_PATH") {
+            child.env("LD_LIBRARY_PATH", search_path);
+        }
+        let status = child
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(PHASE, phase)
+            .stdin(root.try_clone().unwrap())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(EXIT_AFTER_PUBLICATION));
+        let outputs = ["anchors", "effective", "secondary"];
+        for output in outputs {
+            assert_eq!(fs::read(anchor_file(dir.path(), output)).unwrap(), CA);
+        }
+        let mut backend = FixtureBackend::open(&root, false).unwrap();
+        let committed = phase == "committed";
+        assert_eq!(backend.pending().unwrap().is_some(), !committed);
+        transaction::recover(&mut backend).unwrap();
+        assert_eq!(backend.refreshes, usize::from(!committed));
+        let expected = if committed { Ok(Outcome::Applied) } else { Err(Error::Failed) };
+        assert_eq!(transaction::set_trust(&mut backend, &add), expected);
+        assert_eq!(backend.refreshes, usize::from(!committed));
+        for output in outputs {
+            let file = anchor_file(dir.path(), output);
+            if committed {
+                assert_eq!(fs::read(file).unwrap(), CA);
+            } else {
+                assert!(!file.try_exists().unwrap());
+            }
+        }
+    }
+}
+
+#[test]
 fn published_but_uncommitted_anchor_is_not_trusted_after_reopen() {
     // Closing handles models restart, not loss of the freshly created namespace.
     for completed_steps in 0..=3 {
