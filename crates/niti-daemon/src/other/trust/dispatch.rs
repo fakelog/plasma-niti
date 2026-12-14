@@ -14,6 +14,7 @@ struct Process {
 struct Launch {
     id: String,
     sender: String,
+    receiver: Option<String>,
     process: Option<Process>,
     initiator_uid: u32,
     operation_id: String,
@@ -46,12 +47,33 @@ impl TrustDispatch {
         Self { executor_uid, active: Arc::default() }
     }
 
-    /// The coordinator holds its writer gate until the launcher exits. Cancellation
-    /// revokes the offer but never resolves the durable reservation.
+    pub(super) async fn launch(
+        &self,
+        command: TrustCommand<'_>,
+        sender: &str,
+        proxy: zbus::Proxy<'_>,
+    ) -> Option<TrustReceipt> {
+        let receiver = proxy.destination().to_string();
+        self.offer(command, sender, Some(receiver), |_, id| async move {
+            let _ = proxy.call::<_, _, ()>("Launch", &(id,)).await;
+        }).await
+    }
+
     pub async fn run<F: Future<Output = ()>>(
         &self,
         command: TrustCommand<'_>,
         sender: &str,
+        launch: impl FnOnce(u32, String) -> F,
+    ) -> Option<TrustReceipt> {
+        self.offer(command, sender, None, launch).await
+    }
+
+    /// Cancellation revokes the offer but never resolves the durable reservation.
+    async fn offer<F: Future<Output = ()>>(
+        &self,
+        command: TrustCommand<'_>,
+        sender: &str,
+        receiver: Option<String>,
         launch: impl FnOnce(u32, String) -> F,
     ) -> Option<TrustReceipt> {
         let id = OperationId::new().to_string();
@@ -63,6 +85,7 @@ impl TrustDispatch {
             *active = Some(Launch {
                 id: id.clone(),
                 sender: sender.to_owned(),
+                receiver,
                 process: None,
                 initiator_uid: command.initiator_uid,
                 operation_id: command.operation_id.to_owned(),
@@ -131,12 +154,12 @@ impl TrustDispatch {
                 return Err(denied());
             }
             let process = entry.process.as_ref().ok_or_else(denied)?;
-            if process.connection == peer {
+            if process.connection == peer || entry.receiver.as_ref() == Some(&peer) {
                 return Err(denied());
             }
             (entry.sender.clone(), process.pid)
         };
-        session::verify(connection, &sender, &peer, initiator_uid, pid).await.map_err(|_| denied())?;
+        session::verify(connection, &sender, &peer, initiator_uid, Some(pid)).await.map_err(|_| denied())?;
         let mut active = self.active.lock().map_err(|_| denied())?;
         let entry = active.as_mut().ok_or_else(denied)?;
         if entry.id != launch_id || entry.initiator_uid != initiator_uid || entry.peer.is_some() {

@@ -3,7 +3,7 @@
 use super::{
     ApiError, CredentialChange, CredentialChangeType, CredentialId, OperationId, Result, StateManager,
 };
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,7 +105,7 @@ enum Record {
     Completed(TrustOutcome),
 }
 
-fn lookup(tx: &Transaction<'_>, request: &TrustRequest) -> Result<Record> {
+fn lookup(tx: &Connection, request: &TrustRequest) -> Result<Record> {
     let row = tx
         .query_row(
             "SELECT operation_kind, target_id, payload, status, result
@@ -176,6 +176,16 @@ fn open_reservation(conn: &Connection) -> Result<Option<TrustRequest>> {
 }
 
 impl StateManager {
+    /// Authorized preflight only. Admission still rechecks the token in its transaction.
+    pub async fn replay_trust(&self, request: &TrustRequest) -> Result<bool> {
+        let conn = self.conn.lock().await;
+        match lookup(&conn, request)? {
+            Record::Completed(outcome) => outcome.reply().map(|()| true),
+            Record::Running => Err(ApiError::ServiceUnavailable),
+            Record::Vacant => Ok(false),
+        }
+    }
+
     /// Call only after authorization, including on retries. Only Reserved permits dispatch.
     pub async fn begin_trust(
         &self,

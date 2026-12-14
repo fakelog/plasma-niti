@@ -1,6 +1,6 @@
 use super::*;
-use niti_core::{trust_store::TrustReceipt, TrustRequest};
-use niti_daemon::other::trust::{dispatch::TrustDispatch, TrustCommand};
+use niti_core::TrustRequest;
+use niti_daemon::other::trust::dispatch::TrustDispatch;
 use tokio::sync::{mpsc, oneshot};
 
 #[path = "../common/login_fixture.rs"]
@@ -10,34 +10,22 @@ const PATH: &str = "/org/niti/TrustDispatch1";
 const INTERFACE: &str = "org.niti.TrustDispatch1";
 
 struct Launcher {
-    dispatch: TrustDispatch,
-    launches: mpsc::UnboundedSender<(u32, String, oneshot::Sender<()>)>,
+    available: Arc<std::sync::atomic::AtomicBool>,
+    probes: Arc<std::sync::atomic::AtomicUsize>,
+    launches: mpsc::UnboundedSender<(String, oneshot::Sender<()>)>,
 }
 
-#[async_trait::async_trait]
-impl TrustExecutor for Launcher {
-    async fn ready(&self) -> bool {
-        true
+#[interface(name = "org.niti.TrustLauncher1")]
+impl Launcher {
+    fn ready(&self) -> bool {
+        self.probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.available.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    async fn candidates(&self) -> Option<Vec<TrustCandidateRow>> {
-        unreachable!()
-    }
-
-    async fn apply(&self, command: TrustCommand<'_>, sender: &str) -> Option<TrustReceipt> {
-        self.dispatch.run(command, sender, |uid, id| async move {
-            let (exit, wait) = oneshot::channel();
-            self.launches.send((uid, id, exit)).unwrap();
-            wait.await.unwrap();
-        }).await
-    }
-
-    async fn outcome(&self, _: TrustCommand<'_>) -> niti_core::Result<Option<TrustReceipt>> {
-        Ok(None)
-    }
-
-    async fn resolve(&self, _: TrustCommand<'_>) -> niti_core::Result<Option<TrustReceipt>> {
-        unreachable!()
+    async fn launch(&self, id: String) {
+        let (exit, wait) = oneshot::channel();
+        self.launches.send((id, exit)).unwrap();
+        wait.await.unwrap();
     }
 }
 
@@ -267,24 +255,55 @@ async fn only_the_claiming_connection_can_confirm_a_reserved_operation() {
     let dispatch = TrustDispatch::new(uid);
     daemon.object_server().at(PATH, dispatch.clone()).await.unwrap();
     let (launches, mut requests) = mpsc::unbounded_channel();
-    login_fixture::serve(&daemon, uid).await;
-    let launcher = Arc::new(Launcher { dispatch, launches });
-    let (state, _) = install(&daemon, bus.dir(), true, Some(launcher)).await;
+    let session = login_fixture::serve(&daemon, uid).await;
+    let store = Arc::new(executor::FixtureStore::default());
+    let (state, _) = install_with_dispatch(&daemon, bus.dir(), true, Some(store), Some(dispatch)).await;
     let api = Proxy::new(&client, "org.niti.v1", OBJECT_PATH, "org.niti.v1.Credential").await.unwrap();
     let owner = daemon.unique_name().unwrap().as_str();
     let helper = Proxy::new(&worker, owner, PATH, INTERFACE).await.unwrap();
     let other = Proxy::new(&client, owner, PATH, INTERFACE).await.unwrap();
     let args = (ID, true, "add");
+    let reject = || async {
+        let result = api.call::<_, _, Dictionary>("SetTrust", &args).await;
+        assert!(matches!(result, Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == "org.niti.error.ServiceUnavailable"));
+        assert!(state.pending_trust().await.unwrap().is_none());
+        assert!(state.drain_events(0).await.unwrap().is_empty());
+    };
+    let registration = format!("org.niti.TrustLauncher1.u{uid}");
+    let receiver = connect(&bus.address()).await;
+    let available = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let launcher = Launcher { available: available.clone(), probes: probes.clone(), launches };
+    receiver.object_server().at("/org/niti/TrustLauncher1", launcher).await.unwrap();
+    reject().await;
+    receiver.request_name(registration.as_str()).await.unwrap();
+    reject().await;
+    available.store(true, std::sync::atomic::Ordering::SeqCst);
+    session.other_session.store(true, std::sync::atomic::Ordering::SeqCst);
+    reject().await;
+    let (entered, during) = oneshot::channel();
+    let (resume, wait) = oneshot::channel();
+    *session.pause.lock().unwrap() = Some((entered, wait));
+    let replace = async {
+        during.await.unwrap();
+        receiver.release_name(registration.as_str()).await.unwrap();
+        receiver.request_name(registration.as_str()).await.unwrap();
+        resume.send(()).unwrap();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(reject(), replace)
+    }).await.unwrap();
     let submit = api.call::<_, _, Dictionary>("SetTrust", &args);
     let execute = async {
-        let (initiator, id, exit) = requests.recv().await.unwrap();
-        assert_eq!(initiator, uid);
+        let (id, exit) = requests.recv().await.unwrap();
         assert_ne!(id, "add");
         assert_eq!(state.pending_trust().await.unwrap(), Some(TrustRequest::new(uid, ID, true, "add".into()).unwrap()));
         let receipt = ("add", ID, true, "Applied");
         denied(helper.call::<_, _, Claim>("Claim", &(&id, uid)).await);
         denied(other.call::<_, _, ()>("Arm", &("add",)).await);
         other.call::<_, _, ()>("Arm", &(&id,)).await.unwrap();
+        let callback = Proxy::new(&receiver, owner, PATH, INTERFACE).await.unwrap();
+        denied(callback.call::<_, _, Claim>("Claim", &(&id, uid)).await);
         denied(helper.call::<_, _, ()>("Arm", &(&id,)).await);
         denied(other.call::<_, _, Claim>("Claim", &(&id, uid)).await);
         denied(helper.call::<_, _, ()>("Complete", &(&id, receipt)).await);
@@ -314,10 +333,16 @@ async fn only_the_claiming_connection_can_confirm_a_reserved_operation() {
     assert!(state.pending_trust().await.unwrap().is_none());
     assert_eq!(state.drain_events(0).await.unwrap().len(), 1);
 
+    let before = probes.load(std::sync::atomic::Ordering::SeqCst);
+    api.call::<_, _, Dictionary>("SetTrust", &args).await.unwrap();
+    let conflict = api.call::<_, _, Dictionary>("SetTrust", &(ID, false, "add")).await;
+    assert!(matches!(conflict, Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == "org.niti.error.Conflict"));
+    assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), before);
+
     let remove = (ID, false, "remove");
     let submit = api.call::<_, _, Dictionary>("SetTrust", &remove);
     let lose = async {
-        let (_, id, exit) = requests.recv().await.unwrap();
+        let (id, exit) = requests.recv().await.unwrap();
         assert_ne!(id, first);
         other.call::<_, _, ()>("Arm", &(&id,)).await.unwrap();
         denied(helper.call::<_, _, Claim>("Claim", &(&first, uid)).await);

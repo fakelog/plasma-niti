@@ -12,12 +12,37 @@ pub(super) fn live(process: &impl std::os::fd::AsFd) -> Result<(), ()> {
     }
 }
 
+pub(super) async fn launcher(
+    connection: &Connection,
+    sender: &str,
+    uid: u32,
+) -> Option<Proxy<'static>> {
+    let bus = DBusProxy::new(connection).await.ok()?;
+    let name = format!("org.niti.TrustLauncher1.u{uid}");
+    let mut changes = bus.receive_name_owner_changed_with_args(&[(0, name.as_str())]).await.ok()?;
+    let service = BusName::try_from(name.as_str()).ok()?;
+    let owner = bus.get_name_owner(service.clone()).await.ok()?;
+    if bus.get_connection_unix_user(owner.clone().into()).await.ok()? != uid {
+        return None;
+    }
+    let proxy = Proxy::new_owned(connection.clone(), owner.clone(), "/org/niti/TrustLauncher1",
+        "org.niti.TrustLauncher1").await.ok()?;
+    if !proxy.call::<_, _, bool>("Ready", &()).await.ok()? {
+        return None;
+    }
+    verify(connection, sender, owner.as_str(), uid, None).await.ok()?;
+    if bus.get_name_owner(service).await.ok()? != owner || changes.next().now_or_never().is_some() {
+        return None;
+    }
+    Some(proxy)
+}
+
 pub(super) async fn verify(
     connection: &Connection,
     sender: &str,
     executor: &str,
     initiator_uid: u32,
-    launch_pid: u32,
+    launch_pid: Option<u32>,
 ) -> Result<(), ()> {
     let bus = DBusProxy::new(connection).await.map_err(|_| ())?;
     let mut changes = bus.receive_name_owner_changed_with_args(&[(0, LOGIN)]).await.map_err(|_| ())?;
@@ -30,11 +55,11 @@ pub(super) async fn verify(
     for name in [sender, executor] {
         let unique = UniqueName::try_from(name).map_err(|_| ())?;
         let creds = bus.get_connection_credentials(unique.into()).await.map_err(|_| ())?;
-        if name == sender && creds.unix_user_id() != Some(initiator_uid) {
+        if (name == sender || launch_pid.is_none()) && creds.unix_user_id() != Some(initiator_uid) {
             return Err(());
         }
         let pid = creds.process_id().filter(|pid| *pid != 0).ok_or(())?;
-        if name == executor && pid != launch_pid {
+        if name == executor && launch_pid.is_some_and(|expected| pid != expected) {
             return Err(());
         }
         let path: OwnedObjectPath = manager.call("GetSessionByPID", &(pid,)).await.map_err(|_| ())?;

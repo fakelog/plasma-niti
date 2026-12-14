@@ -15,7 +15,7 @@ use niti_daemon::{
     authorization::Authorizer,
     events::EventPublisher,
     other::{
-        trust::{dispatch::TrustDispatch, BusTrustExecutor, TrustCommand, TrustCoordinator, TrustExecutor},
+        trust::{dispatch::TrustDispatch, BusTrustExecutor, TrustCoordinator},
         CredentialApi,
     },
     OBJECT_PATH as DAEMON_PATH,
@@ -259,52 +259,46 @@ impl TestTrustStore {
     }
 }
 
-struct OneShot {
-    store: BusTrustExecutor,
-    dispatch: TrustDispatch,
-    launcher: Connection,
-    worker: Connection,
+/// Per-user `org.niti.TrustLauncher1` fixture served on the private bus.
+///
+/// `Ready` answers the coordinator's pre-flight probe and `Launch` performs
+/// the same `Arm` and `execute` steps a real launcher would, on separate
+/// connections, so the coordinator's session launch path is exercised end to
+/// end.
+struct TrustLauncherFixture {
     daemon_uid: u32,
+    execute_daemon_uid: u32,
     backend: Arc<Mutex<SyntheticBackend>>,
+    arm: Connection,
+    worker: Connection,
 }
 
-#[async_trait::async_trait]
-impl TrustExecutor for OneShot {
-    async fn ready(&self) -> bool {
-        self.store.ready().await
+#[interface(name = "org.niti.TrustLauncher1")]
+impl TrustLauncherFixture {
+    fn ready(&self) -> bool {
+        true
     }
 
-    async fn candidates(&self) -> Option<Vec<TrustCandidateRow>> {
-        self.store.candidates().await
-    }
-
-    async fn apply(&self, command: TrustCommand<'_>, sender: &str) -> Option<TrustReceipt> {
-        self.dispatch.run(command, sender, |uid, launch| async move {
-            let arm = Proxy::new(&self.launcher, "org.niti.v1", "/org/niti/TrustDispatch1",
-                "org.niti.TrustDispatch1").await.unwrap();
-            arm.call::<_, _, ()>("Arm", &(&launch,)).await.unwrap();
-            let _ = niti_core::trust_store::dispatch::execute(
-                &self.worker, self.daemon_uid, uid, &launch,
-                || {
-                    let mut backend = self.backend.lock().unwrap();
-                    backend.apply_trust_calls += 1;
-                    Ok(backend)
-                },
-            ).await;
-        }).await
-    }
-
-    async fn outcome(&self, command: TrustCommand<'_>) -> niti_core::Result<Option<TrustReceipt>> {
-        self.store.outcome(command).await
-    }
-
-    async fn resolve(&self, command: TrustCommand<'_>) -> niti_core::Result<Option<TrustReceipt>> {
-        self.store.resolve(command).await
+    async fn launch(&self, launch_id: String) {
+        let arm = Proxy::new(&self.arm, "org.niti.v1", "/org/niti/TrustDispatch1",
+            "org.niti.TrustDispatch1").await.unwrap();
+        arm.call::<_, _, ()>("Arm", &(&launch_id,)).await.unwrap();
+        let _ = niti_core::trust_store::dispatch::execute(
+            &self.worker, self.execute_daemon_uid, self.daemon_uid, &launch_id,
+            || {
+                let mut backend = self.backend.lock().unwrap();
+                backend.apply_trust_calls += 1;
+                Ok(backend)
+            },
+        ).await;
     }
 }
 
 struct TestEnv {
     _store_conn: Connection,
+    _launcher_conn: Connection,
+    _arm_conn: Connection,
+    _worker_conn: Connection,
     daemon_conn: Connection,
     client_conn: Connection,
     daemon_uid: u32,
@@ -356,22 +350,32 @@ impl TestEnv {
         let publisher = Arc::new(EventPublisher::new(api.clone(), emitter));
         publisher.initialize().await.expect("the event publisher initializes");
         let store = BusTrustExecutor::new(executor_conn);
-        let executor: Arc<dyn TrustExecutor> = if let Some(mismatch) = mismatch_uid {
+        let launcher_conn = connect(&address).await;
+        let arm_conn = connect(&address).await;
+        let worker_conn = connect(&address).await;
+        let trust = if let Some(mismatch) = mismatch_uid {
             super::login_fixture::serve(&store_conn, daemon_uid).await;
             let dispatch = TrustDispatch::new(daemon_uid);
             daemon_conn.object_server().at("/org/niti/TrustDispatch1", dispatch.clone()).await.unwrap();
-            Arc::new(OneShot {
-                store,
-                dispatch,
-                launcher: connect(&address).await,
-                worker: connect(&address).await,
-                daemon_uid: daemon_uid ^ u32::from(mismatch),
+            let launcher = TrustLauncherFixture {
+                daemon_uid,
+                execute_daemon_uid: daemon_uid ^ u32::from(mismatch),
                 backend: backend.clone(),
-            })
+                arm: arm_conn.clone(),
+                worker: worker_conn.clone(),
+            };
+            launcher_conn.object_server().at("/org/niti/TrustLauncher1", launcher).await.unwrap();
+            launcher_conn
+                .request_name(format!("org.niti.TrustLauncher1.u{daemon_uid}").as_str())
+                .await
+                .expect("the launcher name is owned");
+            Arc::new(
+                TrustCoordinator::startup(api, publisher, Some(Arc::new(store))).await
+                    .with_session_launcher(daemon_conn.clone(), dispatch),
+            )
         } else {
-            Arc::new(store)
+            Arc::new(TrustCoordinator::startup(api, publisher, Some(Arc::new(store))).await)
         };
-        let trust = Arc::new(TrustCoordinator::startup(api, publisher, Some(executor)).await);
         daemon_conn
             .object_server()
             .at(
@@ -388,6 +392,9 @@ impl TestEnv {
 
         Self {
             _store_conn: store_conn,
+            _launcher_conn: launcher_conn,
+            _arm_conn: arm_conn,
+            _worker_conn: worker_conn,
             daemon_conn,
             client_conn,
             daemon_uid,

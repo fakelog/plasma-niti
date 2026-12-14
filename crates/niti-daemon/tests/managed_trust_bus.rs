@@ -95,6 +95,16 @@ async fn install(
     authorized: bool,
     executor: Option<Arc<dyn TrustExecutor>>,
 ) -> (Arc<StateManager>, Arc<TrustCoordinator>) {
+    install_with_dispatch(daemon, dir, authorized, executor, None).await
+}
+
+async fn install_with_dispatch(
+    daemon: &Connection,
+    dir: &tempfile::TempDir,
+    authorized: bool,
+    executor: Option<Arc<dyn TrustExecutor>>,
+    dispatch: Option<niti_daemon::other::trust::dispatch::TrustDispatch>,
+) -> (Arc<StateManager>, Arc<TrustCoordinator>) {
     let state = Arc::new(
         StateManager::new(Some(dir.path().to_str().unwrap().to_owned()))
             .await
@@ -104,7 +114,11 @@ async fn install(
     let emitter = SignalEmitter::new(daemon, OBJECT_PATH).unwrap();
     let publisher = Arc::new(EventPublisher::new(api.clone(), emitter));
     publisher.initialize().await.unwrap();
-    let trust = Arc::new(TrustCoordinator::startup(api, publisher, executor).await);
+    let mut trust = TrustCoordinator::startup(api, publisher, executor).await;
+    if let Some(dispatch) = dispatch {
+        trust = trust.with_session_launcher(daemon.clone(), dispatch);
+    }
+    let trust = Arc::new(trust);
     register(daemon, OBJECT_PATH, trust.clone(), authorized).await;
     daemon.request_name("org.niti.v1").await.unwrap();
     (state, trust)

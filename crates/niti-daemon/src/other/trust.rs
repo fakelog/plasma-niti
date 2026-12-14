@@ -61,6 +61,7 @@ pub struct TrustCoordinator {
     api: Arc<DaemonApi>,
     publisher: Arc<EventPublisher>,
     executor: Option<Arc<dyn TrustExecutor>>,
+    launcher: Option<(Connection, dispatch::TrustDispatch)>,
     gate: Mutex<()>,
 }
 
@@ -74,6 +75,7 @@ impl TrustCoordinator {
             api,
             publisher,
             executor,
+            launcher: None,
             gate: Mutex::new(()),
         }
     }
@@ -89,6 +91,11 @@ impl TrustCoordinator {
             let _ = coordinator.recover_pending().await;
         }
         coordinator
+    }
+
+    pub fn with_session_launcher(mut self, connection: Connection, dispatch: dispatch::TrustDispatch) -> Self {
+        self.launcher = Some((connection, dispatch));
+        self
     }
 
     pub(super) fn executor(&self) -> Option<&dyn TrustExecutor> {
@@ -117,13 +124,26 @@ impl TrustCoordinator {
         if matches!(&pending, Ok(Some(open)) if open == request) {
             return self.reconcile(store, request, false).await;
         }
+        if state.replay_trust(request).await? {
+            return Ok(());
+        }
         // An unreadable reservation forbids dispatch, not replay of a verified terminal result.
         let ready = matches!(pending, Ok(None)) && store.ready().await;
-        match state.begin_trust(request, ready).await? {
+        let launcher = match &self.launcher {
+            Some((connection, dispatch)) if ready => session::launcher(connection, sender, request.initiator_uid())
+                .await.map(|proxy| (dispatch, proxy)),
+            _ => None,
+        };
+        let available = ready && (self.launcher.is_none() || launcher.is_some());
+        match state.begin_trust(request, available).await? {
             TrustAdmission::Replay => Ok(()),
             TrustAdmission::Reserved => {
                 let command = request.into();
-                let receipt = store.apply(command, sender).await;
+                let receipt = match launcher {
+                    Some((dispatch, proxy)) => dispatch.launch(command, sender, proxy).await,
+                    None if self.launcher.is_none() => store.apply(command, sender).await,
+                    None => return Err(ApiError::ServiceUnavailable),
+                };
                 self.finish(request, receipt).await
             }
         }
