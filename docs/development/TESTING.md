@@ -519,6 +519,15 @@ stdout/stderr, аудит, журнал событий, SQLite и дерево �
 и перезапуск `login1` не разрешают передать секрет получателю. Вместо
 `login1` и получателя используются заглушки.
 
+`cargo test --offline --locked -p niti-secrets --features secret-service --test secret_service`
+запускает клиент `libsecret-1` на приватной шине с
+[заглушкой Sfera](../../sfera/tests/e2e/harness/secret_service_double.py).
+Проверяются шифрованная сессия, запись и замена PSK, чтение только по нужной
+ссылке, отказ до `CreateItem` при поддержке только `plain` и отказ при
+недоступности хранилища. Требуются `pkg-config`, заголовки
+`libsecret-1`, `dbus-daemon`, Python с `dbus.mainloop.glib`, GLib и libcrypto.
+Это не проверка реального KWallet или GNOME Keyring.
+
 `cargo test --offline --locked -p niti-helper --test policy_groups`
 проверяет `vpn save` отдельным процессом без повышения привилегий. Перед
 передачей маркера через stdin тест сверяет argv и окружение через `/proc`.

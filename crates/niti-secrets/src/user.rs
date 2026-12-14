@@ -3,6 +3,9 @@ use futures::{FutureExt, Stream, StreamExt};
 use std::{os::fd::OwnedFd, pin::Pin};
 use zbus::{fdo::DBusProxy, names::OwnedUniqueName, Connection, OwnedObjectPath, Proxy};
 
+#[cfg(feature = "secret-service")]
+pub mod store;
+
 pub struct UserChannel {
     pending: Pending,
     connection: Connection,

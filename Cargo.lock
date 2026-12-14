@@ -489,7 +489,9 @@ dependencies = [
 name = "niti-secrets"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "futures",
+ "pkg-config",
  "rustix",
  "tempfile",
  "tokio",

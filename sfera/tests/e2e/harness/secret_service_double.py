@@ -13,9 +13,8 @@ double performs RFC 2409 group-2 Diffie-Hellman and derives the AES-128 key the
 way libsecret does: HKDF-SHA256 with a 32-byte zero salt, empty info, over the
 128-byte big-endian shared secret. The AES-128-CBC step runs in process through
 the OpenSSL EVP API of the libcrypto the broker links, so the session key never
-reaches another process's argv, environment or output. Plain sessions are
-refused (see SetMode "plain-only", which exists to prove the production side
-fails closed).
+reaches another process's argv, environment or output. The test-only mode
+"plain-only" offers one unencrypted session but refuses secret transfers.
 
 Everything the harness uses to inspect or perturb the store is on a separate,
 test-only interface `org.niti.sfera.test.Store`; production code never
@@ -32,7 +31,14 @@ import sys
 import dbus
 import dbus.mainloop.glib
 import dbus.service
-from gi.repository import GLib
+
+_GLIB = ctypes.CDLL("libglib-2.0.so.0")
+_GLIB.g_main_loop_new.restype = ctypes.c_void_p
+_GLIB.g_main_loop_new.argtypes = [ctypes.c_void_p, ctypes.c_int]
+_GLIB.g_main_loop_run.restype = None
+_GLIB.g_main_loop_run.argtypes = [ctypes.c_void_p]
+_GLIB.g_main_loop_unref.restype = None
+_GLIB.g_main_loop_unref.argtypes = [ctypes.c_void_p]
 
 BUS_NAME = "org.freedesktop.secrets"
 SERVICE_PATH = "/org/freedesktop/secrets"
@@ -459,6 +465,16 @@ class Service(dbus.service.Object):
     @dbus.service.method(SERVICE_IFACE, in_signature="sv", out_signature="vo")
     def OpenSession(self, algorithm, input_value):
         STORE.record({"open_session": str(algorithm)})
+        if STORE.mode == "plain-only":
+            if str(algorithm) != PLAIN_ALGORITHM:
+                raise dbus.exceptions.DBusException(
+                    "encrypted sessions unavailable", name="org.freedesktop.DBus.Error.NotSupported")
+            session = Session(f"{SERVICE_PATH}/session/{STORE.next_session}", PLAIN_ALGORITHM)
+            STORE.next_session += 1
+            STORE.sessions[session.path] = session
+            publish(SessionObject, session.path)
+            STORE.mode = "ok"
+            return dbus.String(""), dbus.ObjectPath(session.path)
         if STORE.mode != "ok":
             unavailable("Service.OpenSession")
         if str(algorithm) == PLAIN_ALGORITHM:
@@ -567,7 +583,11 @@ def main():
     publish(Collection, DEFAULT_ALIAS_PATH)
     publish(Control, CONTROL_PATH)
     print(f"secret-service double owning {BUS_NAME}", flush=True)
-    GLib.MainLoop().run()
+    loop = _GLIB.g_main_loop_new(None, 0)
+    try:
+        _GLIB.g_main_loop_run(loop)
+    finally:
+        _GLIB.g_main_loop_unref(loop)
 
 
 if __name__ == "__main__":
