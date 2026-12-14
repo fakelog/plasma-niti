@@ -40,7 +40,7 @@ fn denied<T: std::fmt::Debug>(result: zbus::Result<T>) {
     }
 }
 
-type Claim = (String, String, bool);
+type Claim = (bool, String, String, bool);
 
 struct ChildGuard(std::process::Child);
 
@@ -133,11 +133,16 @@ async fn session_launch_replaces_stdin_before_exec_and_claims_once() {
         name: String,
         session: login_fixture::Session,
         status: mpsc::UnboundedSender<std::process::ExitStatus>,
+        cancel: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
     impl SessionRunner for Runner {
         async fn run(&self, request: LaunchRequest) -> niti_core::Result<()> {
+            if self.cancel.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                request.arm(&connect(&self.address).await).await?;
+                return Err(niti_core::ApiError::AuthRequired);
+            }
             let mut command = Command::new(std::env::current_exe().unwrap());
             command.current_dir(&self.tree).args(["--exact", &self.name, "--nocapture"]).env_clear()
                 .env(STAGE, "arm").env(ADDRESS, &self.address).stdin(Stdio::piped());
@@ -174,12 +179,37 @@ async fn session_launch_replaces_stdin_before_exec_and_claims_once() {
         .open(path("source")).unwrap().write_all(ca).unwrap();
     let root = File::open(&tree).unwrap();
     drop(FixtureBackend::open(&root, true).unwrap());
-    let launcher = TrustLauncher::new(uid, Runner { tree: tree.clone(), address, name, session, status });
+    let launcher = TrustLauncher::new(uid, Runner {
+        tree: tree.clone(), address, name, session, status, cancel: true.into(),
+    });
     receiver.object_server().at("/org/niti/TrustLauncher1", launcher).await.unwrap();
     receiver.request_name(format!("org.niti.TrustLauncher1.u{uid}").as_str()).await.unwrap();
     let store = Arc::new(executor::FixtureStore::default());
-    let (state, _) = install_with_dispatch(&daemon, bus.dir(), true, Some(store), Some(dispatch)).await;
+    let (state, _) = install_with_dispatch(&daemon, bus.dir(), true, Some(store.clone()), Some(dispatch)).await;
     let api = Proxy::new(&client, "org.niti.v1", OBJECT_PATH, "org.niti.v1.Credential").await.unwrap();
+    let canceled = (ID, true, "session-cancel");
+    let rejected = async |args: (&str, bool, &str)| {
+        let result = api.call::<_, _, Dictionary>("SetTrust", &args).await;
+        match result {
+            Err(zbus::Error::MethodError(name, _, _)) => name.to_string(),
+            other => panic!("expected rejection: {other:?}"),
+        }
+    };
+    assert_eq!(rejected(canceled).await, "org.niti.error.ServiceUnavailable");
+    assert!(state.pending_trust().await.unwrap().is_some());
+    assert_eq!(rejected((ID, false, "session-cancel")).await, "org.niti.error.Conflict");
+    store.fail_query();
+    assert_eq!(rejected(canceled).await, "org.niti.error.ServiceUnavailable");
+    assert!(exits.try_recv().is_err());
+    assert_eq!(rejected(canceled).await, "org.niti.error.Failed");
+    assert!(exits.try_recv().unwrap().success());
+    assert!(state.pending_trust().await.unwrap().is_none());
+    assert!(state.drain_events(0).await.unwrap().is_empty());
+    let fenced = Change { operation_id: canceled.2.into(), credential_id: ID.into(), trusted: true };
+    assert_eq!(read_receipt(&root, &fenced).unwrap().outcome, Ok(Outcome::NotApplied));
+    assert_eq!(rejected(canceled).await, "org.niti.error.Failed");
+    assert!(exits.try_recv().is_err());
+    assert!(!path("anchors").try_exists().unwrap());
     for (token, trusted) in [("session-exec", true), ("session-remove", false)] {
         let args = (ID, trusted, token);
         let reply: Dictionary = api.call("SetTrust", &args).await.unwrap();
@@ -250,7 +280,7 @@ async fn only_the_process_armed_before_exec_can_claim() {
         }
         assert_eq!(phase, "claim");
         let claim: Claim = proxy.call("Claim", &(&id, uid)).await.unwrap();
-        assert_eq!(claim, ("exec".to_owned(), ID.to_owned(), true));
+        assert_eq!(claim, (false, "exec".to_owned(), ID.to_owned(), true));
         proxy.call::<_, _, ()>("Complete", &(&id, ("exec", ID, true, "Applied"))).await.unwrap();
         return;
     }
@@ -347,7 +377,7 @@ async fn cancellation_revokes_claim_without_resolving_the_initiators_reservation
     arm.call::<_, _, ()>("Arm", &(&id,)).await.unwrap();
     denied(proxy.call::<_, _, Claim>("Claim", &(&id, uid ^ 1)).await);
     let claimed: Claim = proxy.call("Claim", &(&id, initiator)).await.unwrap();
-    assert_eq!(claimed, ("add".to_string(), ID.to_string(), true));
+    assert_eq!(claimed, (false, "add".to_string(), ID.to_string(), true));
     drop(run);
     denied(proxy.call::<_, _, ()>("Complete", &(&id, ("add", ID, true, "Applied"))).await);
     assert_eq!(state.pending_trust().await.unwrap(), Some(request));
@@ -473,7 +503,7 @@ async fn only_the_claiming_connection_can_confirm_a_reserved_operation() {
         denied(helper.call::<_, _, Claim>("Claim", &("add", uid)).await);
         denied(helper.call::<_, _, Claim>("Claim", &(&id, uid ^ 1)).await);
         let claimed: Claim = helper.call("Claim", &(&id, uid)).await.unwrap();
-        assert_eq!(claimed, ("add".to_string(), ID.to_string(), true));
+        assert_eq!(claimed, (false, "add".to_string(), ID.to_string(), true));
         denied(helper.call::<_, _, Claim>("Claim", &(&id, uid)).await);
         denied(other.call::<_, _, ()>("Complete", &(&id, receipt)).await);
         for wrong in [

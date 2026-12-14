@@ -122,7 +122,14 @@ impl TrustCoordinator {
         let state = self.api.state();
         let pending = state.pending_trust().await;
         if matches!(&pending, Ok(Some(open)) if open == request) {
-            return self.reconcile(store, request, false).await;
+            let command = request.into();
+            let mut receipt = store.outcome(command).await.map_err(|_| ApiError::ServiceUnavailable)?;
+            if let (None, Some((connection, dispatch))) = (&receipt, &self.launcher) {
+                let proxy = session::launcher(connection, sender, request.initiator_uid())
+                    .await.ok_or(ApiError::ServiceUnavailable)?;
+                receipt = dispatch.launch(command, sender, proxy, true).await;
+            }
+            return self.finish(request, receipt).await;
         }
         if state.replay_trust(request).await? {
             return Ok(());
@@ -140,7 +147,7 @@ impl TrustCoordinator {
             TrustAdmission::Reserved => {
                 let command = request.into();
                 let receipt = match launcher {
-                    Some((dispatch, proxy)) => dispatch.launch(command, sender, proxy).await,
+                    Some((dispatch, proxy)) => dispatch.launch(command, sender, proxy, false).await,
                     None if self.launcher.is_none() => store.apply(command, sender).await,
                     None => return Err(ApiError::ServiceUnavailable),
                 };

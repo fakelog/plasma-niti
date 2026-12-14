@@ -13,6 +13,7 @@ struct Process {
 
 struct Launch {
     id: String,
+    resolve_only: bool,
     sender: String,
     receiver: Option<String>,
     process: Option<Process>,
@@ -52,9 +53,10 @@ impl TrustDispatch {
         command: TrustCommand<'_>,
         sender: &str,
         proxy: zbus::Proxy<'_>,
+        resolve_only: bool,
     ) -> Option<TrustReceipt> {
         let receiver = proxy.destination().to_string();
-        self.offer(command, sender, Some(receiver), |_, id| async move {
+        self.offer(command, sender, Some(receiver), resolve_only, |_, id| async move {
             let _ = proxy.call::<_, _, ()>("Launch", &(id,)).await;
         }).await
     }
@@ -65,7 +67,7 @@ impl TrustDispatch {
         sender: &str,
         launch: impl FnOnce(u32, String) -> F,
     ) -> Option<TrustReceipt> {
-        self.offer(command, sender, None, launch).await
+        self.offer(command, sender, None, false, launch).await
     }
 
     /// Cancellation revokes the offer but never resolves the durable reservation.
@@ -74,6 +76,7 @@ impl TrustDispatch {
         command: TrustCommand<'_>,
         sender: &str,
         receiver: Option<String>,
+        resolve_only: bool,
         launch: impl FnOnce(u32, String) -> F,
     ) -> Option<TrustReceipt> {
         let id = OperationId::new().to_string();
@@ -84,6 +87,7 @@ impl TrustDispatch {
             }
             *active = Some(Launch {
                 id: id.clone(),
+                resolve_only,
                 sender: sender.to_owned(),
                 receiver,
                 process: None,
@@ -145,7 +149,7 @@ impl TrustDispatch {
         initiator_uid: u32,
         #[zbus(connection)] connection: &Connection,
         #[zbus(header)] header: Header<'_>,
-    ) -> fdo::Result<(String, String, bool)> {
+    ) -> fdo::Result<(bool, String, String, bool)> {
         let peer = self.executor(connection, &header).await?;
         let (sender, pid) = {
             let active = self.active.lock().map_err(|_| denied())?;
@@ -167,7 +171,7 @@ impl TrustDispatch {
         }
         session::live(&entry.process.as_ref().ok_or_else(denied)?.fd).map_err(|_| denied())?;
         entry.peer = Some(peer);
-        Ok((entry.operation_id.clone(), entry.credential_id.clone(), entry.trusted))
+        Ok((entry.resolve_only, entry.operation_id.clone(), entry.credential_id.clone(), entry.trusted))
     }
 
     async fn complete(

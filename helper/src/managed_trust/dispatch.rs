@@ -1,4 +1,4 @@
-use super::transaction::{set_trust, Backend, Change, Finished, Outcome};
+use super::transaction::{resolve, set_trust, Backend, Change, Finished, Outcome};
 use crate::errors::Error;
 use zbus::{fdo::DBusProxy, names::{BusName, OwnedUniqueName}, Connection, Proxy};
 
@@ -87,7 +87,7 @@ pub async fn execute<B: Backend, G: std::ops::DerefMut<Target = B>>(
     let name = BusName::try_from(DAEMON).map_err(unavailable)?;
     let owner = daemon(&bus, daemon_uid).await?;
     let proxy = Proxy::new(connection, owner.as_str(), PATH, INTERFACE).await.map_err(unavailable)?;
-    let (operation_id, credential_id, trusted): (String, String, bool) = proxy
+    let (resolve_only, operation_id, credential_id, trusted): (bool, String, String, bool) = proxy
         .call("Claim", &(launch_id, initiator_uid))
         .await
         .map_err(unavailable)?;
@@ -95,16 +95,20 @@ pub async fn execute<B: Backend, G: std::ops::DerefMut<Target = B>>(
         return Err(Error::ServiceUnavailable);
     }
     let change = Change { operation_id, credential_id, trusted };
-    let receipt = apply(&mut *open()?, &change)?;
+    let receipt = execute_change(&mut *open()?, &change, resolve_only)?;
     proxy.call("Complete", &(launch_id, receipt)).await.map_err(unavailable)
 }
 
-fn apply(backend: &mut impl Backend, change: &Change) -> Result<TrustReceiptWire, Error> {
-    if backend.pending().map_err(unavailable)?.is_some() {
-        return Err(Error::ServiceUnavailable);
+fn execute_change(backend: &mut impl Backend, change: &Change, resolve_only: bool) -> Result<TrustReceiptWire, Error> {
+    if resolve_only {
+        resolve(backend, change).map_err(unavailable)?;
+    } else {
+        if backend.pending().map_err(unavailable)?.is_some() {
+            return Err(Error::ServiceUnavailable);
+        }
+        // A rollback or a missing CA can also have a definitive journal entry.
+        let _ = set_trust(backend, change);
     }
-    // A rollback or a missing CA can also have a definitive journal entry.
-    let _ = set_trust(backend, change);
     let finished = backend.finished(&change.operation_id).map_err(unavailable)?
         .filter(|entry| entry.change == *change)
         .ok_or(Error::ServiceUnavailable)?;
