@@ -1,4 +1,4 @@
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicU32, Ordering}};
 use zbus::{interface, OwnedObjectPath, Connection};
 
 const SESSION: &str = "/org/freedesktop/login1/session/fixture";
@@ -11,7 +11,7 @@ struct Manager(Session);
 impl Manager {
     #[zbus(name = "GetSessionByPID")]
     async fn session(&self, pid: u32) -> zbus::fdo::Result<OwnedObjectPath> {
-        if pid != std::process::id() {
+        if pid != std::process::id() && pid != self.0.worker.load(Ordering::SeqCst) {
             return Err(zbus::fdo::Error::Failed("unknown fixture process".into()));
         }
         let pause = self.0.pause.lock().unwrap().take();
@@ -29,6 +29,7 @@ impl Manager {
 #[derive(Clone)]
 pub struct Session {
     uid: u32,
+    pub worker: Arc<AtomicU32>,
     pub active: Arc<AtomicBool>,
     pub remote: Arc<AtomicBool>,
     pub other_session: Arc<AtomicBool>,
@@ -56,6 +57,7 @@ impl Session {
 pub async fn serve(connection: &Connection, uid: u32) -> Session {
     let session = Session {
         uid,
+        worker: Arc::new(AtomicU32::new(0)),
         active: Arc::new(AtomicBool::new(true)),
         remote: Arc::new(AtomicBool::new(false)),
         other_session: Arc::new(AtomicBool::new(false)),

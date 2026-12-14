@@ -3,11 +3,18 @@ use std::{future::Future, sync::{Arc, Mutex}};
 use niti_core::{trust_store::TrustReceiptWire, OperationId};
 use zbus::{fdo, interface, message::Header, Connection};
 
-use super::{TrustCommand, TrustReceipt};
+use super::{session, TrustCommand, TrustReceipt};
+
+struct Process {
+    connection: String,
+    pid: u32,
+    fd: zbus::OwnedFd,
+}
 
 struct Launch {
     id: String,
     sender: String,
+    process: Option<Process>,
     initiator_uid: u32,
     operation_id: String,
     credential_id: String,
@@ -56,6 +63,7 @@ impl TrustDispatch {
             *active = Some(Launch {
                 id: id.clone(),
                 sender: sender.to_owned(),
+                process: None,
                 initiator_uid: command.initiator_uid,
                 operation_id: command.operation_id.to_owned(),
                 credential_id: command.credential_id.to_owned(),
@@ -87,6 +95,27 @@ fn denied() -> fdo::Error {
 
 #[interface(name = "org.niti.TrustDispatch1")]
 impl TrustDispatch {
+    async fn arm(
+        &self,
+        launch_id: &str,
+        #[zbus(connection)] connection: &Connection,
+        #[zbus(header)] header: Header<'_>,
+    ) -> fdo::Result<()> {
+        let peer = header.sender().ok_or_else(denied)?;
+        let creds = fdo::DBusProxy::new(connection).await.map_err(|_| denied())?
+            .get_connection_credentials(peer.to_owned().into()).await.map_err(|_| denied())?;
+        let mut active = self.active.lock().map_err(|_| denied())?;
+        let entry = active.as_mut().ok_or_else(denied)?;
+        if entry.id != launch_id || entry.process.is_some() || creds.unix_user_id() != Some(entry.initiator_uid) {
+            return Err(denied());
+        }
+        let pid = creds.process_id().filter(|pid| *pid != 0).ok_or_else(denied)?;
+        let fd = creds.into_process_fd().ok_or_else(denied)?;
+        session::live(&fd).map_err(|_| denied())?;
+        entry.process = Some(Process { connection: peer.to_string(), pid, fd });
+        Ok(())
+    }
+
     async fn claim(
         &self,
         launch_id: &str,
@@ -95,20 +124,25 @@ impl TrustDispatch {
         #[zbus(header)] header: Header<'_>,
     ) -> fdo::Result<(String, String, bool)> {
         let peer = self.executor(connection, &header).await?;
-        let sender = {
+        let (sender, pid) = {
             let active = self.active.lock().map_err(|_| denied())?;
             let entry = active.as_ref().ok_or_else(denied)?;
             if entry.id != launch_id || entry.initiator_uid != initiator_uid || entry.peer.is_some() {
                 return Err(denied());
             }
-            entry.sender.clone()
+            let process = entry.process.as_ref().ok_or_else(denied)?;
+            if process.connection == peer {
+                return Err(denied());
+            }
+            (entry.sender.clone(), process.pid)
         };
-        super::session::verify(connection, &sender, &peer, initiator_uid).await.map_err(|_| denied())?;
+        session::verify(connection, &sender, &peer, initiator_uid, pid).await.map_err(|_| denied())?;
         let mut active = self.active.lock().map_err(|_| denied())?;
         let entry = active.as_mut().ok_or_else(denied)?;
         if entry.id != launch_id || entry.initiator_uid != initiator_uid || entry.peer.is_some() {
             return Err(denied());
         }
+        session::live(&entry.process.as_ref().ok_or_else(denied)?.fd).map_err(|_| denied())?;
         entry.peer = Some(peer);
         Ok((entry.operation_id.clone(), entry.credential_id.clone(), entry.trusted))
     }

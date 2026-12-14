@@ -262,6 +262,7 @@ impl TestTrustStore {
 struct OneShot {
     store: BusTrustExecutor,
     dispatch: TrustDispatch,
+    launcher: Connection,
     worker: Connection,
     daemon_uid: u32,
     backend: Arc<Mutex<SyntheticBackend>>,
@@ -279,6 +280,9 @@ impl TrustExecutor for OneShot {
 
     async fn apply(&self, command: TrustCommand<'_>, sender: &str) -> Option<TrustReceipt> {
         self.dispatch.run(command, sender, |uid, launch| async move {
+            let arm = Proxy::new(&self.launcher, "org.niti.v1", "/org/niti/TrustDispatch1",
+                "org.niti.TrustDispatch1").await.unwrap();
+            arm.call::<_, _, ()>("Arm", &(&launch,)).await.unwrap();
             let _ = niti_core::trust_store::dispatch::execute(
                 &self.worker, self.daemon_uid, uid, &launch,
                 || {
@@ -359,6 +363,7 @@ impl TestEnv {
             Arc::new(OneShot {
                 store,
                 dispatch,
+                launcher: connect(&address).await,
                 worker: connect(&address).await,
                 daemon_uid: daemon_uid ^ u32::from(mismatch),
                 backend: backend.clone(),

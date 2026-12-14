@@ -52,6 +52,101 @@ fn denied<T: std::fmt::Debug>(result: zbus::Result<T>) {
 
 type Claim = (String, String, bool);
 
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test]
+async fn only_the_process_armed_before_exec_can_claim() {
+    use std::io::{BufRead, Read, Write};
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let stage = "NITI_TEST_DISPATCH_STAGE";
+    let exe = std::env::current_exe().unwrap();
+    let name = std::thread::current().name().unwrap().to_owned();
+    if let Ok(phase) = std::env::var(stage) {
+        let mut input = String::new();
+        std::io::stdin().lock().read_line(&mut input).unwrap();
+        let (address, id, uid): (String, String, u32) = serde_json::from_str(&input).unwrap();
+        assert!(address.starts_with("unix:path=/tmp/") && address.ends_with("/bus"));
+        let connection = connect(&address).await;
+        let proxy = Proxy::new(&connection, "org.niti.v1", PATH, INTERFACE).await.unwrap();
+        if phase == "arm" {
+            proxy.call::<_, _, ()>("Arm", &(&id,)).await.unwrap();
+            drop(proxy);
+            connection.close().await.unwrap();
+            let mut control = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+            control.write_all(&[1]).unwrap();
+            panic!("exec failed: {}", Command::new(exe).args(["--exact", &name, "--nocapture"])
+                .env(stage, "claim").exec());
+        }
+        assert_eq!(phase, "claim");
+        let claim: Claim = proxy.call("Claim", &(&id, uid)).await.unwrap();
+        assert_eq!(claim, ("exec".to_owned(), ID.to_owned(), true));
+        proxy.call::<_, _, ()>("Complete", &(&id, ("exec", ID, true, "Applied"))).await.unwrap();
+        return;
+    }
+
+    let bus = PrivateBus::start();
+    let address = bus.address();
+    let daemon = connect(&address).await;
+    let client = connect(&address).await;
+    let uid = zbus::fdo::DBusProxy::new(&client).await.unwrap()
+        .get_connection_unix_user(client.unique_name().unwrap().to_owned().into()).await.unwrap();
+    let session = login_fixture::serve(&daemon, uid).await;
+    let dispatch = TrustDispatch::new(uid);
+    daemon.object_server().at(PATH, dispatch.clone()).await.unwrap();
+    daemon.request_name("org.niti.v1").await.unwrap();
+    let request = TrustRequest::new(uid, ID, true, "exec".into()).unwrap();
+    let sender = client.unique_name().unwrap().to_string();
+    let receipt = dispatch.run((&request).into(), &sender, |_, id| async move {
+        let (mut pipe, child_pipe) = UnixStream::pair().unwrap();
+        let mut child = Command::new(exe);
+        child.args(["--exact", &name, "--nocapture"]).env_clear().env(stage, "arm")
+            .stdin(Stdio::from(OwnedFd::from(child_pipe)));
+        if let Some(path) = std::env::var_os("LD_LIBRARY_PATH") {
+            child.env("LD_LIBRARY_PATH", path);
+        }
+        let mut child = ChildGuard(child.spawn().unwrap());
+        let pid = child.0.id();
+        session.worker.store(pid, std::sync::atomic::Ordering::SeqCst);
+        let input = serde_json::to_string(&(&address, &id, uid)).unwrap();
+        writeln!(pipe, "{input}").unwrap();
+        let mut pipe = tokio::task::spawn_blocking(move || {
+            pipe.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+            let mut armed = [0];
+            pipe.read_exact(&mut armed).unwrap();
+            assert_eq!(armed, [1]);
+            pipe
+        }).await.unwrap();
+        let impostor = Proxy::new(&client, "org.niti.v1", PATH, INTERFACE).await.unwrap();
+        denied(impostor.call::<_, _, Claim>("Claim", &(&id, uid)).await);
+        writeln!(pipe, "{input}").unwrap();
+        drop(pipe);
+        let status = tokio::task::spawn_blocking(move || {
+            use rustix::event::{poll, PollFd, PollFlags, Timespec};
+            use rustix::process::{pidfd_open, Pid, PidfdFlags};
+            let fd = pidfd_open(Pid::from_raw(pid as i32).unwrap(), PidfdFlags::empty()).unwrap();
+            let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+            let timeout = Timespec { tv_sec: 10, tv_nsec: 0 };
+            assert_eq!(poll(&mut fds, Some(&timeout)).unwrap(), 1);
+            assert!(fds[0].revents().contains(PollFlags::IN));
+            child.0.wait().unwrap()
+        }).await.unwrap();
+        assert!(status.success());
+    }).await.unwrap();
+    assert_eq!(receipt.operation_id, "exec");
+    assert_eq!(receipt.outcome, niti_core::TrustOutcome::Applied);
+}
+
 #[tokio::test]
 async fn executor_uid_is_checked_independently_of_the_claimed_initiator() {
     let bus = PrivateBus::start();
@@ -64,7 +159,10 @@ async fn executor_uid_is_checked_independently_of_the_claimed_initiator() {
     daemon.object_server().at(PATH, dispatch.clone()).await.unwrap();
     let proxy = Proxy::new(&client, daemon.unique_name().unwrap().as_str(), PATH, INTERFACE).await.unwrap();
     let request = TrustRequest::new(uid, ID, true, "add".into()).unwrap();
+    let launcher = connect(&bus.address()).await;
+    let arm = Proxy::new(&launcher, daemon.unique_name().unwrap().as_str(), PATH, INTERFACE).await.unwrap();
     let receipt = dispatch.run((&request).into(), client.unique_name().unwrap().as_str(), |_, id| async {
+        arm.call::<_, _, ()>("Arm", &(&id,)).await.unwrap();
         denied(proxy.call::<_, _, Claim>("Claim", &(id, uid)).await);
     }).await;
     assert!(receipt.is_none());
@@ -93,6 +191,9 @@ async fn cancellation_revokes_claim_without_resolving_the_initiators_reservation
     assert!(futures::poll!(&mut run).is_pending());
     let (owner, id) = offered.await.unwrap();
     assert_eq!(owner, initiator);
+    let launcher = connect(&bus.address()).await;
+    let arm = Proxy::new(&launcher, daemon.unique_name().unwrap().as_str(), PATH, INTERFACE).await.unwrap();
+    arm.call::<_, _, ()>("Arm", &(&id,)).await.unwrap();
     denied(proxy.call::<_, _, Claim>("Claim", &(&id, uid ^ 1)).await);
     let claimed: Claim = proxy.call("Claim", &(&id, initiator)).await.unwrap();
     assert_eq!(claimed, ("add".to_string(), ID.to_string(), true));
@@ -117,7 +218,10 @@ async fn claim_requires_a_live_caller_in_the_same_active_local_session() {
     let request = TrustRequest::new(uid, ID, true, "add".into()).unwrap();
     let sender = client.unique_name().unwrap().to_string();
     let login = connect(&bus.address()).await;
+    let launcher = connect(&bus.address()).await;
+    let arm = Proxy::new(&launcher, daemon.unique_name().unwrap().as_str(), PATH, INTERFACE).await.unwrap();
     let receipt = dispatch.run((&request).into(), &sender, |_, id| async move {
+        arm.call::<_, _, ()>("Arm", &(&id,)).await.unwrap();
         denied(proxy.call::<_, _, Claim>("Claim", &(&id, uid)).await);
         let session = login_fixture::serve(&login, uid).await;
         session.active.store(false, SeqCst);
@@ -178,6 +282,11 @@ async fn only_the_claiming_connection_can_confirm_a_reserved_operation() {
         assert_ne!(id, "add");
         assert_eq!(state.pending_trust().await.unwrap(), Some(TrustRequest::new(uid, ID, true, "add".into()).unwrap()));
         let receipt = ("add", ID, true, "Applied");
+        denied(helper.call::<_, _, Claim>("Claim", &(&id, uid)).await);
+        denied(other.call::<_, _, ()>("Arm", &("add",)).await);
+        other.call::<_, _, ()>("Arm", &(&id,)).await.unwrap();
+        denied(helper.call::<_, _, ()>("Arm", &(&id,)).await);
+        denied(other.call::<_, _, Claim>("Claim", &(&id, uid)).await);
         denied(helper.call::<_, _, ()>("Complete", &(&id, receipt)).await);
         denied(helper.call::<_, _, Claim>("Claim", &("add", uid)).await);
         denied(helper.call::<_, _, Claim>("Claim", &(&id, uid ^ 1)).await);
@@ -210,6 +319,7 @@ async fn only_the_claiming_connection_can_confirm_a_reserved_operation() {
     let lose = async {
         let (_, id, exit) = requests.recv().await.unwrap();
         assert_ne!(id, first);
+        other.call::<_, _, ()>("Arm", &(&id,)).await.unwrap();
         denied(helper.call::<_, _, Claim>("Claim", &(&first, uid)).await);
         let _: Claim = helper.call("Claim", &(&id, uid)).await.unwrap();
         exit.send(()).unwrap();

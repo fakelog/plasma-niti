@@ -4,7 +4,7 @@ use zbus::{fdo::DBusProxy, names::{BusName, UniqueName}, Connection, OwnedObject
 
 const LOGIN: &str = "org.freedesktop.login1";
 
-fn live(process: &impl std::os::fd::AsFd) -> Result<(), ()> {
+pub(super) fn live(process: &impl std::os::fd::AsFd) -> Result<(), ()> {
     let mut fds = [PollFd::new(process, PollFlags::IN)];
     match poll(&mut fds, Some(&Timespec::default())) {
         Ok(0) => Ok(()),
@@ -17,6 +17,7 @@ pub(super) async fn verify(
     sender: &str,
     executor: &str,
     initiator_uid: u32,
+    launch_pid: u32,
 ) -> Result<(), ()> {
     let bus = DBusProxy::new(connection).await.map_err(|_| ())?;
     let mut changes = bus.receive_name_owner_changed_with_args(&[(0, LOGIN)]).await.map_err(|_| ())?;
@@ -33,6 +34,9 @@ pub(super) async fn verify(
             return Err(());
         }
         let pid = creds.process_id().filter(|pid| *pid != 0).ok_or(())?;
+        if name == executor && pid != launch_pid {
+            return Err(());
+        }
         let path: OwnedObjectPath = manager.call("GetSessionByPID", &(pid,)).await.map_err(|_| ())?;
         if session.as_ref().is_some_and(|expected| expected != &path) {
             return Err(());
