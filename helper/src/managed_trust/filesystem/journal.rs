@@ -19,6 +19,7 @@ const IMAGE: &str = "journal.json";
 
 #[derive(Default)]
 struct State {
+    exchange: Option<[u8; 32]>,
     pending: Option<Pending>,
     finished: BTreeMap<String, Finished>,
 }
@@ -75,20 +76,34 @@ impl Journal {
         Ok(self.state()?.finished.get(operation_id).cloned())
     }
 
-    pub(super) fn prepare(&self, pending: &Pending) -> Result<(), Error> {
+    pub(super) fn check_exchange(&self, exchange: Option<[u8; 32]>) -> Result<(), Error> {
+        let state = self.state()?;
+        if state.pending.is_some() && state.exchange != exchange {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn prepare(&self, pending: &Pending) -> Result<(), Error> {
+        self.prepare_bound(pending, None)
+    }
+
+    pub(super) fn prepare_bound(&self, pending: &Pending, exchange: Option<[u8; 32]>) -> Result<(), Error> {
         validate_pending(pending)?;
         let mut state = self.state()?;
         if state.finished.contains_key(&pending.change.operation_id) {
             return Err(Error::Conflict);
         }
         if let Some(existing) = &state.pending {
-            return if existing == pending {
+            return if existing == pending && state.exchange == exchange {
                 Ok(())
             } else {
                 Err(Error::Conflict)
             };
         }
         state.pending = Some(pending.clone());
+        state.exchange = exchange;
         let image = encode(&state)?;
         self.dir.replace(IMAGE, &image)
     }
@@ -118,6 +133,7 @@ impl Journal {
             return Err(Error::Conflict);
         }
         state.pending = None;
+        state.exchange = None;
         state
             .finished
             .insert(finished.change.operation_id.clone(), finished.clone());
@@ -181,7 +197,13 @@ fn outcome_code(outcome: &Result<Outcome, Error>) -> Result<&'static str, Error>
 
 fn encode(state: &State) -> Result<Vec<u8>, Error> {
     let pending = match &state.pending {
-        Some(pending) => pending_value(pending)?,
+        Some(pending) => {
+            let mut row = pending_value(pending)?;
+            if let Some(exchange) = state.exchange {
+                row["exchange"] = json!(exchange);
+            }
+            row
+        }
         None => Value::Null,
     };
     let finished = state
@@ -235,6 +257,7 @@ struct Image {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PendingRow {
+    exchange: Option<[u8; 32]>,
     operation_id: String,
     credential_id: String,
     trusted: bool,
@@ -283,6 +306,7 @@ fn decode(image: &[u8]) -> Result<State, Error> {
     if image.version != VERSION {
         return Err(Error::ServiceUnavailable);
     }
+    let exchange = image.pending.as_ref().and_then(|Object(row)| row.exchange);
     let pending = image.pending.map(|Object(row)| Pending {
         change: Change {
             operation_id: row.operation_id,
@@ -320,7 +344,7 @@ fn decode(image: &[u8]) -> Result<State, Error> {
             return Err(Error::ServiceUnavailable);
         }
     }
-    Ok(State { pending, finished })
+    Ok(State { exchange, pending, finished })
 }
 
 #[cfg(test)]

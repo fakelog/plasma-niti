@@ -16,11 +16,23 @@ use std::process::Command;
 
 use niti_helper::errors::Error;
 use niti_helper::managed_trust::arch::Publication;
+use niti_helper::managed_trust::{
+    filesystem::FixtureBackend,
+    transaction::{set_trust, Backend, Change, Outcome, Pending},
+};
 use tempfile::TempDir;
 
 const CADIR: &str = "../../ca-certificates/extracted/cadir";
 const FIXTURE_CA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca.pem");
 const FIXTURE_CLIENT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/client.pem");
+
+fn addition() -> Change {
+    Change {
+        operation_id: "arch-add".into(),
+        credential_id: "sha256:1fdc8ae486e5de0d35de46ef47d4c3490b4b593c2bc44907fc9d03afb248870a".into(),
+        trusted: true,
+    }
+}
 
 fn extract(out: &Path, fixture_etc: &Path, empty_share: &Path) {
     fs::create_dir_all(out).unwrap();
@@ -87,7 +99,7 @@ fn link_plan_publish_and_rollback_against_update_ca_trust_cadir() {
         let ca = File::open("etc/ca-certificates").unwrap();
         let certs = File::open("etc/ssl/certs").unwrap();
         let work = File::open("work").unwrap();
-        let mut plan = Publication::reopen(&ca, &certs, &work).unwrap();
+        let mut plan = Publication::reopen(&ca, &certs, &work, &addition()).unwrap();
         if stage == "partial" {
             use rustix::fs::{renameat_with, RenameFlags};
             renameat_with(&ca, "extracted", &work, "next", RenameFlags::EXCHANGE).unwrap();
@@ -152,8 +164,8 @@ fn link_plan_publish_and_rollback_against_update_ca_trust_cadir() {
     let ca_file = File::open(&ca).unwrap();
     let work_file = File::open(&work).unwrap();
     let certs_file = File::open(&certs_dir).expect("live certs dir");
-    let prepare = || Publication::prepare(&ca_file, &certs_file, &work_file);
-    let reopen = || Publication::reopen(&ca_file, &certs_file, &work_file).unwrap();
+    let prepare = || Publication::prepare(&ca_file, &certs_file, &work_file, &addition());
+    let reopen = || Publication::reopen(&ca_file, &certs_file, &work_file, &addition()).unwrap();
     symlink("foreign", &java).unwrap();
     assert!(matches!(prepare(), Err(Error::Conflict)));
     assert_eq!(fs::read_link(&java).unwrap(), Path::new("foreign"));
@@ -273,6 +285,111 @@ fn link_plan_publish_and_rollback_against_update_ca_trust_cadir() {
     fs::rename(next.join("java-cacerts.jks"), work.join("saved-jks")).unwrap();
     fs::write(next.join("java-cacerts.jks"), b"changed").unwrap();
     fs::set_permissions(next.join("java-cacerts.jks"), fs::metadata(work.join("saved-jks")).unwrap().permissions()).unwrap();
-    assert!(matches!(Publication::reopen(&ca_file, &certs_file, &work_file), Err(Error::Conflict)));
+    assert!(matches!(Publication::reopen(&ca_file, &certs_file, &work_file, &addition()), Err(Error::Conflict)));
     assert_eq!(read_outputs(&extracted), old_outputs);
+}
+
+#[test]
+fn journal_decides_arch_recovery_after_process_exit() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    const STAGE: &str = "NITI_ARCH_JOURNAL_CHILD";
+    let change = addition();
+    if let Ok(stage) = std::env::var(STAGE) {
+        let root = File::open("store").unwrap();
+        let ca = File::open("etc/ca-certificates").unwrap();
+        let certs = File::open("etc/ssl/certs").unwrap();
+        let work = File::open("work").unwrap();
+        let plan = Publication::prepare(&ca, &certs, &work, &change).unwrap();
+        let mut writer = FixtureBackend::open_arch(&root, true, plan).unwrap();
+        if stage == "pending" {
+            writer.prepare(&Pending { change: change.clone(), previous_anchor: None }).unwrap();
+            let pem = writer.source(&change.credential_id).unwrap().unwrap();
+            writer.replace_anchor(&change.credential_id, Some(&pem)).unwrap();
+            writer.refresh_trust().unwrap();
+        } else {
+            assert_eq!(stage, "applied");
+            assert_eq!(set_trust(&mut writer, &change), Ok(Outcome::Applied));
+        }
+        std::process::exit(0);
+    }
+
+    for stage in ["pending", "applied"] {
+        let tree = TempDir::new().unwrap();
+        let base = tree.path();
+        let name = format!("niti-{}.pem", change.credential_id.strip_prefix("sha256:").unwrap());
+        for path in ["store/source", "store/anchors", "store/state", "work/links", "work/next",
+            "etc/ca-certificates/extracted", "etc/ssl/certs/java", "share/trust-source",
+            "empty/trust-source/anchors", "input/trust-source/anchors"] {
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(base.join(path)).unwrap();
+        }
+        let pem = fs::read(FIXTURE_CA).unwrap();
+        for dir in ["store/source", "input/trust-source/anchors"] {
+            File::options().write(true).create_new(true).mode(0o600)
+                .open(base.join(dir).join(&name)).unwrap().write_all(&pem).unwrap();
+        }
+        let certs = base.join("etc/ssl/certs");
+        let java = certs.join("java/cacerts");
+        symlink("../../../ca-certificates/extracted/java-cacerts.jks", &java).unwrap();
+        let extracted = base.join("etc/ca-certificates/extracted");
+        extract(&extracted, &base.join("empty"), &base.join("share"));
+        extract(&base.join("work/next"), &base.join("input"), &base.join("share"));
+        let original = fs::read(&java).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.current_dir(base).env_clear().env(STAGE, stage)
+            .args(["--exact", std::thread::current().name().unwrap()]);
+        if let Some(path) = std::env::var_os("LD_LIBRARY_PATH") {
+            child.env("LD_LIBRARY_PATH", path);
+        }
+        assert!(child.status().unwrap().success());
+        assert!(verify_leaf(&certs));
+        let published = fs::read(&java).unwrap();
+        assert_ne!(published, original);
+        let anchor = base.join("store/anchors").join(&name);
+        assert_eq!(fs::read(&anchor).unwrap(), pem);
+        let store = File::open(base.join("store")).unwrap();
+        let ca = File::open(base.join("etc/ca-certificates")).unwrap();
+        let links = File::open(&certs).unwrap();
+        let work = File::open(base.join("work")).unwrap();
+        let reopen = |request: &Change| Publication::reopen(&ca, &links, &work, request);
+        for wrong in [
+            Change { operation_id: "other".into(), ..change.clone() },
+            Change { trusted: false, ..change.clone() },
+            Change { credential_id: format!("sha256:{}", "0".repeat(64)), ..change.clone() },
+        ] {
+            assert!(matches!(reopen(&wrong), Err(Error::Conflict)));
+        }
+        let applied = stage == "applied";
+        if !applied {
+            let other = base.join("other-work");
+            for dir in ["links", "next"] {
+                fs::DirBuilder::new().recursive(true).mode(0o700).create(other.join(dir)).unwrap();
+            }
+            extract(&other.join("next"), &base.join("empty"), &base.join("share"));
+            let replacement = Publication::prepare(&ca, &links, &File::open(other).unwrap(), &change).unwrap();
+            assert!(matches!(FixtureBackend::open_arch(&store, false, replacement), Err(Error::Conflict)));
+            assert_eq!(fs::read(&anchor).unwrap(), pem);
+            assert!(verify_leaf(&certs));
+        }
+        let jks = extracted.join("java-cacerts.jks");
+        let saved = base.join("saved-jks");
+        fs::rename(&jks, &saved).unwrap();
+        assert!(matches!(reopen(&change), Err(Error::Conflict)));
+        assert_eq!(fs::read(&anchor).unwrap(), pem);
+        fs::rename(saved, jks).unwrap();
+        let expected = if applied { Ok(Outcome::Applied) } else { Err(Error::Failed) };
+        let mut writer = FixtureBackend::open_arch(&store, false, reopen(&change).unwrap()).unwrap();
+        assert!(writer.pending().unwrap().is_none());
+        assert_eq!(writer.finished(&change.operation_id).unwrap().unwrap().outcome, expected);
+        assert_eq!(verify_leaf(&certs), applied);
+        assert_eq!(anchor.try_exists().unwrap(), applied);
+        assert_eq!(fs::read(&java).unwrap(), if applied { published } else { original });
+        assert_eq!(set_trust(&mut writer, &change), expected);
+        assert_eq!(verify_leaf(&certs), applied);
+        drop(writer);
+        if applied {
+            fs::rename(&anchor, base.join("missing-anchor")).unwrap();
+            assert!(matches!(FixtureBackend::open_arch(&store, false, reopen(&change).unwrap()), Err(Error::Conflict)));
+        }
+    }
 }

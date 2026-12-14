@@ -1,4 +1,5 @@
 use super::{link, names, Directory, Error, File, LinkPlan};
+use crate::managed_trust::transaction::Change;
 use rustix::fs::{self, AtFlags, FileType, RawMode, RenameFlags};
 use sha2::{Digest, Sha256};
 
@@ -57,6 +58,8 @@ fn signature(dir: &Directory, cadir: &Directory) -> Result<[u8; 32], Error> {
 }
 
 pub struct Publication {
+    pub(crate) fingerprint: [u8; 32],
+    change: Change,
     ca: Directory,
     work: Directory,
     previous: Directory,
@@ -65,15 +68,19 @@ pub struct Publication {
 }
 
 impl Publication {
-    pub fn prepare(ca: &File, certs: &File, work: &File) -> Result<Self, Error> {
-        Self::open(ca, certs, work, false)
+    pub fn prepare(ca: &File, certs: &File, work: &File, change: &Change) -> Result<Self, Error> {
+        Self::open(ca, certs, work, change, false)
     }
 
-    pub fn reopen(ca: &File, certs: &File, work: &File) -> Result<Self, Error> {
-        Self::open(ca, certs, work, true)
+    pub fn reopen(ca: &File, certs: &File, work: &File, change: &Change) -> Result<Self, Error> {
+        Self::open(ca, certs, work, change, true)
     }
 
-    fn open(ca: &File, certs: &File, work: &File, reopen: bool) -> Result<Self, Error> {
+    pub(crate) fn change(&self) -> &Change {
+        &self.change
+    }
+
+    fn open(ca: &File, certs: &File, work: &File, change: &Change, reopen: bool) -> Result<Self, Error> {
         let ca = Directory::lock_root(ca)?;
         let work = Directory::lock_root(work)?;
         let certs = Directory::lock_root(certs)?;
@@ -87,25 +94,35 @@ impl Publication {
         let mut old = locked(&previous, "cadir")?;
         let mut new = locked(&next, "cadir")?;
         let pair = [signature(&previous, &old)?, signature(&next, &new)?];
+        let binding = (&change.operation_id, &change.credential_id, change.trusted);
         let record = work.read(RECORD)?;
-        if reopen {
-            let saved: [[u8; 32]; 2] = serde_json::from_slice(&record.ok_or(Error::ServiceUnavailable)?)
+        let image = if reopen {
+            let record = record.ok_or(Error::ServiceUnavailable)?;
+            let (operation, saved): ((String, String, bool), [[u8; 32]; 2]) = serde_json::from_slice(&record)
                 .map_err(|_| Error::ServiceUnavailable)?;
+            if (&operation.0, &operation.1, operation.2) != binding {
+                return Err(Error::Conflict);
+            }
             if saved == [pair[1], pair[0]] {
                 std::mem::swap(&mut previous, &mut next);
                 std::mem::swap(&mut old, &mut new);
             } else if saved != pair {
                 return Err(Error::Conflict);
             }
-        } else if record.is_some() {
-            return Err(Error::Conflict);
-        }
+            record
+        } else {
+            if record.is_some() {
+                return Err(Error::Conflict);
+            }
+            serde_json::to_vec(&(binding, pair)).map_err(|_| Error::Failed)?
+        };
         let links = LinkPlan::build(old, new, certs, staging, reopen)?;
         if !reopen {
             ca.sync()?;
-            work.replace(RECORD, &serde_json::to_vec(&pair).map_err(|_| Error::Failed)?)?;
+            work.replace(RECORD, &image)?;
         }
-        Ok(Self { ca, work, previous, next, links })
+        let fingerprint = Sha256::digest(image).into();
+        Ok(Self { fingerprint, change: change.clone(), ca, work, previous, next, links })
     }
 
     fn check_java(certs: &Directory) -> Result<(), Error> {
@@ -134,6 +151,21 @@ impl Publication {
 
     pub fn rollback(&mut self) -> Result<(), Error> {
         self.transition(false)
+    }
+
+    pub(crate) fn verify(&self, published: bool) -> Result<(), Error> {
+        Self::check_java(&self.links.certs)?;
+        if self.published()? != published {
+            return Err(Error::Conflict);
+        }
+        self.links.validate()?;
+        for change in &self.links.changes {
+            let expected = if published { &change.after } else { &change.before };
+            if link(&self.links.certs, &change.name)?.as_ref() != expected.as_ref() {
+                return Err(Error::Conflict);
+            }
+        }
+        Ok(())
     }
 
     fn transition(&mut self, publish: bool) -> Result<(), Error> {

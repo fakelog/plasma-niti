@@ -11,14 +11,12 @@ use std::path::Path;
 use crate::{errors::Error, paths, trust::decode_anchor_pem};
 
 use super::{
+    arch::Publication,
     directory::Directory,
-    transaction::{Backend, Finished, Pending},
+    transaction::{self, Backend, Change, Finished, Outcome, Pending},
     validate_signing_ca,
 };
 use journal::Journal;
-#[cfg(test)]
-use super::transaction::{self, Outcome};
-use super::transaction::Change;
 
 #[cfg(test)]
 const ID: &str = "sha256:1fdc8ae486e5de0d35de46ef47d4c3490b4b593c2bc44907fc9d03afb248870a";
@@ -32,10 +30,15 @@ pub fn read_receipt(root: &File, change: &Change) -> Result<Finished, Error> {
     Journal::read_receipt(Directory::open(root, "state")?, change)
 }
 
+enum Outputs {
+    Copies([Directory; 2]),
+    Arch(Box<Publication>),
+}
+
 pub struct FixtureBackend {
     source: Directory,
     anchors: Directory,
-    outputs: [Directory; 2],
+    outputs: Outputs,
     journal: Journal,
     refresh_target: Option<String>,
     reject_refresh: bool,
@@ -46,13 +49,52 @@ pub struct FixtureBackend {
 
 impl FixtureBackend {
     pub fn open(root: &File, initialize: bool) -> Result<Self, Error> {
+        Self::open_with(root, initialize, None)
+    }
+
+    pub fn open_arch(root: &File, initialize: bool, publication: Publication) -> Result<Self, Error> {
+        let change = publication.change().clone();
+        let mut backend = Self::open_with(root, initialize, Some(publication))?;
+        if let Some(pending) = backend.pending()? {
+            if pending.change != change {
+                return Err(Error::Conflict);
+            }
+            transaction::recover(&mut backend)?;
+        }
+        let outcome = match backend.finished(&change.operation_id)? {
+            Some(record) if record.change != change => return Err(Error::Conflict),
+            Some(record) => Some(record.outcome),
+            None => None,
+        };
+        let applied = outcome == Some(Ok(Outcome::Applied));
+        if applied || outcome == Some(Err(Error::Failed)) {
+            let anchor = backend.anchor(&change.credential_id)?;
+            if anchor.is_some() != (applied == change.trusted) {
+                return Err(Error::Conflict);
+            }
+            if let Some(pem) = anchor {
+                check_ca(&change.credential_id, &pem)?;
+            }
+        }
+        if let Outputs::Arch(plan) = &backend.outputs {
+            plan.verify(applied)?;
+        }
+        Ok(backend)
+    }
+
+    fn open_with(root: &File, initialize: bool, publication: Option<Publication>) -> Result<Self, Error> {
         let root_lock = Directory::lock_root(root)?;
         let source = Directory::open(root, "source")?;
         let anchors = Directory::open(root, "anchors")?;
-        let effective = Directory::open(root, "effective")?;
-        let secondary = Directory::open(root, "secondary")?;
         let state = Directory::open(root, "state")?;
-        let dirs = [&source, &anchors, &effective, &secondary, &state];
+        let outputs = match publication {
+            Some(plan) => Outputs::Arch(Box::new(plan)),
+            None => Outputs::Copies([Directory::open(root, "effective")?, Directory::open(root, "secondary")?]),
+        };
+        let mut dirs = vec![&source, &anchors, &state];
+        if let Outputs::Copies(copies) = &outputs {
+            dirs.extend(copies);
+        }
         for (index, dir) in dirs.iter().enumerate() {
             for other in &dirs[..index] {
                 if dir.same_as(other)? {
@@ -65,10 +107,14 @@ impl FixtureBackend {
         } else {
             Journal::open(state)?
         };
+        journal.check_exchange(match &outputs {
+            Outputs::Arch(plan) => Some(plan.fingerprint),
+            Outputs::Copies(_) => None,
+        })?;
         Ok(Self {
             source,
             anchors,
-            outputs: [effective, secondary],
+            outputs,
             journal,
             refresh_target: None,
             reject_refresh: false,
@@ -116,7 +162,12 @@ impl Backend for FixtureBackend {
     }
 
     fn prepare(&mut self, pending: &Pending) -> Result<(), Error> {
-        self.journal.prepare(pending)
+        let exchange = match &self.outputs {
+            Outputs::Arch(plan) if plan.change() != &pending.change => return Err(Error::Conflict),
+            Outputs::Arch(plan) => Some(plan.fingerprint),
+            Outputs::Copies(_) => None,
+        };
+        self.journal.prepare_bound(pending, exchange)
     }
 
     fn replace_anchor(&mut self, id: &str, pem: Option<&[u8]>) -> Result<(), Error> {
@@ -137,7 +188,23 @@ impl Backend for FixtureBackend {
         let id = self.refresh_target.as_deref().ok_or(Error::Failed)?;
         let target = managed_name(id)?;
         let anchor = self.anchors.read(&target)?;
-        for output in &self.outputs {
+        let outputs = match &mut self.outputs {
+            Outputs::Arch(plan) => {
+                let pending = self.journal.pending()?.ok_or(Error::ServiceUnavailable)?;
+                if &pending.change != plan.change() || pending.change.credential_id != id {
+                    return Err(Error::Conflict);
+                }
+                return if anchor == pending.previous_anchor {
+                    plan.rollback()
+                } else if anchor.is_some() == pending.change.trusted {
+                    plan.publish()
+                } else {
+                    Err(Error::Conflict)
+                };
+            }
+            Outputs::Copies(copies) => copies,
+        };
+        for output in outputs {
             if let Some(existing) = output.read(&target)? {
                 check_ca(id, &existing)?;
             }
@@ -153,6 +220,12 @@ impl Backend for FixtureBackend {
     }
 
     fn finish(&mut self, finished: &Finished) -> Result<(), Error> {
+        if let Outputs::Arch(plan) = &self.outputs {
+            if plan.change() != &finished.change {
+                return Err(Error::Conflict);
+            }
+            plan.verify(finished.outcome == Ok(Outcome::Applied))?;
+        }
         self.journal.finish(finished)
     }
 }
