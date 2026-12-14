@@ -37,8 +37,10 @@ pkexec /usr/lib/niti/niti-helper <group>
 Коды ошибок самого helper: `invalid_request`, `invalid_arg`, `not_found`,
 `conflict`, `not_installed`, `service_unavailable`, `failed`. Отказ polkit
 происходит до запуска helper и обрабатывается `backend.py` как `auth_required`.
-Если в stdout нет JSON-объекта, `backend.py` возвращает `failed`, кроме
-отказов `pkexec` с кодами 126 и 127. Поток stderr не служит источником
+Коды `/usr/bin/pkexec` 126 и 127 дают `auth_required` независимо от stdout.
+Успех требует кода выхода 0 и JSON-объекта. Для `trust` при записи обязательны
+совпадение `id` и `added: true` либо `removed: true` согласно действию.
+Неверное подтверждение даёт `failed`. Поток stderr не служит источником
 пользовательского `detail`. Успех с полями ошибки, ошибка с `data`,
 неизвестный код и ошибка без строкового `detail` считаются некорректными
 ответами: `failed` без передачи текста ответа и без кэширования.

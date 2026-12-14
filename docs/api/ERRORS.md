@@ -74,7 +74,7 @@
 
 | Текущий код | Целевое имя | Примечание |
 |:--|:--|:--|
-| `auth_required` (диспетчер: `pkexec` 126/127 без JSON-объекта) | `org.niti.error.AuthRequired` | polkit-граница действующей установки (`allow_active=yes` только у `*-read`); без деталей (какой операции, какой результат) |
+| `auth_required` (диспетчер: `pkexec` 126/127 независимо от stdout) | `org.niti.error.AuthRequired` | polkit-граница действующей установки (`allow_active=yes` только у `*-read`); без деталей (какой операции, какой результат) |
 | `invalid_request` | `org.niti.error.InvalidRequest` | тело не JSON/не объект |
 | `invalid_arg` | `org.niti.error.InvalidArg` | id не по regex §3 PUBLIC_API; имя поля допустимо, значение — нет |
 | `not_found` | `org.niti.error.NotFound` | id/линк не существует |

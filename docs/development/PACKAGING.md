@@ -89,6 +89,9 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
   отдельно сверяет UID отправителя с UID демона и отказывает при ошибке.
   Это [чтение снимка](../api/PUBLIC_API.md#4-объекты-и-интерфейсы), а не
   право записи доверия по [ADR 0009](../adr/0009-system-trust-store-provider.md).
+  По [ADR 0013](../adr/0013-one-shot-trust-writer.md) повышать права
+  `niti-trust` для записи не требуется. Переходный KCM на Arch использует
+  `/usr/bin/pkexec` и `/usr/lib/niti/niti-helper` без поиска через `PATH`.
   Для [MED-7](https://linear.app/medusium/issue/MED-7) команда
   `python3 -B -m unittest discover -s tests -p test_trust_store_policy.py`
   сверяет объявления `sysusers`, активации и юнита и проверяет `RequestName`

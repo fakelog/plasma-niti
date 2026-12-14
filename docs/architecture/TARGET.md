@@ -137,9 +137,9 @@ p11-kit (system trust), SoftHSM2 (software keys), TPM (hardware keys), NSS
 (application store), OpenSC (smart cards), File provider (PEM / PKCS#12), PKCS#11
 (cryptoki interface for keys and certificates).
 
-Запись системного доверия выполняет выделенный провайдер Trust Store по
-[ADR 0009](../adr/0009-system-trust-store-provider.md), не сетевой агент и не
-брокер ключей. [M3](https://linear.app/medusium/issue/MED-3)
+Для записи системного доверия провайдер Trust Store использует разовый
+процесс `niti-helper` по [ADR 0013](../adr/0013-one-shot-trust-writer.md),
+не сетевой агент и не брокер ключей. [M3](https://linear.app/medusium/issue/MED-3)
 определяет приёмку этого контура.
 
 ### 3.4. Consumers

@@ -37,7 +37,8 @@ class FakeBoundary:
         self.stack.enter_context(patch.object(backend.subprocess, "run", self.runner))
         self.stack.enter_context(patch.object(backend.os, "access", return_value=True))
         self.stack.enter_context(patch.object(backend.os, "environ", {}))
-        self.stack.enter_context(patch.object(backend.shutil, "which", return_value="/usr/bin/pkexec"))
+        # run_helper never consults PATH for pkexec: poison the lookup anyway.
+        self.stack.enter_context(patch.object(backend.shutil, "which", return_value=None))
         return self
 
     def __exit__(self, *exc):
@@ -55,7 +56,7 @@ class RunHelperEnvelope(unittest.TestCase):
             result = backend.cert_import({"filename": "fixture.pem", "content_b64": "AAEC"})
         self.assertEqual(result, {"ok": True, "imported": imported})
         call, = b.runner.calls
-        self.assertEqual(call["cmd"], ["pkexec", "/usr/lib/niti/niti-helper", "cert"])
+        self.assertEqual(call["cmd"], ["/usr/bin/pkexec", "/usr/lib/niti/niti-helper", "cert"])
         body = json.loads(call["input"])
         self.assertEqual((body["action"], body["payload"]["filename"], body["payload"]["content_b64"]),
                          ("import", "fixture.pem", "AAEC"))
@@ -82,7 +83,7 @@ class RunHelperEnvelope(unittest.TestCase):
                 self.assertEqual(diagnostics.getvalue(), "")
                 self.assertEqual(json.loads(output.getvalue()), {"ok": True, **data})
                 call, = b.runner.calls
-                self.assertEqual(call["cmd"], ["pkexec", "/usr/lib/niti/niti-helper", group])
+                self.assertEqual(call["cmd"], ["/usr/bin/pkexec", "/usr/lib/niti/niti-helper", group])
                 self.assertEqual(call["env"], {})
                 self.assertEqual(json.loads(call["input"]),
                                  {"action": action, "payload": {**payload, field: SENTINEL}})
@@ -151,29 +152,137 @@ class RunHelperEnvelope(unittest.TestCase):
     def test_cert_id_fullmatch_routes_dispatch_and_reject_trailing_lf(self):
         mixed_hex = "sha256:" + "aB" * 32
         table = (
-            ("cert_delete", "cert", "delete", mixed_hex),
-            ("trust_add", "trust", "add", mixed_hex),
-            ("trust_remove", "trust", "remove", mixed_hex),
-            ("vpn_delete", "vpn", "delete", "Corp.VPN_1"),
-            ("vpn_connect", "vpn", "connect", "Corp.VPN_1"),
-            ("vpn_disconnect", "vpn", "disconnect", "Corp.VPN_1"),
-            ("vpn_diagnostics", "vpn", "diagnostics", "Corp.VPN_1"),
+            ("cert_delete", "cert", "delete", mixed_hex, {"id": mixed_hex}),
+            ("trust_add", "trust", "add", mixed_hex, {"id": mixed_hex, "added": True}),
+            ("trust_remove", "trust", "remove", mixed_hex, {"id": mixed_hex, "removed": True}),
+            ("vpn_delete", "vpn", "delete", "Corp.VPN_1", {"id": "Corp.VPN_1"}),
+            ("vpn_connect", "vpn", "connect", "Corp.VPN_1", {"id": "Corp.VPN_1"}),
+            ("vpn_disconnect", "vpn", "disconnect", "Corp.VPN_1", {"id": "Corp.VPN_1"}),
+            ("vpn_diagnostics", "vpn", "diagnostics", "Corp.VPN_1", {"id": "Corp.VPN_1", "entries": []}),
         )
-        for route, group, action, valid_id in table:
+        for route, group, action, valid_id, data in table:
             with self.subTest(route=route):
-                data = {"id": valid_id} if route != "vpn_diagnostics" else {"id": valid_id, "entries": []}
                 with FakeBoundary(out=json.dumps({"ok": True, "data": data})) as b:
                     result = getattr(backend, route)(valid_id)
                 call, = b.runner.calls
-                self.assertEqual(call["cmd"], ["pkexec", "/usr/lib/niti/niti-helper", group])
+                self.assertEqual(call["cmd"], ["/usr/bin/pkexec", "/usr/lib/niti/niti-helper", group])
+                self.assertEqual(call["cmd"][0], "/usr/bin/pkexec")
                 body = json.loads(call["input"])
                 self.assertEqual((body["action"], body["payload"]["id"]), (action, valid_id))
                 self.assertEqual(result, {"entries": []}) if route == "vpn_diagnostics" else self.assertTrue(result["ok"])
+                self.assertNotIn("password", body.get("payload", {}))
             with self.subTest(route=route + "_lf"):
                 with FakeBoundary() as b:
                     result = getattr(backend, route)(valid_id + "\n")
                 self.assertEqual(result["error"], "invalid_arg")
                 self.assertEqual(b.runner.calls, [])
+
+
+class TrustRefusalsAndReceipts(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(backend.reset_helper_state)
+        backend.reset_helper_state()
+
+    def _cert_id(self):
+        return "sha256:" + "ab" * 32
+
+    def test_pkexec_path_is_fixed_and_ignores_poisoned_path_lookup(self):
+        cert_id = self._cert_id()
+        with FakeBoundary(out=json.dumps({"ok": True, "data": {"id": cert_id, "added": True}})) as b:
+            with patch.object(backend.shutil, "which", return_value="/evil/pkexec"):
+                result = backend.trust_add(cert_id)
+        self.assertEqual(result, {"ok": True, "id": cert_id})
+        call, = b.runner.calls
+        self.assertEqual(call["cmd"], ["/usr/bin/pkexec", "/usr/lib/niti/niti-helper", "trust"])
+
+    def test_auth_refusal_126_127_rejects_forged_successful_stdout(self):
+        cert_id = self._cert_id()
+        forged = json.dumps({"ok": True, "data": {"id": cert_id, "added": True}})
+        for code in (126, 127):
+            for route in ("trust_add", "trust_remove"):
+                with self.subTest(code=code, route=route):
+                    with FakeBoundary(code=code, out=forged) as b:
+                        result = getattr(backend, route)(cert_id)
+                    self.assertEqual((result["ok"], result["error"]), (False, "auth_required"))
+                    self.assertIsInstance(result["detail"], str)
+                    self.assertNotIn("ab" * 32, json.dumps(result))
+                    self.assertEqual(len(b.runner.calls), 1)
+                    self.assertEqual(b.runner.calls[0]["cmd"][0], "/usr/bin/pkexec")
+
+    def test_nonzero_returncode_rejects_successful_envelope(self):
+        cert_id = self._cert_id()
+        forged = json.dumps({"ok": True, "data": {"id": cert_id, "added": True}})
+        for code in (1, 2, 4):
+            with self.subTest(code=code):
+                with FakeBoundary(code=code, out=forged) as b:
+                    result = backend.trust_add(cert_id)
+                self.assertEqual((result["ok"], result["error"]), (False, "failed"))
+                self.assertIsInstance(result["detail"], str)
+                self.assertEqual(len(b.runner.calls), 1)
+        # documented error envelopes keep their code on nonzero (unrelated routes)
+        with FakeBoundary(code=1, out=json.dumps({"ok": False, "error": "not_found", "detail": "absent"})) as b:
+            result = backend.certs_list()
+        self.assertEqual((result["ok"], result["error"], result["detail"]), (False, "not_found", "absent"))
+        self.assertEqual(len(b.runner.calls), 1)
+        # the generic failure is not cached as not_installed: a retry still calls pkexec
+        backend.reset_helper_state()
+        with FakeBoundary(code=0, out=json.dumps({"ok": True, "data": {"anchors": []}})) as b:
+            result = backend.trust_list()
+        self.assertEqual(result, {"anchors": []})
+        self.assertEqual(len(b.runner.calls), 1)
+
+    def test_trust_add_receipt_wrong_or_missing(self):
+        cert_id = self._cert_id()
+        other_id = "sha256:" + "cd" * 32
+        bad = (
+            ({"id": cert_id}, "missing added"),
+            ({"id": cert_id, "added": False}, "added false"),
+            ({"id": cert_id, "added": "yes"}, "added not true"),
+            ({"id": other_id, "added": True}, "wrong id"),
+        )
+        for data, case in bad:
+            with self.subTest(case=case):
+                with FakeBoundary(out=json.dumps({"ok": True, "data": data})) as b:
+                    result = backend.trust_add(cert_id)
+                self.assertEqual((result["ok"], result["error"]), (False, "failed"))
+                self.assertIsInstance(result["detail"], str)
+                self.assertEqual(len(b.runner.calls), 1)
+        with FakeBoundary(out=json.dumps({"ok": True, "data": {"id": cert_id, "added": True}})) as b:
+            result = backend.trust_add(cert_id)
+        self.assertEqual(result, {"ok": True, "id": cert_id})
+        self.assertEqual(len(b.runner.calls), 1)
+
+    def test_trust_remove_receipt_wrong_or_missing(self):
+        cert_id = self._cert_id()
+        other_id = "sha256:" + "cd" * 32
+        bad = (
+            ({"id": cert_id}, "missing removed"),
+            ({"id": cert_id, "removed": False}, "removed false"),
+            ({"id": cert_id, "removed": 1}, "removed not true"),
+            ({"id": other_id, "removed": True}, "wrong id"),
+        )
+        for data, case in bad:
+            with self.subTest(case=case):
+                with FakeBoundary(out=json.dumps({"ok": True, "data": data})) as b:
+                    result = backend.trust_remove(cert_id)
+                self.assertEqual((result["ok"], result["error"]), (False, "failed"))
+                self.assertIsInstance(result["detail"], str)
+                self.assertEqual(len(b.runner.calls), 1)
+        with FakeBoundary(out=json.dumps({"ok": True, "data": {"id": cert_id, "removed": True}})) as b:
+            result = backend.trust_remove(cert_id)
+        self.assertEqual(result, {"ok": True, "id": cert_id})
+        self.assertEqual(len(b.runner.calls), 1)
+
+    def test_receipt_failure_keeps_unrelated_route_semantics(self):
+        cert_id = self._cert_id()
+        # vpn routes accept a plain {"id": ...} success envelope: unchanged.
+        with FakeBoundary(out=json.dumps({"ok": True, "data": {"id": "Corp.VPN_1"}})) as b:
+            result = backend.vpn_connect("Corp.VPN_1")
+        self.assertTrue(result["ok"])
+        # trust_add with a correct receipt is happy even with extra helper keys.
+        with FakeBoundary(out=json.dumps({"ok": True, "data": {"id": cert_id, "added": True, "label": "niti"}})) as b:
+            result = backend.trust_add(cert_id)
+        self.assertEqual(result, {"ok": True, "id": cert_id})
 
 
 if __name__ == "__main__":

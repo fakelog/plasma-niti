@@ -674,6 +674,7 @@ def netd_link_action(action, link_name, check_owner):
 # ==========================================
 
 HELPER_BIN = "/usr/lib/niti/niti-helper"
+PKEXEC_BIN = "/usr/bin/pkexec"
 HELPER_GROUPS = ("vpn", "vpn-read", "cert", "cert-read", "trust", "trust-read")
 HELPER_TIMEOUT = 120
 HELPER_STATUS_TIMEOUT = 5
@@ -737,7 +738,7 @@ def run_helper(group, action, payload=None, timeout=HELPER_TIMEOUT):
     if not os.access(HELPER_BIN, os.X_OK):
         _helper_state["skip"] = HELPER_HELPER_MISSING
         return helper_error("not_installed", group, HELPER_HELPER_MISSING)
-    if not shutil.which("pkexec"):
+    if not os.access(PKEXEC_BIN, os.X_OK):
         return helper_error("failed", group, HELPER_PKEXEC_MISSING)
 
     request = {"action": action}
@@ -747,7 +748,7 @@ def run_helper(group, action, payload=None, timeout=HELPER_TIMEOUT):
     env = {k: v for k, v in os.environ.items() if k != "NITI_SECRET_B64"}
     try:
         res = subprocess.run(
-            ["pkexec", HELPER_BIN, group],
+            [PKEXEC_BIN, HELPER_BIN, group],
             input=json.dumps(request),
             capture_output=True,
             text=True,
@@ -760,6 +761,9 @@ def run_helper(group, action, payload=None, timeout=HELPER_TIMEOUT):
         _helper_state["skip"] = HELPER_HELPER_MISSING
         return helper_error("not_installed", group, HELPER_HELPER_MISSING)
 
+    if res.returncode in (126, 127):
+        return helper_error("auth_required", group)
+
     out = res.stdout.strip()
     reply = None
     if out:
@@ -769,14 +773,13 @@ def run_helper(group, action, payload=None, timeout=HELPER_TIMEOUT):
             reply = None
 
     if not isinstance(reply, dict):
-        if res.returncode in (126, 127):
-            return helper_error("auth_required", group)
         return helper_error("failed", group, "Некорректный ответ helper.")
 
     if reply.get("ok") is True and "error" not in reply and "detail" not in reply:
         data = reply.get("data")
-        if isinstance(data, dict):
+        if res.returncode == 0 and isinstance(data, dict):
             return {"ok": True, "data": data}
+        return helper_error("failed", group, "Некорректный ответ helper.")
 
     error = reply.get("error")
     detail = reply.get("detail")
@@ -995,7 +998,10 @@ def trust_add(cert_id):
     res = run_helper("trust", "add", {"id": cert_id})
     if not res["ok"]:
         return res
-    return {"ok": True, "id": res["data"].get("id", cert_id)}
+    data = res.get("data")
+    if not isinstance(data, dict) or data.get("id") != cert_id or data.get("added") is not True:
+        return helper_error("failed", "trust", "Некорректный ответ helper.")
+    return {"ok": True, "id": cert_id}
 
 
 def trust_remove(cert_id):
@@ -1004,7 +1010,10 @@ def trust_remove(cert_id):
     res = run_helper("trust", "remove", {"id": cert_id})
     if not res["ok"]:
         return res
-    return {"ok": True, "id": res["data"].get("id", cert_id)}
+    data = res.get("data")
+    if not isinstance(data, dict) or data.get("id") != cert_id or data.get("removed") is not True:
+        return helper_error("failed", "trust", "Некорректный ответ helper.")
+    return {"ok": True, "id": cert_id}
 
 
 SERVICE_ACTIONS = ("start", "stop", "restart", "reload", "enable", "disable")

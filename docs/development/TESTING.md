@@ -131,6 +131,8 @@ lib `niti_helper` (база `niti-system-agent`); 39 lib + 39 bin тестов.
    `python3 -B -m unittest discover -s tests -p test_backend_helper.py`.
    Она входит в задание `workspace` и проверяет маршруты `backend.py`, ответы
    helper и отказ авторизации на заглушке процесса, без запуска `pkexec`.
+   Коды 126/127 имеют приоритет над успешным stdout; для записи доверия
+   проверяются также код выхода, идентификатор и признак нужного действия.
    В наборе `cargo test --offline --locked --manifest-path helper/Cargo.toml`
    тесты `cert::tests::storage` связывают импорт открытых сертификатов во
    временное дерево с проверкой ID профиля и разбором `certs`/`cacerts`.
