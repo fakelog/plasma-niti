@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::Command;
 
@@ -89,17 +89,7 @@ fn add(request: &Request) -> Reply {
         Err(err) => return Reply::from_error(err),
     };
 
-    let hex = id.trim_start_matches("sha256:");
-    let target = Path::new(paths::TRUST_ANCHORS).join(format!("niti-{hex}.pem"));
-    if let Err(err) = write_anchor(&target, &content) {
-        return Reply::from_error(err);
-    }
-
-    if let Err(err) = update_ca_trust() {
-        let _ = fs::remove_file(&target);
-        return Reply::from_error(err);
-    }
-    Reply::ok(json!({ "id": id, "added": true }))
+    change_anchor(Path::new(paths::TRUST_ANCHORS), &id, Some(&content), update_ca_trust)
 }
 
 fn prepare_anchor(id: &str, content: &[u8]) -> Result<Vec<u8>, Error> {
@@ -143,36 +133,112 @@ fn remove(request: &Request) -> Reply {
         Err(err) => return Reply::from_error(err),
     };
 
-    let hex = id.trim_start_matches("sha256:");
-    let target = Path::new(paths::TRUST_ANCHORS).join(format!("niti-{hex}.pem"));
-    if !target.exists() {
-        return Reply::err(Error::NotFound, "Этот сертификат не добавлен в системное доверие Niti.");
-    }
-    if let Err(error) = fs::remove_file(&target) {
-        return Reply::err(Error::Failed, &format!("Не удалось удалить якорь доверия: {error}"));
-    }
-    if let Err(err) = update_ca_trust() {
-        return Reply::from_error(err);
-    }
-    Reply::ok(json!({ "id": id, "removed": true }))
+    change_anchor(Path::new(paths::TRUST_ANCHORS), &id, None, update_ca_trust)
 }
 
-fn write_anchor(path: &Path, content: &[u8]) -> Result<(), Error> {
+fn change_anchor(
+    directory: &Path,
+    id: &str,
+    content: Option<&[u8]>,
+    refresh: impl FnOnce() -> Result<(), Error>,
+) -> Reply {
+    if content.is_some() && fs::create_dir_all(directory).is_err() {
+        return Reply::from_error(Error::Failed);
+    }
+    let lock = match fs::File::open(directory) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Reply::from_error(Error::NotFound),
+        Err(_) => return Reply::from_error(Error::Failed),
+    };
+    if rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
+        return Reply::err(Error::ServiceUnavailable, "Не удалось заблокировать каталог доверия.");
+    }
+    let hex = id.trim_start_matches("sha256:");
+    let target = directory.join(format!("niti-{hex}.pem"));
+    let previous = match fs::symlink_metadata(&target) {
+        Ok(meta) if meta.is_file() && meta.nlink() == 1 => match fs::read(&target) {
+            Ok(bytes) if prepare_anchor(id, &bytes).is_ok() => Some(bytes),
+            Ok(_) => return Reply::from_error(Error::Conflict),
+            Err(_) => return Reply::from_error(Error::Failed),
+        },
+        Ok(_) => return Reply::from_error(Error::Conflict),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Reply::from_error(Error::Failed),
+    };
+    if content.is_none() && previous.is_none() {
+        return Reply::err(Error::NotFound, "Этот сертификат не добавлен в системное доверие Niti.");
+    }
+    let written = match content {
+        Some(bytes) => match write_anchor(&target, bytes, previous.is_some()) {
+            Ok(file) => Some(file),
+            Err(err) => return Reply::from_error(err),
+        },
+        None => {
+            if fs::remove_file(&target).is_err() {
+                return Reply::from_error(Error::Failed);
+            }
+            None
+        }
+    };
+    if let Err(err) = refresh() {
+        let rollback = match (written, previous) {
+            (Some(file), prior) => {
+                // The directory lock does not exclude administrators replacing the file.
+                let ours = file.metadata().is_ok_and(|saved| {
+                    fs::symlink_metadata(&target).is_ok_and(|current| {
+                        current.dev() == saved.dev() && current.ino() == saved.ino()
+                            && current.nlink() == 1 && fs::read(&target).ok().as_deref() == content
+                    })
+                });
+                if !ours {
+                    Err(Error::Conflict)
+                } else if let Some(bytes) = prior {
+                    write_anchor(&target, &bytes, true).map(drop)
+                } else {
+                    fs::remove_file(&target).map_err(|_| Error::Failed)
+                }
+            }
+            (None, Some(bytes)) => write_anchor(&target, &bytes, false).map(drop),
+            (None, None) => unreachable!(),
+        };
+        if rollback.is_err() {
+            return Reply::err(Error::ServiceUnavailable, "Не удалось восстановить якорь доверия.");
+        }
+        return Reply::from_error(err);
+    }
+    if content.is_some() {
+        Reply::ok(json!({ "id": id, "added": true }))
+    } else {
+        Reply::ok(json!({ "id": id, "removed": true }))
+    }
+}
+
+fn write_anchor(path: &Path, content: &[u8], replace: bool) -> Result<fs::File, Error> {
     let parent = path.parent().ok_or(Error::Failed)?;
-    fs::create_dir_all(parent).map_err(|_| Error::Failed)?;
     let temp = parent.join(format!(
-        ".{}.tmp",
-        path.file_name().and_then(|name| name.to_str()).unwrap_or("niti")
+        ".{}.{}.tmp",
+        path.file_name().and_then(|name| name.to_str()).ok_or(Error::Failed)?,
+        std::process::id()
     ));
-    let _ = fs::remove_file(&temp);
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o644)
         .open(&temp)
         .map_err(|_| Error::Failed)?;
-    file.write_all(content).map_err(|_| Error::Failed)?;
-    fs::rename(&temp, path).map_err(|_| Error::Failed)
+    let publish = || {
+        if replace {
+            fs::rename(&temp, path)
+        } else {
+            use rustix::fs::{renameat_with, RenameFlags, CWD};
+            renameat_with(CWD, &temp, CWD, path, RenameFlags::NOREPLACE).map_err(Into::into)
+        }
+    };
+    if file.write_all(content).and_then(|()| publish()).is_err() {
+        let _ = fs::remove_file(&temp);
+        return Err(Error::Failed);
+    }
+    Ok(file)
 }
 
 fn update_ca_trust() -> Result<(), Error> {
@@ -186,6 +252,60 @@ fn update_ca_trust() -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_refresh_preserves_the_prior_anchor_on_add_and_remove() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let ca = include_bytes!("../tests/fixtures/ca.pem").as_slice();
+        let id = "sha256:1fdc8ae486e5de0d35de46ef47d4c3490b4b593c2bc44907fc9d03afb248870a";
+        let file = dir.path().join(format!("niti-{}.pem", &id[7..]));
+        let previous = [ca, b"\n"].concat();
+        let mut restored = Vec::new();
+        for (before, next) in [(None, Some(ca)), (Some(&previous), Some(ca)), (Some(&previous), None)] {
+            if let Some(bytes) = before {
+                fs::write(&file, bytes).unwrap();
+            }
+            let mut called = false;
+            let reply = change_anchor(dir.path(), id, next, || {
+                called = true;
+                match next {
+                    Some(bytes) => assert_eq!(fs::read(&file).unwrap(), bytes),
+                    None => assert!(!file.try_exists().unwrap()),
+                }
+                let concurrent = change_anchor(dir.path(), id, Some(ca), || panic!("second writer"));
+                assert_eq!(concurrent.error, Some("service_unavailable"));
+                Err(Error::Failed)
+            });
+            assert!(called);
+            assert_eq!(reply.error, Some("failed"));
+            restored.push(match before {
+                Some(bytes) => fs::read(&file).as_ref().is_ok_and(|actual| actual == bytes),
+                None => !file.try_exists().unwrap(),
+            });
+        }
+        assert_eq!(restored, [true, true, true], "first add, repeated add, remove");
+    }
+
+    #[test]
+    fn failed_refresh_leaves_an_external_replacement_untouched() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let ca = include_bytes!("../tests/fixtures/ca.pem").as_slice();
+        let id = "sha256:1fdc8ae486e5de0d35de46ef47d4c3490b4b593c2bc44907fc9d03afb248870a";
+        let file = dir.path().join(format!("niti-{}.pem", &id[7..]));
+        for (before, next) in [(false, Some(ca)), (true, Some(ca)), (true, None)] {
+            if before {
+                fs::write(&file, ca).unwrap();
+            }
+            let reply = change_anchor(dir.path(), id, next, || {
+                let foreign = dir.path().join("external");
+                fs::write(&foreign, b"external").unwrap();
+                fs::rename(foreign, &file).unwrap();
+                Err(Error::Failed)
+            });
+            assert_eq!(fs::read(&file).unwrap(), b"external");
+            assert_eq!(reply.error, Some("service_unavailable"));
+        }
+    }
 
     #[test]
     fn trust_add_accepts_only_the_selected_ca_certificate() {
