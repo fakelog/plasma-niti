@@ -127,6 +127,7 @@ fn registration_does_not_block_another_scope_during_revocation() {
 
 #[tokio::test]
 async fn only_the_initiating_connection_can_open_the_selected_broker_once() {
+    use niti_secrets::Failure::{Cancelled, ServiceUnavailable};
     let Some(marker) = leaks::Marker::isolated() else { return };
     let refused = |result: zbus::Result<Channel>, expected: ApiError| {
         let Err(zbus::Error::MethodError(name, _, reply)) = result else {
@@ -172,10 +173,14 @@ async fn only_the_initiating_connection_can_open_the_selected_broker_once() {
         (Use::WifiEap, "eap_secret"),
         (Use::VpnEap, "eap_secret"),
     ] {
-        for (scope, selected, excluded) in [
+        let brokers = [
             (session.clone(), &user, &machine),
             (Scope::Machine, &machine, &user),
-        ] {
+        ];
+        for ((scope, selected, excluded), expected) in brokers.into_iter().flat_map(|broker| {
+            [Ok(()), Err(ServiceUnavailable), Err(Cancelled)]
+                .into_iter().map(move |result| (broker.clone(), result))
+        }) {
             let pending = request(scope, usage);
             let id = pending.operation.clone();
             let registration = operations.register(pending).unwrap();
@@ -191,21 +196,28 @@ async fn only_the_initiating_connection_can_open_the_selected_broker_once() {
             writer.write_all(bytes).unwrap();
             marker.process();
             let pending = selected.reader.lock().unwrap().as_mut().unwrap().1.take().unwrap();
+            let mut called = false;
             let receive = pending.receive(|received| {
+                called = true;
                 assert!(received == bytes);
-                Ok(())
+                match expected {
+                    Ok(()) => Ok(()),
+                    Err(ServiceUnavailable) => Err(ServiceUnavailable),
+                    _ => panic!("provider called after cancellation"),
+                }
             });
-            tokio::pin!(receive);
+            let mut receive = Box::pin(receive);
             assert!(futures::poll!(&mut receive).is_pending());
-            if matches!(usage, Use::WifiEap) {
-                drop(writer);
-                assert_eq!(receive.await, Ok(()));
+            if expected == Err(Cancelled) {
                 drop(registration);
-            } else {
-                drop(registration);
-                assert_eq!(receive.await, Err(niti_secrets::Failure::Cancelled));
+                assert_eq!(receive.await, expected);
                 assert_eq!(writer.write(&[0]).unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+            } else {
+                drop(writer);
+                assert_eq!(receive.await, expected);
+                drop(registration);
             }
+            assert_eq!(called, expected != Err(Cancelled));
             refused(authorize(&owner, &id, purpose).await, ApiError::InvalidArg);
             assert!(root.join("state.sqlite3").is_file());
             marker.tree(&root);
