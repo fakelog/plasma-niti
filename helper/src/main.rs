@@ -1,13 +1,7 @@
 use std::io::Read;
 use std::process::ExitCode;
 
-mod cert;
-mod errors;
-mod paths;
-mod profile;
-mod swanctl;
-mod trust;
-mod vpn;
+use niti_helper::{cert, errors, trust, vpn};
 
 use errors::{Error, Reply};
 

@@ -65,8 +65,11 @@ Rust-каталог, KCM и проверку `DESTDIR` ([MED-63](https://linear.
 `helper/src/main.rs` маршрутизирует группы `vpn`, `vpn-read`, `cert`,
 `cert-read`, `trust`, `trust-read` и отклоняет прочие `argv1`
 (`helper/PROTOCOL.md`). Фикстуры — `helper/tests/fixtures/{ca,client}.pem` и
-`helper/tests/fixtures/niti-sample.conf` (§1.2.1). M1: `helper` дополнительно
-lib `niti_helper` (база `niti-system-agent`); 39 lib + 39 bin тестов.
+`helper/tests/fixtures/niti-sample.conf` (§1.2.1). Бинарник использует
+обработчики библиотеки `niti_helper`, поэтому тесты модулей выполняются
+один раз, а не повторяются в `bin`. Группы собранного бинарника проверяет
+`helper/tests/policy_groups.rs`. Тесты записи доверия проверяют отказ до
+обращения к файлам, изоляцию `X509CA` и удаление старого CA без `keyCertSign`.
 
 **Исторический прогон M1** (`cargo test --workspace --locked` — 188 passed / 0 failed локально;
 тот же результат на чистом добавляемом снапшоте рабочего дерева; live-polkit 1 —

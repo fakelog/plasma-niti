@@ -10,6 +10,7 @@ mod reader;
 pub mod transaction;
 
 pub use reader::{read_provider_inventory, read_system_inventory};
+pub(crate) use reader::read_legacy_ca;
 
 #[cfg(test)]
 mod filesystem;
@@ -58,7 +59,7 @@ fn describe(id: &str, pem: &[u8], source: bool) -> Result<ManagedCandidate, Erro
     })
 }
 
-fn validate_signing_ca<'a>(
+pub(crate) fn validate_signing_ca<'a>(
     id: &str,
     der: &'a [u8],
 ) -> Result<x509_parser::certificate::X509Certificate<'a>, Error> {

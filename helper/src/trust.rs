@@ -13,8 +13,7 @@ use crate::paths;
 pub fn handle(request: Request) -> Reply {
     match request.action.as_str() {
         "list" => list(),
-        "add" => add(&request),
-        "remove" => remove(&request),
+        "add" | "remove" => write_request(&request, rustix::process::geteuid().is_root(), apply_change),
         _ => Reply::err(Error::InvalidRequest, "Неизвестное действие для доверия."),
     }
 }
@@ -68,33 +67,40 @@ fn parse_trust_list(raw: &str) -> Vec<Value> {
     anchors
 }
 
-fn add(request: &Request) -> Reply {
-    let id = match request.string("id").and_then(|id| {
-        paths::check_cert_id(&id).map(|v| v.to_string()).map_err(|_| Error::InvalidArg)
-    }) {
-        Ok(id) => id,
+fn write_request(request: &Request, is_root: bool, apply: impl FnOnce(&str, bool) -> Reply) -> Reply {
+    let Some(payload) = request.payload.as_object() else {
+        return Reply::from_error(Error::InvalidArg);
+    };
+    let Some(id) = payload.get("id").and_then(Value::as_str) else {
+        return Reply::from_error(Error::InvalidArg);
+    };
+    if payload.len() != 1 || paths::check_cert_id(id).is_err() {
+        return Reply::from_error(Error::InvalidArg);
+    }
+    if !is_root {
+        return Reply::from_error(Error::Failed);
+    }
+    apply(id, request.action == "add")
+}
+
+fn apply_change(id: &str, add: bool) -> Reply {
+    let directory = Path::new(paths::TRUST_ANCHORS);
+    if !add {
+        return change_anchor(directory, id, None, update_ca_trust);
+    }
+    let content = match crate::managed_trust::read_legacy_ca(id)
+        .and_then(|pem| prepare_anchor(id, &pem))
+    {
+        Ok(content) => content,
         Err(err) => return Reply::from_error(err),
     };
-    let source = match cert::find_by_id(&id) {
-        Some(path) => path,
-        None => return Reply::err(Error::NotFound, "Сертификат не найден в хранилище Niti."),
-    };
 
-    let content = match fs::read(&source) {
-        Ok(content) => content,
-        Err(_) => return Reply::err(Error::Failed, "Не удалось прочитать сертификат."),
-    };
-    let content = match prepare_anchor(&id, &content) {
-        Ok(content) => content,
-        Err(err) => return Reply::from_error(err),
-    };
-
-    change_anchor(Path::new(paths::TRUST_ANCHORS), &id, Some(&content), update_ca_trust)
+    change_anchor(directory, id, Some(&content), update_ca_trust)
 }
 
 fn prepare_anchor(id: &str, content: &[u8]) -> Result<Vec<u8>, Error> {
     let der = decode_anchor_pem(content)?;
-    validate_anchor_der(id, &der)?;
+    crate::managed_trust::validate_signing_ca(id, &der)?;
     Ok(cert::certificate_pem(&der).into_bytes())
 }
 
@@ -125,15 +131,9 @@ pub(crate) fn validate_anchor_der<'a>(
     Ok(certificate)
 }
 
-fn remove(request: &Request) -> Reply {
-    let id = match request.string("id").and_then(|id| {
-        paths::check_cert_id(&id).map(|v| v.to_string()).map_err(|_| Error::InvalidArg)
-    }) {
-        Ok(id) => id,
-        Err(err) => return Reply::from_error(err),
-    };
-
-    change_anchor(Path::new(paths::TRUST_ANCHORS), &id, None, update_ca_trust)
+fn existing_anchor(id: &str, pem: &[u8]) -> bool {
+    // Legacy CAs without keyCertSign must still be removable.
+    decode_anchor_pem(pem).is_ok_and(|der| validate_anchor_der(id, &der).is_ok())
 }
 
 fn change_anchor(
@@ -157,7 +157,7 @@ fn change_anchor(
     let target = directory.join(format!("niti-{hex}.pem"));
     let previous = match fs::symlink_metadata(&target) {
         Ok(meta) if meta.is_file() && meta.nlink() == 1 => match fs::read(&target) {
-            Ok(bytes) if prepare_anchor(id, &bytes).is_ok() => Some(bytes),
+            Ok(bytes) if existing_anchor(id, &bytes) => Some(bytes),
             Ok(_) => return Reply::from_error(Error::Conflict),
             Err(_) => return Reply::from_error(Error::Failed),
         },
@@ -242,7 +242,11 @@ fn write_anchor(path: &Path, content: &[u8], replace: bool) -> Result<fs::File, 
 }
 
 fn update_ca_trust() -> Result<(), Error> {
-    let output = Command::new("update-ca-trust").arg("extract").output();
+    let output = Command::new("/usr/bin/update-ca-trust")
+        .env_clear()
+        .env("PATH", "/usr/bin")
+        .arg("extract")
+        .output();
     match output {
         Ok(out) if out.status.success() => Ok(()),
         _ => Err(Error::Failed),
@@ -252,6 +256,39 @@ fn update_ca_trust() -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_trust_writes_stop_before_store_access() {
+        let id = "sha256:1fdc8ae486e5de0d35de46ef47d4c3490b4b593c2bc44907fc9d03afb248870a";
+        for action in ["add", "remove"] {
+            for (payload, is_root, expected) in [
+                (json!({"id": id, "path": "untrusted"}), true, "invalid_arg"),
+                (json!({"id": id}), false, "failed"),
+            ] {
+                let request = Request { action: action.to_owned(), payload };
+                let reply = write_request(&request, is_root, |_, _| panic!("unexpected store access"));
+                assert_eq!(reply.error, Some(expected));
+            }
+            let request = Request { action: action.to_owned(), payload: json!({"id": id}) };
+            let reply = write_request(&request, true, |selected, add| {
+                assert_eq!((selected, add), (id, action == "add"));
+                Reply::ok(json!({}))
+            });
+            assert!(reply.ok);
+        }
+    }
+
+    #[test]
+    fn non_signing_ca_cannot_be_added_but_can_be_removed() {
+        let ca = include_bytes!("../tests/fixtures/non-signing-ca.pem");
+        let id = "sha256:e1cabb0d7bfc9b530fd5d6a64842e69308e0146e5812d08190b1588e9a45ed40";
+        assert_eq!(prepare_anchor(id, ca), Err(Error::InvalidArg));
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let file = dir.path().join(format!("niti-{}.pem", &id[7..]));
+        fs::write(&file, ca).unwrap();
+        assert!(change_anchor(dir.path(), id, None, || Ok(())).ok);
+        assert!(!file.try_exists().unwrap());
+    }
 
     #[test]
     fn failed_refresh_preserves_the_prior_anchor_on_add_and_remove() {

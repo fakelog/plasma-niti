@@ -40,7 +40,7 @@ pub fn read_provider_inventory() -> Result<Vec<ManagedCandidate>, Error> {
     read_inventory(Source::Provider)
 }
 
-fn read_inventory(source: Source) -> Result<Vec<ManagedCandidate>, Error> {
+fn system_root() -> Result<OwnedFd, Error> {
     let root = fs::open(
         "/",
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -50,7 +50,22 @@ fn read_inventory(source: Source) -> Result<Vec<ManagedCandidate>, Error> {
     if fs::fstat(&root).map_err(|_| Error::ServiceUnavailable)?.st_uid != 0 {
         return Err(Error::ServiceUnavailable);
     }
-    read_from_root(root, source)
+    Ok(root)
+}
+
+fn read_inventory(source: Source) -> Result<Vec<ManagedCandidate>, Error> {
+    read_from_root(system_root()?, source)
+}
+
+pub(crate) fn read_legacy_ca(id: &str) -> Result<Vec<u8>, Error> {
+    legacy_ca_at(&system_root()?, id)
+}
+
+fn legacy_ca_at(root: &impl AsFd, id: &str) -> Result<Vec<u8>, Error> {
+    let hex = id.strip_prefix("sha256:").ok_or(Error::InvalidArg)?;
+    open_directory(root, Source::Legacy.path())?
+        .read(&format!("niti-{hex}.pem"))?
+        .ok_or(Error::NotFound)
 }
 
 fn read_from_root(root: OwnedFd, source: Source) -> Result<Vec<ManagedCandidate>, Error> {
@@ -177,6 +192,23 @@ mod tests {
             fs::write(catalog.join(SFERA_LEAF), decode_anchor_pem(CA).unwrap()).unwrap();
             fs::write(catalog.join(MANAGED), CA).unwrap();
         }
+    }
+
+    #[test]
+    fn trust_add_never_follows_a_link_or_falls_back_to_personal_certificates() {
+        let fixture = Fixture::new();
+        let root = fs::File::open(fixture.0.path()).unwrap();
+        let personal = fixture.at(paths::X509);
+        let sources = fixture.at(paths::X509CA);
+        fs::create_dir_all(&personal).unwrap();
+        fs::create_dir_all(&sources).unwrap();
+        fs::write(personal.join(MANAGED), CA).unwrap();
+        assert_eq!(legacy_ca_at(&root, ID), Err(Error::NotFound));
+        symlink(personal.join(MANAGED), sources.join(MANAGED)).unwrap();
+        assert_eq!(legacy_ca_at(&root, ID), Err(Error::Conflict));
+        fs::remove_file(sources.join(MANAGED)).unwrap();
+        fs::write(sources.join(MANAGED), CA).unwrap();
+        assert_eq!(legacy_ca_at(&root, ID).unwrap(), CA);
     }
 
     #[test]

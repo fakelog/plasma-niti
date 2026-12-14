@@ -533,18 +533,6 @@ fn delete(request: &Request) -> Reply {
     Reply::ok(json!({ "id": id, "deleted": true }))
 }
 
-pub fn find_by_id(id: &str) -> Option<PathBuf> {
-    let hex = id.trim_start_matches("sha256:");
-    let file = format!("niti-{hex}.pem");
-    for dir in [paths::X509CA, paths::X509] {
-        let path = Path::new(dir).join(&file);
-        if path.exists() {
-            return Some(path);
-        }
-    }
-    None
-}
-
 fn safe_stem(filename: &str) -> String {
     let stem = Path::new(filename)
         .file_stem()
