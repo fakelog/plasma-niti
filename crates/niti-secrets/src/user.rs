@@ -75,12 +75,16 @@ impl UserChannel {
         Ok(())
     }
 
+    async fn read(&mut self) -> Result<(Box<crate::Buffer>, usize), Failure> {
+        let check = Self::revalidate(&self.connection, &self.sender, self.uid, &self.session);
+        self.pending.receive_checked(async { self.changes.next().await; }, check).await
+    }
+
     pub async fn receive(
-        self,
+        mut self,
         commit: impl FnOnce(&[u8]) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
-        let Self { pending, connection, sender, uid, session, mut changes } = self;
-        let check = Self::revalidate(&connection, &sender, uid, &session);
-        pending.receive_checked(async { changes.next().await; }, check, commit).await
+        let (buffer, size) = self.read().await?;
+        commit(&buffer.0[..size])
     }
 }

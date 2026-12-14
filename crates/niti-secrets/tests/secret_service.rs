@@ -1,4 +1,11 @@
 use niti_secrets::{user::store::WifiPsk, Failure};
+use niti_secrets::{user::UserChannel, Authorization};
+use std::{io::Write, sync::atomic::Ordering::SeqCst};
+use tokio::sync::oneshot;
+use zbus::connection::Builder;
+
+#[path = "../../niti-daemon/tests/common/login_fixture.rs"]
+mod login_fixture;
 use std::{
     fs,
     io::{BufRead, BufReader},
@@ -47,20 +54,55 @@ fn main() {
     let store = WifiPsk::new("Lab").unwrap();
     let reject = |_: &[u8]| panic!("unexpected secret dispatch");
     assert_eq!(store.apply(reject), Err(Failure::ServiceUnavailable));
-    for value in ["synthetic-initial", "synthetic-замена"] {
-        store.save(value.as_bytes()).unwrap();
-        let mut applied = false;
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let connection = Builder::address(address.as_str()).build().await.unwrap();
+        let user = Builder::address(address.as_str()).build().await.unwrap();
+        let login = Builder::address(address.as_str()).build().await.unwrap();
+        let uid = rustix::process::getuid().as_raw();
+        let session = login_fixture::serve(&login, uid).await;
+        let run = |value: &'static [u8], case: &'static str| {
+            let session = session.clone();
+            let broker = connection.clone();
+            let sender = user.unique_name().unwrap().clone();
+            async move {
+                let grant = Authorization::granted();
+                let (fd, lease, channel) = UserChannel::open(&broker, sender, uid, &grant, 10000).await.unwrap();
+                let mut lease = Some(lease);
+                fs::File::from(fd).write_all(value).unwrap();
+                let result = WifiPsk::new("Lab").unwrap().connect(channel, |received| {
+                    assert!(received == value && case != "invalid");
+                    let (tx, rx) = oneshot::channel();
+                    match case {
+                        "cancel" => drop(lease.take()),
+                        "inactive" => session.active.store(false, SeqCst),
+                        _ => {}
+                    }
+                    tx.send(if case == "failed" { Err(Failure::ServiceUnavailable) } else { Ok(()) }).unwrap();
+                    Ok(rx)
+                }).await;
+                session.active.store(true, SeqCst);
+                result
+            }
+        };
+        for value in ["synthetic-initial", "synthetic-замена"] {
+            run(value.as_bytes(), "ok").await.unwrap();
+            let mut applied = false;
+            store.apply(|bytes| {
+                assert!(bytes == value.as_bytes());
+                applied = true;
+                Ok(())
+            }).unwrap();
+            assert!(applied);
+        }
+        assert_eq!(WifiPsk::new("Other").unwrap().apply(reject), Err(Failure::ServiceUnavailable));
+        assert_eq!(run(b"invalid\nvalue", "invalid").await, Err(Failure::InvalidArg));
+        assert_eq!(run(b"synthetic-failed", "failed").await, Err(Failure::ServiceUnavailable));
+        assert_eq!(run(b"synthetic-cancel", "cancel").await, Err(Failure::Cancelled));
+        assert_eq!(run(b"synthetic-inactive", "inactive").await, Err(Failure::AuthRequired));
         store.apply(|bytes| {
-            assert!(bytes == value.as_bytes());
-            applied = true;
+            assert!(bytes == "synthetic-замена".as_bytes());
             Ok(())
         }).unwrap();
-        assert!(applied);
-    }
-    assert_eq!(WifiPsk::new("Other").unwrap().apply(reject), Err(Failure::ServiceUnavailable));
-    assert_eq!(store.save(b"invalid\nvalue"), Err(Failure::InvalidArg));
-    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
-        let connection = zbus::connection::Builder::address(address.as_str()).build().await.unwrap();
         let control = zbus::Proxy::new(&connection, "org.freedesktop.secrets",
             "/org/niti/sfera/test", "org.niti.sfera.test.Store").await.unwrap();
         let algorithms: Vec<String> = control.call("SessionAlgorithms", &()).await.unwrap();
@@ -68,11 +110,11 @@ fn main() {
         assert!(algorithms.iter().all(|a| a == "dh-ietf1024-sha256-aes128-cbc-pkcs7"));
         control.call_method("ClearCalls", &()).await.unwrap();
         control.call_method("SetMode", &("plain-only",)).await.unwrap();
-        assert_eq!(store.save(b"synthetic-refusal"), Err(Failure::ServiceUnavailable));
+        assert_eq!(run(b"synthetic-refusal", "ok").await, Err(Failure::ServiceUnavailable));
         let calls: String = control.call("Calls", &()).await.unwrap();
         assert!(calls.contains("open_session") && !calls.contains("create_item"));
         control.call_method("SetMode", &("unavailable",)).await.unwrap();
+        assert_eq!(run(b"synthetic-rejected", "ok").await, Err(Failure::ServiceUnavailable));
     });
-    assert_eq!(store.save(b"synthetic-rejected"), Err(Failure::ServiceUnavailable));
     assert_eq!(store.apply(reject), Err(Failure::ServiceUnavailable));
 }

@@ -1,6 +1,7 @@
 //! Blocking libsecret adapter for the per-user worker, not the system daemon.
 use crate::{Buffer, Failure, LIMIT};
 use std::ffi::{c_char, c_int, CString};
+use tokio::sync::oneshot;
 
 unsafe extern "C" {
     fn niti_wifi_secret(
@@ -28,7 +29,53 @@ impl WifiPsk {
         CString::new(format!("wifi:{ssid}")).map(Self).map_err(|_| Failure::InvalidArg)
     }
 
-    pub fn save(&self, value: &[u8]) -> Result<(), Failure> {
+    /// The provider reports confirmed connectivity, not merely association or launch.
+    pub async fn connect(
+        self,
+        mut channel: super::UserChannel,
+        start: impl FnOnce(&[u8]) -> Result<oneshot::Receiver<Result<(), Failure>>, Failure>,
+    ) -> Result<(), Failure> {
+        let (buffer, size) = channel.read().await?;
+        if !valid(&buffer.0[..size]) {
+            return Err(Failure::InvalidArg);
+        }
+        let confirmation = start(&buffer.0[..size])?;
+        let worker = tokio::runtime::Handle::current();
+        let (ready, waiting) = oneshot::channel();
+        let (send, receive) = oneshot::channel();
+        let save = async {
+            confirmation.await.map_err(|_| Failure::ServiceUnavailable)??;
+            // Reserve a worker before the final authorization check, not after it.
+            let task = worker.spawn_blocking(move || {
+                ready.send(()).map_err(|_| Failure::Cancelled)?;
+                let (bytes, len): (Box<Buffer>, usize) =
+                    receive.blocking_recv().map_err(|_| Failure::Cancelled)?;
+                self.save(&bytes.0[..len])
+            });
+            waiting.await.map_err(|_| Failure::ServiceUnavailable)?;
+            super::UserChannel::revalidate(
+                &channel.connection, &channel.sender, channel.uid, &channel.session,
+            ).await?;
+            Ok::<_, Failure>(task)
+        };
+        use futures::{FutureExt, StreamExt};
+        let task = tokio::select! {
+            biased;
+            _ = &mut channel.pending.cancelled => return Err(Failure::Cancelled),
+            _ = channel.changes.next() => return Err(Failure::AuthRequired),
+            _ = channel.pending.authorization.changed() => return Err(Failure::AuthRequired),
+            _ = tokio::time::sleep_until(channel.pending.deadline) => return Err(Failure::ServiceUnavailable),
+            result = save => result?,
+        };
+        channel.pending.check_live()?;
+        if channel.changes.next().now_or_never().is_some() {
+            return Err(Failure::AuthRequired);
+        }
+        send.send((buffer, size)).map_err(|_| Failure::ServiceUnavailable)?;
+        task.await.map_err(|_| Failure::ServiceUnavailable)?
+    }
+
+    fn save(&self, value: &[u8]) -> Result<(), Failure> {
         if !valid(value) {
             return Err(Failure::InvalidArg);
         }

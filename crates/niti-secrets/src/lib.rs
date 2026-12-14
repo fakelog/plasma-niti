@@ -76,18 +76,18 @@ pub fn channel(authorization: &Authorization, ttl_ms: u64) -> Result<(OwnedFd, L
 impl Pending {
     /// The provider runs only if both the operation lease and authorization are live at EOF.
     pub async fn receive(
-        self,
+        mut self,
         commit: impl FnOnce(&[u8]) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
-        self.receive_checked(std::future::pending(), std::future::ready(Ok(())), commit).await
+        let (buffer, size) = self.receive_checked(std::future::pending(), std::future::ready(Ok(()))).await?;
+        commit(&buffer.0[..size])
     }
 
     async fn receive_checked(
-        mut self,
+        &mut self,
         invalidated: impl std::future::Future<Output = ()>,
         check: impl std::future::Future<Output = Result<(), Failure>>,
-        commit: impl FnOnce(&[u8]) -> Result<(), Failure>,
-    ) -> Result<(), Failure> {
+    ) -> Result<(Box<Buffer>, usize), Failure> {
         let mut buffer = Box::new(Buffer([0; LIMIT + 1]));
         let mut used = 0;
         let expiry = sleep_until(self.deadline);
@@ -113,23 +113,29 @@ impl Pending {
                     _ = &mut expiry => return Err(Failure::ServiceUnavailable),
                     result = check => result?,
                 }
-                // Close is the commit boundary. A revocation sent before it still wins.
-                self.cancelled.close();
-                if self.cancelled.try_recv().is_ok() {
-                    return Err(Failure::Cancelled);
-                }
-                if Instant::now() >= self.deadline {
-                    return Err(Failure::ServiceUnavailable);
-                }
-                if self.authorization.has_changed().is_err() || futures::poll!(&mut invalidated).is_ready() {
+                self.check_live()?;
+                if futures::poll!(&mut invalidated).is_ready() {
                     return Err(Failure::AuthRequired);
                 }
-                return commit(&buffer.0[..used]);
+                return Ok((buffer, used));
             }
             used += count;
             if used > LIMIT {
                 return Err(Failure::InvalidArg);
             }
         }
+    }
+
+    fn check_live(&mut self) -> Result<(), Failure> {
+        if !matches!(self.cancelled.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+            return Err(Failure::Cancelled);
+        }
+        if Instant::now() >= self.deadline {
+            return Err(Failure::ServiceUnavailable);
+        }
+        if self.authorization.has_changed().is_err() {
+            return Err(Failure::AuthRequired);
+        }
+        Ok(())
     }
 }
