@@ -197,14 +197,25 @@ mod tests {
     }
 
     #[test]
-    fn secret_fields_are_refused_before_the_handler() {
-        let reply = reply_json(run(
-            "vpn",
-            "save",
-            r#"{"id":"corp","eap_secret":"hunter2"}"#,
-        ));
-        assert_eq!(outcome(&reply), (false, "invalid_arg".to_string()));
-        assert!(!reply.contains("hunter2"), "secret echoed back: {reply}");
+    fn every_documented_secret_field_is_refused_before_the_handler() {
+        let marker = "synthetic-marker-7f3a-4c2e-9b1d";
+        let documented: &[&str] = &["eap_secret", "password", "content_b64", "private_key", "key_pem"];
+        for field in documented {
+            let mixed = field
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().collect::<String>() + &field[1..])
+                .unwrap_or_else(|| field.to_string());
+            let payload = format!(r#"{{"id":"corp","profile":{{"{mixed}":"{marker}"}}}}"#);
+            let reply = reply_json(run("vpn", "save", &payload));
+            let value: Value = serde_json::from_str(&reply).expect("reply is JSON");
+            let detail = format!("Field {field} is not accepted on the system agent interface");
+            let refused = value.get("ok").and_then(Value::as_bool) == Some(false)
+                && value.get("error").and_then(Value::as_str) == Some("invalid_arg")
+                && value.get("detail").and_then(Value::as_str) == Some(detail.as_str());
+            assert!(refused);
+            assert!(!reply.contains(marker));
+        }
     }
 
     #[test]
