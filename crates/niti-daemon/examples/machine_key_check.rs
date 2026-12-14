@@ -69,12 +69,25 @@ async fn main() {
         ("certificate", "cert", id.as_str()),
         ("eap", "eap-tls", id.as_str()),
     ] {
-        let profile: Profile = serde_json::from_value(json!({
+        let original = niti_helper::profile::Profile::from_value(&json!({
             "id": name, "name": name, "auth": auth,
             "gateway": "vpn.invalid", "server_id": "vpn.invalid",
+            "local_id": "client.invalid",
+            "eap_id": if auth == "eap-tls" { "client.invalid" } else { "" },
             "cert_id": reference, "ca_id": format!("sha256:{}", "a".repeat(64)),
         })).unwrap();
-        api.save_profile(profile, None).await.unwrap();
+        original.validate().unwrap();
+        let saved = original.render();
+        let restored = niti_helper::profile::Profile::from_config(name, &saved).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(restored.summary(), original.summary());
+        let profile: Profile = serde_json::from_value(restored.summary()).unwrap();
+        let mut changed = profile.clone();
+        changed.gateway = "changed.invalid".into();
+        api.save_profile(changed.clone(), None).await.unwrap();
+        assert_eq!(api.get_profile(&profile.id).await.unwrap(), changed);
+        api.save_profile(profile.clone(), None).await.unwrap();
+        assert_eq!(api.get_profile(&profile.id).await.unwrap(), profile);
         let operation = OperationId::new();
         profiles.call_method("ConnectProfile", &(name, operation.as_str())).await.unwrap();
         loop {
