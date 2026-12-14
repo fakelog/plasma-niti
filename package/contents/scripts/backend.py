@@ -670,20 +670,18 @@ def netd_link_action(action, link_name, check_owner):
     return {"success": False, "error": f"Unknown action {action}"}
 
 # ==========================================
-# Helper bridge: VPN, certificates, trust
+# Helper bridge: VPN
 # ==========================================
 
 HELPER_BIN = "/usr/lib/niti/niti-helper"
 PKEXEC_BIN = "/usr/bin/pkexec"
-HELPER_GROUPS = ("vpn", "vpn-read", "cert", "cert-read", "trust", "trust-read")
+HELPER_GROUPS = ("vpn", "vpn-read")
 HELPER_TIMEOUT = 120
 HELPER_STATUS_TIMEOUT = 5
 
 HELPER_DETAILS = {
     "auth_required": {
         "vpn": "Для изменения VPN нужны права администратора.",
-        "cert": "Для работы с сертификатами нужны права администратора.",
-        "trust": "Для изменения доверенных сертификатов нужны права администратора.",
     },
     "not_installed": "strongSwan не установлен. Установите пакет strongswan.",
     "service_unavailable": "Служба strongSwan не запущена. Включите её: systemctl enable --now strongswan.service.",
@@ -711,8 +709,6 @@ HELPER_CODE_MAP = {
 # not_installed further calls are answered from this cache instead of spawning
 # pkexec on every status poll.
 _helper_state = {"skip": None}
-
-_CERT_ID_RE = re.compile(r"^sha256:[0-9a-fA-F]{64}$")
 
 
 def reset_helper_state():
@@ -943,79 +939,6 @@ def vpn_diagnostics(profile_id):
     return {"entries": res["data"].get("entries") or []}
 
 
-def certs_list():
-    res = run_helper("cert-read", "list")
-    if not res["ok"]:
-        return res
-    return {
-        "personal": res["data"].get("personal") or [],
-        "ca": res["data"].get("ca") or [],
-    }
-
-
-def cert_import(body):
-    filename = body.get("filename")
-    content_b64 = body.get("content_b64")
-    if not isinstance(filename, str) or not filename:
-        return helper_error("invalid_arg", "cert", "Не указано имя файла сертификата.")
-    if not isinstance(content_b64, str) or not content_b64:
-        return helper_error("invalid_arg", "cert", "Содержимое сертификата не передано.")
-    payload = {
-        "filename": filename,
-        "content_b64": content_b64,
-        "kind": body.get("kind") or "auto",
-    }
-    secret, err = load_secret()
-    if err:
-        return helper_error("invalid_arg", "cert", err)
-    if secret:
-        payload["password"] = secret
-    res = run_helper("cert", "import", payload)
-    if not res["ok"]:
-        return res
-    return {"ok": True, "imported": res["data"].get("imported") or []}
-
-
-def cert_delete(cert_id):
-    if not isinstance(cert_id, str) or not _CERT_ID_RE.fullmatch(cert_id):
-        return helper_error("invalid_arg", "cert", "Недопустимый идентификатор сертификата.")
-    res = run_helper("cert", "delete", {"id": cert_id})
-    if not res["ok"]:
-        return res
-    return {"ok": True, "id": res["data"].get("id", cert_id)}
-
-
-def trust_list():
-    res = run_helper("trust-read", "list")
-    if not res["ok"]:
-        return res
-    return {"anchors": res["data"].get("anchors") or []}
-
-
-def trust_add(cert_id):
-    if not isinstance(cert_id, str) or not _CERT_ID_RE.fullmatch(cert_id):
-        return helper_error("invalid_arg", "trust", "Недопустимый идентификатор сертификата.")
-    res = run_helper("trust", "add", {"id": cert_id})
-    if not res["ok"]:
-        return res
-    data = res.get("data")
-    if not isinstance(data, dict) or data.get("id") != cert_id or data.get("added") is not True:
-        return helper_error("failed", "trust", "Некорректный ответ helper.")
-    return {"ok": True, "id": cert_id}
-
-
-def trust_remove(cert_id):
-    if not isinstance(cert_id, str) or not _CERT_ID_RE.fullmatch(cert_id):
-        return helper_error("invalid_arg", "trust", "Недопустимый идентификатор сертификата.")
-    res = run_helper("trust", "remove", {"id": cert_id})
-    if not res["ok"]:
-        return res
-    data = res.get("data")
-    if not isinstance(data, dict) or data.get("id") != cert_id or data.get("removed") is not True:
-        return helper_error("failed", "trust", "Некорректный ответ helper.")
-    return {"ok": True, "id": cert_id}
-
-
 SERVICE_ACTIONS = ("start", "stop", "restart", "reload", "enable", "disable")
 
 
@@ -1160,30 +1083,6 @@ def main():
             "vpn_diagnostics": vpn_diagnostics,
         }[cmd]
         print(json.dumps(handler(profile_id)))
-    elif cmd == "certs_list":
-        print(json.dumps(certs_list()))
-    elif cmd == "cert_import":
-        body, err = read_stdin_json()
-        if err:
-            print(json.dumps(helper_error("invalid_arg", "cert", err)))
-            return
-        print(json.dumps(cert_import(body)))
-    elif cmd == "cert_delete":
-        cert_id = arg(0)
-        if cert_id is None:
-            print(json.dumps(helper_error("invalid_arg", "cert",
-                                          "Не указан идентификатор сертификата.")))
-            return
-        print(json.dumps(cert_delete(cert_id)))
-    elif cmd == "trust_list":
-        print(json.dumps(trust_list()))
-    elif cmd in ("trust_add", "trust_remove"):
-        cert_id = arg(0)
-        if cert_id is None:
-            print(json.dumps(helper_error("invalid_arg", "trust",
-                                          "Не указан идентификатор сертификата.")))
-            return
-        print(json.dumps(trust_add(cert_id) if cmd == "trust_add" else trust_remove(cert_id)))
     elif cmd == "open_settings":
         print(json.dumps(open_settings(arg(0))))
     elif cmd == "flush_dns":

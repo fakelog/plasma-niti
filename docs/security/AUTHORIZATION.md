@@ -16,14 +16,20 @@
    должен совпадать с UID демона. Группы маршрутизации —
    `vpn`, `vpn-read`, `cert-read`, `trust-read`. Агент отклоняет
    запись `cert` и `trust` даже для UID демона.
-3. **Переходный helper-контур M0** — **шесть polkit-действий, ключ которых —
-   группа argv1**: один `org.kde.niti.vpn` покрывает
-   `save`/`delete`/`connect`/`disconnect`/`diagnostics` (решение о действии
-   принимает Rust-диспетчер `main.rs`, не polkit). `pkexec
-   /usr/lib/niti/niti-helper <группа>` вызывает `backend.py` для переходных
-   операций. Таблица прав — `helper/PROTOCOL.md` (шесть
-   групп argv1, `allow_active` по группе); этот документ не дублирует её, а
-   описывает гранулярность и границы.
+3. **Переходный helper-контур M0** — **три polkit-действия, ключ которых —
+   группа argv1**: `org.kde.niti.vpn` покрывает `save`/`delete`/`connect`/
+   `disconnect`/`diagnostics` (решение о действии принимает Rust-диспетчер
+   `main.rs`, не polkit); `org.kde.niti.vpn.read` — чтение `list`/`status`;
+   `org.kde.niti.trust` — единственное действие `trust_dispatch` писателя
+   доверия, только в сборке `--features trust-arch` (argv1 `trust-dispatch`).
+   Переходные группы `cert`/`cert-read`/`trust`/`trust-read` и их действия
+   сняты (MED-12); `backend.py` их больше не вызывает. Метаданные сертификатов
+   и якорей читает авторизованный агентский маршрут демона
+   (`cert-read`/`trust-read` через библиотеку `niti_helper`, проверка UID
+   демона). `pkexec /usr/lib/niti/niti-helper <группа>` вызывает `backend.py`
+   только для оставшихся переходных VPN-операций. Таблица прав —
+   `helper/PROTOCOL.md` (три группы argv1, `allow_active` по группе); этот
+   документ не дублирует её, а описывает гранулярность и границы.
 
 Сервис `org.niti.TrustStore1` (`niti-trust-store`,
 systemd `User=niti-trust`, `Group=niti-trust`, `NoNewPrivileges=yes`, пустой
@@ -35,10 +41,14 @@ systemd `User=niti-trust`, `Group=niti-trust`, `NoNewPrivileges=yes`, пусто
 В поставляемой конфигурации исполнитель записи не подключён, поэтому после
 успешной авторизации метод возвращает `NotInstalled`.
 
-В переходном KCM права на запись получает только запущенный через `pkexec`
-процесс `niti-helper trust`. Пропуск диалога в UI не меняет права процесса.
-Если уязвимость позволяет получить root, проверка UID от неё не защищает.
-Условия безопасного переключения на `SetTrust` — [ADR 0013](../adr/0013-one-shot-trust-writer.md).
+Переходный Certificates & Trust KCM (`kcm_certificates`) больше не
+поставляется в пакете (MED-12); исходник сохранён для справки. Запись доверия
+в Arch-сборке `--features trust-arch` выполняет единственный писатель —
+`pkexec /usr/lib/niti/niti-helper trust-dispatch` (argv1), JSON-действие
+`trust_dispatch`, polkit `org.kde.niti.trust` с `auth_admin`; без feature
+писателя доверия нет. Пропуск диалога в UI не меняет права процесса. Если
+уязвимость позволяет получить root, проверка UID от неё не защищает. Условия
+безопасного переключения на `SetTrust` — [ADR 0013](../adr/0013-one-shot-trust-writer.md).
 
 Статусы — как в [docs/README.md](../README.md): **Текущее** (проверено),
 **Переходное** (временное, с условием вывода), **Целевое** (требование,
@@ -58,7 +68,9 @@ flowchart TD
   D -->|"Проверка операции"| PK["polkit"]
   D -->|"UID демона"| A["niti-system-agent"]
   UI -->|"Переходные операции"| BE["backend.py"]
-  C["Certificates & Trust KCM"] --> BE
+  C["Sfera TrustPanel"] -->|"SetTrust"| D
+  D -->|"Launch"| L["niti-trust-session"]
+  L -->|"trust-dispatch"| H
   BE -->|"Группа argv1"| H["pkexec niti-helper"]
   BE -->|"Права пользователя"| N["Сетевые службы"]
 ```
@@ -72,18 +84,24 @@ flowchart TD
 Клиент M2 вызывает действия `profile.save`, `profile.delete`,
 `profile.connect` и `profile.disconnect`. Чтение через `ListLinks`,
 `ListProfiles` и `ListCredentials` не требует отдельного действия polkit.
-Запись сертификатов, секреты и политика остаются за пределами M2.
+Запись сертификатов, секреты и политика остаются за пределами M2; запись
+доверия (`Credential.SetTrust`) авторизуется действием
+`org.niti.v1.credential.trust` и в Arch-сборке `--features trust-arch`
+выполняется единственным писателем `pkexec niti-helper trust-dispatch`
+(ADR 0013); без feature метод остаётся `NotInstalled`.
 
-### 1.3 Действующая polkit-политика helper-контура: шесть действий, ключ — группа argv1
+### 1.3 Действующая polkit-политика helper-контура: три действия, ключ — группа argv1
 
-Политика — **шесть polkit-действий, ключ которых — группа argv1**, а не
+Политика — **три polkit-действия, ключ которых — группа argv1**, а не
 отдельная операция. Один `org.kde.niti.vpn` покрывает `save`/`delete`/
 `connect`/`disconnect`/`diagnostics`; решение, какое действие внутри группы
 выполнить, принимает Rust-диспетчер `main.rs` (по `action` поля JSON), не
-polkit. То же для `cert` (`import`/`delete`) и `trust` (`add`/`remove`).
-Разделение «чтение vs запись» проходит по шести действиям/группам
-(`vpn-read` vs `vpn` и т.д.). Нормативная таблица прав находится в
-[протоколе helper](../../helper/PROTOCOL.md).
+polkit. То же для `org.kde.niti.vpn.read` (`list`/`status`) и
+`org.kde.niti.trust` (единственное действие `trust_dispatch`, только
+`--features trust-arch`, argv1 `trust-dispatch`). Разделение «чтение vs запись»
+проходит по оставшимся действиям/группам (`vpn-read` vs `vpn`); переходные
+`cert`/`cert-read`/`trust`/`trust-read` сняты (MED-12). Нормативная таблица
+прав находится в [протоколе helper](../../helper/PROTOCOL.md).
 
 Правила:
 
@@ -91,17 +109,18 @@ polkit. То же для `cert` (`import`/`delete`) и `trust` (`add`/`remove`).
    авторизация на группу; выбор `action` внутри группы не авторизуется
    отдельно (это диспетчеризация Rust, а не polkit). Граница API делает это
    по-другому — §1.2.
-2. `allow_active yes` — только у трёх `*-read` групп. Записывающие группы
-   `vpn` и `cert` — `auth_admin_keep`, `trust` — `auth_admin` (подтверждение
-   администратора на каждый вызов). `allow_any`/`allow_inactive` — `no` везде.
+2. `allow_active yes` — только у `vpn-read`. Записывающая группа
+   `vpn` — `auth_admin_keep`, `trust-dispatch` — `auth_admin` (подтверждение
+   администратора на каждый вызов, не сохраняется между вызовами).
+   `allow_any`/`allow_inactive` — `no` везде.
 3. Каждая аннотация несёт `org.freedesktop.policykit.exec.path` и
    `org.freedesktop.policykit.exec.argv1` — pkexec сверяет бинарник и первый
    аргумент с действием. Без совпадения авторизация не проходит.
-4. Записывающие группы дополнительно принимают собственные read-действия при
-   прямом вызове (`vpn` — `list`/`status`, `cert` — `list`) и тогда требуют
-   `auth_admin_keep`; `trust` при прямом вызове (`list`) требует `auth_admin`;
-   `backend.py` использует отдельные `*-read` группы, доступные активной сессии
-   без пароля. Ключи командами чтения не
+4. Записывающая группа `vpn` дополнительно принимает собственные read-действия
+   при прямом вызове (`list`/`status`) и тогда требует `auth_admin_keep`;
+   `trust-dispatch` при прямом вызове (`trust_dispatch`) требует `auth_admin`.
+   Метаданные сертификатов и якорей читаются агентским маршрутом демона
+   (UID демона), а не pkexec-группой; ключи командами чтения не
    возвращаются. Таблица — в `helper/PROTOCOL.md` (действующая, не расходится).
 5. `vpn::handle_read` допускает только `list` и `status`. Диагностика
    проходит через группу `vpn` с `auth_admin_keep` в `backend.py`.
@@ -150,12 +169,14 @@ polkit. То же для `cert` (`import`/`delete`) и `trust` (`add`/`remove`).
 | `niti-daemon` | UID `niti` (systemd `User=niti`) | состояние (SQLite), события, polkit по операции, делегирование агенту | единственный путь к агенту; секрет не принимает и не переносит |
 | `niti-system-agent` | root (systemd-юнит) | выполняет структурированные обработчики `niti_helper` по D-Bus | только UID демона; группы — маршрутизация; секретные поля отклоняются; запись `cert`/`trust` (M3) отсутствует |
 | `backend.py` | UID сессии | Сеть, Secret Service, запуск helper | Удаляет `NITI_SECRET_B64` из окружения helper |
-| `niti-helper` | root (pkexec) | strongSwan, сертификаты и доверие | Фиксированная группа argv1 и проверенные идентификаторы |
+| `niti-helper` | root (pkexec) | strongSwan; разовый писатель доверия в `trust-arch` | Фиксированная группа argv1 (`vpn`, `vpn-read`; `trust-dispatch` только в `trust-arch`) и проверенные идентификаторы |
 | Сетевые службы | системные службы | Управление сетью по §1.4 | Отдельное правило polkit, не часть helper |
 
-Переходный root-helper обслуживает VPN, ключи, доверие и диагностику.
-Демон и агент уже разделены, но агент использует те же обработчики
-`niti_helper` (ADR 0004).
+Переходный root-helper обслуживает VPN и (только в Arch-сборке `--features
+trust-arch`) разовую передачу доверия демона через `trust-dispatch`;
+сертификаты, ключи и метаданные доверия больше не входят в pkexec-контур.
+Демон и агент уже разделены, а агент использует те же обработчики
+`niti_helper` для авторизованного чтения метаданных (ADR 0004).
 
 ## 2. Что НЕ является авторизацией (проверенные факты, не объявлять выполненным)
 
@@ -223,7 +244,7 @@ polkit. То же для `cert` (`import`/`delete`) и `trust` (`add`/`remove`).
 
 | # | Отклонение | Действующий контроль | Условие вывода (что должно появиться, чтобы снять) |
 |:--|:--|:--|:--|
-| A-1 | Пароль импорта в окружении Python | Certificates & Trust KCM использует `NITI_SECRET_B64`. Для Wi-Fi применяется stdin | Контролируемый канал вне argv/env (ADR 0005, M4) |
+| A-1 | Пароль импорта в окружении Python | Маршрут импорта из Certificates & Trust KCM снят (MED-12). Для Wi-Fi применяется stdin | Контролируемый канал вне argv/env (ADR 0005, M4) |
 | A-2 | Общий root-helper | Для API действуют демон и агент с проверкой UID; `org.niti.TrustStore1` читает кандидатов только для UID демона | Credential Broker владеет ключами (ADR 0004/0005; M3/M4); разовый писатель доверия по ADR 0013, вывод остальных вызовов pkexec (M3–M5) |
 | A-3 | Чтения helper без пароля | Три группы `*-read` отдают метаданные, диагностика требует действия `vpn` | Вывод политик M0 после приёмки замены |
 | A-4 | Сетевые права группы без привязки к клиенту и интерфейсу | Точные действия по §1.4, для юнита проверяется также операция | После перехода на авторизацию операций API снять прямые разрешения переходного клиента |
@@ -241,9 +262,19 @@ polkit. То же для `cert` (`import`/`delete`) и `trust` (`add`/`remove`).
 - `tests/polkit.test.mjs` исполняет `10-plasma-niti.rules` на фикстурах
   ролей и действий. `tests/test_polkit.py` сверяет команды `service_action`
   на заглушке с юнитом и операциями из общей фикстуры `tests/polkit-actions.json`.
-- `helper/src/main.rs` принимает шесть групп argv1 по протоколу helper.
+- `helper/src/main.rs` принимает две переходные группы argv1 (`vpn`,
+  `vpn-read`) в обычной сборке и `trust-dispatch` (действие `trust_dispatch`)
+  только при `--features trust-arch`; снятые группы `cert`/`cert-read`/`trust`/
+  `trust-read` дают `InvalidRequest`. Тело — stdin JSON; ответ — stdout JSON;
+  один процесс на запрос.
 - `crates/niti-system-agent/src/service.rs` проверяет UID, отклоняет
-  секретные поля и выбирает обработчик из четырёх групп агента.
+  секретные поля и выбирает обработчик из групп агента; маршрутизация чтения
+  метаданных `cert-read`/`trust-read` остаётся (авторизация — UID демона),
+  запись `cert`/`trust` отклоняется даже для UID демона.
+- `crates/niti-daemon/src/other.rs` направляет `ListCredentials` и
+  `ListTrustAnchors` через агентский `cert-read list`/`trust-read list`;
+  `Credential.SetTrust` при наличии исполнителя (только `trust-arch`) передаёт
+  разовый запрос писателю `trust-dispatch`, иначе `NotInstalled`.
 - `crates/niti-daemon/tests/polkit_live.rs` перечисляет 12 действий
   `org.niti.v1.*` и fail-closed для неизвестного; без `bwrap`/`dbus-daemon`
   /`busctl`/`polkitd` он делает capability-skip — такой прогон **не** является
@@ -251,9 +282,15 @@ polkit. То же для `cert` (`import`/`delete`) и `trust` (`add`/`remove`).
   действия M1.
 - `crates/niti-system-agent/src/trust_store_main.rs`: read-only
   `org.niti.TrustStore1`, авторизация — только UID демона `niti`; записи нет.
-- `backend.py`: `run_helper` — единственный путь; фильтрация `NITI_SECRET_B64`
-  из env порождённого процесса; `HELPER_GROUPS` фиксирован; `vpn diagnostics`
-  идёт группой `vpn`.
+- `backend.py`: `run_helper` — единственный путь к helper; фильтрация
+  `NITI_SECRET_B64` из env порождённого процесса; `HELPER_GROUPS` содержит
+  только оставшиеся переходные группы (`vpn`, `vpn-read`); `vpn diagnostics`
+  идёт группой `vpn`. Обработчики `cert_import`/`cert_delete`/`certs_list`/
+  `trust_list`/`trust_add`/`trust_remove` и вызовы снятых групп удалены.
+- `sfera/client.cpp` (TrustPanel) вызывает `org.niti.v1.Credential.SetTrust`
+  (подпись sbs: `id`, `trusted`, токен операции); действие polkit
+  `org.niti.v1.credential.trust`. Старый Certificates & Trust KCM
+  (`kcm_certificates`) в пакет не входит, исходник сохранён для справки.
 - Проверки аудита на приватной шине описаны в
   [TESTING.md §2.5](../development/TESTING.md#25-polkit-авторизация).
   Наличие проверок не подтверждает их прохождение или хранение журнала.

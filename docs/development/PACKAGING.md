@@ -46,8 +46,6 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
 | Plasmoid `package/*` | `/usr/share/plasma/plasmoids/org.kde.plasma.networkmanagement/` | `__pycache__` вычищается, `backend.py` получает `+x` |
 | `kcm/kcm_networkmanagement.so` | `/usr/lib/qt6/plugins/plasma/kcms/systemsettings/` | бинарный KCM для Networking |
 | `kcm/kcm_networkmanagement.desktop` | `/usr/share/applications/` | вход System Settings |
-| `kcm_certificates/kcm_certificates.so` | `/usr/lib/qt6/plugins/plasma/kcms/systemsettings/` | KCM сертификатов |
-| `kcm_certificates/kcm_certificates.desktop` | `/usr/share/applications/` | вход System Settings |
 | `niti-helper` (M0 контур; M1 база lib) | `/usr/lib/niti/niti-helper` | собирается из `helper/Cargo.toml` (bin + lib `niti_helper`) в `${srcdir}/target` |
 | `niti-daemon` (M1) | `/usr/lib/niti/niti-daemon` | `cargo build --release --locked --workspace`, `systemd/niti-daemon.service` → юнит; `dbus/org.niti.v1.service` + `dbus/org.niti.v1.conf` |
 | `niti-system-agent` (M1) | `/usr/lib/niti/niti-system-agent` | `systemd/niti-system-agent.service` → юнит; `dbus/org.niti.SystemAgent.service` + `dbus/org.niti.SystemAgent.conf` |
@@ -62,10 +60,11 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
 
 Критичные пути polkit и D-Bus, которые **обязаны совпадать** с бинарём и кодом:
 
-- M0 политика (переходная): `org.freedesktop.policykit.exec.path=/usr/lib/niti/niti-helper`,
-  `exec.argv1` = `vpn` / `vpn-read` / `cert` / `cert-read` / `trust` / `trust-read`.
-- helper принимает argv1 из фиксированного списка: `vpn`, `vpn-read`, `cert`,
-  `cert-read`, `trust`, `trust-read` (см. `helper/src/main.rs` `dispatch`).
+- Политика `org.freedesktop.policykit.exec.path=/usr/lib/niti/niti-helper`
+  задаёт `exec.argv1` = `vpn` / `vpn-read` / `trust-dispatch`.
+- Для JSON-запросов helper принимает `vpn`, `vpn-read` и только со сборкой
+  `trust-arch` — `trust-dispatch`. Переходные `cert`, `cert-read`, `trust`,
+  `trust-read` отключены в бинарнике; `kcm_certificates` не упаковывается.
   Любой другой аргумент — ошибка. Расхождение пути в политике и установленного
   бинарника ломает авторизацию молча (pkexec не найдёт файл). Путь сверяется с
   содержимым артефакта без установки. Агент M1 собственного пути не добавляет:
@@ -90,21 +89,18 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
   Это [чтение снимка](../api/PUBLIC_API.md#4-объекты-и-интерфейсы), а не
   право записи доверия по [ADR 0009](../adr/0009-system-trust-store-provider.md).
   По [ADR 0013](../adr/0013-one-shot-trust-writer.md) повышать права
-  `niti-trust` для записи не требуется. Переходный KCM на Arch использует
-  `/usr/bin/pkexec` и `/usr/lib/niti/niti-helper` без поиска через `PATH`.
+  `niti-trust` для записи не требуется.
   `niti-trust-session` — непривилегированный получатель запуска для
-  [ADR 0013](../adr/0013-one-shot-trust-writer.md). Штатный рецепт
-  (`_trust_arch=0`) его не устанавливает. Для изолированной проверки
-  рабочего дерева после загрузки рецепта в Bash задают `_trust_arch=1`:
+  [ADR 0013](../adr/0013-one-shot-trust-writer.md). В рецепте Arch
   `_build_niti` собирает весь workspace с `trust-arch` (прямые `add` и
-  `remove` отключены), `_package_niti` размещает в тестовом `pkgdir`
+  `remove` отключены), `_package_niti` размещает в `pkgdir`
   также `/usr/lib/niti/niti-trust-session`, политику получателя, правило
   очистки и [XDG Autostart для KDE](../../systemd/org.niti.TrustLauncher1.desktop)
   в `/etc/xdg/autostart/`. Запуск не повышает права. Наличие записи
   автозапуска не доказывает принадлежность процесса сеансу: если login1
   не связывает получателя и клиента с одним активным локальным сеансом
   (в частности, при запуске через менеджер пользователя), демон отказывает
-  до резервирования. Это не переключение закреплённого источника и не установка.
+  до резервирования. Привязку к исходникам выпуска выполняет release workflow.
   Для поставки требуются `bubblewrap`, `ca-certificates-utils`, первичная
   подготовка журнала и запуск получателя в активном локальном сеансе.
   [Политика получателя](../../dbus/org.niti.TrustLauncher1.conf) пока
@@ -114,7 +110,7 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
   может занять имя и помешать запуску, но проверка UID владельца и сеанса
   в демоне не допускает передачу ему операции.
   Дочерний процесс после `Arm` заменяет себя через `exec` на
-  `/usr/bin/pkexec --disable-internal-agent /usr/lib/niti/niti-helper trust`:
+  `/usr/bin/pkexec --disable-internal-agent /usr/lib/niti/niti-helper trust-dispatch`:
   stdin предназначен для `trust_dispatch`, не для текстовой аутентификации.
   Для [MED-7](https://linear.app/medusium/issue/MED-7) команда
   `python3 -B -m unittest discover -s tests -p test_trust_store_policy.py`
@@ -214,6 +210,15 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
   первую установку. Автоматического вызова из `post_install` нет:
   `post_upgrade` вызывает тот же хук.
 
+  При переходе (MED-12) прежние управляемые `niti-<sha256>.pem` остаются
+  в `trust-source/anchors`: провайдер перечитывает и проверяет их на месте.
+  Якорь без кандидата можно удалить, но для повторного добавления администратор
+  должен предоставить CA в каталоге кандидатов. Старый каталог VPN не служит
+  запасным источником. Прежние личные сертификаты импортируют в Sfera вручную;
+  пакет не переносит закрытые ключи и не удаляет исходные записи. При откате
+  незавершённого изменения восстанавливают состояние по журналу, не включая
+  старого писателя параллельно с новым.
+
   Генератор Arch в библиотеке helper вызывает `/usr/bin/bwrap` с
   `--ro-bind-fd` для `/usr/share/ca-certificates`, локального `trust-source`
   и проекции `anchors`. Единственный доступный для записи каталог снаружи
@@ -232,11 +237,11 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
   После восстановления отпечаток заново не создаётся: проверка выходов
   не подтверждает происхождение оставшихся входных файлов.
   Повтор по квитанции не переносит снимок. `.niti-retired` (`0700`) —
-  исключительно для отработанных деревьев. Проект правила
+  исключительно для отработанных деревьев. Правило
   [tmpfiles](../../systemd/niti-trust-tmpfiles.conf) охватывает всё его
   содержимое при ближайшем `systemd-tmpfiles --clean`, но не создаёт
-  каталог и не затрагивает `.niti-work`, `extracted` или журнал. Правило
-  пока не устанавливается; без запуска очистки архивы накапливаются.
+  каталог и не затрагивает `.niti-work`, `extracted` или журнал. Без
+  запуска очистки архивы накапливаются.
 
 ### 1.3 Скрипты установки
 
@@ -580,13 +585,9 @@ Pacman снимает файлы по списку установленного 
   часть пакета исходников: их удаление или правка тестов ради сокрытия разрыва
   возвращает невоспроизводимость базиса.
 
-Старое «расхождение polkit» закрыто: `helper/PROTOCOL.md`,
-`polkit/org.kde.niti.helper.policy` и `helper/src/main.rs::dispatch`
-согласованы на шести действиях (`vpn`/`vpn-read`/`cert`/`cert-read`/`trust`/
-`trust-read`), read-группы с `allow_active=yes`; `package/contents/scripts/backend.py`
-вызывает `vpn-read`/`cert-read`/`trust-read` для чтения. Отдельное JS-правило
-`10-plasma-niti.rules` для read-действий не требуется и не должно добавляться —
-их `allow_active` уже задан политикой. JS-правило открывает только сетевые
+`package/contents/scripts/backend.py` вызывает для чтения только `vpn-read`
+с `allow_active=yes`. Отдельное JS-правило для этого не требуется.
+`10-plasma-niti.rules` открывает только сетевые
 действия systemd и NetworkManager (не действия helper) — это намеренное
 разделение, а не пробел.
 

@@ -18,6 +18,8 @@ depends=(
     'python-dbus'
     'python-gobject'
     'p11-kit'
+    'bubblewrap'
+    'ca-certificates-utils'
     'openssl'
     'polkit'
     'dbus'
@@ -52,24 +54,15 @@ _commit=cb546ac63995d68a78615be33b62455c2103d191772d7e73d6e040ca26b9fbf7
 source=("git+${url}.git#commit=${_commit}")
 sha256sums=('SKIP')
 
-_trust_arch=0
-
 _build_niti() {
-    local features=()
-    if (( _trust_arch )); then
-        features=(--features trust-arch)
-    fi
-    cargo build --release --locked --workspace "${features[@]}" --target-dir "${srcdir}/target"
+    cargo build --release --locked --workspace --features trust-arch --target-dir "${srcdir}/target"
 }
 
 _package_niti() {
-    local binaries=(niti-helper niti-daemon niti-system-agent niti-trust-store)
-    if (( _trust_arch )); then
-        binaries+=(niti-trust-session)
-        install -Dm644 systemd/org.niti.TrustLauncher1.desktop "${pkgdir}/etc/xdg/autostart/org.niti.TrustLauncher1.desktop"
-        install -Dm644 dbus/org.niti.TrustLauncher1.conf "${pkgdir}/usr/share/dbus-1/system.d/org.niti.TrustLauncher1.conf"
-        install -Dm644 systemd/niti-trust-tmpfiles.conf "${pkgdir}/usr/lib/tmpfiles.d/niti-trust.conf"
-    fi
+    local binaries=(niti-helper niti-daemon niti-system-agent niti-trust-store niti-trust-session)
+    install -Dm644 systemd/org.niti.TrustLauncher1.desktop "${pkgdir}/etc/xdg/autostart/org.niti.TrustLauncher1.desktop"
+    install -Dm644 dbus/org.niti.TrustLauncher1.conf "${pkgdir}/usr/share/dbus-1/system.d/org.niti.TrustLauncher1.conf"
+    install -Dm644 systemd/niti-trust-tmpfiles.conf "${pkgdir}/usr/lib/tmpfiles.d/niti-trust.conf"
     local binary
     for binary in "${binaries[@]}"; do
         install -Dm755 "${srcdir}/target/release/${binary}" "${pkgdir}/usr/lib/niti/${binary}"
@@ -101,7 +94,6 @@ build() {
 
     # Build KCMs
     (cd kcm && ./build-kcm.sh)
-    (cd kcm_certificates && ./build-kcm.sh)
     make -C sfera OUT="${srcdir}/sfera-build"
 
     # Built outside package/ so the module is not shipped inside the plasmoid
@@ -133,8 +125,6 @@ package() {
     # 3. Install KCM plugins and desktop entries for System Settings
     install -Dm755 kcm/kcm_networkmanagement.so "${pkgdir}/usr/lib/qt6/plugins/plasma/kcms/systemsettings/kcm_networkmanagement.so"
     install -Dm644 kcm/kcm_networkmanagement.desktop "${pkgdir}/usr/share/applications/kcm_networkmanagement.desktop"
-    install -Dm755 kcm_certificates/kcm_certificates.so "${pkgdir}/usr/lib/qt6/plugins/plasma/kcms/systemsettings/kcm_certificates.so"
-    install -Dm644 kcm_certificates/kcm_certificates.desktop "${pkgdir}/usr/share/applications/kcm_certificates.desktop"
     make -C sfera OUT="${srcdir}/sfera-build" DESTDIR="${pkgdir}" install
 
     # 4. Install the privileged helper, the unprivileged daemon, the system agent

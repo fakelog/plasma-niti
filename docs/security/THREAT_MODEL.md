@@ -33,12 +33,12 @@
 | Клиентские сертификаты | `niti-helper` | `/etc/swanctl/x509/niti-<sha256>.pem`, `0644` | публичные |
 | Закрытые ключи (софт) | `niti-helper` | `/etc/swanctl/private/*.pem`, `0600` | **секрет** |
 | PKCS#12 контейнер при импорте | `niti-helper` | контейнер файлом **не пишется** (байты контейнера — анонимный memfd → `/proc/<pid>/fd/<fd>` для OpenSSL); на диск попадают только извлечённые записи `x509`/`x509ca` (`0644`) и `private` (`0600`) | **секрет** — остаются извлечённые софт-ключи (открытое отклонение K-3, [KEY_MANAGEMENT.md §2.3/§2.4](KEY_MANAGEMENT.md), не «изоляция ключа»); прежние данные не перезаписываются (идентичный файл переиспользуется, расхождение → `Conflict`), откат при ошибке импорта — в том же процессе, без атомарности при краше |
-| Якоря системного доверия | `niti-helper` | `/etc/ca-certificates/trust-source/anchors/niti-<sha256>.pem`, `0644` + `update-ca-trust extract` | публичные, но изменение — привилегированная операция (`auth_admin`: подтверждение администратора на каждый вызов, не сохраняется); `trust list` возвращает id как `pkcs11:` URI (пространство имён хранилища p11-kit), `trust add/remove` принимают `sha256:` id и управляют **только** Niti-собственными якорями (`niti-<sha256>.pem`, `cert::find_by_id`, не чужие файлы) |
+| Якоря системного доверия | `niti-helper` только в Arch-сборке `--features trust-arch` (разовый писатель `trust-dispatch`); метаданные — агентский маршрут `trust-read` | `/etc/ca-certificates/trust-source/anchors/niti-<sha256>.pem`, `0644` + `update-ca-trust extract` | публичные, но изменение — привилегированная операция (`auth_admin`: подтверждение администратора на каждый вызов, не сохраняется). `trust list` как pkexec-группа снят: метки якорей читает авторизованный агент демона (`trust-read list`). Запись управляет только Niti-собственными якорями (`niti-<sha256>.pem`, `cert::find_by_id`, не чужие файлы) через разовый вызов `trust_dispatch` (UID 0, `PKEXEC_UID` инициатора, отдельная учётная запись `niti`, системная шина Arch по фиксированному адресу; ADR 0013). Без `trust-arch` писателя доверия в helper нет |
 | Пользовательские секреты (Wi-Fi PSK, пароль ключа) | сессия пользователя | Secret Service (`ksecretd`, `org.freedesktop.secrets`), схема `org.kde.niti.Secret` | **секрет** |
-| Секрет в пути | Сетевой клиент или Certificates & Trust KCM | Wi-Fi через stdin, пароль импорта через окружение Python | секрет |
+| Секрет в пути | Сетевой клиент | Wi-Fi через stdin | секрет |
 | Управление `systemd`-юнитами сети | `backend.py` через `systemctl`/`networkctl` (polkit rule) | системный слой | привилегированная операция |
 | Сетевое состояние/конфигурация интерфейсов | `backend.py` (nmctl/networkctl/iwctl/wpa_cli) | системный слой | целостность/доступность |
-| Метаданные сертификатов и профилей (листинги) | `niti-helper` read-группы → `backend.py` → UI | stdout JSON | публичные; **не** должны содержать секретов (проверено: `eap_secret` вырезается из листинга, `has_secrets` — только факт наличия) |
+| Метаданные сертификатов и профилей (листинги) | агентский маршрут демона `cert-read list`/`trust-read list` (UID демона) → UI | stdout JSON | публичные; **не** должны содержать секретов (проверено: `eap_secret` вырезается из листинга, `has_secrets` — только факт наличия). pkexec-группы `cert-read`/`trust-read` сняты (MED-12) |
 
 Целевые активы (не реализованы): аппаратные/неэкспортируемые ключи
 (TPM 2.0, PKCS#11, p11-kit, OpenSC), системный контур секретов вне входа
@@ -55,7 +55,7 @@ graph LR
     SS["Secret Service — ksecretd, per-user"]
   end
   subgraph P["Привилегированная граница (pkexec, root)"]
-    H["niti-helper — один процесс на запрос, argv1 = группа"]
+    H["niti-helper — один процесс на запрос, argv1 ∈ {vpn, vpn-read} (+ trust-dispatch в trust-arch)"]
   end
   subgraph S["Системный слой"]
     SW["strongSwan / swanctl, /etc/swanctl"]
@@ -63,16 +63,20 @@ graph LR
     NET["network1 / resolve1 / NetworkManager; systemd1.manage-units: unit + verb"]
     FS["/etc/ca-certificates/trust-source/anchors"]
   end
-  UI -->|"Wi-Fi через stdin, пароль импорта через env"| BE
+  UI -->|"Wi-Fi через stdin"| BE
+  UI -->|"SetTrust"| D
+  D -->|"Launch"| L["niti-trust-session"]
+  L -->|"pkexec trust-dispatch"| H
+  H -->|"Проверенный CA после Claim"| FS
   UI -->|"Профили Niti без секретов"| D["niti-daemon"]
   D -->|"UID демона"| A["niti-system-agent"]
   D -->|"UID демона (read-only, org.niti.TrustStore1)"| TS["niti-trust-store"]
-  BE -->|"pkexec + argv1, тело в stdin"| H
+  BE -->|"pkexec + argv1 (vpn/vpn-read; метаданные сертификатов/якорей — агентский маршрут без pkexec), тело в stdin"| H
   BE -->|"Secret Service API"| SS
-  H -->|"write: /etc/swanctl, update-ca-trust, swanctl --initiate/--terminate"| SW
+  H -->|"write: /etc/swanctl, swanctl --initiate/--terminate"| SW
   H -->|"journalctl -u strongswan (diagnostics)"| S
   BE -->|"systemctl/networkctl/nmcli/iwctl"| SD
-  P -.->|"polkit: org.kde.niti.* action keyed by argv1 group, allow_active"| H
+  P -.->|"polkit: org.kde.niti.vpn (argv1 vpn), org.kde.niti.vpn.read (argv1 vpn-read), org.kde.niti.trust (argv1 trust-dispatch, auth_admin)"| H
   S -.->|"polkit rule 10-plasma-niti: wheel/sudo, passwordless, exact actions"| NET
 ```
 
@@ -80,10 +84,10 @@ graph LR
 
 | Актор | Уровень (текущий) | Что может (проверено) |
 |:--|:--|:--|
-| Активная пользовательская сессия (любой UID в сессии) | непривилегированный | читать профили/сертификаты/якоря (`*-read` actions: `allow_active yes`); вызывать `backend.py` как свой процесс |
-| Пользователь с административным подтверждением | непривилегированный + `auth_admin_keep` (`vpn`/`cert`) / `auth_admin` (`trust`) | `vpn`/`cert`/`trust` записи через `pkexec` |
+| Активная пользовательская сессия (любой UID в сессии) | непривилегированный | читать профили (`vpn-read`: `allow_active yes`); метаданные сертификатов/якорей читает авторизованный агент демона, не pkexec-группа; вызывать `backend.py` как свой процесс |
+| Пользователь с административным подтверждением | непривилегированный + `auth_admin_keep` (`vpn`) / `auth_admin` (`trust-dispatch`, только `trust-arch`) | `vpn`-записи через `pkexec`; изменение системного доверия — разовый `trust-dispatch` в Arch-сборке, не переходная группа `trust` |
 | Член `wheel`/`sudo` | UID пользователя | [Сетевые действия без пароля](AUTHORIZATION.md#14-идентичность-вызывающего) доступны любому процессу члена группы, не только клиенту Niti |
-| `niti-helper` | root (через `pkexec`) | писать `/etc/swanctl/*`, `/etc/ca-certificates/...`, запускать `swanctl`/`openssl`/`trust`/`update-ca-trust`/`journalctl`, читать `/etc/swanctl/private` для сравнения публичных половин |
+| `niti-helper` | root (через `pkexec`) | писать `/etc/swanctl/*`, запускать `swanctl`/`journalctl`, читать `/etc/swanctl/private` для сравнения публичных половин; в Arch-сборке `--features trust-arch` — разовый писатель доверия `trust-dispatch` (только `update-ca-trust`/якоря в этом пути) | фиксированная группа argv1 (`vpn`, `vpn-read`; `trust-dispatch` только в `trust-arch`) и проверенные идентификаторы |
 | `backend.py` | UID сессии | читать Secret Service пользователя, порождать `pkexec`, держать декодированный секрет в памяти, писать временные `0600` файлы для `nmcli passwd-file` |
 | `niti-trust-store` (`org.niti.TrustStore1`) | `User=niti-trust` (systemd), `NoNewPrivileges`, пустой `CapabilityBoundingSet` | read-only: `ListManagedTrustCandidates`, `IsReady` и `GetTrustOutcome`; принимает вызовы только с UID демона `niti` (ADR 0009), не пишет якоря и не раскрывает материал ключей |
 | Внешние провайдеры (strongSwan, systemd, NM, iwd) | системные службы | исполняют операции; **не** получают секретов в argv (проверено: `openssl pkcs12 -passin stdin`, `iwctl` stdin, `nmcli ... passwd-file`) |
@@ -101,13 +105,14 @@ graph LR
    (ответы не содержат `eap_secret`; `redact()` в backend подменяет `***`),
    не передаётся в окружение helper (`run_helper` вычищает `NITI_SECRET_B64`
    из env порождённого процесса). Пароль Wi-Fi передаётся в stdin.
-   Для пароля импорта сертификатов сохраняется риск §4 п.1.
 4. Демон M1 проверяет действия polkit и вызывает системный агент.
    Чтения кандидатов доверия обслуживает отдельный read-only сервис
    `org.niti.TrustStore1` (`niti-trust-store`, только UID демона, ADR 0009);
-   запись доверия (`Credential.SetTrust`) остаётся `NotInstalled`, пока
-   выделенный исполнитель записи не связан. Разделение сетевого провайдера
-   и Credential Broker остаётся целевым (ADR 0004).
+   запись доверия (`Credential.SetTrust`) авторизуется
+   `org.niti.v1.credential.trust` и в Arch-сборке `--features trust-arch`
+   выполняется единственным разовым писателем `pkexec niti-helper trust-dispatch`
+   (ADR 0013); без feature метод остаётся `NotInstalled`. Разделение сетевого
+   провайдера и Credential Broker остаётся целевым (ADR 0004).
 
 ## 3. STRIDE: конкретные угрозы и контроли
 
@@ -119,7 +124,7 @@ graph LR
 | # | Угроза | Контроль / риск | Статус |
 |:--|:--|:--|:--|
 | S-1 | Подменный helper-бинарь в `pkexec` (атакующий кладёт похожий путь, UI вызывает его) | **[Т]** polkit-действия аннотированы `org.freedesktop.policykit.exec.path=/usr/lib/niti/niti-helper` и `argv1`; `pkexec` сверяет вызываемый бинарник с аннотацией. Проверка: каждый `action id` в `polkit/org.kde.niti.helper.policy` несёт обе аннотации. **[П]** путь захардкожен и в `backend.py` (`HELPER_BIN`), и в политике — расхождение имени файла между ними не обнаруживается автоматически (упаковка/переименование ломает авторизацию молча, а не громко) | Т + П |
-| S-2 | Подмена аргумента группы (`argv1`) на неучтённую группу в обход проверки | **[Т]** `main.rs` диспетчер: только `vpn`, `vpn-read`, `cert`, `cert-read`, `trust`, `trust-read`; всё прочее — `InvalidRequest`. Список групп фиксированный, не от клиента. **[Ц]** в целевой форме группа исчезает: операция — часть версионированного D-Bus контракта, polkit на каждую операцию (ADR 0002) | Т + Ц |
+| S-2 | Подмена аргумента группы (`argv1`) на неучтённую группу в обход проверки | **[Т]** `main.rs` диспетчер: только `vpn`, `vpn-read` в обычной сборке и `trust-dispatch` (действие `trust_dispatch`) при `--features trust-arch`; всё прочее — `InvalidRequest`. Переходные группы `cert`/`cert-read`/`trust`/`trust-read` сняты. Список групп фиксированный, не от клиента. **[Ц]** в целевой форме группа исчезает: операция — часть версионированного D-Bus контракта, polkit на каждую операцию (ADR 0002) | Т + Ц |
 | S-3 | Подмена идентификатора профиля/сертификата для записи в чужой путь (path traversal через id) | **[Т]** `paths::check_id`/`check_cert_id` + путь вычисляется внутри helper (`profile_conf`/`profile_secrets`/`find_by_id`), клиент пути не передаёт. **[П]** проверка регуляркой не ограничивает длину каталога-родителя и не закрывает случай «валидный id → чужой файл в том же каталоге», если каталог станет общим с другими компонентами | Т + П |
 | S-4 | UI/CLI, запущенные от пользователя, выдают себя за привилегированного вызывающего | **[Т]** `pkexec` сам восстанавливает привилегии и показывает диалог; `backend.py` не может «обойти» `pkexec` — иного пути к helper нет (`run_helper` — единственный путь, `HELPER_GROUPS` фиксирован). **[П]** сам `backend.py` — обычный пользовательский процесс: любой процесс того же UID может породить `pkexec org.kde.niti.vpn`; разделение «UI vs backend» внутри сессии отсутствует (нет отдельной идентичности компонента) | Т + П |
 
@@ -127,8 +132,8 @@ graph LR
 
 | # | Угроза | Контроль / риск | Статус |
 |:--|:--|:--|:--|
-| T-1 | Изменение чужого профиля/секрета | **[Т]** запись только через `vpn`/`cert` → `auth_admin_keep`, `trust` → `auth_admin` в действующей политике (не «без пароля»: `allow_active yes` только у `*-read`). **[П]** `auth_admin_keep` (vpn/cert) кэширует авторизацию — повторные записи в окне кэша без диалога; окно не ограничено в коде проекта (поведение polkit) | Т + П |
-| T-2 | Изменение системного доверия (`trust add/remove`) | **[Т]** `trust` → `auth_admin`; `add` берёт CA по SHA-256 из хранилища Niti, не от клиента. При отказе `update-ca-trust extract` helper восстанавливает прежнее состояние файла якоря под блокировкой каталога. **[П]** Нет журнала для восстановления после прерывания процесса и нет атомарного отката производных файлов системного доверия. | Т + П |
+| T-1 | Изменение чужого профиля/секрета | **[Т]** запись только через `vpn` → `auth_admin_keep` в действующей политике (не «без пароля»: `allow_active yes` только у `vpn-read`); изменение доверия — разовый `trust-dispatch` (`auth_admin`) только в `trust-arch`. Переходные группы `cert`/`cert-read`/`trust`/`trust-read` сняты (MED-12). **[П]** `auth_admin_keep` (`vpn`) кэширует авторизацию — повторные записи в окне кэша без диалога; окно не ограничено в коде проекта (поведение polkit) | Т + П |
+| T-2 | Изменение системного доверия (`trust add/remove`) | **[Т]** переходная pkexec-группа `trust` (`auth_admin`) снята. Запись доверия в Arch-сборке `--features trust-arch` выполняет единственный писатель `pkexec /usr/lib/niti/niti-helper trust-dispatch` (argv1 `trust-dispatch`, JSON `trust_dispatch`), polkit `org.kde.niti.trust` `auth_admin`, разовый вызов по ADR 0013 (UID 0, `PKEXEC_UID` инициатора, отдельная учётная запись `niti`, системная шина Arch по фиксированному адресу); без feature писателя доверия в helper нет. `Credential.SetTrust` демона авторизуется `org.niti.v1.credential.trust`. **[П]** журнал для восстановления после прерывания разового вызова и атомарный откат производных файлов системного доверия не гарантируются | Т + П |
 | T-3 | Запись вне каталога профилей через `remote_ts`/`dns`/`gateway` | **[Т]** `Profile::validate`: `server_id` обязателен (проверка подлинности сервера не отключается), `ca_id` обязателен и проверяется как `sha256:64hex`, `auth` только `cert`/`eap-tls`, `mode` только `full`/`split`, id через `check_id`. Свободные строки не используются как пути. | Т |
 | T-4 | Подмена тела запроса между backend и helper (stdin) | **[Т]** канал stdin принадлежит процессу `pkexec`-ребёнка; атакующий того же UID не может вклиниться в уже открытый pipe. **[П]** нет подписи/целостности тела — доверяем каналу ОС и тому, что атакующий с тем же UID уже эквивалентен пользователю (см. S-4) | Т + П |
 | T-5 | Изменение сети без подтверждения | **[Т]** `10-plasma-niti.rules` проверяет полные имена действий, поэтому новые действия с тем же префиксом не получают разрешения автоматически. **[П]** `manage-links` не ограничен выбранным интерфейсом | Т + П |
@@ -145,11 +150,11 @@ graph LR
 | # | Угроза | Контроль / риск | Статус |
 |:--|:--|:--|:--|
 | I-1 | Секрет в argv | Сетевой клиент запускает Python напрямую. Пароль Wi-Fi передаётся через stdin. Адаптер использует stdin для iwctl и временный passwd-file для nmcli | Т |
-| I-2 | Секрет в окружении | Импорт сертификатов использует `NITI_SECRET_B64`. `run_helper` фильтрует окружение дочернего процесса | П → Ц |
+| I-2 | Секрет в окружении | Импорт сертификатов через `backend.py` отключён. `run_helper` фильтрует окружение дочернего процесса | П → Ц |
 | I-3 | Секрет в stdout/stderr/журнале | **[Т]** PROTOCOL-правило: ни один секрет не пишется в stdout/stderr/журнал/argv; ответы листинга не содержат `eap_secret` (`profile.rs`: `skip_serializing_if` для `eap_secret`, тест `listed_profiles_carry_their_full_settings` — `eap_secret is None`); `redact(text, *secrets)` подменяет `***` в сообщениях об ошибках `nmcli`/`iwctl`. **[П]** полнота redaction не исчерпывающая: `NITI_SECRET_B64` base64 в журналах сессии (если сессионный журнал включён) не вычищается; helper не фильтрует stderr `openssl`/`swanctl` на случай, если инструмент эхо-выведет секрет (не проверено) | Т + П |
 | I-4 | Раскрытие закрытых ключей листингом | **[Т]** `cert list` возвращает только метаданные. `list` и `import` сравнивают хэши DER `SubjectPublicKeyInfo` для личных и CA-сертификатов. Совпадение публичных частей не доказывает пригодность закрытого ключа; различие кодировок может скрыть соответствие. См. [KEY_MANAGEMENT.md §2.2–2.4](KEY_MANAGEMENT.md). | Т |
 | I-5 | `diagnostics` возвращает журнал strongSwan пользователю | **[Т]** `journalctl -u strongswan.service -n N -o json --no-pager` от root, парсится и возвращается как JSON; `lines` ограничен 1..2000. **[П]** если strongSwan логирует секреты/пароли (зависит от его конфигурации, не проверено), helper вернёт их непривилегированному вызывающему. Требование проверки: strongSwan не должен логировать секреты; отдельной фильтрации в helper нет | Т + П |
-| I-6 | Раскрытие метаданных без авторизации | **[Т]** `vpn-read`/`cert-read`/`trust-read` — `allow_active yes`: любая активная сессия читает профили (шлюзы, подсети, отпечатки), метаданные сертификатов, список якорей. Это документированное текущее состояние (политика), а не «забытая» дыра: чтение закрытых каталогов требует root, поэтому метаданные отдаются без пароля. **[Ц]** per-operation авторизация: какие чтения открывать без пароля — явное узкое решение, а не общее правило | Т + Ц |
+| I-6 | Раскрытие метаданных без авторизации | **[Т]** `vpn-read` — `allow_active yes`: любая активная сессия читает профили (шлюзы, подсети, отпечатки). Метаданные сертификатов и список якорей читает авторизованный UID-маршрут агента демона (`cert-read list`/`trust-read list`), а не pkexec-группа `*-read` — переходные `cert-read`/`trust-read` сняты (MED-12). Это документированное текущее состояние (политика и маршрут), а не «забытая» дыра: чтение закрытых каталогов требует root. **[Ц]** per-operation авторизация: какие чтения открывать без пароля — явное узкое решение, а не общее правило | Т + Ц |
 
 ### 3.5 Denial of service (отказ в обслуживании)
 
@@ -163,14 +168,19 @@ graph LR
 
 | # | Угроза | Контроль / риск | Статус |
 |:--|:--|:--|:--|
-| E-1 | Пользователь → root через helper | **[Т]** единственный вход — `pkexec /usr/lib/niti/niti-helper <группа из фиксированного списка>`, тело stdin; диспетчер не исполняет команды из payload, только `swanctl`/`openssl`/`trust`/`update-ca-trust`/`journalctl` с аргументами, производными от проверенных id/строк; id ограничен алфавитом, не содержит `/`. **[П]** helper всё же root-процесс «на все операции»: нет разделения сетевых и ключевых привилегий (это и есть причина целевого разделения daemon/agent/broker) | Т + П |
+| E-1 | Пользователь → root через helper | **[Т]** единственный вход — `pkexec /usr/lib/niti/niti-helper <группа из фиксированного списка>`: `vpn`/`vpn-read` в обычной сборке, `trust-dispatch` (действие `trust_dispatch`) только при `--features trust-arch`; тело stdin; диспетчер не исполняет команды из payload, для `vpn` — только `swanctl` с аргументами, производными от проверенных id/строк; id ограничен алфавитом, не содержит `/`. Переходные группы `cert`/`cert-read`/`trust`/`trust-read` и исполняемые `openssl`/`trust`/`update-ca-trust` пути из helper сняты. **[П]** helper в `trust-arch` всё же root-процесс на операцию доверия: нет разделения сетевых и ключевых привилегий (это и есть причина целевого разделения daemon/agent/broker) | Т + П |
 | E-2 | Управление произвольным юнитом через `manage-units` | **[Т]** Без совпадения юнита и операции правило возвращает `NOT_HANDLED`. **[П]** Остановка `systemd-networkd.service` затрагивает службу целиком | Т + П |
 | E-3 | Управление другими подключениями через NetworkManager | **[Т]** Правило не разрешает изменение профилей. **[П]** `network-control` не ограничен одним подключением, а переключение Wi-Fi действует глобально | Т + П |
 
-### 3.7 Импорт сертификатов: ограничения переходного helper
+### 3.7 Импорт сертификатов: ограничения переходного helper (историческое)
 
-Изменения в `helper/src/cert.rs` (MED-9, MED-14, MED-11, MED-13) проверены
-статически. Приёмка в ВМ не проводилась. Проверки импорта описаны в
+Переходный pkexec-путь импорта (`cert`/`cert-read` группы helper и
+`backend.py` обработчики) снят в MED-12; метаданные читает авторизованный
+агент демона. Описанные ниже дефекты C-1..C-3 относятся к удалённому
+переходному пути и остаются историческими; код `helper/src/cert.rs`
+(`detect`/`pfx_envelope`/`collect`) остаётся как база агентского маршрута, но
+через pkexec-группу `cert` больше не достижим. Правки MED-9/14/11/13
+проверены статически; приёмка в ВМ не проводилась. Проверки импорта описаны в
 [KEY_MANAGEMENT.md §2.4](KEY_MANAGEMENT.md).
 
 | # | Дефект | Где | Следствие / статус |
@@ -193,9 +203,9 @@ K-3) отдельны и не реализованы.
 аудит операций с сертификатами — TARGET.md §3.5/§8 и §12). Пункт без условия
 вывода недопустим.
 
-1. **Пароль импорта в окружении (I-2)**. В Certificates & Trust KCM
-   остаётся `NITI_SECRET_B64`. Условие вывода — отдельный канал
-   вне argv, окружения и журнала (K-1, ADR 0005, M4).
+1. **Пароль импорта в окружении (I-2)**. Маршрут Certificates & Trust KCM
+   снят (MED-12). Для новых каналов запрещены argv, окружение и журнал
+   (K-1, ADR 0005, M4).
 2. **Один root-helper вместо разделения daemon/agent/broker (E-1).**
    `niti-helper` пишет `/etc/swanctl`, читает private-ключи (публичную половину),
    запускает `swanctl --initiate/--terminate`, `update-ca-trust`, `journalctl`.
@@ -203,12 +213,16 @@ K-3) отдельны и не реализованы.
    polkit на операцию) + `niti-system-agent` (сетевые привилегии) + Credential
    Broker (использование ключей без выдачи их наружу) — ADR 0004, M1/M3/M4.
 3. **`*-read` без пароля для всей активной сессии (I-6).** Действующая
-   политика: `allow_active yes` у `vpn-read`/`cert-read`/`trust-read`
-   (шесть действий, ключ — группа argv1; детали и таблица —
-   `helper/PROTOCOL.md`, приведена к действующему состоянию; в этом
-   документе не дублируется). **Условие вывода**: явное per-operation
-   решение в целевом D-Bus API (ADR 0002), какие чтения без пароля и почему;
-   у переходного helper разрешение по-прежнему задаётся для группы argv1.
+   политика: `allow_active yes` у `vpn-read` (одно оставшееся переходное
+   действие, ключ — группа argv1). Метаданные сертификатов и кандидатов
+   доверия читает авторизованный агент демона (`cert-read list`/`trust-read
+   list`, проверка UID демона), а не pkexec-группа `*-read`; переходные
+   `cert-read`/`trust-read` и их polkit-действия сняты (MED-12; таблица
+   оставшихся групп — `helper/PROTOCOL.md`, приведена к действующему
+   состоянию; в этом документе не дублируется). **Условие вывода**: явное
+   per-operation решение в целевом D-Bus API (ADR 0002), какие чтения без
+   пароля и почему; у оставшегося переходного helper разрешение по-прежнему
+   задаётся для группы argv1.
 4. **Сетевые права группы без привязки к клиенту (T-5, E-2, E-3).**
    [Явный перечень действий](AUTHORIZATION.md#14-идентичность-вызывающего)
    ограничивает операции, но не привязывает их к выбранному интерфейсу
@@ -248,40 +262,48 @@ K-3) отдельны и не реализованы.
 
 ## 5. Проверяемые ожидания (что можно подтвердить из репозитория)
 
-- `polkit/org.kde.niti.helper.policy`: шесть действий; у `org.kde.niti.vpn`
-  и `org.kde.niti.cert` — `allow_active auth_admin_keep`, у
-  `org.kde.niti.trust` — `allow_active auth_admin`, у
-  `org.kde.niti.vpn.read`, `org.kde.niti.cert.read`,
-  `org.kde.niti.trust.read` — `allow_active yes`; `allow_any`/`allow_inactive`
-  = `no` везде; каждое действие несёт `exec.path` и `argv1`. Таблица прав в
-  `helper/PROTOCOL.md` — действующая (шесть групп argv1), не расходится.
+- `polkit/org.kde.niti.helper.policy`: три действия; у `org.kde.niti.vpn` —
+  `allow_active auth_admin_keep`, у `org.kde.niti.vpn.read` — `allow_active
+  yes`, у `org.kde.niti.trust` (argv1 `trust-dispatch`) — `allow_active
+  auth_admin`; переходные `org.kde.niti.{cert,cert.read,trust.read}` сняты
+  (MED-12); `allow_any`/`allow_inactive` = `no` везде; каждое оставшееся
+  действие несёт `exec.path` и `argv1`. Таблица прав в `helper/PROTOCOL.md` —
+  действующая (группы argv1 `vpn`, `vpn-read`; `trust-dispatch` только в
+  `trust-arch`), не расходится.
 - `tests/polkit.test.mjs` проверяет разрешения и `NOT_HANDLED` на фикстурах.
   `tests/test_polkit.py` сверяет юнит и операции с вызовами `service_action`
   на заглушке. Это не проверка итогового решения системного polkit.
-- `helper/src/main.rs`: argv[1] — только группа из шести фиксированных
-  значений; тело — stdin JSON; ответ — stdout JSON; один процесс на запрос.
+- `helper/src/main.rs`: argv[1] — `vpn`/`vpn-read` в обычной сборке и
+  `trust-dispatch` (действие `trust_dispatch`) только при
+  `--features trust-arch`; снятые группы `cert`/`cert-read`/`trust`/`trust-read`
+  дают `InvalidRequest`; тело — stdin JSON; ответ — stdout JSON; один процесс
+  на запрос. Режим `--initialize-trust` — только первичное развёртывание от
+  root, вне pkexec и JSON-протокола; не используется при обновлении, старте
+  служб или восстановлении (явный запуск).
 - `helper/src/paths.rs`: `check_id` (алфавит `[A-Za-z0-9._-]`, первый символ
   букво-цифра, длина ≤64), `check_cert_id` (`sha256:` + 64 hex); пути
   строятся внутри helper.
 - `helper/src/vpn.rs`: write-операции через `write_private` (temp+rename,
   `0600` для секретов, `0644` для конфига), `eap_secret` не сериализуется в
   листинг; `diagnostics` — `journalctl -u strongswan.service` с `lines` 1..2000.
-- `helper/src/cert.rs`: факты кода импорта — маршрутизация `detect` и правило
-  `has_private_key` (см. §3.7 C-1..C-3, нормативное правило и дефекты —
-  [KEY_MANAGEMENT.md §2.2–2.4](KEY_MANAGEMENT.md), детали не дублируются):
-  `private_key_ids()` — SHA-256 публичной половины (`openssl pkey -pubout
-  -outform DER`), сопоставление с `SubjectPublicKeyInfo` сертификата, одно
-  правило для личных и CA; контейнер — анонимный memfd, на диск пишутся только
-  `x509`/`x509ca` (`0644`) и `private` (`0600`, идентичный файл
-  переиспользуется, расхождение → `Conflict`), откат в том же процессе, без
-  атомарности при краше; `trust add` копирует только из хранилища Niti по id.
-  Статические правки (MED-9/14/11/13), приёмка не выполнялась.
+- `helper/src/cert.rs`/`trust.rs`: бинарные группы и pkexec-путь импорта,
+  `trust add/remove/list` сняты (MED-12); обработчики чтения
+  `cert::handle_read`/`trust::handle_read` остались в библиотеке `niti_helper`
+  для авторизованного агентского маршрута демона (UID демона). Факты
+  переходного импорта (§3.7 C-1..C-3, KEY_MANAGEMENT.md §2.2–2.4) —
+  исторические; правки MED-9/14/11/13 приёмки не имели.
 - `package/contents/scripts/backend.py`: `run_helper` — единственный путь к
-  helper, фильтрует `NITI_SECRET_B64` из env; `write_secret_file` — `0600`
-  temp, unlink после; `redact()`; `load_secret` не логирует.
+  helper, фильтрует `NITI_SECRET_B64` из env; `HELPER_GROUPS` содержит только
+  оставшиеся переходные группы (`vpn`, `vpn-read`); обработчики
+  `cert_import`/`cert_delete`/`certs_list`/`trust_list`/`trust_add`/
+  `trust_remove` удалены. `write_secret_file` — `0600` temp, unlink после;
+  `redact()`; `load_secret` не логирует.
 - `package/plugin/niticlient.cpp` удаляет `NITI_SECRET_B64` из окружения
   Python. Копии строк в памяти Qt могут сохраняться.
-- `kcm_certificates/kcm_certificates.cpp` использует старый канал импорта.
+- `sfera/client.cpp` TrustPanel вызывает `org.niti.v1.Credential.SetTrust`
+  (sbs: `id`, `trusted`, токен операции); действие polkit
+  `org.niti.v1.credential.trust`. Старый `kcm_certificates` в пакет не входит
+  (MED-12), исходник сохранён для справки.
 
 Запись исхода вызова в `niti-daemon` не подтверждает ведение постоянного
 журнала операций с сертификатами. Аппаратные ключи и изоляция провайдеров

@@ -62,8 +62,9 @@ Rust-каталог, KCM и проверку `DESTDIR` ([MED-63](https://linear.
 | `helper/src/trust.rs` | якоря доверия p11-kit спариваются со своими `label` (два якоря в одном потоке), пустой `trust-store` даёт пустой список |
 | `helper/src/vpn.rs` | `service_block` без падения, journal-записи сплющиваются и декодируют byte-array `MESSAGE`, `connection_name` снимает `niti-`, полный рендер профиля читается обратно со всеми полями (включая `has_secrets`), некорректный/нечитаемый/отсутствующий каталог даёт `id`-only/пустой список, рукописный `niti-sample.conf` (копируется во время теста) — со всеми настройками (`remote_ts`/`dns`/`dpd_delay`/`proposals_*`) |
 
-`helper/src/main.rs` маршрутизирует группы `vpn`, `vpn-read`, `cert`,
-`cert-read`, `trust`, `trust-read` и отклоняет прочие `argv1`
+`helper/src/main.rs` маршрутизирует JSON-группы `vpn`, `vpn-read` и при
+`trust-arch` — `trust-dispatch`. Проверяется отказ для прежних групп
+`cert`, `cert-read`, `trust`, `trust-read`
 (`helper/PROTOCOL.md`). Фикстуры — `helper/tests/fixtures/{ca,client}.pem` и
 `helper/tests/fixtures/niti-sample.conf` (§1.2.1). Бинарник использует
 обработчики библиотеки `niti_helper`, поэтому тесты модулей выполняются
@@ -170,8 +171,8 @@ Rust-каталог, KCM и проверку `DESTDIR` ([MED-63](https://linear.
   хоста (`swanctl`, сертификаты, NSS) и командами провайдеров исключены из
   стандартного прогона и не запускаются вручную.
   Запуск CI `test.yml` и его исключения — §1; `makepkg` не запускался.
-- KCM: `kcm/build-kcm.sh` + `kcm_certificates/build-kcm.sh` (артефакты `.so`
-  уже лежат в дереве, но это сборка, не тест).
+- KCM сети: `kcm/build-kcm.sh` (сборка, не тест). Переходный
+  `kcm_certificates` исключён из рецепта пакета.
 
 ### 1.4 Первый срез Sfera
 

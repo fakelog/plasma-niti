@@ -1,7 +1,7 @@
 use std::io::Read;
 use std::process::ExitCode;
 
-use niti_helper::{cert, errors, trust, vpn};
+use niti_helper::{errors, vpn};
 
 use errors::{Error, Reply};
 
@@ -36,7 +36,7 @@ fn main() -> ExitCode {
 
     let reply = match errors::parse_request(&raw) {
         #[cfg(feature = "trust-arch")]
-        Ok(request) if group == "trust" => {
+        Ok(request) if group == "trust-dispatch" => {
             if request.action != "trust_dispatch" || std::env::args_os().len() != 2 {
                 Reply::from_error(Error::InvalidRequest)
             } else {
@@ -63,11 +63,6 @@ fn dispatch(group: &str, request: errors::Request) -> Reply {
     match group {
         "vpn" => vpn::handle(request),
         "vpn-read" => vpn::handle_read(request),
-        "cert" => cert::handle(request),
-        "cert-read" => cert::handle_read(request),
-        #[cfg(not(feature = "trust-arch"))]
-        "trust" => trust::handle(request),
-        "trust-read" => trust::handle_read(request),
         _ => Reply::err(Error::InvalidRequest, "Неизвестная группа операций."),
     }
 }

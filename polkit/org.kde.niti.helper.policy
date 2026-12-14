@@ -37,36 +37,6 @@
     <annotate key="org.freedesktop.policykit.exec.argv1">vpn-read</annotate>
   </action>
 
-  <action id="org.kde.niti.cert">
-    <description>Manage certificates</description>
-    <description xml:lang="ru">Управление сертификатами</description>
-    <message>Authentication is required to change certificates</message>
-    <message xml:lang="ru">Требуется авторизация для изменения сертификатов</message>
-    <icon_name>application-x-certificate</icon_name>
-    <defaults>
-      <allow_any>no</allow_any>
-      <allow_inactive>no</allow_inactive>
-      <allow_active>auth_admin_keep</allow_active>
-    </defaults>
-    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/niti/niti-helper</annotate>
-    <annotate key="org.freedesktop.policykit.exec.argv1">cert</annotate>
-  </action>
-
-  <action id="org.kde.niti.cert.read">
-    <description>Read certificate metadata</description>
-    <description xml:lang="ru">Чтение метаданных сертификатов</description>
-    <message>Read certificate information</message>
-    <message xml:lang="ru">Чтение информации о сертификатах</message>
-    <icon_name>application-x-certificate</icon_name>
-    <defaults>
-      <allow_any>no</allow_any>
-      <allow_inactive>no</allow_inactive>
-      <allow_active>yes</allow_active>
-    </defaults>
-    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/niti/niti-helper</annotate>
-    <annotate key="org.freedesktop.policykit.exec.argv1">cert-read</annotate>
-  </action>
-
   <action id="org.kde.niti.trust">
     <description>Manage the system certificate trust store</description>
     <description xml:lang="ru">Управление системным хранилищем доверия</description>
@@ -79,22 +49,7 @@
       <allow_active>auth_admin</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/niti/niti-helper</annotate>
-    <annotate key="org.freedesktop.policykit.exec.argv1">trust</annotate>
-  </action>
-
-  <action id="org.kde.niti.trust.read">
-    <description>List system trust anchors</description>
-    <description xml:lang="ru">Просмотр системных якорей доверия</description>
-    <message>List trusted certificate authorities</message>
-    <message xml:lang="ru">Просмотр доверенных удостоверяющих центров</message>
-    <icon_name>security-high</icon_name>
-    <defaults>
-      <allow_any>no</allow_any>
-      <allow_inactive>no</allow_inactive>
-      <allow_active>yes</allow_active>
-    </defaults>
-    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/niti/niti-helper</annotate>
-    <annotate key="org.freedesktop.policykit.exec.argv1">trust-read</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">trust-dispatch</annotate>
   </action>
 
 </policyconfig>

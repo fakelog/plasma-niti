@@ -24,17 +24,10 @@
       "protected": ["save", "delete", "connect", "disconnect", "diagnostics"]
     },
     "org.kde.niti.vpn.read": {"argv1": "vpn-read", "active": "yes", "protected": []},
-    "org.kde.niti.cert": {
-      "argv1": "cert",
-      "active": "auth_admin_keep",
-      "protected": ["import", "delete"]
-    },
-    "org.kde.niti.cert.read": {"argv1": "cert-read", "active": "yes", "protected": []},
     "org.kde.niti.trust": {
-      "argv1": "trust",
+      "argv1": "trust-dispatch",
       "active": "auth_admin",
-      "protected": ["add", "remove"]
-    },
-    "org.kde.niti.trust.read": {"argv1": "trust-read", "active": "yes", "protected": []}
+      "protected": ["trust_dispatch"]
+    }
   }
 }

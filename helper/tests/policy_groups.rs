@@ -27,12 +27,9 @@ struct Row {
 fn rows() -> Vec<Row> {
     let raw = std::fs::read_to_string(FIXTURE).expect("polkit action fixture is readable");
     let fixture: Fixture = serde_json::from_str(&raw).expect("polkit action fixture is JSON");
-    let rows: Vec<Row> = fixture.helper.into_values().map(|mut row| {
-        if cfg!(feature = "trust-arch") && row.argv1 == "trust" {
-            row.protected = vec!["trust_dispatch".into()];
-        }
-        row
-    }).collect();
+    let rows: Vec<Row> = fixture.helper.into_values()
+        .filter(|row| cfg!(feature = "trust-arch") || row.argv1 != "trust-dispatch")
+        .collect();
     assert!(!rows.is_empty(), "fixture declares no helper group");
     rows
 }
@@ -120,13 +117,19 @@ fn assert_refused(argv1: &str, action: &str, expected: &str, reply: &Value) {
 fn trust_dispatch_never_falls_back_to_direct_writes() {
     let body = r#"{"action":"trust_dispatch","payload":{"launch_id":"c45dc20c-ae92-4e42-a4bf-079676034cbc"}}"#;
     let expected = if cfg!(feature = "trust-arch") { "failed" } else { "invalid_request" };
-    assert_refused("trust", "trust_dispatch", expected, &call_body("trust", "trust_dispatch", body));
+    let group = "trust-dispatch";
+    assert_refused(group, "trust_dispatch", expected, &call_body(group, "trust_dispatch", body));
+    for legacy in ["cert", "cert-read", "trust", "trust-read"] {
+        for action in ["list", "import", "delete", "add", "remove", "trust_dispatch"] {
+            assert_refused(legacy, action, "invalid_request", &call(legacy, action));
+        }
+    }
     if cfg!(feature = "trust-arch") {
         for action in ["add", "remove", "list"] {
-            assert_refused("trust", action, "invalid_request", &call("trust", action));
+            assert_refused(group, action, "invalid_request", &call(group, action));
         }
         let duplicate = body.replace("\"payload\":", "\"payload\":{},\"payload\":");
-        assert_refused("trust", "trust_dispatch", "invalid_arg", &call_body("trust", "trust_dispatch", &duplicate));
+        assert_refused(group, "trust_dispatch", "invalid_arg", &call_body(group, "trust_dispatch", &duplicate));
     }
 }
 

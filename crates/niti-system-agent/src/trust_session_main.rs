@@ -54,7 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (Some(mode), None) if mode == "arm" => {
             let request = LaunchRequest::receive(std::io::stdin().lock(), daemon_uid)?;
             let mut command = Command::new("/usr/bin/pkexec");
-            command.env_clear().args(["--disable-internal-agent", "/usr/lib/niti/niti-helper", "trust"]);
+            command.env_clear().args(["--disable-internal-agent", "/usr/lib/niti/niti-helper", "trust-dispatch"]);
             request.exec(Connection::system().await?, &mut command).await?;
         }
         _ => return Err("invalid session arguments".into()),

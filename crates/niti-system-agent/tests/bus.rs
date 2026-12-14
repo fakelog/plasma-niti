@@ -225,6 +225,9 @@ async fn credential_and_trust_writes_are_refused_for_the_daemon_uid() {
         ("cert", "import", r#"{"filename":"c.p12"}"#),
         ("trust", "list", "{}"),
         ("trust", "add", r#"{"id":"anchor"}"#),
+        ("trust-dispatch", "trust_dispatch", "{}"),
+        ("trust-read", "add", "{}"),
+        ("cert-read", "import", "{}"),
     ] {
         let reply = execute_raw(&client, group, action, payload).await;
         assert_eq!(reply["ok"], Value::Bool(false), "{group}: {reply}");
