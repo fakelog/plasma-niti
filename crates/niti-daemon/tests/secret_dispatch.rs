@@ -18,6 +18,8 @@ mod private_bus;
 mod leaks;
 #[path = "common/login_fixture.rs"]
 mod login_fixture;
+#[path = "secret_dispatch/network_manager.rs"]
+mod network_manager;
 
 struct Endpoint {
     scope: Scope,

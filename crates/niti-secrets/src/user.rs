@@ -7,6 +7,7 @@ use zbus::{fdo::DBusProxy, names::OwnedUniqueName, Connection, OwnedObjectPath, 
 pub mod store;
 mod service;
 pub use service::{Broker, Registration, INTERFACE, PATH};
+pub mod network_manager;
 
 pub struct UserChannel {
     pending: Pending,
