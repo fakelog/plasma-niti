@@ -1869,10 +1869,17 @@ static int jointTest(const QString &client)
         process.start(client, {QString::fromLatin1(id), rsa ? "rsa" : "ec"});
         loop.exec();
         if (process.state() != QProcess::NotRunning || process.exitStatus() != QProcess::NormalExit
-            || process.exitCode() != 0 || fixture.audit().size() != 3
-            || fixture.audit().last().value("action").toString() != QLatin1String(signAction)
-            || fixture.audit().last().value("result").toString() != "Success")
+            || process.exitCode() != 0)
             return 1;
+        const auto audit = fixture.audit();
+        if (audit.size() != 7 || audit.first().value("action").toString() != QLatin1String(readAction)
+            || audit.first().value("result").toString() != "NotFound")
+            return 1;
+        for (const auto index : {3, 6}) {
+            if (audit[index].value("action").toString() != QLatin1String(signAction)
+                || audit[index].value("result").toString() != "Success")
+                return 1;
+        }
     }
     return 0;
 }
