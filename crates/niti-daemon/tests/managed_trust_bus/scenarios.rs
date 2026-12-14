@@ -127,6 +127,34 @@ async fn authorization_precedes_validation_reservation_and_replay() {
 }
 
 #[tokio::test]
+async fn ambiguous_reservations_block_recovery_but_not_completed_replay() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let store = Arc::new(FixtureStore::default());
+    let fixture = Fixture::start(&dir, &store).await;
+    let api = fixture.proxy(OBJECT_PATH).await;
+    assert_eq!(set(&api, ID, true, "done").await.unwrap(), "done");
+    let open = TrustRequest::new(fixture.uid().await, ID, false, "open".into()).unwrap();
+    assert_eq!(fixture.state.begin_trust(&open, true).await, Ok(TrustAdmission::Reserved));
+    rusqlite::Connection::open(dir.path().join("state.sqlite3"))
+        .unwrap()
+        .execute(
+            "INSERT INTO operations (id, operation_kind, target_type, target_id, payload, status)
+             SELECT 'second', operation_kind, target_type, target_id, payload, status
+             FROM operations WHERE id = 'open'",
+            [],
+        )
+        .unwrap();
+
+    fixture.blocked().await;
+    assert_eq!(set(&api, ID, false, "open").await.unwrap_err(), UNAVAILABLE);
+    assert_eq!(set(&api, ID, true, "done").await.unwrap(), "done");
+    assert_eq!(set(&api, ID, false, "done").await.unwrap_err(), CONFLICT);
+    assert_eq!(store.writes(), 1);
+    assert_eq!(store.lookups(), 0);
+    assert_eq!(fixture.state.drain_events(0).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn foreign_uid_cannot_obtain_a_pending_or_terminal_result() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let store = Arc::new(FixtureStore::default());

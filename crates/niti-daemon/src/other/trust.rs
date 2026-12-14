@@ -108,11 +108,12 @@ impl TrustCoordinator {
         let store = self.executor().ok_or(ApiError::NotInstalled)?;
         let _guard = self.gate.lock().await;
         let state = self.api.state();
-        let pending = state.pending_trust().await?;
-        if pending.as_ref() == Some(request) {
+        let pending = state.pending_trust().await;
+        if matches!(&pending, Ok(Some(open)) if open == request) {
             return self.reconcile(store, request, false).await;
         }
-        let ready = pending.is_none() && store.ready().await;
+        // An unreadable reservation forbids dispatch, not replay of a verified terminal result.
+        let ready = matches!(pending, Ok(None)) && store.ready().await;
         match state.begin_trust(request, ready).await? {
             TrustAdmission::Replay => Ok(()),
             TrustAdmission::Reserved => {

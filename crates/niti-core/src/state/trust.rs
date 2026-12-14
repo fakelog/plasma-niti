@@ -3,7 +3,7 @@
 use super::{
     ApiError, CredentialChange, CredentialChangeType, CredentialId, OperationId, Result, StateManager,
 };
-use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +138,39 @@ fn lookup(tx: &Transaction<'_>, request: &TrustRequest) -> Result<Record> {
     }
 }
 
+fn open_reservation(conn: &Connection) -> Result<Option<TrustRequest>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, target_id, payload,
+                    status = 'running' AND target_type = 'credential'
+                    AND result IS NULL AND error IS NULL AND completed_at IS NULL
+             FROM operations WHERE operation_kind = 'trust' AND status <> 'completed'",
+        )
+        .map_err(|_| ApiError::ServiceUnavailable)?;
+    let mut rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        })
+        .map_err(|_| ApiError::ServiceUnavailable)?;
+    let Some(row) = rows.next() else {
+        return Ok(None);
+    };
+    let (token, id, payload, valid) = row.map_err(|_| ApiError::ServiceUnavailable)?;
+    if !valid || rows.next().is_some() || token.is_empty() || id.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Err(ApiError::ServiceUnavailable);
+    }
+    Ok(Some(TrustRequest {
+        operation_id: OperationId::from_string(token),
+        credential_id: CredentialId::new(id).map_err(|_| ApiError::ServiceUnavailable)?,
+        parameters: serde_json::from_str(&payload).map_err(|_| ApiError::ServiceUnavailable)?,
+    }))
+}
+
 impl StateManager {
     /// Call only after authorization, including on retries. Only Reserved permits dispatch.
     pub async fn begin_trust(
@@ -182,28 +215,7 @@ impl StateManager {
     /// Recover the identity to reconcile with the executor, never permission to reapply.
     pub async fn pending_trust(&self) -> Result<Option<TrustRequest>> {
         let conn = self.conn.lock().await;
-        let row: Option<(String, String, String)> = conn
-            .query_row(
-                "SELECT id, target_id, payload FROM operations
-                 WHERE operation_kind = 'trust' AND status = 'running'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .map_err(|_| ApiError::ServiceUnavailable)?;
-        row.map(|(token, id, payload)| {
-            let parameters =
-                serde_json::from_str(&payload).map_err(|_| ApiError::ServiceUnavailable)?;
-            if token.is_empty() || id.bytes().any(|b| b.is_ascii_uppercase()) {
-                return Err(ApiError::ServiceUnavailable);
-            }
-            Ok(TrustRequest {
-                operation_id: OperationId::from_string(token),
-                credential_id: CredentialId::new(id).map_err(|_| ApiError::ServiceUnavailable)?,
-                parameters,
-            })
-        })
-        .transpose()
+        open_reservation(&conn)
     }
 
     /// Persist the terminal answer and any event atomically before returning the public result.
@@ -213,7 +225,7 @@ impl StateManager {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| ApiError::ServiceUnavailable)?;
         match lookup(&tx, request)? {
-            Record::Running => {}
+            Record::Running if open_reservation(&tx)?.as_ref() == Some(request) => {}
             Record::Completed(saved) if saved == outcome => return saved.reply(),
             _ => return Err(ApiError::Conflict),
         }

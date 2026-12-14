@@ -60,6 +60,46 @@ fn only_fingerprint_hex_is_case_insensitive_and_empty_tokens_are_assigned() {
 }
 
 #[tokio::test]
+async fn recovery_rejects_ambiguous_or_inconsistent_open_reservations() {
+    for corrupt in [
+        "INSERT INTO operations (id, operation_kind, target_type, target_id, payload, status)
+         SELECT 'other', operation_kind, target_type, target_id, payload, status
+         FROM operations WHERE id = 'add'",
+        "UPDATE operations SET status = 'pending' WHERE id = 'add'",
+        "UPDATE operations SET result = '\"Applied\"' WHERE id = 'add'",
+        "UPDATE operations SET completed_at = datetime('now') WHERE id = 'add'",
+        "UPDATE operations SET error = 'failed' WHERE id = 'add'",
+        "UPDATE operations SET target_type = 'profile' WHERE id = 'add'",
+    ] {
+        let (manager, dir) = create_test_manager().await;
+        let completed = request("completed", false);
+        reserve(&manager, &completed).await;
+        manager.finish_trust(&completed, TrustOutcome::Unchanged).await.unwrap();
+        let add = request("add", true);
+        reserve(&manager, &add).await;
+        manager.conn.lock().await.execute(corrupt, []).unwrap();
+        drop(manager);
+
+        let manager = StateManager::new(Some(get_temp_path(&dir))).await.unwrap();
+        assert_eq!(manager.pending_trust().await, Err(ApiError::ServiceUnavailable), "{corrupt}");
+        assert_eq!(
+            manager.begin_trust(&completed, false).await,
+            Ok(TrustAdmission::Replay)
+        );
+        assert_eq!(
+            manager.finish_trust(&add, TrustOutcome::Applied).await,
+            Err(ApiError::ServiceUnavailable),
+            "{corrupt}"
+        );
+        assert_eq!(
+            manager.begin_trust(&request("new", false), true).await,
+            Err(ApiError::ServiceUnavailable)
+        );
+        assert!(manager.drain_events(0).await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn unresolved_write_survives_restart_and_blocks_only_new_reservations() {
     let (manager, dir) = create_test_manager().await;
     let add = request("add", true);
