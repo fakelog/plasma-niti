@@ -93,9 +93,15 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
   `niti-trust` для записи не требуется. Переходный KCM на Arch использует
   `/usr/bin/pkexec` и `/usr/lib/niti/niti-helper` без поиска через `PATH`.
   `niti-trust-session` — непривилегированный получатель запуска для
-  [ADR 0013](../adr/0013-one-shot-trust-writer.md). Пока он только собирается,
-  не устанавливается и не активируется. Для переключения нужен путь
-  `/usr/lib/niti/niti-trust-session` в активном локальном сеансе.
+  [ADR 0013](../adr/0013-one-shot-trust-writer.md). Штатный рецепт
+  (`_trust_arch=0`) его не устанавливает. Для изолированной проверки
+  рабочего дерева после загрузки рецепта в Bash задают `_trust_arch=1`:
+  `_build_niti` собирает весь workspace с `trust-arch` (прямые `add` и
+  `remove` отключены), `_package_niti` размещает в тестовом `pkgdir`
+  также `/usr/lib/niti/niti-trust-session`, политику получателя и правило
+  очистки. Это не переключение закреплённого источника и не установка.
+  Для поставки требуются `bubblewrap`, `ca-certificates-utils`, первичная
+  подготовка журнала и запуск получателя в активном локальном сеансе.
   [Политика получателя](../../dbus/org.niti.TrustLauncher1.conf) пока
   проверяется только на приватной шине. Она разрешает владение именами
   с префиксом `org.niti.TrustLauncher1`, а вызовы `Ready` и `Launch` —

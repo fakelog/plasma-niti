@@ -52,6 +52,29 @@ _commit=cb546ac63995d68a78615be33b62455c2103d191772d7e73d6e040ca26b9fbf7
 source=("git+${url}.git#commit=${_commit}")
 sha256sums=('SKIP')
 
+_trust_arch=0
+
+_build_niti() {
+    local features=()
+    if (( _trust_arch )); then
+        features=(--features trust-arch)
+    fi
+    cargo build --release --locked --workspace "${features[@]}" --target-dir "${srcdir}/target"
+}
+
+_package_niti() {
+    local binaries=(niti-helper niti-daemon niti-system-agent niti-trust-store)
+    if (( _trust_arch )); then
+        binaries+=(niti-trust-session)
+        install -Dm644 dbus/org.niti.TrustLauncher1.conf "${pkgdir}/usr/share/dbus-1/system.d/org.niti.TrustLauncher1.conf"
+        install -Dm644 systemd/niti-trust-tmpfiles.conf "${pkgdir}/usr/lib/tmpfiles.d/niti-trust.conf"
+    fi
+    local binary
+    for binary in "${binaries[@]}"; do
+        install -Dm755 "${srcdir}/target/release/${binary}" "${pkgdir}/usr/lib/niti/${binary}"
+    done
+}
+
 prepare() {
     cd "${pkgname}" || return 1
     local state
@@ -73,7 +96,7 @@ build() {
 
     # Build the privileged helper, the unprivileged daemon, the system agent and
     # the read-only trust store executor
-    cargo build --release --locked --workspace --target-dir "${srcdir}/target"
+    _build_niti
 
     # Build KCMs
     (cd kcm && ./build-kcm.sh)
@@ -115,10 +138,7 @@ package() {
 
     # 4. Install the privileged helper, the unprivileged daemon, the system agent
     #    and the read-only trust store executor
-    install -Dm755 "${srcdir}/target/release/niti-helper" "${pkgdir}/usr/lib/niti/niti-helper"
-    install -Dm755 "${srcdir}/target/release/niti-daemon" "${pkgdir}/usr/lib/niti/niti-daemon"
-    install -Dm755 "${srcdir}/target/release/niti-system-agent" "${pkgdir}/usr/lib/niti/niti-system-agent"
-    install -Dm755 "${srcdir}/target/release/niti-trust-store" "${pkgdir}/usr/lib/niti/niti-trust-store"
+    _package_niti
 
     # 5. Install translations to system locale
     local locale_dir="${pkgdir}/usr/share/locale/tr/LC_MESSAGES"
