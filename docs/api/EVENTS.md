@@ -100,7 +100,7 @@ error=<имя из ERRORS.md §2>)` без секретов (§6). Никако�
 
 | Сигнал | Полезная нагрузка (секретов нет) | Публикуется? |
 |:--|:--|:--|
-| `ConnectionStateChanged` | `{link_name, profile_id, state, operation_id?, reason?, error?}` | **да** — единственный сигнал перехода состояния lifecycle; `state` ∈ §2.1; `reason` ∈ `requested`/`cancelled`/`failed`/`lost` (§5); `error` — стабильное имя из ERRORS.md §2, не деталь |
+| `ConnectionStateChanged` | `{link_name, profile_id?, state, operation_id?, reason?, error?}` | **да** — единственный сигнал перехода состояния lifecycle; `state` ∈ §2.1; `reason` ∈ `requested`/`cancelled`/`failed`/`lost` (§5); `error` — стабильное имя из ERRORS.md §2, не деталь. Для Wi-Fi-линка (§9.6 `Wifi`) `link_name` — имя Wi-Fi-интерфейса, ключа `profile_id` в payload нет |
 | `ProfileChanged` | `{profile_id, change, operation_id}` | да (save/delete применено) |
 | `CredentialChanged` | `{credential_id, change, operation_id}` | да (import/delete/trust применено) |
 | `PolicyChanged` | `{scope, operation_id}` | да (policy применено) |

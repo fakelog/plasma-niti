@@ -60,6 +60,7 @@ org.niti.v1.Profile           # профили VPN/сети (CRUD + ссылка
 org.niti.v1.Credential        # сертификаты/ключи (обнаружение, импорт, доверие)
 org.niti.v1.Secret            # контролируемый канал секретов (см. §9)
 org.niti.v1.Policy            # политики (декларативное желаемое состояние)
+org.niti.v1.Wifi              # подключение/отключение Wi-Fi с PSK через §9.2
 org.niti.v1.Diagnostics       # журналы/диагностика (постранично, без секретов)
 ```
 
@@ -126,6 +127,7 @@ ADR 0008). Дополнительные объекты не вводятся б�
 `Credential.ImportCredential`/`DeleteCredential`/`SetTrust`, `Secret.AuthorizeSecret`
 (polkit-действие есть, реализация `NotInstalled` — M4), `Policy.GetPolicy`/
 `SetPolicy` (M7), `Diagnostics.GetEntries` (минимальный VPN-объём M5).
+Целевой `org.niti.v1.Wifi` (§9.6) на шине пока не объявлен.
 
 | Интерфейс | Метод | Чтение/запись | Операция | Возвращает (секретов нет) |
 |:--|:--|:--|:--|:--|
@@ -150,6 +152,8 @@ ADR 0008). Дополнительные объекты не вводятся б�
 | `Credential` | `DeleteCredential(credential_id, operation_id?)` | запись | delete | `{operation_id}` |
 | `Credential` | `SetTrust(credential_id, trusted, operation_id?)` | запись | trust add/remove | `{operation_id}` |
 | `Secret` | `AuthorizeSecret(operation_id, purpose)` | запись | authorize | `{channel: <Unix fd>, token: <opaque>, expires: <monotonic-ms>}` — `operation_id` обязан существовать и быть авторизованной/живой операцией (§9.2); канал: запись у клиента, чтение у сервера/брокера (§9.2) |
+| `Wifi` (целевое, не объявлено) | `ConnectWifi(ssid, link_name, operation_id?)` | запись | connect | `{operation_id}` — `link_name` — имя Wi-Fi-интерфейса; профиль NetworkManager выбирает демон (§9.6) |
+| `Wifi` (целевое, не объявлено) | `DisconnectWifi(link_name, operation_id?)` | запись | disconnect | `{operation_id}` — no-op на `Disconnected` (§9.6) |
 | `Policy` | `GetPolicy(scope)` | чтение | нет | декларативное желаемое состояние |
 | `Policy` | `SetPolicy(scope, policy, operation_id?)` | запись | policy | `{operation_id}` |
 | `Diagnostics` | `GetEntries(operation_id, lines)` (`su`) | чтение с авторизацией | чтение журнала операции (цель M5) | `aa{sv}`: `[{ts, level, message}]` без секретов |
@@ -451,6 +455,8 @@ CA лишает строки, небезопасное имя лишает сн�
 import/delete/trust, `Secret.AuthorizeSecret`, `Policy.*`,
 `Diagnostics.GetEntries` объявлены на шине, но возвращают
 `org.niti.error.NotInstalled`: эти операции остаются целевыми.
+`org.niti.v1.Wifi` (§9.6) — целевой интерфейс, на шине не объявлен до
+реализации.
 
 4.5. **Разметка стабильности.** Отдельная пометка `[stable]` в этом документе
 не применяется. `milestone: "M1"` не является результатом запуска тестов
@@ -565,8 +571,9 @@ StartingProvider, Connecting, ApplyingNetworkPolicy — EVENTS.md §2).
 
 7.1. **Идемпотентность вызова (тот же `operation_id`).** Асинхронные методы
 (§4.2: `ConnectLink`/`DisconnectLink`/`SaveProfile`/`DeleteProfile`/
-`ConnectProfile`/`DisconnectProfile`/`ImportCredential`/`DeleteCredential`/
-`SetTrust`/`SetPolicy`) принимают клиентский `operation_id` (§3.4,
+`ConnectProfile`/`DisconnectProfile`/`ConnectWifi`/`DisconnectWifi`/
+`ImportCredential`/`DeleteCredential`/`SetTrust`/`SetPolicy`) принимают
+клиентский `operation_id` (§3.4,
 необязательный: сервер создаёт токен, если клиент не передал). С тем же
 `operation_id` и тем же целевым состоянием вызов идемпотентен: сервер
 распознаёт повтор для той же операции, не создаёт вторую операцию, не
@@ -598,7 +605,7 @@ StartingProvider, Connecting, ApplyingNetworkPolicy — EVENTS.md §2).
 (§7.3).
 
 7.3. **Конкурентность.** Один профиль/линк — одна переходная операция в
-момент времени (исключительное владение состоянием, ADR 0008). Второй конкурирующий `ConnectProfile` того же профиля **с новым `operation_id`** на том же объекте в **переходном состоянии** —
+момент времени (исключительное владение состоянием, ADR 0008). Второй конкурирующий `ConnectProfile` того же профиля (или `ConnectWifi` того же `link_name`; для Wi-Fi объект — интерфейс, см. §9.6) **с новым `operation_id`** на том же объекте в **переходном состоянии** —
 `org.niti.error.Conflict` с существующим `operation_id` в детали и без
 секретов (существующее состояние не раскрывается: только токен; ERRORS.md §2,
 §5.3(a)). Повтор того же `operation_id` — §7.1, не
@@ -715,20 +722,50 @@ ADR 0005).
 9.6. **Подключение Wi-Fi с PSK (MED-130, целевое; не реализовано).**
 `Profile.ConnectProfile`/`Connection.ConnectLink` обслуживают профили
 демона (VPN); Wi-Fi-профили NetworkManager остаются во внешнем владельце.
-Секрет для штатной Wi-Fi операции передаётся только через §9.2. Имя
-метода, интерфейс и polkit-действие для новой операции определяются
-до реализации; существующие `ConnectProfile`/`ConnectLink` не меняют
-значения.
+Секрет для штатной Wi-Fi операции передаётся только через §9.2.
+Существующие `ConnectProfile`/`ConnectLink`/`Profile.*` не меняют значения
+и Wi-Fi-линки не обслуживают.
 
-- **Область.** Только существующий профиль NetworkManager с
-  `802-11-wireless-security.key-mgmt=wpa-psk` и `psk-flags=1`
-  (`agent-owned`, как в `PROVIDER_CONTRACTS.md` §2). `not-saved` и
-  `system` (0) не подходят: в них секрет уже принадлежит NetworkManager
-  либо не сохраняется. Профиль, SSID и устройство задаёт доверенная
-  операция демона; клиент указывает только выбранный `profile_id`
-  профиля демона, а не UUID, SSID или путь устройства. Произвольный
-  UUID или путь устройства из запроса не принимается. Профили
-  `cert`/`eap-tls` и иные назначения секрет не запрашивают.
+**Интерфейс.** `org.niti.v1.Wifi` на том же объекте `/org/niti/v1` (§4.1),
+без нового объекта и новых polkit-действий: подключение авторизуется
+существующим `org.niti.v1.connection.connect`, отключение — `connection.disconnect`,
+допуск секрета — `secret.authorize`.
+
+| Метод | Возвращает | Условия |
+|:--|:--|:--|
+| `ConnectWifi(ssid, link_name, operation_id?)` | `{operation_id}` | `link_name` — имя Wi-Fi-интерфейса (§3.3); `ssid` — непустой SSID без NUL-байта |
+| `DisconnectWifi(link_name, operation_id?)` | `{operation_id}` | на `Disconnected` — идемпотентный no-op (§7.1); не Wi-Fi линк Niti — `NotFound` |
+
+Интерфейс `org.niti.v1.Wifi` на шине не объявляется до реализации: пока
+его нет, клиент получает `org.freedesktop.DBus.Error.UnknownMethod`, как для
+иного необъявленного интерфейса (§4.4). Появление методов без реализации,
+возвращающих фиктивный успех, недопустимо.
+
+**Привязка.** Клиент передаёт только выбранные SSID и имя интерфейса;
+UUID, путь объекта профиля NetworkManager и путь устройства из запроса не
+принимаются и не угадываются клиентом. Демон проверяет исключительное
+владение интерфейсом (ADR 0008: управляющий провайдер — только
+NetworkManager; networkd, iwd, wpa_supplicant и ModemManager владельцем не
+являются) и по точным байтам `ssid` находит профиль `802-11-wireless` на
+этом устройстве с `key-mgmt=wpa-psk` и `psk-flags=1` (`agent-owned`, как в
+`PROVIDER_CONTRACTS.md` §2). `not-saved` и `system` (0) не подходят: в них
+секрет уже принадлежит NetworkManager либо не сохраняется. Нет подходящего
+профиля — `NotFound`; несколько совпадений, владелец интерфейса иной или
+`link_name` уже занят линком Niti другого типа (например, VPN) — `Conflict`;
+невалидное имя интерфейса или SSID — `InvalidArg`. Профили
+`cert`/`eap-tls` и иные назначения секрет не запрашивают.
+
+**Состояние и события.** Wi-Fi-линк проходит состояние §10 и публикует один
+`ConnectionStateChanged` на переход; `link_name` — имя интерфейса,
+`profile_id` отсутствует (у Wi-Fi-линка нет профиля Niti). В State Manager
+записывается только рантайм-состояние линка (`links`/`connection_states`,
+ADR 0007/0008) для `GetConnectionState`/`ListLinks`/`GetLink`; профили,
+credential-метаданные и `ProfileChanged` для Wi-Fi не создаются,
+`Profile.ListProfiles` его не содержит, отдельных методов сохранения или
+удаления нет. Применимы `Connection.GetConnectionState(link_name)`,
+`Connection.ListLinks`/`GetLink` и `Connection.CancelOperation(operation_id)`;
+`DisconnectProfile`/`ConnectProfile` для Wi-Fi не используются.
+
 - **Выбор контура.** До публикации операции доверенный код службы по
   политике выбирает ровно один контур: пользовательский (MED-127) при
   активной локальной сессии инициатора или машинный (MED-126) при
@@ -761,7 +798,7 @@ ADR 0005).
 stateDiagram-v2
     direction LR
     [*] --> Disconnected
-    Disconnected --> Validating : ConnectProfile/ConnectLink (operation_id)
+    Disconnected --> Validating : ConnectProfile/ConnectLink/ConnectWifi (operation_id)
     Validating --> PreparingCredentials : профиль и политики приняты
     Validating --> Disconnected : reason=cancelled|failed (одно событие ConnectionStateChanged, EVENTS §3)
     PreparingCredentials --> StartingProvider : разрешённые ключи/секреты через Secret.AuthorizeSecret
@@ -772,7 +809,7 @@ stateDiagram-v2
     Connecting --> Disconnected : reason=cancelled|failed (rollback; одно событие §3)
     ApplyingNetworkPolicy --> Connected : маршруты, DNS, проверка
     ApplyingNetworkPolicy --> Disconnected : reason=cancelled|failed (rollback; одно событие §3)
-    Connected --> Disconnected : "DisconnectProfile/DisconnectLink (reason=requested|lost; одно событие §3)"
+    Connected --> Disconnected : "DisconnectProfile/DisconnectLink/DisconnectWifi (reason=requested|lost; одно событие §3)"
     Disconnected --> Disconnected : "CancelOperation на завершённой операции — accepted=false, события нет"
     note right of Disconnected : Каждый переход → ровно один ConnectionStateChanged (EVENTS §3). Disconnected/Cancelled/Failed — значения state/reason, не сигналы.
 

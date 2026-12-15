@@ -45,7 +45,7 @@
 | `org.niti.error.InvalidRequest` | тело/вызов не является корректным запросом (не JSON / не метод) | нет |
 | `org.niti.error.InvalidArg` | аргумент не прошёл контрактную валидацию (id, enum, обязательное поле) | нет — имя поля, не значение секрета |
 | `org.niti.error.NotFound` | `profile_id`/`credential_id`/`link_name` не существует; для `SetTrust` нет ни проверенного источника, ни управляемого якоря (PUBLIC_API §4.3) | нет |
-| `org.niti.error.Conflict` | (а) конкурентная операция с **новым** `operation_id` на том же объекте в переходном состоянии (PUBLIC_API §7.3); (б) тот же `operation_id` с другим запросом (другой метод или другой целевой объект/состояние) — токен принадлежит живой первой операции (PUBLIC_API §7.2) | нет — возвращает существующий `operation_id` (токен), не состояние и не содержимое профиля |
+| `org.niti.error.Conflict` | (а) конкурентная операция с **новым** `operation_id` на том же объекте в переходном состоянии (PUBLIC_API §7.3); (б) тот же `operation_id` с другим запросом (другой метод или другой целевой объект/состояние) — токен принадлежит живой первой операции (PUBLIC_API §7.2); (в) для целевого `Wifi` (PUBLIC_API §9.6): конфликт исключительного владения интерфейсом (ADR 0008), неоднозначная привязка к нескольким профилям или занятый линк другого типа | нет — в случае (а)/(б) возвращает существующий `operation_id` (токен), не состояние и не содержимое профиля; в случае (в) — без `operation_id` и без состояния |
 | `org.niti.error.NotInstalled` | Нет реализации операции или не установлен необходимый компонент. Сейчас это `Credential.ImportCredential`/`DeleteCredential`/`SetTrust`, `Secret.AuthorizeSecret`, `Policy.GetPolicy`/`SetPolicy` и `Diagnostics.GetEntries` (минимальная VPN-диагностика — M5). Временная недоступность источника не относится к этой ошибке | Нет — факт отсутствия, без пути к бинарнику |
 | `org.niti.error.ServiceUnavailable` | служба/провайдер не запущен/недоступен | нет |
 | `org.niti.error.Failed` | общий отказ без классифицируемой причины | нет — человекочитаемое сообщение, без деталей |
@@ -78,7 +78,7 @@
 | `invalid_request` | `org.niti.error.InvalidRequest` | тело не JSON/не объект |
 | `invalid_arg` | `org.niti.error.InvalidArg` | id не по regex §3 PUBLIC_API; имя поля допустимо, значение — нет |
 | `not_found` | `org.niti.error.NotFound` | id/линк не существует |
-| `conflict` | `org.niti.error.Conflict` | новый `operation_id` для конфликтующей операции на том же объекте в переходном состоянии; тот же токен с другим запросом — тоже `Conflict` (токен занят живой операцией) |
+| `conflict` | `org.niti.error.Conflict` | новый `operation_id` для конфликтующей операции на том же объекте в переходном состоянии; тот же токен с другим запросом — тоже `Conflict` (токен занят живой операцией); случай (в) §2 — без `operation_id` |
 | `not_installed` (helper и кэш `_helper_state`) | `org.niti.error.NotInstalled` | без пути к бинарнику |
 | `service_unavailable` | `org.niti.error.ServiceUnavailable` | без внутреннего состояния службы |
 | `failed` / `Unknown command ...` (диспетчер) | `org.niti.error.Failed` | общий; детали — только для человека, без секрета |
