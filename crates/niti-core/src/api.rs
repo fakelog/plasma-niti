@@ -119,6 +119,20 @@ impl DaemonApi {
             .await
     }
 
+    /// Start a Wi-Fi connect operation (MED-130). Idempotent by operation_id; the link carries
+    /// the SSID instead of a Niti profile (runtime-only state, profile_id stays NULL).
+    pub async fn start_wifi_connect(
+        &self,
+        link_name: &str,
+        ssid: &str,
+        operation_id: Option<OperationId>,
+    ) -> Result<ConnectResult> {
+        let op_id = operation_id.unwrap_or_default();
+        self.state
+            .start_wifi_connect(link_name, ssid, &op_id)
+            .await
+    }
+
     /// Advance a connect operation to the next state
     /// Only valid for a running 'connect' operation on the same link
     pub async fn advance_state(

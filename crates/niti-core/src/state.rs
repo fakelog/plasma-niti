@@ -20,6 +20,19 @@ fn has_control_chars(s: &str) -> bool {
         .any(|c| c.is_control() && c != '\t' && c != '\n' && c != '\r')
 }
 
+/// Linux interface name rule (dev_valid_name): non-empty, shorter than
+/// IFNAMSIZ, not "." or "..", no '/', ':', NUL or whitespace.
+fn valid_interface_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() < 16
+        && name != "."
+        && name != ".."
+        && !bytes.iter().any(|byte| {
+            matches!(*byte, b'/' | b':' | 0) || byte.is_ascii_whitespace()
+        })
+}
+
 /// Default state directory
 const DEFAULT_STATE_DIR: &str = "/var/lib/niti/state";
 const DEFAULT_DB_NAME: &str = "state.sqlite3";
@@ -177,7 +190,7 @@ impl StateManager {
             // Record exactly one lost event with profile_id from connection_states
             let profile_id_str: Option<String> = tx
                 .query_row(
-                    "SELECT profile_id FROM connection_states WHERE link_name = ?",
+                    "SELECT COALESCE(profile_id, '') FROM connection_states WHERE link_name = ?",
                     params![target_id],
                     |row| row.get(0),
                 )
@@ -1010,14 +1023,28 @@ impl StateManager {
             .map_err(|_| ApiError::Failed)?
             .unwrap_or(ConnectionState::Disconnected);
 
-        let current_profile_id: Option<String> = tx
+        // A link that belongs to a Wi-Fi connection is never a VPN target (ERRORS §2 (в)).
+        let existing_kind: Option<String> = tx
             .query_row(
-                "SELECT profile_id FROM connection_states WHERE link_name = ?",
+                "SELECT link_type FROM links WHERE name = ?",
                 params![link_name],
                 |row| row.get(0),
             )
             .optional()
             .map_err(|_| ApiError::Failed)?;
+        if existing_kind.as_deref() == Some("wifi") {
+            return Err(ApiError::Conflict);
+        }
+
+        let current_profile_id: Option<String> = tx
+            .query_row(
+                "SELECT COALESCE(profile_id, '') FROM connection_states WHERE link_name = ?",
+                params![link_name],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?
+            .filter(|s| !s.is_empty());
 
         // If Connected with same profile -> idempotent success
         if current_state == ConnectionState::Connected
@@ -1115,7 +1142,9 @@ impl StateManager {
         ssid: &str,
         operation_id: &OperationId,
     ) -> Result<ConnectResult> {
-        if ssid.is_empty() || ssid.bytes().any(|byte| byte == 0) || ssid.len() > 32 {
+        // Contract validation (PUBLIC_API §3.3/§9.6): link_name is a Wi-Fi interface name
+        // (valid Linux interface name), ssid is a non-empty SSID without a NUL byte.
+        if !valid_interface_name(link_name) || ssid.is_empty() || ssid.bytes().any(|byte| byte == 0) {
             return Err(ApiError::InvalidArg);
         }
         let mut conn = self.conn.lock().await;
@@ -1194,8 +1223,9 @@ impl StateManager {
             return Err(ApiError::Conflict);
         }
 
-        // An existing link of another Niti type (vpn-profile, ...) is a Conflict; a Wi-Fi link
-        // is reusable only for the same SSID.
+        // An existing link of another Niti type (vpn-profile, ...) is a Conflict (ERRORS §2 (в)).
+        // A Wi-Fi link is reused freely once it is Disconnected: the previous SSID is history,
+        // not an identity; only a live connection to another SSID conflicts (checked below).
         let existing_kind: Option<String> = tx
             .query_row(
                 "SELECT link_type FROM links WHERE name = ?",
@@ -1204,21 +1234,8 @@ impl StateManager {
             )
             .optional()
             .map_err(|_| ApiError::Failed)?;
-        if let Some(kind) = existing_kind {
-            if kind != "wifi" {
-                return Err(ApiError::Conflict);
-            }
-            let stored_ssid: Option<String> = tx
-                .query_row(
-                    "SELECT ssid FROM links WHERE name = ?",
-                    params![link_name],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|_| ApiError::Failed)?;
-            if stored_ssid.as_deref() != Some(ssid) {
-                return Err(ApiError::Conflict);
-            }
+        if existing_kind.as_deref().is_some_and(|kind| kind != "wifi") {
+            return Err(ApiError::Conflict);
         }
 
         // Current lifecycle state; Wi-Fi connects start only from Disconnected.
@@ -1235,7 +1252,12 @@ impl StateManager {
             .map_err(|_| ApiError::Failed)?
             .unwrap_or(ConnectionState::Disconnected);
 
+        // A different operation_id while the link is in a transition state is a Conflict (§7.3).
+        if Self::is_intermediate_state(current_state) {
+            return Err(ApiError::Conflict);
+        }
         if current_state == ConnectionState::Connected {
+            // Connected with the same ssid: success without a new operation (§7.1).
             let stored_ssid: Option<String> = tx
                 .query_row(
                     "SELECT ssid FROM connection_states WHERE link_name = ?",
@@ -1252,10 +1274,12 @@ impl StateManager {
                     changed: false,
                 });
             }
+            // Link occupied by a connection to a different SSID.
             return Err(ApiError::Conflict);
         }
+        // Wi-Fi connects start only from Disconnected; any other state is a conflict handled above.
         if current_state != ConnectionState::Disconnected {
-            return Err(ApiError::InvalidArg);
+            return Err(ApiError::Conflict);
         }
 
         // Ensure the link row exists as a Wi-Fi link carrying the SSID.
@@ -1426,12 +1450,13 @@ impl StateManager {
         // Get current profile_id from connection_states before update
         let current_profile_id: Option<String> = tx
             .query_row(
-                "SELECT profile_id FROM connection_states WHERE link_name = ?",
+                "SELECT COALESCE(profile_id, '') FROM connection_states WHERE link_name = ?",
                 params![link_name],
-                |row| row.get(0),
+                |row| row.get::<_, String>(0),
             )
             .optional()
-            .map_err(|_| ApiError::Failed)?;
+            .map_err(|_| ApiError::Failed)?
+            .filter(|s| !s.is_empty());
 
         // Record event
         self.record_event(
@@ -1533,12 +1558,13 @@ impl StateManager {
             .unwrap_or(ConnectionState::Disconnected);
         let current_profile_id: Option<String> = tx
             .query_row(
-                "SELECT profile_id FROM connection_states WHERE link_name = ?",
+                "SELECT COALESCE(profile_id, '') FROM connection_states WHERE link_name = ?",
                 params![link_name],
-                |row| row.get(0),
+                |row| row.get::<_, String>(0),
             )
             .optional()
-            .map_err(|_| ApiError::Failed)?;
+            .map_err(|_| ApiError::Failed)?
+            .filter(|s| !s.is_empty());
         let event_profile_id = current_profile_id
             .as_deref()
             .and_then(|id| ProfileId::new(id.to_string()).ok());
@@ -1802,12 +1828,13 @@ impl StateManager {
         // Get current profile_id before update (H4)
         let current_profile_id: Option<String> = tx
             .query_row(
-                "SELECT profile_id FROM connection_states WHERE link_name = ?",
+                "SELECT COALESCE(profile_id, '') FROM connection_states WHERE link_name = ?",
                 params![target_id],
-                |row| row.get(0),
+                |row| row.get::<_, String>(0),
             )
             .optional()
-            .map_err(|_| ApiError::Failed)?;
+            .map_err(|_| ApiError::Failed)?
+            .filter(|s| !s.is_empty());
 
         // Mark operation as cancelled
         tx.execute(
@@ -4303,6 +4330,570 @@ mod tests {
             "Different profile on busy link should Conflict, got {:?}",
             result
         );
+    }
+
+    async fn wifi_event_count(manager: &StateManager) -> i64 {
+        manager.latest_event_id().await.unwrap()
+    }
+
+    async fn wifi_connection_events(manager: &StateManager, since_id: i64) -> Vec<CommittedEvent> {
+        connection_state_events_since(manager, since_id).await
+    }
+
+    async fn wifi_link_row(manager: &StateManager, link_name: &str) -> (String, Option<String>, Option<String>) {
+        let conn = manager.conn.lock().await;
+        conn.query_row(
+            "SELECT link_type, profile_id, ssid FROM links WHERE name = ?",
+            params![link_name],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    async fn wifi_connection_row(
+        manager: &StateManager,
+        link_name: &str,
+    ) -> (String, Option<String>, Option<String>, Option<String>) {
+        let conn = manager.conn.lock().await;
+        conn.query_row(
+            "SELECT state, profile_id, operation_id, ssid FROM connection_states WHERE link_name = ?",
+            params![link_name],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap()
+    }
+
+    fn wifi_event_payload(event: &CommittedEvent) -> serde_json::Map<String, serde_json::Value> {
+        event.payload.as_object().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn wifi_connect_start_records_runtime_state_and_single_event() {
+        let (manager, _dir) = create_test_manager().await;
+        let link_name = "wlan0";
+        let ssid = "CafeNetwork";
+        let operation_id = OperationId::new();
+
+        let before = wifi_event_count(&manager).await;
+        let result = manager.start_wifi_connect(link_name, ssid, &operation_id).await.unwrap();
+        assert_eq!(result.operation_id.as_str(), operation_id.as_str());
+        assert_eq!(result.state, ConnectionState::Validating);
+        assert!(result.changed);
+
+        let (link_type, profile_id, stored_ssid) = wifi_link_row(&manager, link_name).await;
+        assert_eq!(link_type, "wifi");
+        assert_eq!(profile_id, None);
+        assert_eq!(stored_ssid, Some(ssid.to_string()));
+
+        let (state, cs_profile, cs_op, cs_ssid) = wifi_connection_row(&manager, link_name).await;
+        assert_eq!(state, "Validating");
+        assert_eq!(cs_profile, None);
+        assert_eq!(cs_op, Some(operation_id.as_str().to_string()));
+        assert_eq!(cs_ssid, Some(ssid.to_string()));
+
+        let profile_count: i64 = {
+            let conn = manager.conn.lock().await;
+            conn.query_row("SELECT COUNT(*) FROM profiles", [], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(profile_count, 0);
+
+        let events = wifi_connection_events(&manager, before).await;
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.event_type, "ConnectionStateChanged");
+        assert_eq!(event.operation_id.as_deref(), Some(operation_id.as_str()));
+        let payload = wifi_event_payload(event);
+        assert_eq!(payload.get("link_name").unwrap(), &serde_json::json!(link_name));
+        assert_eq!(payload.get("state").unwrap(), &serde_json::json!("Validating"));
+        assert_eq!(
+            payload.get("operation_id").unwrap(),
+            &serde_json::json!(operation_id.as_str())
+        );
+        assert!(
+            !payload.contains_key("profile_id"),
+            "Wi-Fi events must not carry a profile_id key"
+        );
+        assert_eq!(wifi_event_count(&manager).await, before + 1);
+
+        assert_eq!(
+            manager.get_connection_state(link_name).await.unwrap(),
+            ConnectionState::Validating
+        );
+        let link = manager.get_link(link_name).await.unwrap();
+        assert_eq!(link.link_type, "wifi");
+        assert_eq!(link.state, ConnectionState::Validating);
+        assert_eq!(link.ssid, Some(ssid.to_string()));
+        assert!(link.profile_id.is_none());
+        assert!(!link.carrier);
+        let listed = manager.list_links().await.unwrap();
+        assert!(listed.iter().any(|l| l.name == link_name
+            && l.link_type == "wifi"
+            && l.state == ConnectionState::Validating
+            && l.ssid == Some(ssid.to_string())
+            && l.profile_id.is_none()));
+    }
+
+    #[tokio::test]
+    async fn wifi_connect_same_operation_replay_is_noop() {
+        let (manager, _dir) = create_test_manager().await;
+        let link_name = "wlan0";
+        let ssid = "CafeNetwork";
+        let operation_id = OperationId::new();
+
+        manager.start_wifi_connect(link_name, ssid, &operation_id).await.unwrap();
+        let events_before = wifi_event_count(&manager).await;
+
+        let replay = manager.start_wifi_connect(link_name, ssid, &operation_id).await.unwrap();
+        assert_eq!(replay.operation_id.as_str(), operation_id.as_str());
+        assert_eq!(replay.state, ConnectionState::Validating);
+        assert!(!replay.changed);
+
+        let operation_count: i64 = {
+            let conn = manager.conn.lock().await;
+            conn.query_row(
+                "SELECT COUNT(*) FROM operations WHERE id = ?",
+                params![operation_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(operation_count, 1);
+        assert_eq!(wifi_event_count(&manager).await, events_before);
+        let events = wifi_connection_events(&manager, 0).await;
+        assert_eq!(events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn wifi_connect_same_operation_different_request_conflicts() {
+        let (manager, _dir) = create_test_manager().await;
+        let link_name = "wlan0";
+        let operation_id = OperationId::new();
+
+        manager.start_wifi_connect(link_name, "CafeNetwork", &operation_id).await.unwrap();
+
+        let same_token_different_ssid =
+            manager.start_wifi_connect(link_name, "OtherNetwork", &operation_id).await;
+        assert!(matches!(same_token_different_ssid, Err(ApiError::Conflict)));
+
+        let same_token_different_link =
+            manager.start_wifi_connect("wlan1", "CafeNetwork", &operation_id).await;
+        assert!(matches!(same_token_different_link, Err(ApiError::Conflict)));
+    }
+
+    #[tokio::test]
+    async fn wifi_connect_different_operation_in_transition_conflicts() {
+        let (manager, _dir) = create_test_manager().await;
+        let link_name = "wlan0";
+        let ssid = "CafeNetwork";
+
+        let first = OperationId::new();
+        manager.start_wifi_connect(link_name, ssid, &first).await.unwrap();
+
+        let second = OperationId::new();
+        assert!(matches!(
+            manager.start_wifi_connect(link_name, ssid, &second).await,
+            Err(ApiError::Conflict)
+        ));
+        assert!(matches!(
+            manager.start_wifi_connect(link_name, "OtherNetwork", &second).await,
+            Err(ApiError::Conflict)
+        ));
+
+        manager.advance_state(link_name, ConnectionState::PreparingCredentials, &first).await.unwrap();
+        let third = OperationId::new();
+        assert!(matches!(
+            manager.start_wifi_connect(link_name, ssid, &third).await,
+            Err(ApiError::Conflict)
+        ));
+
+        assert!(manager.cancel_operation(&first).await.unwrap());
+        let fourth = OperationId::new();
+        let result = manager.start_wifi_connect(link_name, ssid, &fourth).await.unwrap();
+        assert_eq!(result.state, ConnectionState::Validating);
+        assert!(result.changed);
+    }
+
+    #[tokio::test]
+    async fn wifi_connect_another_niti_type_link_conflicts() {
+        let (manager, _dir) = create_test_manager().await;
+        let link_name = "wlan0";
+
+        {
+            let conn = manager.conn.lock().await;
+            conn.execute(
+                "INSERT INTO links (name, link_type, state, carrier, updated_at) VALUES (?, 'vpn-profile', 'Disconnected', 0, datetime('now'))",
+                params![link_name],
+            )
+            .unwrap();
+        }
+
+        assert!(matches!(
+            manager.start_wifi_connect(link_name, "CafeNetwork", &OperationId::new()).await,
+            Err(ApiError::Conflict)
+        ));
+    }
+
+    #[tokio::test]
+    async fn wifi_connect_completed_same_ssid_is_success_without_new_operation() {
+        let (manager, _dir) = create_test_manager().await;
+        let link_name = "wlan0";
+        let ssid = "CafeNetwork";
+
+        let connect = OperationId::new();
+        manager.start_wifi_connect(link_name, ssid, &connect).await.unwrap();
+        for state in [
+            ConnectionState::PreparingCredentials,
+            ConnectionState::StartingProvider,
+            ConnectionState::Connecting,
+            ConnectionState::ApplyingNetworkPolicy,
+            ConnectionState::Connected,
+        ] {
+            manager.advance_state(link_name, state, &connect).await.unwrap();
+        }
+
+        let events_before = wifi_event_count(&manager).await;
+        let replay_operation = OperationId::new();
+        let result = manager
+            .start_wifi_connect(link_name, ssid, &replay_operation)
+            .await
+            .unwrap();
+        assert_eq!(result.state, ConnectionState::Connected);
+        assert!(!result.changed);
+
+        let operation_count: i64 = {
+            let conn = manager.conn.lock().await;
+            conn.query_row(
+                "SELECT COUNT(*) FROM operations WHERE operation_kind = 'connect'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(operation_count, 1);
+        assert_eq!(wifi_event_count(&manager).await, events_before);
+
+        let replay = manager.start_wifi_connect(link_name, ssid, &connect).await.unwrap();
+        assert_eq!(replay.operation_id.as_str(), connect.as_str());
+        assert_eq!(replay.state, ConnectionState::Connected);
+        assert!(!replay.changed);
+    }
+
+    #[tokio::test]
+    async fn wifi_connect_completed_different_ssid_conflicts() {
+        let (manager, _dir) = create_test_manager().await;
+        let link_name = "wlan0";
+
+        let connect = OperationId::new();
+        manager.start_wifi_connect(link_name, "CafeNetwork", &connect).await.unwrap();
+        for state in [
+            ConnectionState::PreparingCredentials,
+            ConnectionState::StartingProvider,
+            ConnectionState::Connecting,
+            ConnectionState::ApplyingNetworkPolicy,
+            ConnectionState::Connected,
+        ] {
+            manager.advance_state(link_name, state, &connect).await.unwrap();
+        }
+
+        assert!(matches!(
+            manager.start_wifi_connect(link_name, "OtherNetwork", &OperationId::new()).await,
+            Err(ApiError::Conflict)
+        ));
+    }
+
+    #[tokio::test]
+    async fn wifi_connect_after_disconnect_can_switch_ssid() {
+        let (manager, _dir) = create_test_manager().await;
+        let link_name = "wlan0";
+
+        let first = OperationId::new();
+        manager.start_wifi_connect(link_name, "CafeNetwork", &first).await.unwrap();
+        for state in [
+            ConnectionState::PreparingCredentials,
+            ConnectionState::StartingProvider,
+            ConnectionState::Connecting,
+            ConnectionState::ApplyingNetworkPolicy,
+            ConnectionState::Connected,
+        ] {
+            manager.advance_state(link_name, state, &first).await.unwrap();
+        }
+        let disconnect = OperationId::new();
+        manager
+            .disconnect(link_name, DisconnectReason::Requested, &disconnect)
+            .await
+            .unwrap();
+
+        // A typo can be corrected and another SSID is a fresh operation on the free interface.
+        let second = OperationId::new();
+        let result = manager.start_wifi_connect(link_name, "HomeNetwork", &second).await.unwrap();
+        assert_eq!(result.state, ConnectionState::Validating);
+        assert!(result.changed);
+        let (_, _, stored_ssid) = wifi_link_row(&manager, link_name).await;
+        assert_eq!(stored_ssid, Some("HomeNetwork".to_string()));
+        let (state, cs_profile, cs_op, cs_ssid) = wifi_connection_row(&manager, link_name).await;
+        assert_eq!(state, "Validating");
+        assert_eq!(cs_profile, None);
+        assert_eq!(cs_op, Some(second.as_str().to_string()));
+        assert_eq!(cs_ssid, Some("HomeNetwork".to_string()));
+    }
+
+    #[tokio::test]
+    async fn wifi_connect_rejects_invalid_interface_names() {
+        let (manager, _dir) = create_test_manager().await;
+        for link_name in ["../x", "a/b", "a:b", "a b", ".", "..", "a\0b", &"i".repeat(16)] {
+            assert!(
+                matches!(
+                    manager.start_wifi_connect(link_name, "CafeNetwork", &OperationId::new()).await,
+                    Err(ApiError::InvalidArg)
+                ),
+                "interface name {link_name:?} must be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn vpn_connect_rejects_a_wifi_link() {
+        let (manager, _dir) = create_test_manager().await;
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+        save_test_profile(&manager, &profile_id).await;
+
+        let wifi = OperationId::new();
+        manager.start_wifi_connect("wlan0", "CafeNetwork", &wifi).await.unwrap();
+        assert!(manager.cancel_operation(&wifi).await.unwrap());
+
+        let vpn = OperationId::new();
+        assert!(matches!(
+            manager.start_connect("wlan0", &profile_id, &vpn).await,
+            Err(ApiError::Conflict)
+        ));
+        let link = manager.get_link("wlan0").await.unwrap();
+        assert_eq!(link.link_type, "wifi");
+        assert!(link.profile_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn migration_002_adds_ssid_to_an_existing_v1_database() {
+        let dir = tempdir().unwrap();
+        let path = dir.path();
+        let db_path = path.join(DEFAULT_DB_NAME);
+        {
+            let mut conn = Connection::open(&db_path).unwrap();
+            conn.execute("PRAGMA foreign_keys = ON", []).unwrap();
+            let tx = conn.transaction().unwrap();
+            StateManager::migration_001_initial(&tx).unwrap();
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (1, datetime('now'))",
+                [],
+            )
+            .unwrap();
+            for table in ["links", "connection_states"] {
+                tx.execute(&format!("ALTER TABLE {table} DROP COLUMN ssid"), [])
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let manager = StateManager::new(Some(path.to_str().unwrap().to_string())).await.unwrap();
+        let version: i32 = {
+            let conn = manager.conn.lock().await;
+            conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(version, SCHEMA_VERSION);
+        manager.start_wifi_connect("wlan0", "CafeNetwork", &OperationId::new()).await.unwrap();
+        let (_, _, ssid) = wifi_link_row(&manager, "wlan0").await;
+        assert_eq!(ssid, Some("CafeNetwork".to_string()));
+    }
+
+    #[tokio::test]
+    async fn wifi_running_operation_reconciles_as_lost_on_reopen() {
+        let (manager, dir) = create_test_manager().await;
+        let path = get_temp_path(&dir);
+        let op = OperationId::new();
+        manager.start_wifi_connect("wlan0", "CafeNetwork", &op).await.unwrap();
+        let events_before = wifi_event_count(&manager).await;
+        drop(manager);
+        let manager2 = StateManager::new(Some(path)).await.unwrap();
+
+        assert_eq!(
+            manager2.get_connection_state("wlan0").await.unwrap(),
+            ConnectionState::Disconnected
+        );
+        let events = connection_state_events_since(&manager2, events_before).await;
+        assert_eq!(events.len(), 1);
+        let payload = wifi_event_payload(&events[0]);
+        assert_eq!(payload.get("reason").unwrap(), &serde_json::json!("lost"));
+        assert!(!payload.contains_key("profile_id"));
+        assert_eq!(payload.get("operation_id").unwrap(), &serde_json::json!(op.as_str()));
+
+        // The interface is free after recovery: a new SSID connects.
+        let next = OperationId::new();
+        let result = manager2.start_wifi_connect("wlan0", "OtherNetwork", &next).await.unwrap();
+        assert_eq!(result.state, ConnectionState::Validating);
+        assert!(result.changed);
+    }
+
+    #[tokio::test]
+    async fn wifi_connect_rejects_invalid_args_accepts_long_ssid() {
+        let (manager, _dir) = create_test_manager().await;
+        let link_name = "wlan0";
+        let operation_id = OperationId::new();
+
+        assert!(matches!(
+            manager.start_wifi_connect(link_name, "", &operation_id).await,
+            Err(ApiError::InvalidArg)
+        ));
+        assert!(matches!(
+            manager.start_wifi_connect(link_name, "Cafe\0Network", &operation_id).await,
+            Err(ApiError::InvalidArg)
+        ));
+        assert!(matches!(
+            manager.start_wifi_connect("", "CafeNetwork", &operation_id).await,
+            Err(ApiError::InvalidArg)
+        ));
+
+        let long_ssid = "a".repeat(33);
+        let result = manager.start_wifi_connect(link_name, &long_ssid, &OperationId::new()).await;
+        assert!(result.is_ok(), "unexpected error: {:?}", result.err());
+
+        let empty_link_row: i64 = {
+            let conn = manager.conn.lock().await;
+            conn.query_row("SELECT COUNT(*) FROM links WHERE name = ''", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(empty_link_row, 0);
+    }
+
+    #[tokio::test]
+    async fn wifi_connect_transition_advances_single_event_no_profile_id() {
+        let (manager, _dir) = create_test_manager().await;
+        let link_name = "wlan0";
+        let ssid = "CafeNetwork";
+        let operation_id = OperationId::new();
+
+        let mut last_event_id = wifi_event_count(&manager).await;
+        manager.start_wifi_connect(link_name, ssid, &operation_id).await.unwrap();
+
+        let events = wifi_connection_events(&manager, last_event_id).await;
+        assert_eq!(events.len(), 1);
+        let payload = wifi_event_payload(&events[0]);
+        assert_eq!(payload.get("state").unwrap(), &serde_json::json!("Validating"));
+        assert!(!payload.contains_key("profile_id"));
+        assert_eq!(events[0].operation_id.as_deref(), Some(operation_id.as_str()));
+        last_event_id = wifi_event_count(&manager).await;
+
+        for state in [
+            ConnectionState::PreparingCredentials,
+            ConnectionState::StartingProvider,
+            ConnectionState::Connecting,
+            ConnectionState::ApplyingNetworkPolicy,
+            ConnectionState::Connected,
+        ] {
+            let result = manager.advance_state(link_name, state, &operation_id).await.unwrap();
+            assert_eq!(result.state, state);
+            assert!(result.changed);
+            let step_events = wifi_connection_events(&manager, last_event_id).await;
+            assert_eq!(step_events.len(), 1, "expected exactly one event for {state:?}");
+            let step_payload = wifi_event_payload(&step_events[0]);
+            assert_eq!(step_payload.get("state").unwrap(), &serde_json::json!(state.to_string()));
+            assert!(
+                !step_payload.contains_key("profile_id"),
+                "Wi-Fi events must not carry a profile_id key"
+            );
+            assert_eq!(
+                step_events[0].operation_id.as_deref(),
+                Some(operation_id.as_str())
+            );
+            last_event_id = wifi_event_count(&manager).await;
+        }
+
+        assert_eq!(
+            manager.get_connection_state(link_name).await.unwrap(),
+            ConnectionState::Connected
+        );
+    }
+
+    #[tokio::test]
+    async fn wifi_disconnect_noop_cancel_single_events_no_profile_id() {
+        let (manager, _dir) = create_test_manager().await;
+        let link_name = "wlan0";
+        let ssid = "CafeNetwork";
+
+        let connect = OperationId::new();
+        manager.start_wifi_connect(link_name, ssid, &connect).await.unwrap();
+        for state in [
+            ConnectionState::PreparingCredentials,
+            ConnectionState::StartingProvider,
+            ConnectionState::Connecting,
+            ConnectionState::ApplyingNetworkPolicy,
+            ConnectionState::Connected,
+        ] {
+            manager.advance_state(link_name, state, &connect).await.unwrap();
+        }
+        assert_eq!(
+            manager.get_connection_state(link_name).await.unwrap(),
+            ConnectionState::Connected
+        );
+
+        // Disconnect works for a Wi-Fi link (profile_id NULL): one event, no profile_id key.
+        let events_before = wifi_event_count(&manager).await;
+        let disconnect = OperationId::new();
+        let result = manager
+            .disconnect(link_name, DisconnectReason::Requested, &disconnect)
+            .await
+            .unwrap();
+        assert_eq!(result.state, ConnectionState::Disconnected);
+        assert!(result.changed);
+        let events = wifi_connection_events(&manager, events_before).await;
+        assert_eq!(events.len(), 1);
+        let payload = wifi_event_payload(&events[0]);
+        assert_eq!(payload.get("state").unwrap(), &serde_json::json!("Disconnected"));
+        assert_eq!(payload.get("reason").unwrap(), &serde_json::json!("requested"));
+        assert!(!payload.contains_key("profile_id"));
+        assert_eq!(events[0].operation_id.as_deref(), Some(disconnect.as_str()));
+        assert_eq!(
+            manager.get_connection_state(link_name).await.unwrap(),
+            ConnectionState::Disconnected
+        );
+        let events_before = wifi_event_count(&manager).await;
+
+        // Repeated disconnect on Disconnected is an idempotent no-op: success, no new event.
+        let second_disconnect = OperationId::new();
+        let result = manager
+            .disconnect(link_name, DisconnectReason::Requested, &second_disconnect)
+            .await
+            .unwrap();
+        assert_eq!(result.state, ConnectionState::Disconnected);
+        assert!(!result.changed);
+        assert_eq!(wifi_event_count(&manager).await, events_before);
+        assert!(wifi_connection_events(&manager, events_before).await.is_empty());
+
+        // Cancel of the completed connect token: accepted=false, no event.
+        assert!(!manager.cancel_operation(&connect).await.unwrap());
+        assert_eq!(wifi_event_count(&manager).await, events_before);
+
+        // Cancel of a running Wi-Fi connect: accepted=true, exactly one cancelled event.
+        let running = OperationId::new();
+        manager.start_wifi_connect(link_name, ssid, &running).await.unwrap();
+        assert_eq!(
+            manager.get_connection_state(link_name).await.unwrap(),
+            ConnectionState::Validating
+        );
+        let cancel_events_before = wifi_event_count(&manager).await;
+        assert!(manager.cancel_operation(&running).await.unwrap());
+        let cancel_events = wifi_connection_events(&manager, cancel_events_before).await;
+        assert_eq!(cancel_events.len(), 1);
+        let cancel_payload = wifi_event_payload(&cancel_events[0]);
+        assert_eq!(cancel_payload.get("state").unwrap(), &serde_json::json!("Disconnected"));
+        assert_eq!(cancel_payload.get("reason").unwrap(), &serde_json::json!("cancelled"));
+        assert!(!cancel_payload.contains_key("profile_id"));
+        assert_eq!(cancel_events[0].operation_id.as_deref(), Some(running.as_str()));
+        assert_eq!(
+            manager.get_connection_state(link_name).await.unwrap(),
+            ConnectionState::Disconnected
+        );
+        // Idempotent cancel: no second event; {accepted:false} is not an error (EVENTS §5.2).
+        assert!(!manager.cancel_operation(&running).await.unwrap());
+        assert_eq!(wifi_event_count(&manager).await - cancel_events_before, 1);
     }
 
     async fn save_test_profile(manager: &StateManager, profile_id: &ProfileId) {

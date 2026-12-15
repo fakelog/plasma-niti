@@ -383,6 +383,8 @@ impl fmt::Display for DisconnectReason {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StateChange {
     pub link_name: String,
+    /// Absent for Wi-Fi links (no Niti profile); omitted from the serialized payload.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<ProfileId>,
     pub state: ConnectionState,
     pub operation_id: Option<OperationId>,
