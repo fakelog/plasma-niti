@@ -309,7 +309,8 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
     }
 
     use niti_secrets::user::{self, network_manager::Target};
-    let service = user::Broker::register(broker, uid).await.unwrap();
+    let local = Builder::address(address).build().await.unwrap();
+    let service = user::Broker::register(&local, uid).await.unwrap();
     let networkd = Builder::address(address).build().await.unwrap();
     let link = Link::default();
     let ethernet = Link::default();
@@ -323,14 +324,14 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
     iwd.object_server().at("/station", Station).await.unwrap();
     let daemon = Builder::address(address).build().await.unwrap();
     daemon.request_name("org.niti.v1").await.unwrap();
-    let api = zbus::Proxy::new(&daemon, broker.unique_name().unwrap(), user::PATH, user::INTERFACE)
+    let api = zbus::Proxy::new(&daemon, local.unique_name().unwrap(), user::PATH, user::INTERFACE)
         .await.unwrap();
     server.at("/a10", Active {
         case: "ok", state: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(2)),
         observed: std::sync::Mutex::new(None),
     }).await.unwrap();
     for id in ["revoked", "expiry", "after-open", "conflict", "networkd", "iwd", "takeover",
-               "pending", "failed", "connected"] {
+               "pending", "failed"] {
         *device.active.lock().unwrap() = None;
         let grant = Authorization::granted();
         let operation = service.admit_wifi(id, user.unique_name().unwrap().clone(), &grant, 10000,
@@ -422,27 +423,94 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
             assert_eq!(run.await, Err(Failure::AuthRequired));
             continue;
         }
-        if id == "failed" {
-            response.send(Err(zbus::fdo::Error::AccessDenied(String::new()))).unwrap();
-        } else {
-            let agent = zbus::Proxy::new(&provider, name.as_str(), "/org/freedesktop/NetworkManager/SecretAgent",
-                "org.freedesktop.NetworkManager.SecretAgent").await.unwrap();
-            let path: zbus::OwnedObjectPath = PATH.try_into().unwrap();
-            let data: Reply = agent.call("GetSecrets", &(Saved.get_settings(), path, SECURITY,
-                Vec::<String>::new(), 1u32)).await.unwrap();
-            assert!(data[SECURITY]["psk"].downcast_ref::<&str>().unwrap() == "synthetic-confirmed");
-            *device.active.lock().unwrap() = Some("/a10");
-            response.send(Ok("/a10".try_into().unwrap())).unwrap();
+        response.send(Err(zbus::fdo::Error::AccessDenied(String::new()))).unwrap();
+        assert_eq!(run.await, Err(Failure::ServiceUnavailable));
+        store.apply(|bytes| {
+            assert!(bytes == before);
+            Ok(())
+        }).unwrap();
+    }
+
+    use user::wifi_session;
+    let endpoint = address.to_owned();
+    let (opened, mut connections) = tokio::sync::mpsc::unbounded_channel();
+    wifi_session::register(broker, uid, uid, move || {
+        let endpoint = endpoint.clone();
+        let opened = opened.clone();
+        async move {
+            let dedicated = Builder::address(endpoint.as_str()).build().await?;
+            opened.send(()).unwrap();
+            Ok(dedicated)
         }
-        let outcome = run.await;
-        if id == "failed" {
-            assert_eq!(outcome, Err(Failure::ServiceUnavailable));
-            store.apply(|bytes| {
-                assert!(bytes == before);
-                Ok(())
-            }).unwrap();
-        } else {
-            outcome.unwrap();
+    }).await.unwrap();
+    let destination = broker.unique_name().unwrap();
+    let control = zbus::Proxy::new(&daemon, destination, wifi_session::PATH, wifi_session::INTERFACE)
+        .await.unwrap();
+    let foreign = zbus::Proxy::new(user, destination, wifi_session::PATH, wifi_session::INTERFACE)
+        .await.unwrap();
+    let api = zbus::Proxy::new(&daemon, destination, user::PATH, user::INTERFACE).await.unwrap();
+    for id in ["early", "lost", "expired", "cancel", "connected"] {
+        let selected: zbus::OwnedObjectPath = DEVICE.try_into().unwrap();
+        let prepare = (id, user.unique_name().unwrap().as_str(), UUID, "Lab", selected, 10000u64);
+        assert!(foreign.call::<_, _, u64>("Prepare", &prepare).await.is_err());
+        let slot: u64 = control.call("Prepare", &prepare).await.unwrap();
+        let request = (slot, id);
+        assert!(control.call::<_, _, u64>("Prepare", &prepare).await.is_err());
+        assert!(foreign.call::<_, _, ()>("Cancel", &request).await.is_err());
+        assert!(control.call::<_, _, ()>("Run", &(slot, "different")).await.is_err());
+        if id == "early" {
+            control.call::<_, _, ()>("Cancel", &request).await.unwrap();
+            assert!(api.call::<_, _, zbus::OwnedFd>("Open", &request).await.is_err());
+            assert!(control.call::<_, _, ()>("Run", &request).await.is_err());
+            continue;
         }
+        if id == "lost" || id == "expired" {
+            let run = control.call::<_, _, ()>("Run", &request);
+            tokio::pin!(run);
+            tokio::select! {
+                outcome = &mut run => panic!("Run completed before Open: {outcome:?}"),
+                ready = connections.recv() => ready.unwrap(),
+            }
+            let expected = if id == "lost" {
+                daemon.release_name("org.niti.v1").await.unwrap();
+                daemon.request_name("org.niti.v1").await.unwrap();
+                "org.niti.UserWifi1.Error.Denied"
+            } else {
+                tokio::time::pause();
+                tokio::time::advance(std::time::Duration::from_secs(10)).await;
+                tokio::time::resume();
+                "org.niti.UserWifi1.Error.Unavailable"
+            };
+            assert!(matches!(run.await, Err(zbus::Error::MethodError(name, _, _))
+                if name.as_str() == expected), "{id}");
+            assert!(api.call::<_, _, zbus::OwnedFd>("Open", &request).await.is_err());
+            continue;
+        }
+        let writer: zbus::OwnedFd = api.call("Open", &request).await.unwrap();
+        fs::File::from(std::os::fd::OwnedFd::from(writer)).write_all(b"synthetic-confirmed").unwrap();
+        let run = control.call::<_, _, ()>("Run", &request);
+        tokio::pin!(run);
+        let (name, response) = tokio::select! {
+            outcome = &mut run => panic!("activation missing: {outcome:?}"),
+            call = activations.recv() => call.unwrap(),
+        };
+        assert_eq!(name, registrations.try_recv().unwrap());
+        assert!(control.call::<_, _, ()>("Run", &request).await.is_err());
+        if id == "cancel" {
+            control.call::<_, _, ()>("Cancel", &request).await.unwrap();
+            assert!(matches!(run.await, Err(zbus::Error::MethodError(name, _, _))
+                if name.as_str() == "org.niti.UserWifi1.Error.Cancelled"));
+            continue;
+        }
+        let agent = zbus::Proxy::new(&provider, name.as_str(), "/org/freedesktop/NetworkManager/SecretAgent",
+            "org.freedesktop.NetworkManager.SecretAgent").await.unwrap();
+        let path: zbus::OwnedObjectPath = PATH.try_into().unwrap();
+        let data: Reply = agent.call("GetSecrets", &(Saved.get_settings(), path, SECURITY,
+            Vec::<String>::new(), 1u32)).await.unwrap();
+        assert!(data[SECURITY]["psk"].downcast_ref::<&str>().unwrap() == "synthetic-confirmed");
+        *device.active.lock().unwrap() = Some("/a10");
+        response.send(Ok("/a10".try_into().unwrap())).unwrap();
+        run.await.unwrap();
+        assert!(control.call::<_, _, ()>("Run", &request).await.is_err());
     }
 }

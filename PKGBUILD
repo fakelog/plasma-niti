@@ -55,13 +55,15 @@ source=("git+${url}.git#commit=${_commit}")
 sha256sums=('SKIP')
 
 _build_niti() {
-    cargo build --release --locked --workspace --features trust-arch --target-dir "${srcdir}/target"
+    cargo build --release --locked --workspace --features trust-arch,niti-secrets/secret-service --target-dir "${srcdir}/target"
 }
 
 _package_niti() {
-    local binaries=(niti-helper niti-daemon niti-system-agent niti-trust-store niti-trust-session)
+    local binaries=(niti-helper niti-daemon niti-system-agent niti-trust-store niti-trust-session niti-user-session)
     install -Dm644 systemd/org.niti.TrustLauncher1.desktop "${pkgdir}/etc/xdg/autostart/org.niti.TrustLauncher1.desktop"
+    install -Dm644 systemd/org.niti.UserSecret1.desktop "${pkgdir}/etc/xdg/autostart/org.niti.UserSecret1.desktop"
     install -Dm644 dbus/org.niti.TrustLauncher1.conf "${pkgdir}/usr/share/dbus-1/system.d/org.niti.TrustLauncher1.conf"
+    install -Dm644 dbus/org.niti.UserSecret1.conf "${pkgdir}/usr/share/dbus-1/system.d/org.niti.UserSecret1.conf"
     install -Dm644 systemd/niti-trust-tmpfiles.conf "${pkgdir}/usr/lib/tmpfiles.d/niti-trust.conf"
     local binary
     for binary in "${binaries[@]}"; do

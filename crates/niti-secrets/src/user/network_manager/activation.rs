@@ -43,7 +43,7 @@ fn path(fields: &Fields, name: &str) -> Option<OwnedObjectPath> {
 }
 
 impl Activation {
-    pub async fn bind(bus: &Connection, profile: &Profile, device: OwnedObjectPath)
+    pub async fn bind(bus: &Connection, profile: &mut Profile, device: OwnedObjectPath)
         -> Result<(Self, super::ownership::Snapshot, Changes), Failure>
     {
         let activation = Self {

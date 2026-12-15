@@ -82,6 +82,11 @@ impl Operation {
         Ok(())
     }
 
+    #[cfg(feature = "secret-service")]
+    pub(crate) async fn invalidated(&mut self) {
+        self.changes.next().await;
+    }
+
     pub(crate) fn changes(self) -> impl Stream<Item = ()> + Send {
         self.changes
     }

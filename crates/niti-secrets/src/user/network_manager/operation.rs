@@ -1,5 +1,5 @@
 use super::{Agent, Failure, UserChannel};
-use crate::{user::{Broker, Registration}, Authorization};
+use crate::{operation::Operation, user::{Broker, Registration}, Authorization};
 use std::future::Future;
 use tokio::sync::{oneshot, watch};
 use zbus::{names::OwnedUniqueName, Connection, OwnedObjectPath};
@@ -40,6 +40,37 @@ impl WifiOperation {
         self.registration.slot()
     }
 
+    pub(in crate::user) fn deadline(&self) -> tokio::time::Instant {
+        self.registration.deadline
+    }
+
+    pub(in crate::user) fn revoked(&self) -> impl Future<Output = ()> + 'static {
+        let mut authorization = self.authorization.clone();
+        async move { let _ = authorization.changed().await; }
+    }
+
+    pub(in crate::user) async fn run_bound(
+        mut self,
+        dedicated: Connection,
+        mut identity: Operation,
+    ) -> Result<(), Failure> {
+        let channel = tokio::select! {
+            biased;
+            _ = identity.invalidated() => return Err(Failure::AuthRequired),
+            channel = self.wait_open() => channel?,
+        };
+        self.activate(dedicated, channel, |_, _, _| identity.verify()).await
+    }
+
+    async fn wait_open(&mut self) -> Result<UserChannel, Failure> {
+        tokio::select! {
+            biased;
+            _ = self.authorization.changed() => Err(Failure::AuthRequired),
+            _ = tokio::time::sleep_until(self.registration.deadline) => Err(Failure::ServiceUnavailable),
+            channel = &mut self.channel => channel.map_err(|_| Failure::AuthRequired),
+        }
+    }
+
     /// The trusted policy must hold exclusive ownership until the operation ends.
     pub async fn run<F>(
         mut self,
@@ -49,9 +80,21 @@ impl WifiOperation {
     where
         F: Future<Output = Result<(), Failure>>,
     {
+        let channel = self.wait_open().await?;
+        self.activate(dedicated, channel, authorize).await
+    }
+
+    async fn activate<F>(
+        mut self,
+        dedicated: Connection,
+        channel: UserChannel,
+        authorize: impl FnOnce(OwnedUniqueName, OwnedObjectPath, OwnedObjectPath) -> F,
+    ) -> Result<(), Failure>
+    where
+        F: Future<Output = Result<(), Failure>>,
+    {
         let (confirm, confirmation) = oneshot::channel();
         let prepare = async {
-            let channel = self.channel.await.map_err(|_| Failure::AuthRequired)?;
             Agent::register_checked(dedicated.clone(), self.target.provider_uid, &self.target.uuid,
                 &self.target.ssid, self.target.device.clone(), channel, confirmation, authorize).await
         };

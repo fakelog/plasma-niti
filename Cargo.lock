@@ -491,6 +491,7 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "futures",
+ "nix",
  "pkg-config",
  "rustix",
  "tempfile",

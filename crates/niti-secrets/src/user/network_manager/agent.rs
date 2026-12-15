@@ -73,7 +73,7 @@ impl Agent {
         let mut profile = Profile::bind(&connection, provider_uid, uuid, ssid).await?;
         let owner = profile.owner.clone();
         authorize(owner.clone(), profile.path.clone(), device.clone()).await?;
-        let (activation, initial, mut changes) = Activation::bind(&connection, &profile, device).await?;
+        let (activation, initial, mut changes) = Activation::bind(&connection, &mut profile, device).await?;
         let state = Arc::new(Mutex::new(State::Finished));
         let service = Service {
             owner: owner.clone(),

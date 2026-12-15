@@ -18,14 +18,16 @@ class TrustPackage(unittest.TestCase):
         ).splitlines()
         self.assertEqual(invocation[0], "build")
         self.assertIn("--workspace", invocation)
-        self.assertIn("trust-arch", invocation[invocation.index("--features") + 1].split(","))
+        features = invocation[invocation.index("--features") + 1].split(",")
+        self.assertIn("trust-arch", features)
+        self.assertIn("niti-secrets/secret-service", features)
 
     def test_session_and_policy_ship_together(self):
         work = Path(tempfile.mkdtemp(prefix="trust-stage-"))
         release = work / "target/release"
         release.mkdir(parents=True)
         common = {"niti-helper", "niti-trust-store", "niti-system-agent", "niti-daemon"}
-        for binary in common | {"niti-trust-session"}:
+        for binary in common | {"niti-trust-session", "niti-user-session"}:
             (release / binary).write_text(binary)
         stage = work / "arch"
         subprocess.run(
@@ -41,11 +43,23 @@ class TrustPackage(unittest.TestCase):
         self.assertEqual(launcher["Exec"], "/usr/lib/niti/niti-trust-session")
         self.assertEqual(launcher["TryExec"], launcher["Exec"])
         self.assertTrue((stage / launcher["Exec"].lstrip("/")).is_file())
+        user_autostart = "etc/xdg/autostart/org.niti.UserSecret1.desktop"
+        user_entry = configparser.ConfigParser(interpolation=None)
+        user_entry.read(stage / user_autostart)
+        user_session = user_entry["Desktop Entry"]
+        self.assertEqual(user_session["OnlyShowIn"], "KDE;")
+        self.assertEqual(user_session["Exec"], "/usr/lib/niti/niti-user-session")
+        self.assertEqual(user_session["TryExec"], user_session["Exec"])
+        self.assertTrue((stage / user_session["Exec"].lstrip("/")).is_file())
         expected.update({
             autostart: (ROOT / "systemd/org.niti.TrustLauncher1.desktop").read_bytes(),
+            user_autostart: (ROOT / "systemd/org.niti.UserSecret1.desktop").read_bytes(),
             "usr/lib/niti/niti-trust-session": b"niti-trust-session",
+            "usr/lib/niti/niti-user-session": b"niti-user-session",
             "usr/share/dbus-1/system.d/org.niti.TrustLauncher1.conf":
                 (ROOT / "dbus/org.niti.TrustLauncher1.conf").read_bytes(),
+            "usr/share/dbus-1/system.d/org.niti.UserSecret1.conf":
+                (ROOT / "dbus/org.niti.UserSecret1.conf").read_bytes(),
             "usr/lib/tmpfiles.d/niti-trust.conf":
                 (ROOT / "systemd/niti-trust-tmpfiles.conf").read_bytes(),
         })

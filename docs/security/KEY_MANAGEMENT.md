@@ -198,8 +198,10 @@ stdin (`-passin stdin`); NUL, CR и LF в нём отклоняются до в�
 - **Secret API**: диспетчеризация проверена с двумя тестовыми брокерами.
   Внутренний [UserSecret1](../api/CURRENT.md#6-внутренняя-граница-пользовательских-секретов)
   выдаёт демону только записывающий конец канала. Чтение остаётся в процессе
-  пользователя. Доступ Python к Secret Service не означает подключения штатного брокера
-  ([MED-127](https://linear.app/medusium/issue/MED-127)). В поставке
+  пользователя. `niti-user-session` ([MED-127](https://linear.app/medusium/issue/MED-127))
+  принимает решение о допуске только от проверенного владельца `org.niti.v1`
+  с UID `niti`. Он не запускает `pkexec` и не выполняет `SetTrust`.
+  Доступ Python к Secret Service не проходит через этот процесс. В поставке
   `AuthorizeSecret` после авторизации возвращает `NotInstalled` до подключения
   политики операций ([MED-128](https://linear.app/medusium/issue/MED-128)).
 

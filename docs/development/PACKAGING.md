@@ -50,6 +50,7 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
 | `niti-daemon` (M1) | `/usr/lib/niti/niti-daemon` | `cargo build --release --locked --workspace`, `systemd/niti-daemon.service` → юнит; `dbus/org.niti.v1.service` + `dbus/org.niti.v1.conf` |
 | `niti-system-agent` (M1) | `/usr/lib/niti/niti-system-agent` | `systemd/niti-system-agent.service` → юнит; `dbus/org.niti.SystemAgent.service` + `dbus/org.niti.SystemAgent.conf` |
 | `niti-trust-store` (M3, только чтение) | `/usr/lib/niti/niti-trust-store`; `/usr/lib/systemd/system/niti-trust-store.service`; `/usr/share/dbus-1/system.d/org.niti.TrustStore1.conf`; `/usr/share/dbus-1/system-services/org.niti.TrustStore1.service` | Отдельный бинарник из `crates/niti-system-agent/Cargo.toml`. Учётная запись `niti-trust` объявлена в `/usr/lib/sysusers.d/niti.conf`. |
+| `niti-user-session` (MED-127, непривилегированный получатель сеанса) | `/usr/lib/niti/niti-user-session`; `/etc/xdg/autostart/org.niti.UserSecret1.desktop`; `/usr/share/dbus-1/system.d/org.niti.UserSecret1.conf` | Отдельный бинарник из `crates/niti-secrets/Cargo.toml` (`[[bin]] niti-user-session`, включается фичей `secret-service`, не фичей демона). Собирается `_build_niti` с `--features trust-arch,niti-secrets/secret-service`; `_package_niti` ставит бинарник (0755), KDE XDG Autostart и политику шины. Запуск от непривилегированного пользователя сеанса, не root и без аргументов. |
 | Перевод `tr` `.mo` | `/usr/share/locale/tr/LC_MESSAGES/plasma_applet_org.kde.plasma.networkmanagement.mo` | имя пакета `networkmanagement`; `plasma_applet_org.kde.plasma.networkd.mo` — только alias перевода, не ID установки/удаления |
 | Политика polkit M0 (переходная) | `/usr/share/polkit-1/actions/org.kde.niti.helper.policy` | actions `vpn`, `vpn.read`, `cert`, `cert.read`, `trust`, `trust.read` (argv1-группы helper) |
 | Политика polkit M1 (текущая граница API) | `/usr/share/polkit-1/actions/org.niti.v1.policy` | 12 действий `org.niti.v1.*` по операции; `credential.trust` — `auth_admin`, остальные записи — `auth_admin_keep`, чтения без polkit, `owner` `unix-user:niti`; проверка `crates/niti-daemon/tests/polkit_live.rs` (`#[ignore]`, без песочницы пропускается) |
@@ -103,6 +104,27 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
   до резервирования. Привязку к исходникам выпуска выполняет release workflow.
   Для поставки требуются `bubblewrap`, `ca-certificates-utils`, первичная
   подготовка журнала и запуск получателя в активном локальном сеансе.
+  `niti-user-session` — непривилегированный получатель сеанса для
+  [MED-127](https://linear.app/medusium/issue/MED-127) (интерфейсы
+  `org.niti.UserSecret1` и `org.niti.UserWifi1` по контракту
+  [CURRENT.md](../api/CURRENT.md#61-управление-сеансовой-операцией-wi-fi)).
+  В рецепте Arch `_build_niti` собирает workspace с
+  `--features trust-arch,niti-secrets/secret-service` (проверка отсутствия
+  прямой зависимости демона от `libsecret` — `readelf -d` для release-бинарника),
+  `_package_niti` ставит в `pkgdir` `/usr/lib/niti/niti-user-session` (0755),
+  [XDG Autostart для KDE](../../systemd/org.niti.UserSecret1.desktop) в
+  `/etc/xdg/autostart/org.niti.UserSecret1.desktop` (OnlyShowIn=KDE, Exec/TryExec
+  `/usr/lib/niti/niti-user-session`) и политику шины
+  [org.niti.UserSecret1.conf](../../dbus/org.niti.UserSecret1.conf) в
+  `/usr/share/dbus-1/system.d/org.niti.UserSecret1.conf`. Префикс владения —
+  `org.niti.UserSecret1` (имя процесса `org.niti.UserSecret1.u<uid>`); политика
+  разрешает демону `niti` только `Open` на `/org/niti/UserSecret1`
+  (интерфейс `org.niti.UserSecret1`) и `Prepare`/`Run`/`Cancel` на
+  `/org/niti/UserWifi1` (интерфейс `org.niti.UserWifi1`). Другим вызовам на
+  префикс отказано. Запуск — только непривилегированный пользователь сеанса
+  (не root, uid равен euid, без аргументов), отдельная учётная запись `niti`
+  отлична от пользователя. Запуск не повышает права и сам не включает Wi-Fi
+  через `Secret.AuthorizeSecret`.
   [Политика получателя](../../dbus/org.niti.TrustLauncher1.conf) пока
   проверяется только на приватной шине. Она разрешает владение именами
   с префиксом `org.niti.TrustLauncher1`, а вызовы `Ready` и `Launch` —

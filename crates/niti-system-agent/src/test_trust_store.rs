@@ -506,6 +506,52 @@ async fn every_store_method_denies_a_mismatched_uid_on_the_private_bus() {
 }
 
 #[tokio::test]
+async fn user_secret_policy_limits_methods_on_the_unique_session_owner() {
+    struct Writer;
+    #[interface(name = "org.niti.UserSecret1")]
+    impl Writer {
+        fn open(&self) {}
+        fn run(&self) {}
+    }
+    struct Wifi;
+    #[interface(name = "org.niti.UserWifi1")]
+    impl Wifi {
+        fn prepare(&self) {}
+        fn run(&self) {}
+        fn cancel(&self) {}
+        fn open(&self) {}
+    }
+
+    let uid = nix::unistd::Uid::current().as_raw();
+    let name = format!("org.niti.UserSecret1.u{uid}");
+    for authorized in [true, false] {
+        let role = if authorized { uid.to_string() } else if uid == 0 { "nobody".into() } else { "root".into() };
+        let policy = include_str!("../../../dbus/org.niti.UserSecret1.conf")
+            .replace("user=\"niti\"", &format!("user=\"{role}\""))
+            .replace("<busconfig>", r#"<busconfig><policy context="default">
+                <deny own="*"/>
+                <deny send_type="method_call"/>
+                <allow send_destination="org.freedesktop.DBus"/>
+                </policy>"#);
+        let bus = PrivateBus::start_with_policy(Some(&policy));
+        let server = connect(&bus.address()).await;
+        let client = connect(&bus.address()).await;
+        server.object_server().at("/org/niti/UserSecret1", Writer).await.unwrap();
+        server.object_server().at("/org/niti/UserWifi1", Wifi).await.unwrap();
+        server.request_name(name.as_str()).await.unwrap();
+        let owner = server.unique_name().unwrap().as_str();
+        let writer = Proxy::new(&client, owner, "/org/niti/UserSecret1", "org.niti.UserSecret1").await.unwrap();
+        let wifi = Proxy::new(&client, owner, "/org/niti/UserWifi1", "org.niti.UserWifi1").await.unwrap();
+        for (proxy, method) in [(&writer, "Open"), (&wifi, "Prepare"), (&wifi, "Run"), (&wifi, "Cancel")] {
+            let reply = proxy.call::<_, _, ()>(method, &()).await;
+            if authorized { reply.unwrap(); } else { assert_denied(reply); }
+        }
+        assert_denied(writer.call::<_, _, ()>("Run", &()).await);
+        assert_denied(wifi.call::<_, _, ()>("Open", &()).await);
+    }
+}
+
+#[tokio::test]
 async fn launcher_policy_routes_only_daemon_calls_to_the_unique_owner() {
     struct Receiver;
     #[interface(name = "org.niti.TrustLauncher1")]
