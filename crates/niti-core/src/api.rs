@@ -133,6 +133,11 @@ impl DaemonApi {
             .await
     }
 
+    /// Read-only lookup of an existing operation token: (kind, target_id).
+    pub async fn operation_record(&self, operation_id: &OperationId) -> Result<Option<(String, String)>> {
+        self.state.operation_record(operation_id).await
+    }
+
     /// Advance a connect operation to the next state
     /// Only valid for a running 'connect' operation on the same link
     pub async fn advance_state(

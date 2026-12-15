@@ -10,7 +10,6 @@ pub use service::{Broker, Registration, INTERFACE, PATH};
 pub mod network_manager;
 #[cfg(feature = "secret-service")]
 pub mod wifi_session;
-#[cfg(feature = "secret-service")]
 pub mod client;
 
 pub struct UserChannel {

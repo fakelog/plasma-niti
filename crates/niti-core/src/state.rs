@@ -22,7 +22,7 @@ fn has_control_chars(s: &str) -> bool {
 
 /// Linux interface name rule (dev_valid_name): non-empty, shorter than
 /// IFNAMSIZ, not "." or "..", no '/', ':', NUL or whitespace.
-fn valid_interface_name(name: &str) -> bool {
+pub fn valid_interface_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     !bytes.is_empty()
         && bytes.len() < 16
@@ -1707,6 +1707,18 @@ impl StateManager {
             state: ConnectionState::Disconnected,
             changed: true,
         })
+    }
+
+    /// Read-only lookup of an existing operation token: (kind, target_id).
+    pub async fn operation_record(&self, operation_id: &OperationId) -> Result<Option<(String, String)>> {
+        let conn = self.conn.lock().await;
+        conn.query_row(
+            "SELECT operation_kind, target_id FROM operations WHERE id = ?",
+            params![operation_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| ApiError::Failed)
     }
 
     /// A late broker failure cannot roll back a different or completed operation.

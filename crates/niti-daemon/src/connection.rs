@@ -26,7 +26,7 @@ pub struct Registry {
 
 struct Target {
     link: String,
-    profile: ProfileId,
+    profile: Option<ProfileId>,
     registration: Option<Registration>,
     cancel: tokio::sync::oneshot::Sender<()>,
 }
@@ -67,7 +67,7 @@ impl Registry {
         let (cancel, cancelled) = tokio::sync::oneshot::channel();
         let mut target = Target {
             link: link.to_owned(),
-            profile: profile.id.clone(),
+            profile: Some(profile.id.clone()),
             registration: None,
             cancel,
         };
@@ -97,6 +97,21 @@ impl Registry {
         })();
         targets.insert(operation.to_string(), target);
         Ok(Some(Preparation { admission, cancelled }))
+    }
+
+    pub(crate) async fn hold_wifi(&self, link: &str, operation: &OperationId) -> tokio::sync::oneshot::Receiver<()> {
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        self.targets.lock().await.insert(operation.to_string(), Target {
+            link: link.to_owned(),
+            profile: None,
+            registration: None,
+            cancel,
+        });
+        cancelled
+    }
+
+    pub(crate) async fn release(&self, operation: &OperationId) {
+        self.targets.lock().await.remove(operation.as_str());
     }
 
     pub(crate) async fn finish_credentials(&self, id: &OperationId) -> bool {
@@ -619,7 +634,7 @@ impl ConnectionApi {
 
         let target = if accepted { targets.remove(operation_id) } else { None };
         drop(targets);
-        let typed_profile_id = target.map(|target| {
+        let typed_profile_id = target.and_then(|target| {
             let _ = target.cancel.send(());
             target.profile
         });

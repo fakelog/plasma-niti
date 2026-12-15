@@ -7,6 +7,7 @@ pub mod events;
 pub mod other;
 pub mod profile;
 pub mod sfera;
+pub mod wifi;
 
 use std::{env, error::Error, sync::Arc};
 
@@ -14,7 +15,11 @@ use authorization::Authorizer;
 use connection::ConnectionApi;
 use events::EventPublisher;
 use niti_core::{AgentClientConfig, DaemonApi, StateManager};
-use other::{trust::TrustCoordinator, CredentialApi, DiagnosticsApi, PolicyApi, SecretApi};
+use other::{
+    secrets::{Broker, Operations},
+    trust::TrustCoordinator,
+    CredentialApi, DiagnosticsApi, PolicyApi, SecretApi,
+};
 use profile::ProfileApi;
 use zbus::{connection::Builder, object_server::SignalEmitter};
 
@@ -32,7 +37,28 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         AgentClientConfig::default(),
         proxy,
     ));
-    serve(connection, api, agent, authorizer, "M1".to_string()).await
+    let daemon_uid = rustix::process::geteuid().as_raw();
+    let sessions = Arc::new(wifi::SessionBrokers::new());
+    let user: Arc<dyn Broker> = sessions.clone();
+    let machine: Arc<dyn Broker> = Arc::new(wifi::UnavailableMachine);
+    let operations = Some(Operations::new(user, machine));
+    let provider = Arc::new(wifi::nm::NetworkManager::new(connection.clone()));
+    register_interfaces_with_wifi(
+        connection,
+        api,
+        agent,
+        authorizer,
+        "M1".to_string(),
+        operations,
+        Some(wifi::WifiConfig {
+            sessions,
+            daemon_uid,
+            provider,
+        }),
+    )
+    .await?;
+    std::future::pending::<()>().await;
+    Ok(())
 }
 
 pub async fn serve(
@@ -54,6 +80,21 @@ pub async fn register_interfaces(
     authorizer: Authorizer,
     milestone: String,
     operations: Option<other::secrets::Operations>,
+) -> Result<(), Box<dyn Error>> {
+    register_interfaces_with_wifi(
+        connection, api, agent, authorizer, milestone, operations, None,
+    )
+    .await
+}
+
+pub async fn register_interfaces_with_wifi(
+    connection: zbus::Connection,
+    api: Arc<DaemonApi>,
+    agent: Arc<dyn niti_core::AgentClient>,
+    authorizer: Authorizer,
+    milestone: String,
+    operations: Option<other::secrets::Operations>,
+    wifi: Option<wifi::WifiConfig>,
 ) -> Result<(), Box<dyn Error>> {
     let emitter = SignalEmitter::new(&connection, OBJECT_PATH)?;
 
@@ -91,7 +132,7 @@ pub async fn register_interfaces(
         authorizer: authorizer.clone(),
         milestone,
         publisher: publisher.clone(),
-        cancellation_registry,
+        cancellation_registry: cancellation_registry.clone(),
     };
     connection
         .object_server()
@@ -99,9 +140,9 @@ pub async fn register_interfaces(
         .await?;
     connection.object_server().at(OBJECT_PATH, profile).await?;
     #[cfg(feature = "trust-arch")]
-    let trust = TrustCoordinator::startup_arch(api, publisher, &connection).await?;
+    let trust = TrustCoordinator::startup_arch(api.clone(), publisher.clone(), &connection).await?;
     #[cfg(not(feature = "trust-arch"))]
-    let trust = TrustCoordinator::new(api, publisher, None);
+    let trust = TrustCoordinator::new(api.clone(), publisher.clone(), None);
     connection
         .object_server()
         .at(
@@ -119,10 +160,24 @@ pub async fn register_interfaces(
             OBJECT_PATH,
             SecretApi {
                 authorizer: authorizer.clone(),
-                operations,
+                operations: operations.clone(),
             },
         )
         .await?;
+    if let (Some(operations), Some(config)) = (operations, wifi) {
+        let wifi = wifi::WifiApi {
+            api: api.clone(),
+            authorizer: authorizer.clone(),
+            provider: config.provider,
+            operations,
+            sessions: config.sessions,
+            registry: cancellation_registry,
+            publisher: publisher.clone(),
+            connection: connection.clone(),
+            daemon_uid: config.daemon_uid,
+        };
+        connection.object_server().at(OBJECT_PATH, wifi).await?;
+    }
     connection
         .object_server()
         .at(OBJECT_PATH, PolicyApi { authorizer })
