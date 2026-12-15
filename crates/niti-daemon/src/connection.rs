@@ -20,15 +20,15 @@ use crate::{
 
 #[derive(Clone, Default)]
 pub struct Registry {
-    targets: Arc<tokio::sync::Mutex<HashMap<String, Target>>>,
+    pub(crate) targets: Arc<tokio::sync::Mutex<HashMap<String, Target>>>,
     secrets: Option<Operations>,
 }
 
-struct Target {
-    link: String,
-    profile: ProfileId,
-    registration: Option<Registration>,
-    cancel: tokio::sync::oneshot::Sender<()>,
+pub(crate) struct Target {
+    pub(crate) link: String,
+    pub(crate) profile: Option<ProfileId>,
+    pub(crate) registration: Option<Registration>,
+    pub(crate) cancel: tokio::sync::oneshot::Sender<()>,
 }
 
 pub(crate) struct Preparation {
@@ -67,7 +67,7 @@ impl Registry {
         let (cancel, cancelled) = tokio::sync::oneshot::channel();
         let mut target = Target {
             link: link.to_owned(),
-            profile: profile.id.clone(),
+            profile: Some(profile.id.clone()),
             registration: None,
             cancel,
         };
@@ -619,10 +619,12 @@ impl ConnectionApi {
 
         let target = if accepted { targets.remove(operation_id) } else { None };
         drop(targets);
-        let typed_profile_id = target.map(|target| {
-            let _ = target.cancel.send(());
-            target.profile
-        });
+        let typed_profile_id = target
+            .map(|target| {
+                let _ = target.cancel.send(());
+                target.profile
+            })
+            .flatten();
         if accepted {
             if let Some(profile_id) = typed_profile_id.as_ref().filter(|_| !pending) {
                 let _ = self

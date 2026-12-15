@@ -505,6 +505,8 @@ pub struct Link {
     pub carrier: bool,
     pub profile_id: Option<ProfileId>,
     pub provider_id: Option<String>,
+    /// Runtime SSID for Wi-Fi links (no Niti profile). Not part of any public listing.
+    pub ssid: Option<String>,
 }
 
 /// Result of a profile save operation

@@ -25,7 +25,7 @@ const DEFAULT_STATE_DIR: &str = "/var/lib/niti/state";
 const DEFAULT_DB_NAME: &str = "state.sqlite3";
 
 /// Current schema version
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 /// State Manager - single source of truth for Niti state
 #[derive(Clone)]
@@ -243,6 +243,9 @@ impl StateManager {
         if version < 1 {
             Self::migration_001_initial(&tx)?;
         }
+        if version < 2 {
+            Self::migration_002_wifi(&tx)?;
+        }
 
         // Record migration
         tx.execute(
@@ -303,6 +306,7 @@ impl StateManager {
                 carrier INTEGER NOT NULL DEFAULT 0,
                 profile_id TEXT,
                 provider_id TEXT,
+                ssid TEXT,
                 updated_at TEXT NOT NULL DEFAULT (datetime('now')),
                 FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE SET NULL
             )",
@@ -319,6 +323,7 @@ impl StateManager {
                 operation_id TEXT,
                 reason TEXT,
                 error TEXT,
+                ssid TEXT,
                 updated_at TEXT NOT NULL DEFAULT (datetime('now')),
                 FOREIGN KEY (link_name) REFERENCES links(name) ON DELETE CASCADE,
                 FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE SET NULL
@@ -402,6 +407,26 @@ impl StateManager {
         )
         .map_err(|_| ApiError::Failed)?;
 
+        Ok(())
+    }
+
+    /// Migration 002: Wi-Fi link runtime state (MED-130). Wi-Fi links carry an SSID and no
+    /// Niti profile; the column is advisory (never rendered, never indexed, never secret).
+    fn migration_002_wifi(tx: &Transaction) -> Result<()> {
+        for table in ["links", "connection_states"] {
+            let columns: Vec<String> = tx
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .map_err(|_| ApiError::Failed)?
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|_| ApiError::Failed)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|_| ApiError::Failed)?;
+            let has_ssid = columns.iter().any(|name| name == "ssid");
+            if !has_ssid {
+                tx.execute(&format!("ALTER TABLE {table} ADD COLUMN ssid TEXT"), [])
+                    .map_err(|_| ApiError::Failed)?;
+            }
+        }
         Ok(())
     }
 
@@ -507,7 +532,8 @@ impl StateManager {
         let row = conn
             .query_row(
                 "SELECT l.name, l.link_type, COALESCE(cs.state, l.state) as state, l.carrier,
-                        COALESCE(cs.profile_id, l.profile_id) as profile_id, l.provider_id
+                        COALESCE(cs.profile_id, l.profile_id) as profile_id, l.provider_id,
+                        COALESCE(cs.ssid, l.ssid) as ssid
                  FROM links l
                  LEFT JOIN connection_states cs ON l.name = cs.link_name
                  WHERE l.name = ?",
@@ -530,6 +556,7 @@ impl StateManager {
                             },
                         )?,
                         provider_id: row.get(5)?,
+                        ssid: row.get(6)?,
                     })
                 },
             )
@@ -546,7 +573,8 @@ impl StateManager {
         let mut stmt = conn
             .prepare(
                 "SELECT l.name, l.link_type, COALESCE(cs.state, l.state) as state, l.carrier,
-                        COALESCE(cs.profile_id, l.profile_id) as profile_id, l.provider_id
+                        COALESCE(cs.profile_id, l.profile_id) as profile_id, l.provider_id,
+                        COALESCE(cs.ssid, l.ssid) as ssid
                  FROM links l
                  LEFT JOIN connection_states cs ON l.name = cs.link_name
                  ORDER BY l.name",
@@ -573,6 +601,7 @@ impl StateManager {
                             )
                         })?,
                     provider_id: row.get(5)?,
+                    ssid: row.get(6)?,
                 })
             })
             .map_err(|_| ApiError::Failed)?
@@ -1061,6 +1090,220 @@ impl StateManager {
             &StateChange {
                 link_name: link_name.to_string(),
                 profile_id: Some(profile_id.clone()),
+                state: ConnectionState::Validating,
+                operation_id: Some(operation_id.clone()),
+                reason: None,
+                error: None,
+            },
+        )?;
+
+        tx.commit().map_err(|_| ApiError::Failed)?;
+        Ok(ConnectResult {
+            operation_id: operation_id.clone(),
+            state: ConnectionState::Validating,
+            changed: true,
+        })
+    }
+
+    /// Start a Wi-Fi connect operation (MED-130). Mirrors `start_connect` but the link carries
+    /// the SSID instead of a Niti profile: `links`/`connection_states` keep `profile_id = NULL`
+    /// and `ssid` holds the exact bytes the caller supplied. Wi-Fi profiles live in the external
+    /// NetworkManager owner, so no `profiles` row is consulted or created.
+    pub async fn start_wifi_connect(
+        &self,
+        link_name: &str,
+        ssid: &str,
+        operation_id: &OperationId,
+    ) -> Result<ConnectResult> {
+        if ssid.is_empty() || ssid.bytes().any(|byte| byte == 0) || ssid.len() > 32 {
+            return Err(ApiError::InvalidArg);
+        }
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
+
+        // Check idempotency - same operation_id with operation_kind + target + payload
+        let existing: Option<(String, String, String, String)> = tx
+            .query_row(
+                "SELECT id, status, operation_kind, COALESCE(error, '') FROM operations WHERE id = ?",
+                params![operation_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+
+        if let Some((_existing_id, _existing_status, existing_kind, _existing_error)) = existing {
+            let existing_target: Option<String> = tx
+                .query_row(
+                    "SELECT target_id FROM operations WHERE id = ?",
+                    params![operation_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| ApiError::Failed)?;
+            let existing_payload: Option<String> = tx
+                .query_row(
+                    "SELECT payload FROM operations WHERE id = ?",
+                    params![operation_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| ApiError::Failed)?;
+            let existing_ssid = existing_payload
+                .as_deref()
+                .and_then(|payload| serde_json::from_str::<serde_json::Value>(payload).ok())
+                .and_then(|payload| payload.get("ssid")?.as_str().map(str::to_string));
+            if existing_kind != "connect"
+                || existing_target.as_deref() != Some(link_name)
+                || existing_ssid.as_deref() != Some(ssid)
+            {
+                return Err(ApiError::Conflict);
+            }
+            let current_state: ConnectionState = tx
+                .query_row(
+                    "SELECT state FROM connection_states WHERE link_name = ?",
+                    params![link_name],
+                    |row| {
+                        let state: String = row.get(0)?;
+                        Ok(state.parse().map_err(|_| rusqlite::Error::InvalidQuery)?)
+                    },
+                )
+                .optional()
+                .map_err(|_| ApiError::Failed)?
+                .unwrap_or(ConnectionState::Disconnected);
+            tx.commit().map_err(|_| ApiError::Failed)?;
+            return Ok(ConnectResult {
+                operation_id: operation_id.clone(),
+                state: current_state,
+                changed: false,
+            });
+        }
+
+        // A running connect/disconnect on the same link conflicts with a new operation.
+        let concurrent: Option<String> = tx
+            .query_row(
+                "SELECT id FROM operations
+                 WHERE target_type = 'link' AND target_id = ? AND status = 'running'
+                 AND operation_kind IN ('connect', 'disconnect')
+                 AND id != ?",
+                params![link_name, operation_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+        if concurrent.is_some() {
+            return Err(ApiError::Conflict);
+        }
+
+        // An existing link of another Niti type (vpn-profile, ...) is a Conflict; a Wi-Fi link
+        // is reusable only for the same SSID.
+        let existing_kind: Option<String> = tx
+            .query_row(
+                "SELECT link_type FROM links WHERE name = ?",
+                params![link_name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+        if let Some(kind) = existing_kind {
+            if kind != "wifi" {
+                return Err(ApiError::Conflict);
+            }
+            let stored_ssid: Option<String> = tx
+                .query_row(
+                    "SELECT ssid FROM links WHERE name = ?",
+                    params![link_name],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| ApiError::Failed)?;
+            if stored_ssid.as_deref() != Some(ssid) {
+                return Err(ApiError::Conflict);
+            }
+        }
+
+        // Current lifecycle state; Wi-Fi connects start only from Disconnected.
+        let current_state: ConnectionState = tx
+            .query_row(
+                "SELECT state FROM connection_states WHERE link_name = ?",
+                params![link_name],
+                |row| {
+                    let s: String = row.get(0)?;
+                    Ok(s.parse().unwrap_or(ConnectionState::Disconnected))
+                },
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?
+            .unwrap_or(ConnectionState::Disconnected);
+
+        if current_state == ConnectionState::Connected {
+            let stored_ssid: Option<String> = tx
+                .query_row(
+                    "SELECT ssid FROM connection_states WHERE link_name = ?",
+                    params![link_name],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| ApiError::Failed)?;
+            if stored_ssid.as_deref() == Some(ssid) {
+                tx.commit().map_err(|_| ApiError::Failed)?;
+                return Ok(ConnectResult {
+                    operation_id: operation_id.clone(),
+                    state: current_state,
+                    changed: false,
+                });
+            }
+            return Err(ApiError::Conflict);
+        }
+        if current_state != ConnectionState::Disconnected {
+            return Err(ApiError::InvalidArg);
+        }
+
+        // Ensure the link row exists as a Wi-Fi link carrying the SSID.
+        tx.execute(
+            "INSERT INTO links (name, link_type, state, carrier, profile_id, provider_id, ssid, updated_at)
+             VALUES (?, 'wifi', ?, 0, NULL, NULL, ?, datetime('now'))
+             ON CONFLICT(name) DO UPDATE SET ssid = excluded.ssid, updated_at = datetime('now')",
+            params![link_name, ConnectionState::Validating.to_string(), ssid],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        // Record the connect operation as running.
+        let payload = serde_json::json!({ "link_name": link_name, "ssid": ssid });
+        tx.execute(
+            "INSERT INTO operations (id, operation_kind, target_type, target_id, payload, status)
+             VALUES (?, 'connect', 'link', ?, ?, 'running')",
+            params![operation_id.as_str(), link_name, payload.to_string()],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        // Update connection state to Validating (first intermediate state); profile_id stays NULL.
+        tx.execute(
+            "INSERT INTO connection_states (link_name, state, profile_id, operation_id, reason, error, ssid, updated_at)
+             VALUES (?, ?, NULL, ?, NULL, NULL, ?, datetime('now'))
+             ON CONFLICT(link_name) DO UPDATE SET
+                 state = excluded.state,
+                 profile_id = NULL,
+                 operation_id = excluded.operation_id,
+                 reason = excluded.reason,
+                 error = excluded.error,
+                 ssid = excluded.ssid,
+                 updated_at = datetime('now')",
+            params![
+                link_name,
+                ConnectionState::Validating.to_string(),
+                operation_id.as_str(),
+                ssid,
+            ],
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        // Record exactly one event; Wi-Fi events carry no profile_id.
+        self.record_event(
+            &tx,
+            "ConnectionStateChanged",
+            &StateChange {
+                link_name: link_name.to_string(),
+                profile_id: None,
                 state: ConnectionState::Validating,
                 operation_id: Some(operation_id.clone()),
                 reason: None,

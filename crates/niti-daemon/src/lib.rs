@@ -7,6 +7,7 @@ pub mod events;
 pub mod other;
 pub mod profile;
 pub mod sfera;
+pub mod wifi;
 
 use std::{env, error::Error, sync::Arc};
 
@@ -119,10 +120,11 @@ pub async fn register_interfaces(
             OBJECT_PATH,
             SecretApi {
                 authorizer: authorizer.clone(),
-                operations,
+                operations: operations.clone(),
             },
         )
         .await?;
+    let _ = wifi::wire(&connection, None);
     connection
         .object_server()
         .at(OBJECT_PATH, PolicyApi { authorizer })

@@ -31,6 +31,7 @@ pub enum Scope {
     Machine,
 }
 
+#[derive(Clone)]
 pub struct Request {
     pub operation: OperationId,
     pub sender: OwnedUniqueName,
