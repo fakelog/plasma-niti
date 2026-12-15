@@ -44,6 +44,12 @@ jobs:
       - name: Run workspace test suite
         run: cargo test --locked --workspace
 
+      - name: Install secret-service build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libsecret-1-dev pkg-config python3-dbus python3-gi dbus
+
+      - name: Run secret-service feature tests
+        run: cargo test --locked -p niti-secrets --features secret-service
+
   sfera:
     runs-on: ubuntu-latest
     container: archlinux:base-devel
