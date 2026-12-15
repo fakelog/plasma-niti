@@ -329,7 +329,7 @@ impl SecretApi {
         let result = match pending {
             None => Err(ApiError::NotInstalled),
             Some(None) => Err(ApiError::InvalidArg),
-            Some(Some(ticket)) => ticket.open(purpose, header.sender(), attempt.uid()),
+            Some(Some(ticket)) => ticket.open(purpose, header.sender(), attempt.uid()).await,
         };
         attempt.finish(result.map_err(error), "Success")
     }
