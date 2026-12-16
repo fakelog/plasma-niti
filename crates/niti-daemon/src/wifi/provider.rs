@@ -18,6 +18,9 @@ pub trait NetworkProvider: Send + Sync {
     /// Verify exclusive ownership (ADR 0008) and resolve the single `wpa-psk`,
     /// `agent-owned` profile whose SSID bytes equal `ssid` on `link`.
     async fn psk_profile(&self, link: &str, ssid: &str) -> Result<WifiTarget, ApiError>;
+    /// Independently confirm the selected profile is the active connection on
+    /// the selected device while ownership is still exclusive.
+    async fn confirm_active(&self, link: &str, target: &WifiTarget) -> Result<bool, ApiError>;
     /// Disconnect the active connection on `link` through the owning provider.
     async fn disconnect(&self, link: &str) -> Result<(), ApiError>;
 }

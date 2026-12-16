@@ -19,7 +19,12 @@ const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const NETWORKD: &str = "org.freedesktop.network1";
 const LINK: &str = "org.freedesktop.network1.Link";
 const IWD: &str = "net.connman.iwd";
+const WPA: &str = "fi.w1.wpa_supplicant1";
+const MODEM_MANAGER: &str = "org.freedesktop.ModemManager1";
 const WIFI_DEVICE: u32 = 2;
+const DEVICE_ACTIVATED: u32 = 100;
+const ACTIVE_CONNECTION_ACTIVATED: u32 = 2;
+const ACTIVE_CONNECTION: &str = "org.freedesktop.NetworkManager.Connection.Active";
 const SECURITY: &str = "802-11-wireless-security";
 type Settings = HashMap<String, HashMap<String, OwnedVariant>>;
 
@@ -69,7 +74,15 @@ impl NetworkManager {
                     .call("ListLinks", &())
                     .await
                     .map_err(|_| ApiError::ServiceUnavailable)?;
-            for (_, _, path) in links.into_iter().filter(|(_, name, _)| name == link) {
+            let matching: Vec<OwnedObjectPath> = links
+                .into_iter()
+                .filter(|(_, name, _)| name == link)
+                .map(|(_, _, path)| path)
+                .collect();
+            if matching.len() > 1 {
+                return Err(ApiError::Conflict);
+            }
+            for path in matching {
                 let props = Proxy::new_owned(self.bus.clone(), networkd.clone(), path, PROPERTIES)
                     .await
                     .map_err(|_| ApiError::ServiceUnavailable)?;
@@ -99,17 +112,69 @@ impl NetworkManager {
                 .map_err(|_| ApiError::ServiceUnavailable)?;
             for interfaces in objects.values() {
                 if let Some(device) = interfaces.get("net.connman.iwd.Device") {
-                    if device
+                    let name = device
                         .get("Name")
-                        .and_then(|v| v.downcast_ref::<&str>().ok())
-                        == Some(link)
-                    {
+                        .and_then(|value| value.downcast_ref::<&str>().ok())
+                        .filter(|name| !name.is_empty())
+                        .ok_or(ApiError::ServiceUnavailable)?;
+                    if name == link {
                         return Err(ApiError::Conflict);
                     }
                 }
             }
         }
+        for (name, interface, property) in [
+            (WPA, "fi.w1.wpa_supplicant1.Interface", "Ifname"),
+            (MODEM_MANAGER, "org.freedesktop.ModemManager1.Modem", "Device"),
+        ] {
+            if let Some(service) = owner(&bus, name).await? {
+                let objects: HashMap<OwnedObjectPath, Settings> = self
+                    .bus
+                    .call_method(
+                        Some(service.as_str()),
+                        "/",
+                        Some("org.freedesktop.DBus.ObjectManager"),
+                        "GetManagedObjects",
+                        &(),
+                    )
+                    .await
+                    .map_err(|_| ApiError::ServiceUnavailable)?
+                    .body()
+                    .deserialize()
+                    .map_err(|_| ApiError::ServiceUnavailable)?;
+                for interfaces in objects.values() {
+                    if let Some(object) = interfaces.get(interface) {
+                        if let Some(value) = object.get(property) {
+                            let value = value
+                                .downcast_ref::<&str>()
+                                .ok()
+                                .filter(|value| !value.is_empty())
+                                .ok_or(ApiError::ServiceUnavailable)?;
+                            if value == link {
+                                return Err(ApiError::Conflict);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Ok(nm)
+    }
+
+    async fn property(
+        &self,
+        nm: &OwnedUniqueName,
+        path: &OwnedObjectPath,
+        interface: &'static str,
+        name: &str,
+    ) -> Result<OwnedVariant, ApiError> {
+        let props = Proxy::new_owned(self.bus.clone(), nm.clone(), path.clone(), PROPERTIES)
+            .await
+            .map_err(|_| ApiError::ServiceUnavailable)?;
+        props
+            .call("Get", &(interface, name))
+            .await
+            .map_err(|_| ApiError::ServiceUnavailable)
     }
 
     async fn device(&self, nm: &OwnedUniqueName, link: &str) -> Result<OwnedObjectPath, ApiError> {
@@ -170,7 +235,7 @@ impl NetworkProvider for NetworkManager {
                 .call("GetSettings", &())
                 .await
                 .map_err(|_| ApiError::ServiceUnavailable)?;
-            if let Some(uuid) = is_psk_profile(&data, ssid) {
+            if let Some(uuid) = is_psk_profile(&data, ssid, link) {
                 matches.push((uuid, path));
             }
         }
@@ -188,6 +253,48 @@ impl NetworkProvider for NetworkManager {
         }
     }
 
+    async fn confirm_active(&self, link: &str, target: &WifiTarget) -> Result<bool, ApiError> {
+        let nm = self.exclusive_owner(link).await?;
+        match self.device(&nm, link).await {
+            Ok(path) if path == target.device => {}
+            Ok(_) | Err(ApiError::NotFound) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        let state = self
+            .property(&nm, &target.device, DEVICE, "State")
+            .await?;
+        if state.downcast_ref::<u32>().ok() != Some(DEVICE_ACTIVATED) {
+            return Ok(false);
+        }
+        let active = self
+            .property(&nm, &target.device, DEVICE, "ActiveConnection")
+            .await?;
+        let Ok(active) = OwnedObjectPath::try_from(active) else {
+            return Ok(false);
+        };
+        if active.as_str() == "/" {
+            return Ok(false);
+        }
+        let connection = self
+            .property(&nm, &active, ACTIVE_CONNECTION, "Connection")
+            .await?;
+        let uuid = self
+            .property(&nm, &active, ACTIVE_CONNECTION, "Uuid")
+            .await?;
+        let devices = self
+            .property(&nm, &active, ACTIVE_CONNECTION, "Devices")
+            .await?;
+        let state = self
+            .property(&nm, &active, ACTIVE_CONNECTION, "State")
+            .await?;
+        let connection = OwnedObjectPath::try_from(connection).ok();
+        let devices = Vec::<OwnedObjectPath>::try_from(devices).ok();
+        Ok(state.downcast_ref::<u32>().ok() == Some(ACTIVE_CONNECTION_ACTIVATED)
+            && connection.as_ref() == Some(&target.profile)
+            && uuid.downcast_ref::<&str>().ok() == Some(target.uuid.as_str())
+            && devices.as_deref() == Some(std::slice::from_ref(&target.device)))
+    }
+
     async fn disconnect(&self, link: &str) -> Result<(), ApiError> {
         let nm = self.exclusive_owner(link).await?;
         let device = self.device(&nm, link).await?;
@@ -202,12 +309,21 @@ impl NetworkProvider for NetworkManager {
 }
 
 /// Returns the profile UUID when the settings are one `wpa-psk`, `agent-owned`
-/// Wi-Fi profile whose exact SSID bytes equal `ssid`.
-fn is_psk_profile(data: &Settings, ssid: &str) -> Option<String> {
+/// Wi-Fi profile whose exact SSID bytes equal `ssid` and whose interface
+/// binding is this link (or absent, i.e. unbound).
+fn is_psk_profile(data: &Settings, ssid: &str, link: &str) -> Option<String> {
     let field = |group: &str, key: &str| data.get(group).and_then(|values| values.get(key));
     let text = |group: &str, key: &str| {
         field(group, key).and_then(|value| value.downcast_ref::<&str>().ok())
     };
+    if let Some(binding) = field("connection", "interface-name") {
+        let Some(bound) = binding.downcast_ref::<&str>().ok() else {
+            return None;
+        };
+        if !bound.is_empty() && bound != link {
+            return None;
+        }
+    }
     if text("connection", "type") != Some("802-11-wireless")
         || field("802-11-wireless", "ssid")
             .and_then(|value| Vec::<u8>::try_from(value.clone()).ok())
@@ -222,4 +338,76 @@ fn is_psk_profile(data: &Settings, ssid: &str) -> Option<String> {
     text("connection", "uuid")
         .filter(|uuid| !uuid.is_empty())
         .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zbus::{Array, Signature, Str, Variant};
+
+    fn profile(interface: Option<&str>) -> Settings {
+        let mut wifi = HashMap::new();
+        let mut ssid = Array::new(&Signature::from_bytes(b"y").unwrap());
+        for byte in b"Lab" {
+            ssid.append(Variant::from(*byte)).unwrap();
+        }
+        wifi.insert("ssid".to_string(), OwnedVariant::try_from(ssid).unwrap());
+        let mut connection = HashMap::new();
+        connection.insert("uuid".to_string(), OwnedVariant::from(Str::from("uuid-1")));
+        connection.insert(
+            "type".to_string(),
+            OwnedVariant::from(Str::from("802-11-wireless")),
+        );
+        if let Some(interface) = interface {
+            connection.insert(
+                "interface-name".to_string(),
+                OwnedVariant::from(Str::from(interface)),
+            );
+        }
+        let mut security = HashMap::new();
+        security.insert("key-mgmt".to_string(), OwnedVariant::from(Str::from("wpa-psk")));
+        security.insert("psk-flags".to_string(), OwnedVariant::from(1u32));
+        HashMap::from([
+            ("connection".to_string(), connection),
+            ("802-11-wireless".to_string(), wifi),
+            (SECURITY.to_string(), security),
+        ])
+    }
+
+    #[test]
+    fn psk_profile_is_bound_to_the_requested_interface_and_exact_ssid() {
+        assert_eq!(
+            is_psk_profile(&profile(None), "Lab", "wlan0").as_deref(),
+            Some("uuid-1")
+        );
+        assert_eq!(
+            is_psk_profile(&profile(Some("")), "Lab", "wlan0").as_deref(),
+            Some("uuid-1")
+        );
+        assert_eq!(
+            is_psk_profile(&profile(Some("wlan0")), "Lab", "wlan0").as_deref(),
+            Some("uuid-1")
+        );
+        assert_eq!(is_psk_profile(&profile(Some("wlan1")), "Lab", "wlan0"), None);
+        assert_eq!(is_psk_profile(&profile(Some("wlan0")), "lab", "wlan0"), None);
+    }
+
+    #[test]
+    fn psk_profile_rejects_non_agent_owned_and_non_psk_profiles() {
+        for (group, key, value) in [
+            (SECURITY, "psk-flags", OwnedVariant::from(0u32)),
+            (SECURITY, "psk-flags", OwnedVariant::from(2u32)),
+            (SECURITY, "key-mgmt", OwnedVariant::from(Str::from("wpa-eap"))),
+            ("connection", "type", OwnedVariant::from(Str::from("802-3-ethernet"))),
+        ] {
+            let mut data = profile(Some("wlan0"));
+            data.get_mut(group).unwrap().insert(key.to_string(), value);
+            assert_eq!(is_psk_profile(&data, "Lab", "wlan0"), None, "{group}/{key}");
+        }
+        let mut data = profile(None);
+        data.get_mut("connection")
+            .unwrap()
+            .insert("interface-name".to_string(), OwnedVariant::from(5u32));
+        assert_eq!(is_psk_profile(&data, "Lab", "wlan0"), None);
+    }
 }

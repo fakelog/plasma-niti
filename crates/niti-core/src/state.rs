@@ -1721,6 +1721,124 @@ impl StateManager {
         .map_err(|_| ApiError::Failed)
     }
 
+    /// The running connect/disconnect token for a link, if any (for Conflict detail).
+    pub async fn active_operation_for_link(&self, link_name: &str) -> Result<Option<OperationId>> {
+        let conn = self.conn.lock().await;
+        let id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM operations
+                 WHERE target_type = 'link' AND target_id = ? AND status = 'running'
+                 AND operation_kind IN ('connect', 'disconnect')
+                 ORDER BY rowid DESC LIMIT 1",
+                params![link_name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+        Ok(id.map(OperationId::from_string))
+    }
+
+    /// Read-only validation of a Wi-Fi disconnect token/state before any
+    /// provider action. `Ok(true)` means a requested disconnect may proceed
+    /// and the provider must be asked to disconnect the connected interface;
+    /// `Ok(false)` means an idempotent no-op without provider action.
+    pub async fn wifi_disconnect_preflight(
+        &self,
+        link_name: &str,
+        operation_id: &OperationId,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().await;
+        let link_exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM links WHERE name = ?",
+                params![link_name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+        if link_exists.is_none() {
+            return Err(ApiError::NotFound);
+        }
+        let current_state: ConnectionState = conn
+            .query_row(
+                "SELECT state FROM connection_states WHERE link_name = ?",
+                params![link_name],
+                |row| {
+                    let state: String = row.get(0)?;
+                    Ok(state.parse().map_err(|_| rusqlite::Error::InvalidQuery)?)
+                },
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?
+            .unwrap_or(ConnectionState::Disconnected);
+        let existing: Option<(String, String)> = conn
+            .query_row(
+                "SELECT target_id, operation_kind FROM operations WHERE id = ?",
+                params![operation_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+        if let Some((target, kind)) = existing {
+            if target != link_name {
+                return Err(ApiError::Conflict);
+            }
+            if kind == "disconnect" {
+                let payload: String = conn
+                    .query_row(
+                        "SELECT payload FROM operations WHERE id = ?",
+                        params![operation_id.as_str()],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|_| ApiError::Failed)?
+                    .unwrap_or_default();
+                let stored_reason = serde_json::from_str::<serde_json::Value>(&payload)
+                    .ok()
+                    .and_then(|value| value.get("reason")?.as_str().map(str::to_string));
+                if stored_reason.as_deref()
+                    != Some(DisconnectReason::Requested.to_string().as_str())
+                {
+                    return Err(ApiError::Conflict);
+                }
+                return Ok(false);
+            }
+            // The same token belongs to a connect or another operation: the
+            // token is never reused for a requested disconnect (§7.2).
+            return Err(ApiError::Conflict);
+        }
+        if current_state == ConnectionState::Disconnected {
+            return Ok(false);
+        }
+        if Self::is_intermediate_state(current_state) {
+            return Err(ApiError::Conflict);
+        }
+        let concurrent: Option<String> = conn
+            .query_row(
+                "SELECT id FROM operations
+                 WHERE target_type = 'link' AND target_id = ? AND status = 'running'
+                 AND operation_kind IN ('connect', 'disconnect') AND id != ?",
+                params![link_name, operation_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+        if concurrent.is_some() {
+            return Err(ApiError::Conflict);
+        }
+        Ok(current_state == ConnectionState::Connected)
+    }
+
+    fn valid_connect_rollback(error: ApiError, allow_conflict: bool) -> bool {
+        matches!(
+            error,
+            ApiError::InvalidArg
+                | ApiError::ServiceUnavailable
+                | ApiError::AuthRequired
+                | ApiError::Failed
+        ) || (allow_conflict && error == ApiError::Conflict)
+    }
+
     /// A late broker failure cannot roll back a different or completed operation.
     pub async fn fail_credentials(
         &self,
@@ -1728,16 +1846,33 @@ impl StateManager {
         operation_id: &OperationId,
         error: ApiError,
     ) -> Result<ConnectResult> {
-        if !matches!(
-            error,
-            ApiError::InvalidArg
-                | ApiError::ServiceUnavailable
-                | ApiError::AuthRequired
-                | ApiError::Failed
-        ) {
+        if !Self::valid_connect_rollback(error, false) {
             return Err(ApiError::InvalidArg);
         }
+        self.fail_connect_in_state(link_name, operation_id, error, true).await
+    }
 
+    /// Roll back a running Wi-Fi connect from any intermediate lifecycle state
+    /// with a typed error, so post-activation failure cannot stay non-terminal.
+    pub async fn fail_connect(
+        &self,
+        link_name: &str,
+        operation_id: &OperationId,
+        error: ApiError,
+    ) -> Result<ConnectResult> {
+        if !Self::valid_connect_rollback(error, true) {
+            return Err(ApiError::InvalidArg);
+        }
+        self.fail_connect_in_state(link_name, operation_id, error, false).await
+    }
+
+    async fn fail_connect_in_state(
+        &self,
+        link_name: &str,
+        operation_id: &OperationId,
+        error: ApiError,
+        preparing_only: bool,
+    ) -> Result<ConnectResult> {
         let mut conn = self.conn.lock().await;
         let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
 
@@ -1787,9 +1922,14 @@ impl StateManager {
             return Err(ApiError::Conflict);
         }
 
+        let state_matches = if preparing_only {
+            current_state == ConnectionState::PreparingCredentials
+        } else {
+            Self::is_intermediate_state(current_state)
+        };
         let active = status == "running"
             && current_operation_id.as_deref() == Some(operation_id.as_str())
-            && current_state == ConnectionState::PreparingCredentials;
+            && state_matches;
         if !active {
             tx.commit().map_err(|_| ApiError::Failed)?;
             return Ok(ConnectResult {
