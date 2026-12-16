@@ -58,8 +58,9 @@ _build_niti() {
     cargo build --release --locked --workspace --features trust-arch,niti-secrets/secret-service --target-dir "${srcdir}/target"
 }
 
+binaries=(niti-helper niti-daemon niti-system-agent niti-trust-store niti-trust-session niti-user-session niti-machine-secret)
+
 _package_niti() {
-    local binaries=(niti-helper niti-daemon niti-system-agent niti-trust-store niti-trust-session niti-user-session)
     install -Dm644 systemd/org.niti.TrustLauncher1.desktop "${pkgdir}/etc/xdg/autostart/org.niti.TrustLauncher1.desktop"
     install -Dm644 systemd/org.niti.UserSecret1.desktop "${pkgdir}/etc/xdg/autostart/org.niti.UserSecret1.desktop"
     install -Dm644 dbus/org.niti.TrustLauncher1.conf "${pkgdir}/usr/share/dbus-1/system.d/org.niti.TrustLauncher1.conf"
@@ -148,15 +149,19 @@ package() {
 
     # 7. Install the daemon/agent/trust-store units, the service users and D-Bus policy
     install -Dm644 systemd/niti.conf "${pkgdir}/usr/lib/sysusers.d/niti.conf"
+    install -Dm644 systemd/niti-secret.conf "${pkgdir}/usr/lib/sysusers.d/niti-secret.conf"
     install -Dm644 systemd/niti-daemon.service "${pkgdir}/usr/lib/systemd/system/niti-daemon.service"
     install -Dm644 systemd/niti-system-agent.service "${pkgdir}/usr/lib/systemd/system/niti-system-agent.service"
     install -Dm644 systemd/niti-trust-store.service "${pkgdir}/usr/lib/systemd/system/niti-trust-store.service"
+    install -Dm644 systemd/niti-secret.service "${pkgdir}/usr/lib/systemd/system/niti-secret.service"
     install -Dm644 dbus/org.niti.v1.conf "${pkgdir}/usr/share/dbus-1/system.d/org.niti.v1.conf"
     install -Dm644 dbus/org.niti.SystemAgent.conf "${pkgdir}/usr/share/dbus-1/system.d/org.niti.SystemAgent.conf"
     install -Dm644 dbus/org.niti.TrustStore1.conf "${pkgdir}/usr/share/dbus-1/system.d/org.niti.TrustStore1.conf"
+    install -Dm644 dbus/org.niti.MachineSecret1.conf "${pkgdir}/usr/share/dbus-1/system.d/org.niti.MachineSecret1.conf"
     install -Dm644 dbus/org.niti.v1.service "${pkgdir}/usr/share/dbus-1/system-services/org.niti.v1.service"
     install -Dm644 dbus/org.niti.SystemAgent.service "${pkgdir}/usr/share/dbus-1/system-services/org.niti.SystemAgent.service"
     install -Dm644 dbus/org.niti.TrustStore1.service "${pkgdir}/usr/share/dbus-1/system-services/org.niti.TrustStore1.service"
+    install -Dm644 dbus/org.niti.MachineSecret1.service "${pkgdir}/usr/share/dbus-1/system-services/org.niti.MachineSecret1.service"
 
     # 8. Install license
     install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"

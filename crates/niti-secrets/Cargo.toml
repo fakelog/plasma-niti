@@ -6,7 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-secret-service = ["dep:cc", "dep:pkg-config", "dep:nix", "tokio/signal"]
+secret-service = ["dep:cc", "dep:pkg-config", "tokio/signal"]
+
+[[bin]]
+name = "niti-machine-secret"
+path = "src/machine_main.rs"
 
 [[bin]]
 name = "niti-user-session"
@@ -19,9 +23,9 @@ pkg-config = { version = "0.3", optional = true }
 
 [dependencies]
 futures = "0.3"
-nix = { version = "0.27", features = ["user"], optional = true }
+nix = { version = "0.27", features = ["user"] }
 rustix = { version = "1.1", features = ["event", "fs", "process"] }
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["net", "signal"] }
 zbus.workspace = true
 
 [dev-dependencies]
