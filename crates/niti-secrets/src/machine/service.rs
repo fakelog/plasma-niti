@@ -1,4 +1,4 @@
-use super::{Failure, Grant, Operation, Permit, Purpose, Store};
+use super::{wifi, Failure, Grant, Operation, Permit, Purpose, Store};
 use std::sync::{Arc, Weak};
 use zbus::{interface, message::Header, Connection};
 
@@ -9,17 +9,18 @@ type Provider = Box<dyn FnOnce(&[u8]) -> Result<(), Failure> + Send>;
 type Table = crate::operation::Table<(Permit, Arc<Store>, Provider)>;
 
 pub struct Broker {
-    connection: Connection,
-    daemon_uid: u32,
-    store: Arc<Store>,
+    pub(super) connection: Connection,
+    pub(super) daemon_uid: u32,
+    pub(super) store: Arc<Store>,
     table: Arc<Table>,
+    pub(super) current: Arc<wifi::Current>,
 }
 
 #[must_use = "dropping the registration revokes the machine operation"]
 pub struct Registration {
     table: Weak<Table>,
     slot: u64,
-    _grant: Grant,
+    pub(super) grant: Grant,
 }
 
 impl Registration {
@@ -43,16 +44,17 @@ impl Broker {
         store: Store,
     ) -> Result<Self, Failure> {
         let table = Arc::new(Table::new());
-        let service = Service(Arc::downgrade(&table));
+        let current = Arc::new(wifi::Current::default());
+        let service = Service(Arc::downgrade(&table), Arc::downgrade(&current));
         if connection.object_server().at(PATH, service).await
             .map_err(|_| Failure::ServiceUnavailable)?.is_some()
         {
             return Err(Failure::ServiceUnavailable);
         }
-        Ok(Self { connection: connection.clone(), daemon_uid, store: Arc::new(store), table })
+        Ok(Self { connection: connection.clone(), daemon_uid, store: Arc::new(store), table, current })
     }
 
-    /// Called only by trusted machine policy. No wire method creates a registration.
+    /// Called only by trusted machine policy, including the fixed Wi-Fi binding.
     /// The provider handoff must be nonblocking.
     pub async fn admit(
         &self,
@@ -64,11 +66,11 @@ impl Broker {
         let (grant, permit) = Grant::issue(purpose, reference);
         let operation = Operation::bind(&self.connection, self.daemon_uid, id).await?;
         let slot = self.table.insert(operation, (permit, self.store.clone(), Box::new(provider)))?;
-        Ok(Registration { table: Arc::downgrade(&self.table), slot, _grant: grant })
+        Ok(Registration { table: Arc::downgrade(&self.table), slot, grant })
     }
 }
 
-struct Service(Weak<Table>);
+struct Service(Weak<Table>, Weak<wifi::Current>);
 
 #[derive(Debug, zbus::DBusError)]
 #[zbus(prefix = "org.niti.MachineSecret1.Error")]
@@ -87,9 +89,32 @@ impl Service {
     ) -> Result<(), Error> {
         let denied = || Error::Denied(String::new());
         let sender = header.sender().ok_or_else(denied)?;
-        let (operation, (permit, store, provider)) = self.0.upgrade()
-            .and_then(|table| table.take(slot, sender, operation_id)).ok_or_else(denied)?;
-        operation.apply(store, permit, provider).await.map_err(|failure| match failure {
+        let ((operation, (mut permit, store, provider)), wifi) = {
+            let current = self.1.upgrade().ok_or_else(denied)?;
+            let active = current.lock().await;
+            let entry = self.0.upgrade()
+                .and_then(|table| table.take(slot, sender, operation_id)).ok_or_else(denied)?;
+            let wifi = active.as_ref().filter(|a| a.slot() == slot).map(|a| a.pending.clone());
+            (entry, wifi)
+        };
+        let result = if let Some(pending) = wifi {
+            permit.deadline = Some(pending.deadline);
+            let mut revoked = permit.revoked.clone();
+            let result = tokio::select! {
+                biased;
+                _ = revoked.changed() => Err(Failure::AuthRequired),
+                _ = pending.end => Err(Failure::AuthRequired),
+                result = async {
+                    pending.target.verify().await?;
+                    operation.apply(store, permit, provider).await
+                } => result,
+            };
+            wifi::finish(&self.1, slot).await;
+            result
+        } else {
+            operation.apply(store, permit, provider).await
+        };
+        result.map_err(|failure| match failure {
             Failure::AuthRequired | Failure::Cancelled => denied(),
             _ => Error::Unavailable(String::new()),
         })

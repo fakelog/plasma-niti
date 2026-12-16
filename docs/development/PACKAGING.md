@@ -39,6 +39,8 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
   Для загрузки этот коммит должен быть доступен в удалённом репозитории.
   `sha256sums=('SKIP')` — отдельная контрольная сумма архива не проверяется.
 
+<a id="packaging-artifacts"></a>
+
 ### 1.2 Артефакты, которые ставит `package()`
 
 | Артефакт | Куда ставится | Комментарий |
@@ -51,6 +53,7 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
 | `niti-system-agent` (M1) | `/usr/lib/niti/niti-system-agent` | `systemd/niti-system-agent.service` → юнит; `dbus/org.niti.SystemAgent.service` + `dbus/org.niti.SystemAgent.conf` |
 | `niti-trust-store` (M3, только чтение) | `/usr/lib/niti/niti-trust-store`; `/usr/lib/systemd/system/niti-trust-store.service`; `/usr/share/dbus-1/system.d/org.niti.TrustStore1.conf`; `/usr/share/dbus-1/system-services/org.niti.TrustStore1.service` | Отдельный бинарник из `crates/niti-system-agent/Cargo.toml`. Учётная запись `niti-trust` объявлена в `/usr/lib/sysusers.d/niti.conf`. |
 | `niti-user-session` (MED-127, непривилегированный получатель сеанса) | `/usr/lib/niti/niti-user-session`; `/etc/xdg/autostart/org.niti.UserSecret1.desktop`; `/usr/share/dbus-1/system.d/org.niti.UserSecret1.conf` | Отдельный бинарник из `crates/niti-secrets/Cargo.toml` (`[[bin]] niti-user-session`, включается фичей `secret-service`, не фичей демона). Собирается `_build_niti` с `--features trust-arch,niti-secrets/secret-service`; `_package_niti` ставит бинарник (0755), KDE XDG Autostart и политику шины. Запуск от непривилегированного пользователя сеанса, не root и без аргументов. |
+| **Машинный Wi-Fi-контур MED-126 — библиотека реализована и проверена; бинарь/юнит/политика НЕ в текущем `PKGBUILD`** | — | Библиотечная часть контура реализована в `crates/niti-secrets/src/machine.rs`, `machine/bindings.rs`, `machine/service.rs`, `machine/wifi.rs` (парсер/загрузчик `Bindings` для `/etc/niti/machine-wifi.conf`, `Broker::register_wifi`, `/org/niti/MachineWifi1` `org.niti.MachineWifi1` `Prepare`/`Cancel`, существующий `Apply`, фиксированное назначение `wifi-psk`/NetworkManager через регистрацию) и проверена private-bus тестами `crates/niti-secrets/tests/machine_bindings.rs` и `machine_wifi.rs` (результаты — [TESTING.md §2.10](../development/TESTING.md#med126-acceptance)); пакет не поставляет ни записей `/etc/niti/machine-wifi.conf`, ни credentials. Раскладка бинаря/юнита/политики ниже — предлагаемое, а не артефакты текущего `package()` и не часть этого коммита: раскладка `[[bin]] niti-machine-secret` (желаемый исход `crates/niti-secrets/src/machine_main.rs`), systemd-юнит, sysusers, dbus-политика и запись таблицы в `crates/niti-secrets/Cargo.toml`/`PKGBUILD`/`systemd/`/`dbus/` этого коммита не объявлены и не поставляются (эти файлы в этом коммите неизменны; бинарь/юнит/политика/запись не входят в снимок), а существуют только как незакоммиченная, непроверенная (не reviewed/verified) упаковочная работа вне этого коммита — не объявлять бинарь, юнит, sysusers, политику или запись таблицы реализованными или поставленными. Текущий рецепт не меняется этой правкой — он лишь не должен противоречить раскладке. Бинарник `/usr/lib/niti/niti-machine-secret` (отдельный `[[bin]]` из `crates/niti-secrets`, без фичи `secret-service`; путь не задаётся запросом); systemd-юнит `niti-secret.service` (`Type=dbus`, `BusName=org.niti.MachineSecret1`, `User=niti-secret`, `StateDirectory=niti-secret/credentials` — каталог принадлежит брокеру, `0700`, дескриптор каталога передаёт супервизор, не путь из запроса; `NoNewPrivileges=yes`); `sysusers.d/niti-secret.conf` (учётная запись `niti-secret`); политика системной шины `dbus/org.niti.MachineSecret1.conf` — deny-by-default: брокеру владение `org.niti.MachineSecret1`, вызовы `Prepare`/`Cancel` (`/org/niti/MachineWifi1`, `org.niti.MachineWifi1`) и `Apply` (`/org/niti/MachineSecret1`) только от `unix-user:niti` владельцу `org.niti.v1`; всё прочее — отказ без `allow_any`. Каталог credentials заполняется вне пакета (`systemd credentials`); каталога привязок `/etc/niti/machine-secrets/bindings/` в раскладке нет (единственная форма привязок: api/CURRENT.md §5.1.6); `/etc/niti/machine-wifi.conf` создаёт администратор. |
 | Перевод `tr` `.mo` | `/usr/share/locale/tr/LC_MESSAGES/plasma_applet_org.kde.plasma.networkmanagement.mo` | имя пакета `networkmanagement`; `plasma_applet_org.kde.plasma.networkd.mo` — только alias перевода, не ID установки/удаления |
 | Политика polkit M0 (переходная) | `/usr/share/polkit-1/actions/org.kde.niti.helper.policy` | actions `vpn`, `vpn.read`, `cert`, `cert.read`, `trust`, `trust.read` (argv1-группы helper) |
 | Политика polkit M1 (текущая граница API) | `/usr/share/polkit-1/actions/org.niti.v1.policy` | 12 действий `org.niti.v1.*` по операции; `credential.trust` — `auth_admin`, остальные записи — `auth_admin_keep`, чтения без polkit, `owner` `unix-user:niti`; проверка `crates/niti-daemon/tests/polkit_live.rs` (`#[ignore]`, без песочницы пропускается) |
@@ -430,7 +433,15 @@ Polkit, tracing/journald, Qt6/QML/Kirigami для Plasma.
   `niti-system-agent` с UID-авторизацией, без pkexec); Credential Broker —
   целевая часть (M3/M5). Целевые юниты за пределами M1 (`niti-daemon` как unit
   уже есть; прочие — `/run/niti/providers`, пользовательские юниты M2+) — по
-  воротам этапов.
+  воротам этапов. Предлагаемый машинный контур (MED-126) не входит в M1/M3:
+  `niti-secret.service` + `sysusers.d/niti-secret.conf` — отдельная будущая
+  строка рецепта (не текущая); бинарь/юнит/политика не входят в этот коммит
+  (существуют только как незакоммиченная, непроверенная (не reviewed/verified)
+  упаковочная работа вне этого коммита), не поставляются текущим `package()` и
+  в этот коммит не подтверждены (не объявлять реализованными или
+  поставленными). Библиотечная часть контура (Bindings, Broker::register_wifi,
+  `/org/niti/MachineWifi1`) реализована в `crates/niti-secrets/src/machine/**` и
+  проверена на приватной шине (TESTING.md §2.10) — это не юнит и не поставка.
 
 ### 2.2 D-Bus
 
@@ -447,6 +458,16 @@ Polkit, tracing/journald, Qt6/QML/Kirigami для Plasma.
   на приватной шине авторизация подменена заглушкой `Authorizer::mock`, `polkit_live`
   помечен `#[ignore]`; точный ответ `GetVersion` и полные имена ошибок не проверяются
   (`TESTING.md` §2.3, §2.9); целевые уровни/провайдерские контракты — M2+/M5.
+- Предлагаемая политика машинного контура (MED-126; системная шина, не входит в текущий `package()` и в этот коммит не подтверждена — не объявлять существующей/поставленной): deny-by-default
+  (`dbus/org.niti.MachineSecret1.conf`). Владение именем `org.niti.MachineSecret1` —
+  только брокеру (`User=niti-secret`); вызовы `Prepare`/`Cancel`/`Apply` — только
+  `unix-user:niti`, владеющему `org.niti.v1`; прочие отправители и методы — отказ
+  (включая `allow_any`/`allow_inactive` — их нет). Сам интерфейс/объект контура
+  (`org.niti.MachineWifi1`, `/org/niti/MachineWifi1`) реализован в библиотеке
+  (`crates/niti-secrets/src/machine/wifi.rs`, `Broker::register_wifi`) и проверен на
+  приватной шине (TESTING.md §2.10), но на системной шине с реальным NetworkManager
+  контур не проверяется. Приёмка контура выполняется на приватной шине с заглушками
+  (TESTING.md §2.10), а не на системной шине с реальным NetworkManager.
 
 ### 2.3 Провайдеры и layout
 
@@ -525,6 +546,26 @@ Polkit, tracing/journald, Qt6/QML/Kirigami для Plasma.
   `sha256:`+64 hex; пути не от клиента — вычисляются из проверенного id
   (`helper/src/paths.rs`); M1: те же правила в `crates/niti-core/src/types.rs`
   (`Profile::validate`: `ProfileId`/`CredentialId`), валидация до вызова агента.
+- **Машинный Wi-Fi-контур (MED-126): библиотека реализована и проверена; бинарь/юнит/политика не поставляются.** Предлагаемый бинарь `niti-machine-secret` (раскладка `[[bin]]` и исход
+  `crates/niti-secrets/src/machine_main.rs` существуют только как незакоммиченная,
+  непроверенная (не reviewed/verified) упаковочная работа вне этого коммита — в
+  `crates/niti-secrets/Cargo.toml`/`PKGBUILD`/`systemd/`/`dbus/` этого коммита они не
+  объявлены и не поставляются, эти файлы в снимке неизменны), `niti-secret.service`,
+  `sysusers.d/niti-secret.conf`, `dbus/org.niti.MachineSecret1.conf` и запись таблицы
+  `/etc/niti/machine-wifi.conf` не входят в этот коммит и текущим `PKGBUILD` не
+  собираются/не ставятся (§1.2, §2.1, §2.2) — не объявлять реализованными или
+  поставленными. Библиотечная часть контура
+  (`machine/**`, `machine.rs`, тесты `tests/machine_bindings.rs`/
+  `tests/machine_wifi.rs`) реализована и проверена на приватной шине
+  (TESTING.md §2.10). «Пакет не поставляет секреты и привязки машинного
+  контура» — утверждённое свойство, а не пробел пакетирования (api/CURRENT.md §5.1.6): файл привязок
+  `/etc/niti/machine-wifi.conf` создаёт администратор, каталог credentials
+  принадлежит брокеру и заполняется вне пакета (systemd credentials), в пакет
+  не входят ни записи таблицы, ни файлы credentials; каталог
+  `/etc/niti/machine-secrets/bindings/` и `*.binding`-записи не вводятся и не
+  поставляются (единственная форма привязок — api/CURRENT.md §5.1.6). Пакет не
+  объявляет совместимость контура с реальным NetworkManager/systemd/установленной
+  шиной — приёмка только на приватной шине с заглушками (TESTING.md §2.10).
 
 Целевые требования безопасности для пакетирования (к реализации, не
 существующие сегодня): изоляция сторонних провайдеров, аудит операций с
@@ -677,6 +718,19 @@ python3 -B -m unittest discover -s tests -p test_package_removal.py
   и точек входа для уже выведенных групп: сертификатов и доверия после M3,
   VPN после M5. Проверка состава пакета дополняет проверку операций на
   приватной шине, но не заменяет её.
+- **MED-126 — машинный Wi-Fi-контур: состав без секретов и привязок.** В
+  подготовленном дереве (после появления строки рецепта) проверяется: файлы
+  контура (`/usr/lib/niti/niti-machine-secret`, `systemd/niti-secret.service`,
+  `sysusers.d/niti-secret.conf`, `dbus/org.niti.MachineSecret1.conf`) либо
+  отсутствуют (до реализации — так и есть), либо присутствуют с объявленными
+  режимами/владельцем; пакет не содержит ни записей
+  `/etc/niti/machine-wifi.conf`, ни файлов `niti.wifi-psk.*` в каталоге
+  credentials брокера (проверка содержимого артефакта без установки, §1);
+  политика шины в артефакте — deny-by-default без `allow_any` (только
+  `unix-user:niti` владельцу `org.niti.v1` для `Prepare`/`Cancel`/`Apply`,
+  брокеру — владение `org.niti.MachineSecret1`). Приватная шина приёмки —
+  TESTING.md §2.10; это не запуск установленной службы и не совместимость
+  с реальным NetworkManager/systemd.
 - **M9 — пример на клиентском SDK вне дерева.** Пример собирается вне дерева
   Niti по поставляемому SDK; проверяется, что пакет содержит только
   документированные заголовки/интерфейсы SDK и пример не требует внутренних

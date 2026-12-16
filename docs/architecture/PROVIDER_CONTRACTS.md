@@ -46,6 +46,38 @@ system) реализует единый версионированный кон�
 | wpa_supplicant | Wi-Fi fallback | capabilities; в текущем устройстве подключение через wpa_supplicant не поддерживается (CURRENT.md §4) |
 | ModemManager | Mobile LTE/5G/SIM | capabilities, lifecycle SIM/профиля |
 
+<a id="machine-wifi-is-not-a-provider-contract"></a>
+
+### 2.1. Машинный Wi-Fi-контур — не контракт провайдера
+
+`org.niti.MachineWifi1` (`Prepare`/`Cancel`) и `org.niti.MachineSecret1.Apply`
+— внутренние интерфейсы брокера на его уникальном имени
+([api/CURRENT.md §5.1](../api/CURRENT.md#med126-machine-wifi)), а не
+версионированные контракты провайдеров этой формы:
+
+- нет входа в Provider Registry/capabilities/lifecycle; Lifecycle Manager их
+  не запускает, UI их не видит (M2-клиенты не знают о контуре); каталог
+  провайдеров §2 не расширяется;
+- получатель фиксирован контрактом: назначение `wifi-psk`, внутри `Apply` —
+  фиксированный Wi-Fi-провайдер NetworkManager; это не capabilities строки
+  NetworkManager (§2) и не выбор по операции;
+- конфигурация — не общий policy DSL, а единственная неизменяемая
+  администраторская таблица `/etc/niti/machine-wifi.conf`
+  (`(UUID, точные байты SSID, интерфейс) → reference[32]`, формат и
+  детерминированная обработка дубликатов/ошибок — api/CURRENT.md §5.1.6);
+  авторизация и политика операций остаются у демона (polkit на его
+  операциях, UID/sender/владение `org.niti.v1` у брокера);
+- SSID в привязке — байты (hex), не человекочитаемое имя; интерфейс —
+  `link_name` (PUBLIC_API.md §3), сверяется с `Device.Interface`;
+- `Purpose::WifiEap`/`VpnEap` существуют в библиотеке, но в поставляемый
+  контракт не входят: VPN EAP не включается, пока для него нет безопасного
+  контракта (api/CURRENT.md §5.1.7);
+- единственная форма привязок — таблица `/etc/niti/machine-wifi.conf`
+  (api/CURRENT.md §5.1.6); каталог `/etc/niti/machine-secrets/bindings/` и
+  `*.binding`-записи не вводятся (не вторая форма контракта, не каталог
+  пакета); приёмка — приватная шина с заглушками (TESTING.md §2.10); совместимость
+  с реальным NetworkManager/systemd/шиной не объявляется.
+
 Каталог сетевых провайдеров приведён в [TARGET.md](TARGET.md) §6.
 В M2 `Snapshot.owner` проверяет текущего владельца для каждого интерфейса
 ([CURRENT.md](CURRENT.md) §4). Этот выбор не регистрирует адаптер в реестре §7.1.
@@ -264,3 +296,20 @@ lifecycle как у прочих провайдеров; polkit — границ
 - Переходные сетевые адаптеры в `backend.py` и `niti/network.py`
   используют API служб и утилиты. Версионированного контракта
   провайдера у них пока нет (CURRENT.md §4).
+- Машинный Wi-Fi-контур (MED-126) не является контрактом провайдера: ни
+  `MachineWifi1`, ни `MachineSecret1` не попадают в реестр/контракт §2/§7,
+  получатель фиксирован (`wifi-psk`, NetworkManager внутри `Apply`), общий
+  policy DSL не вводится (§2.1). Реализация интерфейса/объекта контура
+  (`org.niti.MachineWifi1` `Prepare`/`Cancel`, `/org/niti/MachineWifi1`,
+  `Broker::register_wifi`, парсер/загрузчик `Bindings` для
+  `/etc/niti/machine-wifi.conf`) и private-bus тесты находятся в библиотеке
+  `crates/niti-secrets` (`machine/**`, `tests/machine_bindings.rs`,
+  `tests/machine_wifi.rs`; результаты — TESTING.md §2.10) — это не контракт
+  провайдера и не поставляемая служба. Бинарь `niti-machine-secret`, systemd-юнит, учётная запись `niti-secret`, политика шины и запись таблицы
+  не входят в этот коммит: они существуют только как незакоммиченная, непроверенная
+  (не reviewed/verified) упаковочная работа вне этого коммита; точка входа,
+  systemd/dbus/упаковка не завершены и не подтверждены (не объявлять реализованными
+  или поставленными). `/etc/niti/machine-wifi.conf` создаёт администратор вне пакета;
+  пакет не поставляет привязки и credentials; совместимость с реальным
+  NetworkManager/systemd/шиной не объявляется (топология —
+  architecture/CURRENT.md §2.2).

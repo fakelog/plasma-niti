@@ -246,6 +246,55 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
   `Disconnected`), журнал событий `CommittedEvent`, реестр операций для
   cancel/recovery. Миграций с откатом (M10) нет — схема создаётся текущей.
 
+<a id="machine-wifi-contour"></a>
+
+### 2.2. Машинный Wi-Fi-контур (MED-126): предлагаемая производственная топология
+
+Статус: **предлагаемое для реализации; производственная часть не входит в этот коммит**. Бинарь `niti-machine-secret`, юнит `niti-secret.service`, учётная запись `niti-secret`, политика `dbus/org.niti.MachineSecret1.conf` и раскладка `/etc/niti/machine-wifi.conf` не входят в этот коммит: они существуют только как незакоммиченная, непроверенная (не reviewed/verified) упаковочная работа вне этого коммита и не поставляются текущим `package()`/`PKGBUILD` (`crates/niti-secrets` поставляет только `niti-user-session` и только с фичей `secret-service`). Это не объявление установленной службы и не совместимость с реальным NetworkManager/systemd/шиной. Реализация
+обработчика `MachineSecret1.Apply` в библиотеке остаётся фактом §2.1
+(к штатному запуску не подключён), но интерфейс `org.niti.MachineWifi1` и
+топология ниже — контракт MED-126, не код.
+
+Брокер машинного контура (предлагаемый):
+
+- бинарник `/usr/lib/niti/niti-machine-secret` (предлагаемая раскладка:
+  отдельный `[[bin]]` без фичи `secret-service`; само объявление `[[bin]]` и исход
+  `crates/niti-secrets/src/machine_main.rs` существуют только как незакоммиченная,
+  непроверенная работа вне этого коммита и в `crates/niti-secrets/Cargo.toml` этого
+  коммита не объявлены — `niti-user-session` единственный бинарь библиотеки в этом
+  коммите);
+- systemd: `systemd/niti-secret.service` — `Type=dbus`,
+  `BusName=org.niti.MachineSecret1`, `User=niti-secret`,
+  `StateDirectory=niti-secret/credentials` (каталог принадлежит брокеру,
+  `0700`; дескриптор каталога передаёт супервизор — `machine::Store::new`
+  принимает `File` каталога, а не путь из запроса),
+  `NoNewPrivileges=yes`; `sysusers.d/niti-secret.conf` — учётная запись
+  `niti-secret` (по образцу `niti.conf`/`niti-trust`);
+- D-Bus (системная шина, deny-by-default): `dbus/org.niti.MachineSecret1.conf`
+  разрешает брокеру владение `org.niti.MachineSecret1`, а вызовы
+  `Prepare`/`Cancel` (`/org/niti/MachineWifi1`, `org.niti.MachineWifi1`) и
+  `Apply` (`/org/niti/MachineSecret1`) — только от `unix-user:niti`,
+  владеющего `org.niti.v1`; всё прочее — отказ, без `allow_any`. Приватная
+  шина приёмки (TESTING.md §2.10) — проверка, а не поставляемый транспорт;
+- объекты и интерфейсы — [api/CURRENT.md §5.1](../api/CURRENT.md#med126-machine-wifi):
+  `/org/niti/MachineWifi1` (`Prepare`/`Cancel`),
+  `/org/niti/MachineSecret1` (`Apply`); получатель фиксирован
+  (`wifi-psk`, NetworkManager внутри `Apply`);
+- неизменяемая таблица привязок `/etc/niti/machine-wifi.conf` — единственный
+  артефакт привязок (формат и детерминированная обработка дубликатов/ошибок:
+  [api/CURRENT.md §5.1.6](../api/CURRENT.md#med126-machine-wifi)); каталог
+  `/etc/niti/machine-secrets/bindings/` и `*.binding`-записи не вводятся;
+  пакет не поставляет ни записей привязок, ни credentials
+  ([PACKAGING.md §1.2](../development/PACKAGING.md#packaging-artifacts));
+- никакого общего policy DSL: единственная конфигурация контура — таблица
+  привязок; авторизация и политика операций остаются у демона, брокер
+  сверяет отправителя/UID/владение и разрешение привязки
+  ([PROVIDER_CONTRACTS.md §2.1](PROVIDER_CONTRACTS.md#machine-wifi-is-not-a-provider-contract)).
+
+Приёмка только на приватной шине с заглушками (TESTING.md §2.10);
+результаты на заглушках не объявляют совместимость с реальными службами.
+Файлы пакета не подтверждают установку, запуск или работу контура (§7.2).
+
 ## 3. Клиенты
 
 ### 3.1. Plasmoid (трей-апплет)
@@ -538,6 +587,34 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
   нет (M10/M2, `../development/TESTING.md` §2).
 - **Rust runtime-демон в M0-пути отсутствует** — верно только для M0-слоя:
   Rust в одноразовом `niti-helper` (M0) плюс долгоживущий `niti-daemon` (M1).
+- **Машинный Wi-Fi-контур MED-126 — библиотека реализована и проверена, поставка нет.** В библиотеке
+  `niti-secrets` (`crates/niti-secrets/src/machine.rs`, `machine/bindings.rs`,
+  `machine/service.rs`, `machine/wifi.rs`) реализованы парсер/загрузчик привязок
+  `Bindings` для `/etc/niti/machine-wifi.conf`, `Broker::register_wifi`, объект
+  `/org/niti/MachineWifi1` (интерфейс `org.niti.MachineWifi1`, `Prepare`/`Cancel`) и
+  существующий `/org/niti/MachineSecret1` (`Apply`), фиксированный получатель
+  `wifi-psk`/NetworkManager; private-bus тесты — `crates/niti-secrets/tests/machine_bindings.rs`
+  и `machine_wifi.rs` (результаты — [TESTING.md §2.10](../development/TESTING.md#med126-acceptance)).
+  Бинарь `niti-machine-secret`, юнит `niti-secret.service`, учётная запись
+  `niti-secret`, политика `dbus/org.niti.MachineSecret1.conf` и запись таблицы в
+  пакете не входят в этот коммит: они существуют только как незакоммиченная,
+  непроверенная (не reviewed/verified) упаковочная работа вне этого коммита
+  (точка входа, systemd/dbus/упаковка не завершены и не подтверждены — не объявлять
+  их реализованными или поставленными); `/etc/niti/machine-wifi.conf` создаёт
+  администратор вне пакета. Пакет не поставляет привязки и credentials.
+  Production handoff NetworkManager (Phase 2) не реализован; получатель в точке
+  входа — заглушка/явный отказ. Привязки `(UUID, точные байты SSID, интерфейс) → reference[32]`
+  и фиксированный получатель `wifi-psk`/NetworkManager — реализованное поведение
+  библиотеки и часть контракта, а не поставляемая служба.
+- **Пакет не поставляет секреты и привязки машинного контура** —
+  утверждённое свойство ([api/CURRENT.md §5.1.6](../api/CURRENT.md#med126-machine-wifi),
+  [security/KEY_MANAGEMENT.md §2.6/§2.7](../security/KEY_MANAGEMENT.md#26-machine-broker)),
+  а не пробел: `/etc/niti/machine-wifi.conf` создаёт администратор, каталог
+  credentials принадлежит брокеру и заполняется вне пакета
+  (`systemd credentials`, не файлы пакета); каталог `/etc/niti/machine-secrets/bindings/`
+  и `*.binding`-записи не вводятся (единственная форма привязок — формат
+  api/CURRENT.md §5.1.6). Проверка состава — будущая изолированная проверка
+  [PACKAGING.md §9](../development/PACKAGING.md#9-проверки-пакетирования-по-этапам-будущие-изолированные).
 
 <a id="transition"></a>
 
@@ -655,3 +732,19 @@ sequenceDiagram
 - `Cargo.toml` (корневой workspace), `Cargo.lock`, `crates/*/Cargo.toml`,
   `dbus/`, `systemd/`, `polkit/org.niti.v1.policy`, `PKGBUILD`,
   `.github/workflows/test.yml` (задания `helper`, `workspace` и `sfera`).
+- Машинный контур (контракт MED-126; библиотека реализована и проверена на приватной шине, не установленная служба): `crates/niti-secrets/src/machine.rs`
+  (`Purpose::{WifiPsk,WifiEap,VpnEap}`, `Store` systemd-credentials, `Grant`/отзыв),
+  `crates/niti-secrets/src/machine/service.rs` (`org.niti.MachineSecret1` на
+  `/org/niti/MachineSecret1`, `apply`, привязка к отправителю/UID/владению
+  `org.niti.v1`), `crates/niti-secrets/src/machine/wifi.rs` (`org.niti.MachineWifi1`
+  на `/org/niti/MachineWifi1`, `Prepare`/`Cancel`, `Broker::register_wifi`,
+  фиксированный получатель `wifi-psk`/NetworkManager),
+  `crates/niti-secrets/src/machine/bindings.rs` (парсер/загрузчик `Bindings` для
+  `/etc/niti/machine-wifi.conf`); private-bus тесты —
+  `crates/niti-secrets/tests/machine_bindings.rs` и `machine_wifi.rs` (результаты —
+  [TESTING.md §2.10](../development/TESTING.md#med126-acceptance)). Бинарь `niti-machine-secret`, юнит `niti-secret.service`, учётная запись `niti-secret`,
+  политика `dbus/org.niti.MachineSecret1.conf` и запись таблицы в пакете не входят в
+  этот коммит: они существуют только как незакоммиченная, непроверенная (не
+  reviewed/verified) упаковочная работа вне этого коммита (точка входа,
+  systemd/dbus/упаковка не завершены и не подтверждены — не объявлять реализованными
+  или поставленными); `/etc/niti/machine-wifi.conf` создаёт администратор вне пакета.
