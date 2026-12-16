@@ -302,14 +302,25 @@ lifecycle как у прочих провайдеров; polkit — границ
   policy DSL не вводится (§2.1). Реализация интерфейса/объекта контура
   (`org.niti.MachineWifi1` `Prepare`/`Cancel`, `/org/niti/MachineWifi1`,
   `Broker::register_wifi`, парсер/загрузчик `Bindings` для
-  `/etc/niti/machine-wifi.conf`) и private-bus тесты находятся в библиотеке
-  `crates/niti-secrets` (`machine/**`, `tests/machine_bindings.rs`,
-  `tests/machine_wifi.rs`; результаты — TESTING.md §2.10) — это не контракт
-  провайдера и не поставляемая служба. Бинарь `niti-machine-secret`, systemd-юнит, учётная запись `niti-secret`, политика шины и запись таблицы
-  не входят в этот коммит: они существуют только как незакоммиченная, непроверенная
-  (не reviewed/verified) упаковочная работа вне этого коммита; точка входа,
-  systemd/dbus/упаковка не завершены и не подтверждены (не объявлять реализованными
-  или поставленными). `/etc/niti/machine-wifi.conf` создаёт администратор вне пакета;
+  `/etc/niti/machine-wifi.conf`) находится в библиотеке `crates/niti-secrets`.
+  `tests/machine_bindings.rs` проверяет парсер и файловые фикстуры, а
+  `tests/machine_wifi.rs` — обработчики на разрешающей приватной шине с
+  заглушкой NetworkManager ([TESTING.md §2.10](../development/TESTING.md#med126-acceptance)).
+  Это не контракт провайдера и не поставляемая служба. Точка входа `crates/niti-secrets/src/machine_main.rs` (`[[bin]] niti-machine-secret`, без
+  `required-features`), systemd/dbus (`systemd/niti-secret.service`, `systemd/niti-secret.conf`
+  sysusers, `dbus/org.niti.MachineSecret1.conf` deny-by-default, `dbus/org.niti.MachineSecret1.service`
+  activation-stub) и упаковка (`PKGBUILD` `_package_niti` бинарь + `package()` §7) входят в кандидат;
+  `tests/test_machine_package.py` проверяет staged-дерево и загруженную deny-by-default политику
+  (фикстурный масштаб — утверждения теста, не отчёт о прогоне и не объявление покрытия; без
+  установки, запуска демона, systemd/NM). Production runtime не проверен: демон не запускается,
+  handoff NM — фиксированная заглушка в точке входа, отказывающая в передаче значения
+  (`Failure::ServiceUnavailable`); чтение credentials внутри `Apply` этой заглушкой не блокируется
+  (fail-closed = непередача NM/в журнал); брокер отказывается запускаться без supervisor-supplied
+  `CREDENTIALS_DIRECTORY` (путь только от супервизора, openat2 `RESOLVE_NO_SYMLINKS`,
+  дескриптор в `Store::new`), `Bindings::load` fail-closed на невалидной таблице и пустой на
+  отсутствии `/etc/niti`/`machine-wifi.conf`, без install/NM/systemd-исполнения (юнит без
+  `Environment`/credential-import директивы, не запускается/включается пакетом). Production handoff
+  NetworkManager (Phase 2) не реализован. `/etc/niti/machine-wifi.conf` создаёт администратор вне пакета;
   пакет не поставляет привязки и credentials; совместимость с реальным
   NetworkManager/systemd/шиной не объявляется (топология —
   architecture/CURRENT.md §2.2).
