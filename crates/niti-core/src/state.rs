@@ -5,11 +5,12 @@ use crate::types::{
     PolicyChange, Profile, ProfileChange, ProfileChangeType, ProfileId, SaveProfileResult,
     StateChange,
 };
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 mod trust;
 pub use trust::{TrustAdmission, TrustOutcome, TrustRequest};
@@ -40,11 +41,70 @@ const DEFAULT_DB_NAME: &str = "state.sqlite3";
 /// Current schema version
 const SCHEMA_VERSION: i32 = 2;
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum WifiRequestError {
+    Conflict(Option<OperationId>),
+    Api(ApiError),
+}
+
+impl From<ApiError> for WifiRequestError {
+    fn from(error: ApiError) -> Self {
+        match error {
+            ApiError::Conflict => Self::Conflict(None),
+            error => Self::Api(error),
+        }
+    }
+}
+
+pub type WifiResult<T> = std::result::Result<T, WifiRequestError>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WifiDisconnect {
+    Replay(OperationId),
+    Noop(OperationId),
+    Reserved(WifiDisconnectReservation),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct WifiDisconnectReservation {
+    pub operation_id: OperationId,
+    pub link_name: String,
+    generation: OperationId,
+}
+
+/// Interrupted activation. Only the original broker can confirm exact cleanup;
+/// this snapshot is not permission to disconnect the current device.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WifiCleanup {
+    pub operation_id: OperationId,
+    pub link_name: String,
+    pub ssid: String,
+    pub state: ConnectionState,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct WifiReconciliationRequired;
+
+struct WifiLink {
+    state: ConnectionState,
+    ssid: Option<String>,
+    generation: Option<String>,
+}
+
+fn check_deadline(deadline: Option<Instant>, now: Instant) -> Result<()> {
+    if deadline.is_some_and(|end| now >= end) {
+        return Err(ApiError::ServiceUnavailable);
+    }
+    Ok(())
+}
+
 /// State Manager - single source of truth for Niti state
 #[derive(Clone)]
 pub struct StateManager {
     conn: Arc<Mutex<Connection>>,
     state_dir: String,
+    // Interrupted connects can only be retired, never resumed against a new epoch.
+    epoch: Instant,
 }
 
 impl StateManager {
@@ -64,6 +124,7 @@ impl StateManager {
         let manager = Self {
             conn: Arc::new(Mutex::new(conn)),
             state_dir,
+            epoch: Instant::now(),
         };
 
         manager.run_migrations().await?;
@@ -132,29 +193,31 @@ impl StateManager {
         Ok(interrupted)
     }
 
-    /// Run versioned migrations
-
-    /// B3: Reconcile running operations after process loss
-    /// Transfers all running connect/disconnect to terminal cancelled/failed,
-    /// links to Disconnected reason=lost, old tokens no longer advance
-    /// Returns list of (link_name, profile_id) pairs that were recovered
+    /// Retire interrupted connects except where an external effect remains unresolved.
     pub async fn reconcile_running_operations(&self) -> Result<Vec<(String, Option<ProfileId>)>> {
         let mut conn = self.conn.lock().await;
-        let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ApiError::Failed)?;
 
-        // Find all running connect/disconnect operations
-        let mut running_ops: Vec<(String, String, String, String)> = Vec::new();
+        let mut running_ops = Vec::new();
         {
             let mut stmt = tx
                 .prepare(
-                    "SELECT id, operation_kind, target_id, payload FROM operations
-                     WHERE status = 'running' AND operation_kind IN ('connect', 'disconnect')",
+                    "SELECT o.id, o.target_id, o.payload, l.link_type
+                     FROM operations o
+                     LEFT JOIN links l ON l.name = o.target_id
+                     WHERE o.status = 'running' AND o.operation_kind = 'connect'",
                 )
                 .map_err(|_| ApiError::Failed)?;
 
             let rows = stmt
                 .query_map([], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
                 })
                 .map_err(|_| ApiError::Failed)?;
 
@@ -165,29 +228,21 @@ impl StateManager {
 
         let mut recovered = Vec::new();
 
-        for (op_id, _op_kind, target_id, _payload) in running_ops {
-            // Mark operation as cancelled (not failed, since it was interrupted by process loss)
-            tx.execute(
-                "UPDATE operations SET status = 'cancelled', completed_at = datetime('now'), error = 'process_lost' WHERE id = ?",
-                params![op_id],
-            )
-            .map_err(|_| ApiError::Failed)?;
-
-            // Update link to Disconnected with lost reason
-            tx.execute(
-                "UPDATE connection_states SET state = 'Disconnected', reason = 'lost', error = NULL, updated_at = datetime('now') WHERE link_name = ?",
-                params![target_id],
-            )
-            .map_err(|_| ApiError::Failed)?;
-
-            // Also update links table
-            tx.execute(
-                "UPDATE links SET state = 'Disconnected', profile_id = NULL, updated_at = datetime('now') WHERE name = ?",
-                params![target_id],
-            )
-            .map_err(|_| ApiError::Failed)?;
-
-            // Record exactly one lost event with profile_id from connection_states
+        for (op_id, target_id, payload, kind) in running_ops {
+            if kind.as_deref() == Some("wifi") {
+                let request: serde_json::Value =
+                    serde_json::from_str(&payload).map_err(|_| ApiError::Failed)?;
+                // Only staged admission writes deadline_ns. Both protocols can
+                // reach PreparingCredentials; the legacy daemon has no cleanup worker.
+                if request.get("deadline_ns").is_some() {
+                    tx.execute(
+                        "UPDATE operations SET error = 'cleanup_pending'
+                         WHERE id = ? AND error IS NOT 'cleanup_pending'",
+                        params![op_id],
+                    ).map_err(|_| ApiError::Failed)?;
+                    continue;
+                }
+            }
             let profile_id_str: Option<String> = tx
                 .query_row(
                     "SELECT COALESCE(profile_id, '') FROM connection_states WHERE link_name = ?",
@@ -198,24 +253,110 @@ impl StateManager {
                 .map_err(|_| ApiError::Failed)?;
 
             let profile_id = profile_id_str.map(|p| ProfileId::new(p).ok()).flatten();
-            recovered.push((target_id.clone(), profile_id.clone()));
-
-            self.record_event(
-                &tx,
-                "ConnectionStateChanged",
-                &StateChange {
-                    link_name: target_id.clone(),
-                    profile_id: profile_id.clone(),
-                    state: ConnectionState::Disconnected,
-                    operation_id: Some(OperationId::from_string(op_id)),
-                    reason: Some(DisconnectReason::Lost),
-                    error: None,
-                },
-            )?;
+            self.retire_interrupted_connect(&tx, &op_id, &target_id, profile_id.clone())?;
+            recovered.push((target_id, profile_id));
         }
 
         tx.commit().map_err(|_| ApiError::Failed)?;
         Ok(recovered)
+    }
+
+    fn retire_interrupted_connect(
+        &self,
+        tx: &Transaction<'_>,
+        operation: &str,
+        link: &str,
+        profile_id: Option<ProfileId>,
+    ) -> Result<()> {
+        let changed = tx.execute(
+            "UPDATE operations SET status = 'cancelled', completed_at = datetime('now'),
+                    error = 'process_lost'
+             WHERE id = ? AND operation_kind = 'connect' AND target_id = ? AND status = 'running'",
+            params![operation, link],
+        ).map_err(|_| ApiError::Failed)?;
+        if changed != 1 {
+            return Err(ApiError::Conflict);
+        }
+        let changed = tx.execute(
+            "UPDATE connection_states SET state = 'Disconnected', reason = 'lost',
+                    error = NULL, updated_at = datetime('now')
+             WHERE link_name = ? AND operation_id = ?",
+            params![link, operation],
+        ).map_err(|_| ApiError::Failed)?;
+        if changed != 1 {
+            return Err(ApiError::Conflict);
+        }
+        tx.execute(
+            "UPDATE links SET state = 'Disconnected', profile_id = NULL,
+                    updated_at = datetime('now') WHERE name = ?",
+            params![link],
+        ).map_err(|_| ApiError::Failed)?;
+        self.record_event(
+            tx,
+            "ConnectionStateChanged",
+            &StateChange {
+                link_name: link.to_owned(),
+                profile_id,
+                state: ConnectionState::Disconnected,
+                operation_id: Some(OperationId::from_string(operation.to_owned())),
+                reason: Some(DisconnectReason::Lost),
+                error: None,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// The deadline bounds reconciliation, never extends the expired activation.
+    pub async fn pending_wifi_cleanups(&self, deadline: Instant) -> Result<Vec<WifiCleanup>> {
+        let conn = self.conn.lock().await;
+        check_deadline(Some(deadline), Instant::now())?;
+        let mut stmt = conn.prepare(
+            "SELECT o.id, o.target_id, c.ssid, c.state
+             FROM operations o JOIN links l ON l.name = o.target_id
+             JOIN connection_states c ON c.link_name = l.name AND c.operation_id = o.id
+             WHERE o.target_type = 'link' AND l.link_type = 'wifi'
+               AND o.operation_kind = 'connect' AND o.status = 'running'
+               AND o.error = 'cleanup_pending'",
+        ).map_err(|_| ApiError::Failed)?;
+        let rows = stmt.query_map([], |row| {
+            let state: String = row.get(3)?;
+            Ok(WifiCleanup {
+                operation_id: OperationId::from_string(row.get(0)?),
+                link_name: row.get(1)?,
+                ssid: row.get(2)?,
+                state: state.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
+            })
+        }).map_err(|_| ApiError::Failed)?;
+        let pending = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| ApiError::Failed)?;
+        check_deadline(Some(deadline), Instant::now())?;
+        Ok(pending)
+    }
+
+    /// Call only after confirmed cleanup of this exact operation, outside the state lock.
+    pub async fn finish_wifi_cleanup(&self, cleanup: &WifiCleanup, deadline: Instant) -> Result<()> {
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ApiError::Failed)?;
+        check_deadline(Some(deadline), Instant::now())?;
+        let pending: bool = tx.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM operations o JOIN links l ON l.name = o.target_id
+                JOIN connection_states c ON c.link_name = l.name AND c.operation_id = o.id
+                WHERE o.target_type = 'link' AND l.link_type = 'wifi'
+                  AND o.operation_kind = 'connect' AND o.status = 'running'
+                  AND o.error = 'cleanup_pending' AND o.id = ? AND o.target_id = ?
+                  AND c.ssid = ? AND c.state = ?
+             )",
+            params![cleanup.operation_id.as_str(), cleanup.link_name, cleanup.ssid, cleanup.state.to_string()],
+            |row| row.get(0),
+        ).map_err(|_| ApiError::Failed)?;
+        if !pending || !Self::is_intermediate_state(cleanup.state) {
+            return Err(ApiError::Conflict);
+        }
+        check_deadline(Some(deadline), Instant::now())?;
+        self.retire_interrupted_connect(&tx, cleanup.operation_id.as_str(), &cleanup.link_name, None)?;
+        check_deadline(Some(deadline), Instant::now())?;
+        tx.commit().map_err(|_| ApiError::Failed)
     }
 
     /// Run versioned migrations
@@ -1142,144 +1283,109 @@ impl StateManager {
         ssid: &str,
         operation_id: &OperationId,
     ) -> Result<ConnectResult> {
-        // Contract validation (PUBLIC_API §3.3/§9.6): link_name is a Wi-Fi interface name
-        // (valid Linux interface name), ssid is a non-empty SSID without a NUL byte.
-        if !valid_interface_name(link_name) || ssid.is_empty() || ssid.bytes().any(|byte| byte == 0) {
-            return Err(ApiError::InvalidArg);
-        }
+        self.begin_wifi_connect(link_name, ssid, operation_id, None)
+            .await
+            .map_err(|error| match error {
+                WifiRequestError::Conflict(_) => ApiError::Conflict,
+                WifiRequestError::Api(error) => error,
+            })
+    }
+
+    /// Some resolves a replay/no-op before provider discovery. None is not a reservation.
+    pub async fn check_wifi_connect(
+        &self,
+        link_name: &str,
+        ssid: &str,
+        operation_id: &OperationId,
+        deadline: Instant,
+    ) -> WifiResult<Option<ConnectResult>> {
+        self.check_wifi_connect_with_clock(link_name, ssid, operation_id, deadline, Instant::now).await
+    }
+
+    async fn check_wifi_connect_with_clock(
+        &self,
+        link_name: &str,
+        ssid: &str,
+        operation_id: &OperationId,
+        deadline: Instant,
+        now: impl Fn() -> Instant,
+    ) -> WifiResult<Option<ConnectResult>> {
         let mut conn = self.conn.lock().await;
-        let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
-
-        // Check idempotency - same operation_id with operation_kind + target + payload
-        let existing: Option<(String, String, String, String)> = tx
-            .query_row(
-                "SELECT id, status, operation_kind, COALESCE(error, '') FROM operations WHERE id = ?",
-                params![operation_id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .optional()
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| ApiError::Failed)?;
+        let result = Self::wifi_connect_admission(
+            &tx, link_name, ssid, operation_id, Some(deadline), &now,
+        )?;
+        check_deadline(Some(deadline), now())?;
+        tx.commit().map_err(|_| ApiError::Failed)?;
+        Ok(result)
+    }
 
-        if let Some((_existing_id, _existing_status, existing_kind, _existing_error)) = existing {
-            let existing_target: Option<String> = tx
-                .query_row(
-                    "SELECT target_id FROM operations WHERE id = ?",
-                    params![operation_id.as_str()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|_| ApiError::Failed)?;
-            let existing_payload: Option<String> = tx
-                .query_row(
-                    "SELECT payload FROM operations WHERE id = ?",
-                    params![operation_id.as_str()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|_| ApiError::Failed)?;
-            let existing_ssid = existing_payload
-                .as_deref()
-                .and_then(|payload| serde_json::from_str::<serde_json::Value>(payload).ok())
-                .and_then(|payload| payload.get("ssid")?.as_str().map(str::to_string));
-            if existing_kind != "connect"
-                || existing_target.as_deref() != Some(link_name)
-                || existing_ssid.as_deref() != Some(ssid)
-            {
-                return Err(ApiError::Conflict);
+    fn wifi_connect_admission(
+        tx: &Transaction<'_>,
+        link_name: &str,
+        ssid: &str,
+        operation_id: &OperationId,
+        deadline: Option<Instant>,
+        now: impl Fn() -> Instant,
+    ) -> WifiResult<Option<ConnectResult>> {
+        check_deadline(deadline, now())?;
+        if !valid_interface_name(link_name) || ssid.is_empty() || ssid.contains('\0') {
+            return Err(ApiError::InvalidArg.into());
+        }
+        let replay = Self::wifi_replay(tx, link_name, operation_id, Some(ssid))?;
+        let link = Self::wifi_link(tx, link_name, true)?;
+        if !replay {
+            Self::check_wifi_idle(tx, link_name, link.state)?;
+            if link.state == ConnectionState::Disconnected {
+                return Ok(None);
             }
-            let current_state: ConnectionState = tx
-                .query_row(
-                    "SELECT state FROM connection_states WHERE link_name = ?",
-                    params![link_name],
-                    |row| {
-                        let state: String = row.get(0)?;
-                        Ok(state.parse().map_err(|_| rusqlite::Error::InvalidQuery)?)
-                    },
-                )
-                .optional()
-                .map_err(|_| ApiError::Failed)?
-                .unwrap_or(ConnectionState::Disconnected);
+            if link.ssid.as_deref() != Some(ssid) {
+                return Err(WifiRequestError::Conflict(None));
+            }
+            check_deadline(deadline, now())?;
+            Self::record_wifi_noop(tx, link_name, operation_id, Some(ssid))?;
+        }
+        Ok(Some(ConnectResult {
+            operation_id: operation_id.clone(),
+            state: link.state,
+            changed: false,
+        }))
+    }
+
+    pub async fn start_wifi_connect_until(
+        &self,
+        link_name: &str,
+        ssid: &str,
+        operation_id: &OperationId,
+        deadline: Instant,
+    ) -> WifiResult<ConnectResult> {
+        self.begin_wifi_connect(link_name, ssid, operation_id, Some(deadline)).await
+    }
+
+    async fn begin_wifi_connect(
+        &self,
+        link_name: &str,
+        ssid: &str,
+        operation_id: &OperationId,
+        deadline: Option<Instant>,
+    ) -> WifiResult<ConnectResult> {
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ApiError::Failed)?;
+        if let Some(result) = Self::wifi_connect_admission(
+            &tx, link_name, ssid, operation_id, deadline, Instant::now,
+        )? {
+            check_deadline(deadline, Instant::now())?;
             tx.commit().map_err(|_| ApiError::Failed)?;
-            return Ok(ConnectResult {
-                operation_id: operation_id.clone(),
-                state: current_state,
-                changed: false,
-            });
+            return Ok(result);
         }
-
-        // A running connect/disconnect on the same link conflicts with a new operation.
-        let concurrent: Option<String> = tx
-            .query_row(
-                "SELECT id FROM operations
-                 WHERE target_type = 'link' AND target_id = ? AND status = 'running'
-                 AND operation_kind IN ('connect', 'disconnect')
-                 AND id != ?",
-                params![link_name, operation_id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|_| ApiError::Failed)?;
-        if concurrent.is_some() {
-            return Err(ApiError::Conflict);
-        }
-
-        // An existing link of another Niti type (vpn-profile, ...) is a Conflict (ERRORS §2 (в)).
-        // A Wi-Fi link is reused freely once it is Disconnected: the previous SSID is history,
-        // not an identity; only a live connection to another SSID conflicts (checked below).
-        let existing_kind: Option<String> = tx
-            .query_row(
-                "SELECT link_type FROM links WHERE name = ?",
-                params![link_name],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|_| ApiError::Failed)?;
-        if existing_kind.as_deref().is_some_and(|kind| kind != "wifi") {
-            return Err(ApiError::Conflict);
-        }
-
-        // Current lifecycle state; Wi-Fi connects start only from Disconnected.
-        let current_state: ConnectionState = tx
-            .query_row(
-                "SELECT state FROM connection_states WHERE link_name = ?",
-                params![link_name],
-                |row| {
-                    let s: String = row.get(0)?;
-                    Ok(s.parse().unwrap_or(ConnectionState::Disconnected))
-                },
-            )
-            .optional()
-            .map_err(|_| ApiError::Failed)?
-            .unwrap_or(ConnectionState::Disconnected);
-
-        // A different operation_id while the link is in a transition state is a Conflict (§7.3).
-        if Self::is_intermediate_state(current_state) {
-            return Err(ApiError::Conflict);
-        }
-        if current_state == ConnectionState::Connected {
-            // Connected with the same ssid: success without a new operation (§7.1).
-            let stored_ssid: Option<String> = tx
-                .query_row(
-                    "SELECT ssid FROM connection_states WHERE link_name = ?",
-                    params![link_name],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|_| ApiError::Failed)?;
-            if stored_ssid.as_deref() == Some(ssid) {
-                tx.commit().map_err(|_| ApiError::Failed)?;
-                return Ok(ConnectResult {
-                    operation_id: operation_id.clone(),
-                    state: current_state,
-                    changed: false,
-                });
-            }
-            // Link occupied by a connection to a different SSID.
-            return Err(ApiError::Conflict);
-        }
-        // Wi-Fi connects start only from Disconnected; any other state is a conflict handled above.
-        if current_state != ConnectionState::Disconnected {
-            return Err(ApiError::Conflict);
+        check_deadline(deadline, Instant::now())?;
+        let mut payload = serde_json::json!({ "link_name": link_name, "ssid": ssid });
+        if let Some(end) = deadline {
+            let nanos = u64::try_from(end.duration_since(self.epoch).as_nanos())
+                .map_err(|_| ApiError::InvalidArg)?;
+            payload["deadline_ns"] = nanos.into();
         }
 
         // Ensure the link row exists as a Wi-Fi link carrying the SSID.
@@ -1292,7 +1398,6 @@ impl StateManager {
         .map_err(|_| ApiError::Failed)?;
 
         // Record the connect operation as running.
-        let payload = serde_json::json!({ "link_name": link_name, "ssid": ssid });
         tx.execute(
             "INSERT INTO operations (id, operation_kind, target_type, target_id, payload, status)
              VALUES (?, 'connect', 'link', ?, ?, 'running')",
@@ -1335,6 +1440,7 @@ impl StateManager {
             },
         )?;
 
+        check_deadline(deadline, Instant::now())?;
         tx.commit().map_err(|_| ApiError::Failed)?;
         Ok(ConnectResult {
             operation_id: operation_id.clone(),
@@ -1351,25 +1457,39 @@ impl StateManager {
         target_state: ConnectionState,
         operation_id: &OperationId,
     ) -> Result<AdvanceResult> {
+        self.advance_with_clock(link_name, target_state, operation_id, Instant::now).await
+    }
+
+    async fn advance_with_clock(
+        &self,
+        link_name: &str,
+        target_state: ConnectionState,
+        operation_id: &OperationId,
+        now: impl Fn() -> Instant,
+    ) -> Result<AdvanceResult> {
         let mut conn = self.conn.lock().await;
-        let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ApiError::Failed)?;
 
         // Verify operation exists and is the running connect operation for this link
-        let op: Option<(String, String)> = tx
+        let op: Option<(String, String, Option<String>)> = tx
             .query_row(
-                "SELECT id, status FROM operations
+                "SELECT payload, status, error FROM operations
                  WHERE id = ? AND target_type = 'link' AND target_id = ?
                  AND operation_kind = 'connect'",
                 params![operation_id.as_str(), link_name],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(|_| ApiError::Failed)?;
 
-        let (_op_id, op_status) = match op {
+        let (payload, op_status, error) = match op {
             Some(v) => v,
             None => return Err(ApiError::NotFound),
         };
+        if error.as_deref() == Some("cleanup_pending") {
+            return Err(ApiError::ServiceUnavailable);
+        }
 
         // If operation is already completed/cancelled, it's not a running connect
         if op_status != "running" {
@@ -1394,6 +1514,13 @@ impl StateManager {
                 changed: false, // Idempotent replay - no change
             });
         }
+
+        let payload: serde_json::Value = serde_json::from_str(&payload).map_err(|_| ApiError::Failed)?;
+        let deadline = payload.get("deadline_ns").map(|value| {
+            let nanos = value.as_u64().ok_or(ApiError::Failed)?;
+            self.epoch.checked_add(std::time::Duration::from_nanos(nanos)).ok_or(ApiError::Failed)
+        }).transpose()?;
+        check_deadline(deadline, now())?;
 
         // Validate state transition from current state
         let current_state: ConnectionState = tx
@@ -1472,6 +1599,7 @@ impl StateManager {
             },
         )?;
 
+        check_deadline(deadline, now())?;
         tx.commit().map_err(|_| ApiError::Failed)?;
         Ok(AdvanceResult {
             operation_id: operation_id.clone(),
@@ -1490,14 +1618,18 @@ impl StateManager {
         error: ApiError,
         profile_id: Option<ProfileId>,
     ) -> Result<ConnectResult> {
+        let changed = tx.execute(
+            "UPDATE operations SET status = 'completed', completed_at = datetime('now'), error = 'failed'
+             WHERE id = ? AND status = 'running' AND error IS NOT 'cleanup_pending'",
+            params![operation_id.as_str()],
+        )
+        .map_err(|_| ApiError::Failed)?;
+        if changed != 1 {
+            return Err(ApiError::ServiceUnavailable);
+        }
         tx.execute(
             "UPDATE connection_states SET state = 'Disconnected', operation_id = ?, reason = 'failed', error = ?, updated_at = datetime('now') WHERE link_name = ?",
             params![operation_id.as_str(), error.code(), link_name],
-        )
-        .map_err(|_| ApiError::Failed)?;
-        tx.execute(
-            "UPDATE operations SET status = 'completed', completed_at = datetime('now'), error = 'failed' WHERE id = ?",
-            params![operation_id.as_str()],
         )
         .map_err(|_| ApiError::Failed)?;
         self.record_event(
@@ -1531,18 +1663,15 @@ impl StateManager {
         let mut conn = self.conn.lock().await;
         let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
 
-        let link_exists: bool = tx
+        let link_type: String = tx
             .query_row(
-                "SELECT 1 FROM links WHERE name = ?",
+                "SELECT link_type FROM links WHERE name = ?",
                 params![link_name],
-                |_| Ok(true),
+                |row| row.get(0),
             )
             .optional()
             .map_err(|_| ApiError::Failed)?
-            .is_some();
-        if !link_exists {
-            return Err(ApiError::NotFound);
-        }
+            .ok_or(ApiError::NotFound)?;
 
         let current_state: ConnectionState = tx
             .query_row(
@@ -1647,6 +1776,9 @@ impl StateManager {
         }
 
         if current_state == ConnectionState::Disconnected {
+            if link_type == "wifi" && reason == DisconnectReason::Requested {
+                Self::record_wifi_noop(&tx, link_name, operation_id, None)?;
+            }
             tx.commit().map_err(|_| ApiError::Failed)?;
             return Ok(ConnectResult {
                 operation_id: operation_id.clone(),
@@ -1724,6 +1856,10 @@ impl StateManager {
     /// The running connect/disconnect token for a link, if any (for Conflict detail).
     pub async fn active_operation_for_link(&self, link_name: &str) -> Result<Option<OperationId>> {
         let conn = self.conn.lock().await;
+        Self::running_link_operation(&conn, link_name)
+    }
+
+    fn running_link_operation(conn: &Connection, link_name: &str) -> Result<Option<OperationId>> {
         let id: Option<String> = conn
             .query_row(
                 "SELECT id FROM operations
@@ -1738,95 +1874,260 @@ impl StateManager {
         Ok(id.map(OperationId::from_string))
     }
 
-    /// Read-only validation of a Wi-Fi disconnect token/state before any
-    /// provider action. `Ok(true)` means a requested disconnect may proceed
-    /// and the provider must be asked to disconnect the connected interface;
-    /// `Ok(false)` means an idempotent no-op without provider action.
+    /// Legacy read-only provider hint; it neither consumes the token nor reserves the link.
     pub async fn wifi_disconnect_preflight(
         &self,
         link_name: &str,
         operation_id: &OperationId,
     ) -> Result<bool> {
         let conn = self.conn.lock().await;
-        let link_exists: Option<i64> = conn
+        let state: String = conn
             .query_row(
-                "SELECT 1 FROM links WHERE name = ?",
+                "SELECT COALESCE(c.state, 'Disconnected') FROM links l
+                 LEFT JOIN connection_states c ON c.link_name = l.name WHERE l.name = ?",
                 params![link_name],
                 |row| row.get(0),
-            )
-            .optional()
-            .map_err(|_| ApiError::Failed)?;
-        if link_exists.is_none() {
-            return Err(ApiError::NotFound);
-        }
-        let current_state: ConnectionState = conn
-            .query_row(
-                "SELECT state FROM connection_states WHERE link_name = ?",
-                params![link_name],
-                |row| {
-                    let state: String = row.get(0)?;
-                    Ok(state.parse().map_err(|_| rusqlite::Error::InvalidQuery)?)
-                },
             )
             .optional()
             .map_err(|_| ApiError::Failed)?
-            .unwrap_or(ConnectionState::Disconnected);
-        let existing: Option<(String, String)> = conn
+            .ok_or(ApiError::NotFound)?;
+        let state: ConnectionState = state.parse().map_err(|_| ApiError::Failed)?;
+        let existing: Option<(String, String, String)> = conn
             .query_row(
-                "SELECT target_id, operation_kind FROM operations WHERE id = ?",
+                "SELECT target_id, operation_kind, payload FROM operations WHERE id = ?",
                 params![operation_id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(|_| ApiError::Failed)?;
-        if let Some((target, kind)) = existing {
-            if target != link_name {
-                return Err(ApiError::Conflict);
-            }
-            if kind == "disconnect" {
-                let payload: String = conn
-                    .query_row(
-                        "SELECT payload FROM operations WHERE id = ?",
-                        params![operation_id.as_str()],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(|_| ApiError::Failed)?
-                    .unwrap_or_default();
-                let stored_reason = serde_json::from_str::<serde_json::Value>(&payload)
-                    .ok()
-                    .and_then(|value| value.get("reason")?.as_str().map(str::to_string));
-                if stored_reason.as_deref()
-                    != Some(DisconnectReason::Requested.to_string().as_str())
-                {
-                    return Err(ApiError::Conflict);
-                }
+        if let Some((target, kind, payload)) = existing {
+            if target == link_name
+                && kind == "disconnect"
+                && serde_json::from_str::<serde_json::Value>(&payload)
+                    .is_ok_and(|request| request["reason"] == "requested")
+            {
                 return Ok(false);
             }
-            // The same token belongs to a connect or another operation: the
-            // token is never reused for a requested disconnect (§7.2).
             return Err(ApiError::Conflict);
         }
-        if current_state == ConnectionState::Disconnected {
+        if state == ConnectionState::Disconnected {
             return Ok(false);
         }
-        if Self::is_intermediate_state(current_state) {
+        if Self::is_intermediate_state(state)
+            || Self::running_link_operation(&conn, link_name)?.is_some()
+        {
             return Err(ApiError::Conflict);
         }
-        let concurrent: Option<String> = conn
+        Ok(state == ConnectionState::Connected)
+    }
+
+    fn wifi_replay(
+        tx: &Transaction<'_>,
+        link_name: &str,
+        operation_id: &OperationId,
+        ssid: Option<&str>,
+    ) -> WifiResult<bool> {
+        let existing = tx
             .query_row(
-                "SELECT id FROM operations
-                 WHERE target_type = 'link' AND target_id = ? AND status = 'running'
-                 AND operation_kind IN ('connect', 'disconnect') AND id != ?",
-                params![link_name, operation_id.as_str()],
-                |row| row.get(0),
+                "SELECT operation_kind, target_type, target_id, payload, status, error,
+                        EXISTS (SELECT 1 FROM links WHERE name = operations.target_id AND link_type = 'wifi')
+                 FROM operations WHERE id = ?",
+                params![operation_id.as_str()],
+                |row| Ok((
+                    row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?, row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?, row.get::<_, Option<String>>(5)?,
+                    row.get::<_, bool>(6)?,
+                )),
             )
             .optional()
             .map_err(|_| ApiError::Failed)?;
-        if concurrent.is_some() {
-            return Err(ApiError::Conflict);
+        let Some((kind, target_type, target, payload, status, error, wifi)) = existing else {
+            return Ok(false);
+        };
+        let request = serde_json::from_str::<serde_json::Value>(&payload).ok();
+        let matches = match ssid {
+            Some(ssid) => kind == "connect"
+                && request.as_ref().and_then(|v| v["ssid"].as_str()) == Some(ssid),
+            None => kind == "disconnect" && wifi
+                && request.as_ref().and_then(|v| v["reason"].as_str()) == Some("requested"),
+        };
+        if target_type != "link" || target != link_name || !matches {
+            return Err(WifiRequestError::Conflict(Some(operation_id.clone())));
         }
-        Ok(current_state == ConnectionState::Connected)
+        if kind == "disconnect" && status == "failed" {
+            let failure: ApiError = serde_json::from_str(error.as_deref().ok_or(ApiError::Failed)?)
+                .map_err(|_| ApiError::Failed)?;
+            return Err(failure.into());
+        }
+        Ok(true)
+    }
+
+    fn wifi_link(tx: &Transaction<'_>, link_name: &str, connect: bool) -> WifiResult<WifiLink> {
+        let row = tx
+            .query_row(
+                "SELECT l.link_type, COALESCE(c.state, l.state), c.ssid, c.operation_id
+                 FROM links l LEFT JOIN connection_states c ON c.link_name = l.name
+                 WHERE l.name = ?",
+                params![link_name],
+                |row| {
+                    let state: String = row.get(1)?;
+                    Ok((row.get::<_, String>(0)?, WifiLink {
+                        state: state.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                        ssid: row.get(2)?,
+                        generation: row.get(3)?,
+                    }))
+                },
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+        match row {
+            Some((kind, link)) if kind == "wifi" => Ok(link),
+            Some(_) if connect => Err(WifiRequestError::Conflict(None)),
+            None if connect => Ok(WifiLink {
+                state: ConnectionState::Disconnected,
+                ssid: None,
+                generation: None,
+            }),
+            _ => Err(ApiError::NotFound.into()),
+        }
+    }
+
+    fn check_wifi_idle(
+        tx: &Transaction<'_>,
+        link_name: &str,
+        state: ConnectionState,
+    ) -> WifiResult<()> {
+        let running = Self::running_link_operation(tx, link_name)?;
+        if running.is_some() || Self::is_intermediate_state(state) {
+            return Err(WifiRequestError::Conflict(running));
+        }
+        Ok(())
+    }
+
+    fn record_wifi_noop(
+        tx: &Transaction<'_>,
+        link_name: &str,
+        operation_id: &OperationId,
+        ssid: Option<&str>,
+    ) -> Result<()> {
+        let (kind, payload) = match ssid {
+            Some(ssid) => ("connect", serde_json::json!({"link_name": link_name, "ssid": ssid})),
+            None => ("disconnect", serde_json::json!({"link_name": link_name, "reason": "requested"})),
+        };
+        tx.execute(
+            "INSERT INTO operations (id, operation_kind, target_type, target_id, payload, status, completed_at)
+             VALUES (?, ?, 'link', ?, ?, 'completed', datetime('now'))",
+            params![operation_id.as_str(), kind, link_name, payload.to_string()],
+        ).map_err(|_| ApiError::Failed)?;
+        Ok(())
+    }
+
+    pub async fn reserve_wifi_disconnect(
+        &self,
+        link_name: &str,
+        operation_id: &OperationId,
+    ) -> WifiResult<WifiDisconnect> {
+        if !valid_interface_name(link_name) {
+            return Err(ApiError::InvalidArg.into());
+        }
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ApiError::Failed)?;
+        if Self::wifi_replay(&tx, link_name, operation_id, None)? {
+            return Ok(WifiDisconnect::Replay(operation_id.clone()));
+        }
+        let link = Self::wifi_link(&tx, link_name, false)?;
+        Self::check_wifi_idle(&tx, link_name, link.state)?;
+        let action = if link.state == ConnectionState::Disconnected {
+            Self::record_wifi_noop(&tx, link_name, operation_id, None)?;
+            WifiDisconnect::Noop(operation_id.clone())
+        } else {
+            let generation = link.generation.ok_or(ApiError::Failed)?;
+            let payload = serde_json::json!({"link_name": link_name, "reason": "requested"});
+            // While running, result pins the unique connect token that owns Connected.
+            tx.execute(
+                "INSERT INTO operations (id, operation_kind, target_type, target_id, payload, status, result)
+                 VALUES (?, 'disconnect', 'link', ?, ?, 'running', ?)",
+                params![operation_id.as_str(), link_name, payload.to_string(), generation],
+            ).map_err(|_| ApiError::Failed)?;
+            WifiDisconnect::Reserved(WifiDisconnectReservation {
+                operation_id: operation_id.clone(),
+                link_name: link_name.to_owned(),
+                generation: OperationId::from_string(generation),
+            })
+        };
+        tx.commit().map_err(|_| ApiError::Failed)?;
+        Ok(action)
+    }
+
+    /// For provider reconciliation only, never permission to issue another disconnect.
+    pub async fn pending_wifi_disconnects(&self) -> Result<Vec<WifiDisconnectReservation>> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn.prepare(
+            "SELECT id, target_id, result FROM operations
+             WHERE target_type = 'link' AND operation_kind = 'disconnect' AND status = 'running'
+             AND result IS NOT NULL",
+        ).map_err(|_| ApiError::Failed)?;
+        let rows = stmt.query_map([], |row| Ok(WifiDisconnectReservation {
+            operation_id: OperationId::from_string(row.get(0)?),
+            link_name: row.get(1)?,
+            generation: OperationId::from_string(row.get(2)?),
+        })).map_err(|_| ApiError::Failed)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| ApiError::Failed)
+    }
+
+    /// Only pass definitive provider outcomes. Uncertain outcomes retain the reservation.
+    pub async fn finish_wifi_disconnect(
+        &self,
+        reservation: &WifiDisconnectReservation,
+        outcome: Result<()>,
+    ) -> std::result::Result<(), WifiReconciliationRequired> {
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| WifiReconciliationRequired)?;
+        let WifiDisconnectReservation { operation_id, link_name, generation } = reservation;
+        let (status, error) = match outcome {
+            Ok(()) => ("completed", None),
+            Err(failure) => ("failed", Some(serde_json::to_string(&failure)
+                .map_err(|_| WifiReconciliationRequired)?)),
+        };
+        let changed = tx.execute(
+            "UPDATE operations SET status = ?, error = ?, result = NULL, completed_at = datetime('now')
+             WHERE id = ? AND operation_kind = 'disconnect' AND target_type = 'link'
+               AND target_id = ? AND status = 'running' AND result = ?
+               AND EXISTS (SELECT 1 FROM connection_states c JOIN links l ON l.name = c.link_name
+                           WHERE c.link_name = operations.target_id AND l.link_type = 'wifi'
+                             AND c.state = 'Connected' AND c.operation_id = operations.result)",
+            params![status, error, operation_id.as_str(), link_name, generation.as_str()],
+        ).map_err(|_| WifiReconciliationRequired)?;
+        if changed != 1 {
+            return Err(WifiReconciliationRequired);
+        }
+        if outcome.is_ok() {
+            let changed = tx.execute(
+                "UPDATE connection_states SET state = 'Disconnected', operation_id = ?,
+                 reason = 'requested', error = NULL, updated_at = datetime('now')
+                 WHERE link_name = ? AND state = 'Connected' AND operation_id = ?",
+                params![operation_id.as_str(), link_name, generation.as_str()],
+            ).map_err(|_| WifiReconciliationRequired)?;
+            if changed != 1 {
+                return Err(WifiReconciliationRequired);
+            }
+            self.record_event(
+                &tx,
+                "ConnectionStateChanged",
+                &StateChange {
+                    link_name: link_name.to_owned(),
+                    profile_id: None,
+                    state: ConnectionState::Disconnected,
+                    operation_id: Some(operation_id.clone()),
+                    reason: Some(DisconnectReason::Requested),
+                    error: None,
+                },
+            ).map_err(|_| WifiReconciliationRequired)?;
+        }
+        tx.commit().map_err(|_| WifiReconciliationRequired)
     }
 
     fn valid_connect_rollback(error: ApiError, allow_conflict: bool) -> bool {
@@ -1945,7 +2246,7 @@ impl StateManager {
         Ok(result)
     }
 
-    /// Cancel a running connect/disconnect operation
+    /// Cancel a running connect operation
     /// Returns true if operation was cancelled, false if already completed/unknown
     pub async fn cancel_operation(&self, operation_id: &OperationId) -> Result<bool> {
         let mut conn = self.conn.lock().await;
@@ -1954,7 +2255,8 @@ impl StateManager {
         // Get operation details
         let op: Option<(String, String, String, String)> = tx
             .query_row(
-                "SELECT id, status, operation_kind, target_id FROM operations WHERE id = ?",
+                "SELECT id, status, operation_kind, target_id FROM operations
+                 WHERE id = ? AND error IS NOT 'cleanup_pending'",
                 params![operation_id.as_str()],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
@@ -1970,8 +2272,7 @@ impl StateManager {
             }
         };
 
-        // Only cancel running connect/disconnect operations
-        if op_status != "running" || !matches!(op_kind.as_str(), "connect" | "disconnect") {
+        if op_status != "running" || op_kind != "connect" {
             // Already completed/cancelled/other kind - accepted=false, no event
             tx.commit().map_err(|_| ApiError::Failed)?;
             return Ok(false);
@@ -4683,6 +4984,374 @@ mod tests {
             manager.start_wifi_connect(link_name, "CafeNetwork", &OperationId::new()).await,
             Err(ApiError::Conflict)
         ));
+        let token = OperationId::new();
+        assert_eq!(
+            manager.check_wifi_connect(link_name, "CafeNetwork", &token, wifi_deadline()).await.unwrap_err(),
+            WifiRequestError::Conflict(None)
+        );
+        assert_eq!(
+            manager.reserve_wifi_disconnect(link_name, &token).await,
+            Err(WifiRequestError::Api(ApiError::NotFound))
+        );
+        assert!(manager.operation_record(&token).await.unwrap().is_none());
+    }
+
+    fn wifi_deadline() -> Instant {
+        Instant::now() + std::time::Duration::from_secs(60)
+    }
+
+    async fn connected_wifi(manager: &StateManager, link: &str) -> OperationId {
+        let connect = OperationId::new();
+        manager.start_wifi_connect(link, "CafeNetwork", &connect).await.unwrap();
+        for state in [
+            ConnectionState::PreparingCredentials,
+            ConnectionState::StartingProvider,
+            ConnectionState::Connecting,
+            ConnectionState::ApplyingNetworkPolicy,
+            ConnectionState::Connected,
+        ] {
+            manager.advance_state(link, state, &connect).await.unwrap();
+        }
+        connect
+    }
+
+    async fn reserve(manager: &StateManager, token: &OperationId) -> WifiDisconnectReservation {
+        let WifiDisconnect::Reserved(reservation) =
+            manager.reserve_wifi_disconnect("wlan0", token).await.unwrap()
+        else {
+            panic!("expected exclusive provider action");
+        };
+        reservation
+    }
+
+    #[tokio::test]
+    async fn legacy_wifi_disconnect_preflight_is_read_only_and_replays_requested_tokens() {
+        let (manager, _dir) = create_test_manager().await;
+        let connect = connected_wifi(&manager, "wlan0").await;
+        let token = OperationId::new();
+        let before = wifi_event_count(&manager).await;
+        assert_eq!(manager.wifi_disconnect_preflight("missing", &connect).await, Err(ApiError::NotFound));
+        assert_eq!(manager.wifi_disconnect_preflight("wlan0", &connect).await, Err(ApiError::Conflict));
+        assert_eq!(manager.wifi_disconnect_preflight("wlan0", &token).await, Ok(true));
+        assert!(manager.operation_record(&token).await.unwrap().is_none());
+        let reserved = OperationId::new();
+        let reservation = reserve(&manager, &reserved).await;
+        assert_eq!(manager.wifi_disconnect_preflight("wlan0", &reserved).await, Ok(false));
+        assert_eq!(manager.wifi_disconnect_preflight("wlan0", &token).await, Err(ApiError::Conflict));
+        manager.finish_wifi_disconnect(&reservation, Err(ApiError::Failed)).await.unwrap();
+        assert_eq!(wifi_event_count(&manager).await, before);
+
+        manager.disconnect("wlan0", DisconnectReason::Requested, &token).await.unwrap();
+        let fresh = OperationId::new();
+        assert_eq!(manager.wifi_disconnect_preflight("wlan0", &fresh).await, Ok(false));
+        assert!(manager.operation_record(&fresh).await.unwrap().is_none());
+        manager.start_wifi_connect("wlan0", "Other", &fresh).await.unwrap();
+        assert_eq!(manager.wifi_disconnect_preflight("wlan0", &token).await, Ok(false));
+        let other = OperationId::new();
+        assert_eq!(manager.wifi_disconnect_preflight("wlan0", &other).await, Err(ApiError::Conflict));
+        connected_wifi(&manager, "wlan1").await;
+        assert_eq!(manager.wifi_disconnect_preflight("wlan1", &token).await, Err(ApiError::Conflict));
+        manager.disconnect("wlan1", DisconnectReason::Lost, &other).await.unwrap();
+        assert_eq!(manager.wifi_disconnect_preflight("wlan1", &other).await, Err(ApiError::Conflict));
+    }
+
+    #[tokio::test]
+    async fn identical_disconnects_only_authorize_one_provider_action_and_event() {
+        let (manager, _dir) = create_test_manager().await;
+        connected_wifi(&manager, "wlan0").await;
+        let before = wifi_event_count(&manager).await;
+        let token = OperationId::new();
+        let lock = manager.conn.lock().await;
+        let first = manager.reserve_wifi_disconnect("wlan0", &token);
+        let second = manager.reserve_wifi_disconnect("wlan0", &token);
+        tokio::pin!(first, second);
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(lock);
+        let (first, second) = tokio::join!(first, second);
+        let (WifiDisconnect::Reserved(reservation), WifiDisconnect::Replay(id)) =
+            (first.unwrap(), second.unwrap())
+        else {
+            panic!("expected a single reservation and a replay");
+        };
+        assert_eq!(id, token);
+        assert!(!manager.cancel_operation(&token).await.unwrap());
+        assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::Connected);
+        assert_eq!(wifi_event_count(&manager).await, before);
+
+        manager.finish_wifi_disconnect(&reservation, Ok(())).await.unwrap();
+        assert_eq!(
+            manager.finish_wifi_disconnect(&reservation, Ok(())).await,
+            Err(WifiReconciliationRequired)
+        );
+        assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::Disconnected);
+        let events = wifi_connection_events(&manager, before).await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].operation_id.as_deref(), Some(token.as_str()));
+        let payload = wifi_event_payload(&events[0]);
+        assert_eq!(payload["state"], "Disconnected");
+        assert_eq!(payload["reason"], "requested");
+        assert!(!payload.contains_key("profile_id"));
+    }
+
+    #[tokio::test]
+    async fn wifi_conflict_reports_original_token_before_competing_operation() {
+        let (manager, _dir) = create_test_manager().await;
+        let completed = connected_wifi(&manager, "wlan0").await;
+        connected_wifi(&manager, "wlan1").await;
+        let token = OperationId::new();
+        let reservation = reserve(&manager, &token).await;
+        for link in ["wlan1", "missing"] {
+            assert_eq!(
+                manager.reserve_wifi_disconnect(link, &token).await,
+                Err(WifiRequestError::Conflict(Some(token.clone())))
+            );
+        }
+        let other = OperationId::new();
+        assert_eq!(
+            manager.reserve_wifi_disconnect("wlan0", &other).await,
+            Err(WifiRequestError::Conflict(Some(token.clone())))
+        );
+        assert_eq!(
+            manager.check_wifi_connect("wlan0", "CafeNetwork", &other, wifi_deadline()).await.unwrap_err(),
+            WifiRequestError::Conflict(Some(token.clone()))
+        );
+        assert_eq!(
+            manager.reserve_wifi_disconnect("wlan0", &completed).await,
+            Err(WifiRequestError::Conflict(Some(completed.clone())))
+        );
+        assert_eq!(
+            manager.check_wifi_connect("wlan0", "Other", &completed, wifi_deadline()).await.unwrap_err(),
+            WifiRequestError::Conflict(Some(completed.clone()))
+        );
+        assert!(!manager.check_wifi_connect("wlan0", "CafeNetwork", &completed, wifi_deadline())
+            .await.unwrap().unwrap().changed);
+        manager.finish_wifi_disconnect(&reservation, Ok(())).await.unwrap();
+        manager.start_wifi_connect("wlan0", "Other", &other).await.unwrap();
+        assert_eq!(
+            manager.reserve_wifi_disconnect("wlan0", &token).await,
+            Ok(WifiDisconnect::Replay(token.clone()))
+        );
+        assert_eq!(
+            manager.check_wifi_connect("wlan0", "Other", &token, wifi_deadline()).await.unwrap_err(),
+            WifiRequestError::Conflict(Some(token))
+        );
+        assert_eq!(
+            manager.reserve_wifi_disconnect("wlan0", &OperationId::new()).await,
+            Err(WifiRequestError::Conflict(Some(other)))
+        );
+        assert_eq!(manager.get_connection_state("wlan1").await.unwrap(), ConnectionState::Connected);
+    }
+
+    #[tokio::test]
+    async fn wifi_noop_tokens_survive_reopen_and_do_not_affect_new_connection() {
+        let (manager, dir) = create_test_manager().await;
+        connected_wifi(&manager, "wlan0").await;
+        let noop_connect = OperationId::new();
+        assert!(!manager.check_wifi_connect("wlan0", "CafeNetwork", &noop_connect, wifi_deadline())
+            .await.unwrap().unwrap().changed);
+        let lost = OperationId::new();
+        manager.disconnect("wlan0", DisconnectReason::Lost, &lost).await.unwrap();
+        assert_eq!(
+            manager.reserve_wifi_disconnect("wlan0", &lost).await,
+            Err(WifiRequestError::Conflict(Some(lost)))
+        );
+        let noop = OperationId::new();
+        let before = wifi_event_count(&manager).await;
+        assert_eq!(
+            manager.reserve_wifi_disconnect("wlan0", &noop).await,
+            Ok(WifiDisconnect::Noop(noop.clone()))
+        );
+        assert_eq!(wifi_event_count(&manager).await, before);
+        drop(manager);
+        let manager = StateManager::new(Some(get_temp_path(&dir))).await.unwrap();
+        let replay = manager.start_wifi_connect("wlan0", "CafeNetwork", &noop_connect).await.unwrap();
+        assert!(!replay.changed);
+        assert_eq!(replay.state, ConnectionState::Disconnected);
+        connected_wifi(&manager, "wlan0").await;
+        let before = wifi_event_count(&manager).await;
+        assert_eq!(
+            manager.reserve_wifi_disconnect("wlan0", &noop).await,
+            Ok(WifiDisconnect::Replay(noop.clone()))
+        );
+        assert_eq!(
+            manager.check_wifi_connect("wlan0", "CafeNetwork", &noop, wifi_deadline()).await.unwrap_err(),
+            WifiRequestError::Conflict(Some(noop))
+        );
+        assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::Connected);
+        assert_eq!(wifi_event_count(&manager).await, before);
+    }
+
+    #[tokio::test]
+    async fn wifi_disconnect_refusal_replays_error_and_releases_link_without_event() {
+        let (manager, _dir) = create_test_manager().await;
+        connected_wifi(&manager, "wlan0").await;
+        let token = OperationId::new();
+        let before = wifi_event_count(&manager).await;
+        let reservation = reserve(&manager, &token).await;
+        manager.finish_wifi_disconnect(&reservation, Err(ApiError::Conflict)).await.unwrap();
+        assert_eq!(
+            manager.reserve_wifi_disconnect("wlan0", &token).await,
+            Err(WifiRequestError::Conflict(None))
+        );
+        let _next = reserve(&manager, &OperationId::new()).await;
+        assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::Connected);
+        assert_eq!(wifi_event_count(&manager).await, before);
+    }
+
+    #[tokio::test]
+    async fn failed_wifi_finish_preserves_exclusion_until_reconciled_after_restart() {
+        let (manager, dir) = create_test_manager().await;
+        connected_wifi(&manager, "wlan0").await;
+        let before = wifi_event_count(&manager).await;
+        let token = OperationId::new();
+        let reservation = reserve(&manager, &token).await;
+        manager.conn.lock().await.execute_batch(
+            "CREATE TEMP TRIGGER fail_event BEFORE INSERT ON event_journal
+             BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END;",
+        ).unwrap();
+        assert_eq!(
+            manager.finish_wifi_disconnect(&reservation, Ok(())).await,
+            Err(WifiReconciliationRequired)
+        );
+        drop(manager);
+        let manager = StateManager::new(Some(get_temp_path(&dir))).await.unwrap();
+        assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::Connected);
+        assert_eq!(wifi_event_count(&manager).await, before);
+        assert_eq!(
+            manager.reserve_wifi_disconnect("wlan0", &OperationId::new()).await,
+            Err(WifiRequestError::Conflict(Some(token)))
+        );
+        let pending = manager.pending_wifi_disconnects().await.unwrap();
+        assert_eq!(pending, vec![reservation]);
+        manager.finish_wifi_disconnect(&pending[0], Ok(())).await.unwrap();
+        assert!(manager.pending_wifi_disconnects().await.unwrap().is_empty());
+        assert_eq!(wifi_event_count(&manager).await, before + 1);
+    }
+
+    #[tokio::test]
+    async fn wifi_noop_waiting_for_state_lock_cannot_consume_expired_token() {
+        let (manager, _dir) = create_test_manager().await;
+        connected_wifi(&manager, "wlan0").await;
+        let token = OperationId::new();
+        let before = wifi_event_count(&manager).await;
+        let clock = std::cell::Cell::new(Instant::now());
+        let deadline = wifi_deadline();
+        let lock = manager.conn.lock().await;
+        let queued = manager.check_wifi_connect_with_clock(
+            "wlan0", "CafeNetwork", &token, deadline, || clock.get(),
+        );
+        tokio::pin!(queued);
+        assert!(futures::poll!(&mut queued).is_pending());
+        clock.set(deadline);
+        drop(lock);
+        assert_eq!(queued.await.unwrap_err(), WifiRequestError::Api(ApiError::ServiceUnavailable));
+        let expired = manager.check_wifi_connect("wlan0", "CafeNetwork", &token, Instant::now()).await;
+        assert_eq!(expired.unwrap_err(), WifiRequestError::Api(ApiError::ServiceUnavailable));
+        assert!(manager.operation_record(&token).await.unwrap().is_none());
+        assert_eq!(wifi_event_count(&manager).await, before);
+        assert!(!manager.check_wifi_connect("wlan0", "CafeNetwork", &token, wifi_deadline())
+            .await.unwrap().unwrap().changed);
+    }
+
+    #[tokio::test]
+    async fn wifi_unresolved_activation_survives_restart_until_exact_cleanup() {
+        let (manager, dir) = create_test_manager().await;
+        let token = OperationId::new();
+        manager.start_wifi_connect_until("wlan0", "CafeNetwork", &token, wifi_deadline()).await.unwrap();
+        manager.advance_state("wlan0", ConnectionState::PreparingCredentials, &token).await.unwrap();
+        let before = wifi_event_count(&manager).await;
+        drop(manager);
+
+        let manager = StateManager::new(Some(get_temp_path(&dir))).await.unwrap();
+        assert_eq!(wifi_event_count(&manager).await, before);
+        assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::PreparingCredentials);
+        assert_eq!(
+            manager.reserve_wifi_disconnect("wlan0", &OperationId::new()).await,
+            Err(WifiRequestError::Conflict(Some(token.clone())))
+        );
+        assert!(!manager.cancel_operation(&token).await.unwrap());
+        assert!(matches!(
+            manager.advance_state("wlan0", ConnectionState::StartingProvider, &token).await,
+            Err(ApiError::ServiceUnavailable)
+        ));
+        assert!(matches!(
+            manager.fail_connect("wlan0", &token, ApiError::Failed).await,
+            Err(ApiError::ServiceUnavailable)
+        ));
+        assert!(matches!(
+            manager.disconnect("wlan0", DisconnectReason::Failed, &token).await,
+            Err(ApiError::ServiceUnavailable)
+        ));
+        assert_eq!(
+            manager.pending_wifi_cleanups(Instant::now()).await,
+            Err(ApiError::ServiceUnavailable)
+        );
+        let mut pending = manager.pending_wifi_cleanups(wifi_deadline()).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        let cleanup = pending.pop().unwrap();
+        assert_eq!(cleanup.operation_id, token);
+        assert_eq!(cleanup.link_name, "wlan0");
+        assert_eq!(cleanup.ssid, "CafeNetwork");
+        assert_eq!(cleanup.state, ConnectionState::PreparingCredentials);
+        assert_eq!(
+            manager.finish_wifi_cleanup(&cleanup, Instant::now()).await,
+            Err(ApiError::ServiceUnavailable)
+        );
+        assert_eq!(wifi_event_count(&manager).await, before);
+        drop(manager);
+
+        let manager = StateManager::new(Some(get_temp_path(&dir))).await.unwrap();
+        assert_eq!(wifi_event_count(&manager).await, before);
+        manager.finish_wifi_cleanup(&cleanup, wifi_deadline()).await.unwrap();
+        assert!(manager.pending_wifi_cleanups(wifi_deadline()).await.unwrap().is_empty());
+        assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::Disconnected);
+        let events = wifi_connection_events(&manager, before).await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].operation_id.as_deref(), Some(token.as_str()));
+        assert_eq!(wifi_event_payload(&events[0])["reason"], "lost");
+        connected_wifi(&manager, "wlan0").await;
+        assert_eq!(
+            manager.finish_wifi_cleanup(&cleanup, wifi_deadline()).await,
+            Err(ApiError::Conflict)
+        );
+        assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::Connected);
+    }
+
+    #[tokio::test]
+    async fn wifi_expiry_in_state_queue_or_before_commit_rolls_back_connected_and_event() {
+        use std::cell::Cell;
+        let (manager, _dir) = create_test_manager().await;
+        let token = OperationId::new();
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        manager.start_wifi_connect_until("wlan0", "CafeNetwork", &token, deadline)
+            .await.unwrap();
+        for state in [
+            ConnectionState::PreparingCredentials,
+            ConnectionState::StartingProvider,
+            ConnectionState::Connecting,
+            ConnectionState::ApplyingNetworkPolicy,
+        ] {
+            manager.advance_state("wlan0", state, &token).await.unwrap();
+        }
+        let before = wifi_event_count(&manager).await;
+        let lock = manager.conn.lock().await;
+        let clock = Cell::new(Instant::now());
+        let queued = manager.advance_with_clock("wlan0", ConnectionState::Connected, &token, || clock.get());
+        tokio::pin!(queued);
+        assert!(futures::poll!(&mut queued).is_pending());
+        clock.set(deadline);
+        drop(lock);
+        assert!(matches!(queued.await, Err(ApiError::ServiceUnavailable)));
+        clock.set(deadline - std::time::Duration::from_nanos(1));
+        let commit = manager.advance_with_clock("wlan0", ConnectionState::Connected, &token,
+            || clock.replace(deadline)).await;
+        assert!(matches!(commit, Err(ApiError::ServiceUnavailable)));
+        assert_eq!(wifi_event_count(&manager).await, before);
+        assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::ApplyingNetworkPolicy);
+        assert!(manager.cancel_operation(&token).await.unwrap());
+        assert!(!manager.advance_state("wlan0", ConnectionState::Connected, &token).await.unwrap().changed);
+        assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::Disconnected);
     }
 
     #[tokio::test]
@@ -4712,16 +5381,11 @@ mod tests {
         assert_eq!(result.state, ConnectionState::Connected);
         assert!(!result.changed);
 
-        let operation_count: i64 = {
-            let conn = manager.conn.lock().await;
-            conn.query_row(
-                "SELECT COUNT(*) FROM operations WHERE operation_kind = 'connect'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap()
-        };
-        assert_eq!(operation_count, 1);
+        assert!(matches!(
+            manager.start_wifi_connect("wlan1", ssid, &replay_operation).await,
+            Err(ApiError::Conflict)
+        ));
+        assert!(!manager.cancel_operation(&replay_operation).await.unwrap());
         assert_eq!(wifi_event_count(&manager).await, events_before);
 
         let replay = manager.start_wifi_connect(link_name, ssid, &connect).await.unwrap();
@@ -4858,14 +5522,27 @@ mod tests {
 
     #[tokio::test]
     async fn wifi_running_operation_reconciles_as_lost_on_reopen() {
+        assert_legacy_wifi_recovery(false).await;
+    }
+
+    #[tokio::test]
+    async fn legacy_wifi_preparing_credentials_does_not_require_staged_cleanup_on_restart() {
+        assert_legacy_wifi_recovery(true).await;
+    }
+
+    async fn assert_legacy_wifi_recovery(preparing: bool) {
         let (manager, dir) = create_test_manager().await;
         let path = get_temp_path(&dir);
         let op = OperationId::new();
         manager.start_wifi_connect("wlan0", "CafeNetwork", &op).await.unwrap();
+        if preparing {
+            manager.advance_state("wlan0", ConnectionState::PreparingCredentials, &op).await.unwrap();
+        }
         let events_before = wifi_event_count(&manager).await;
         drop(manager);
         let manager2 = StateManager::new(Some(path)).await.unwrap();
 
+        assert!(manager2.pending_wifi_cleanups(wifi_deadline()).await.unwrap().is_empty());
         assert_eq!(
             manager2.get_connection_state("wlan0").await.unwrap(),
             ConnectionState::Disconnected

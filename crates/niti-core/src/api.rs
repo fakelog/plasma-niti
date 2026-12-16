@@ -1,6 +1,6 @@
 use crate::error::{ApiError, Result};
 use crate::providers::ProviderRegistry;
-use crate::state::StateManager;
+use crate::state::{StateManager, WifiResult};
 use crate::types::{
     AdvanceResult, CommittedEvent, ConnectResult, ConnectionState, CredentialId,
     CredentialMetadata, DeleteProfileResult, DisconnectReason, Link, OperationId, Profile,
@@ -133,6 +133,18 @@ impl DaemonApi {
             .await
     }
 
+    pub async fn start_wifi_connect_until(
+        &self,
+        link_name: &str,
+        ssid: &str,
+        operation_id: &OperationId,
+        deadline: tokio::time::Instant,
+    ) -> WifiResult<ConnectResult> {
+        self.state
+            .start_wifi_connect_until(link_name, ssid, operation_id, deadline)
+            .await
+    }
+
     /// Read-only lookup of an existing operation token: (kind, target_id).
     pub async fn operation_record(&self, operation_id: &OperationId) -> Result<Option<(String, String)>> {
         self.state.operation_record(operation_id).await
@@ -163,7 +175,7 @@ impl DaemonApi {
         self.state.disconnect(link_name, reason, &op_id).await
     }
 
-    /// Cancel a running connect/disconnect operation
+    /// Cancel a running connect operation
     /// Returns true if operation was cancelled, false if already completed/unknown
     pub async fn cancel_operation(&self, operation_id: &OperationId) -> Result<bool> {
         self.state.cancel_operation(operation_id).await
