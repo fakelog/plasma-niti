@@ -63,8 +63,18 @@ impl Broker {
         reference: [u8; 32],
         provider: impl FnOnce(&[u8]) -> Result<(), Failure> + Send + 'static,
     ) -> Result<Registration, Failure> {
-        let (grant, permit) = Grant::issue(purpose, reference);
         let operation = Operation::bind(&self.connection, self.daemon_uid, id).await?;
+        self.admit_bound(operation, purpose, reference, provider)
+    }
+
+    pub(super) fn admit_bound(
+        &self,
+        operation: Operation,
+        purpose: Purpose,
+        reference: [u8; 32],
+        provider: impl FnOnce(&[u8]) -> Result<(), Failure> + Send + 'static,
+    ) -> Result<Registration, Failure> {
+        let (grant, permit) = Grant::issue(purpose, reference);
         let slot = self.table.insert(operation, (permit, self.store.clone(), Box::new(provider)))?;
         Ok(Registration { table: Arc::downgrade(&self.table), slot, grant })
     }
@@ -91,10 +101,10 @@ impl Service {
         let sender = header.sender().ok_or_else(denied)?;
         let ((operation, (mut permit, store, provider)), wifi) = {
             let current = self.1.upgrade().ok_or_else(denied)?;
-            let active = current.lock().await;
+            let active = current.lock().unwrap();
             let entry = self.0.upgrade()
                 .and_then(|table| table.take(slot, sender, operation_id)).ok_or_else(denied)?;
-            let wifi = active.as_ref().filter(|a| a.slot() == slot).map(|a| a.pending.clone());
+            let wifi = active.admissions.get(&slot).map(|a| a.pending.clone());
             (entry, wifi)
         };
         let result = if let Some(pending) = wifi {
@@ -109,7 +119,7 @@ impl Service {
                     operation.apply(store, permit, provider).await
                 } => result,
             };
-            wifi::finish(&self.1, slot).await;
+            wifi::finish(&self.1, slot);
             result
         } else {
             operation.apply(store, permit, provider).await

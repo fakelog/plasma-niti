@@ -13,14 +13,8 @@ const MAX_SIZE: u64 = 64 * 1024;
 #[derive(Default)]
 pub struct Bindings(HashMap<(String, Vec<u8>, String), [u8; 32]>);
 
-fn trusted(meta: &Metadata, mode: u32) -> bool {
-    let uid = rustix::process::geteuid().as_raw();
-    let owner = if meta.uid() == 0 {
-        meta.gid() == 0
-    } else {
-        meta.uid() == uid
-    };
-    owner && meta.mode() & 0o7777 == mode
+fn trusted(meta: &Metadata, owner: (u32, u32), mode: u32) -> bool {
+    (meta.uid(), meta.gid()) == owner && meta.mode() & 0o7777 == mode
 }
 
 fn lower_hex(byte: u8) -> bool {
@@ -39,20 +33,26 @@ fn decode(hex: &str) -> Result<Vec<u8>, Failure> {
 
 impl Bindings {
     pub fn load(directory: &Path) -> Result<Self, Failure> {
-        let fd = openat2(
+        match openat2(
             CWD,
             directory,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
             ResolveFlags::NO_SYMLINKS,
-        )
-        .map_err(|_| ServiceUnavailable)?;
-        Self::from_directory(&File::from(fd))
+        ) {
+            Ok(fd) => Self::from_directory(&File::from(fd)),
+            Err(rustix::io::Errno::NOENT) => Ok(Self::default()),
+            Err(_) => Err(ServiceUnavailable),
+        }
     }
 
     pub fn from_directory(directory: &File) -> Result<Self, Failure> {
+        Self::read(directory, (0, 0))
+    }
+
+    fn read(directory: &File, owner: (u32, u32)) -> Result<Self, Failure> {
         let dir = directory.metadata().map_err(|_| ServiceUnavailable)?;
-        if !dir.is_dir() || !trusted(&dir, 0o755) {
+        if !dir.is_dir() || !trusted(&dir, owner, 0o755) {
             return Err(ServiceUnavailable);
         }
         let file = match openat(
@@ -66,7 +66,11 @@ impl Bindings {
             Err(_) => return Err(ServiceUnavailable),
         };
         let meta = file.metadata().map_err(|_| ServiceUnavailable)?;
-        if !meta.is_file() || !trusted(&meta, 0o644) || meta.nlink() != 1 || meta.len() > MAX_SIZE {
+        if !meta.is_file()
+            || !trusted(&meta, owner, 0o644)
+            || meta.nlink() != 1
+            || meta.len() > MAX_SIZE
+        {
             return Err(ServiceUnavailable);
         }
         let mut bytes = Vec::new();
@@ -111,7 +115,11 @@ impl Bindings {
             {
                 return Err(ServiceUnavailable);
             }
-            let key = (uuid.to_owned(), decode(ssid)?, interface.to_owned());
+            let ssid = decode(ssid)?;
+            if ssid.contains(&0) {
+                return Err(ServiceUnavailable);
+            }
+            let key = (uuid.to_owned(), ssid, interface.to_owned());
             let reference = decode(reference)?
                 .try_into()
                 .map_err(|_| ServiceUnavailable)?;

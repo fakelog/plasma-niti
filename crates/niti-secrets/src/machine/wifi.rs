@@ -6,11 +6,11 @@ use futures::{
 use rustix::fs::OFlags;
 use std::{
     collections::HashMap,
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::{
-    sync::Mutex,
+    sync::oneshot,
     time::{sleep_until, Instant},
 };
 use zbus::{
@@ -28,7 +28,87 @@ const WIFI: &str = "802-11-wireless";
 const SECURITY: &str = "802-11-wireless-security";
 
 type Recipient = dyn Fn(&WifiTarget, &[u8]) -> Result<(), Failure> + Send + Sync;
-pub(super) type Current = Mutex<Option<Admission>>;
+pub(super) type Current = Mutex<Operations>;
+
+/// One in-flight `Prepare` guard: holding `_cancel` keeps the attempt's
+/// `revoked` arm pending until the entry is reclaimed (dropping it resolves
+/// the arm), `deadline` lets `reserve` expire the entry, and `generation` keeps
+/// a stale `Reservation` drop from removing a replacement.
+struct Preparing {
+    generation: u64,
+    _cancel: oneshot::Sender<()>,
+    deadline: Instant,
+}
+
+#[derive(Default)]
+pub(super) struct Operations {
+    preparing: HashMap<OwnedUniqueName, Preparing>,
+    pub admissions: HashMap<u64, Admission>,
+    generations: u64,
+}
+
+impl Operations {
+    /// Drop elapsed admissions and preparing reservations whose deadline passed
+    /// while their attempt was suspended (a suspended provider check must not
+    /// hold the initiator busy past its deadline). Reclaiming a preparing entry
+    /// drops its cancel sender, which resolves that attempt's `revoked` arm.
+    fn reclaim(&mut self) {
+        self.admissions.retain(|_, a| !a.expired());
+        self.preparing.retain(|_, entry| entry.deadline > Instant::now());
+    }
+
+    /// Insert a preparing reservation for `initiator` unless one is already
+    /// live or an admission of the same initiator exists. Returns the guard's
+    /// generation for identity checks on drop.
+    fn reserve_preparing(
+        &mut self,
+        initiator: OwnedUniqueName,
+        deadline: Instant,
+    ) -> Result<(u64, oneshot::Receiver<()>), Error> {
+        self.reclaim();
+        if self.preparing.contains_key(&initiator)
+            || self.admissions.values().any(|a| a.initiator == initiator)
+        {
+            return Err(Error::Busy(String::new()));
+        }
+        let generation = self
+            .generations
+            .checked_add(1)
+            .ok_or_else(|| Error::Unavailable(String::new()))?;
+        let (cancel, revoked) = oneshot::channel();
+        self.preparing.insert(
+            initiator.clone(),
+            Preparing { generation, _cancel: cancel, deadline },
+        );
+        self.generations = generation;
+        Ok((generation, revoked))
+    }
+}
+
+struct Reservation {
+    current: Weak<Current>,
+    initiator: OwnedUniqueName,
+    generation: u64,
+}
+
+impl Reservation {
+    fn new(current: Weak<Current>, initiator: OwnedUniqueName, generation: u64) -> Self {
+        Self { current, initiator, generation }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Some(current) = self.current.upgrade() {
+            let mut guard = current.lock().unwrap();
+            if let Some(entry) = guard.preparing.get(&self.initiator) {
+                if entry.generation == self.generation {
+                    guard.preparing.remove(&self.initiator);
+                }
+            }
+        }
+    }
+}
 
 struct Wifi {
     broker: Weak<Broker>,
@@ -173,25 +253,22 @@ pub(super) struct Pending {
 }
 
 pub(super) struct Admission {
-    registration: Registration,
+    _registration: Registration,
+    initiator: OwnedUniqueName,
     owner: OwnedUniqueName,
     id: String,
     pub pending: Pending,
 }
 
 impl Admission {
-    pub(super) fn slot(&self) -> u64 {
-        self.registration.slot()
-    }
-
     fn expired(&self) -> bool {
         Instant::now() >= self.pending.deadline || self.pending.end.clone().now_or_never().is_some()
     }
 }
 
-pub(super) async fn finish(current: &Weak<Current>, slot: u64) {
+pub(super) fn finish(current: &Weak<Current>, slot: u64) {
     if let Some(current) = current.upgrade() {
-        current.lock().await.take_if(|a| a.slot() == slot);
+        current.lock().unwrap().admissions.remove(&slot);
     }
 }
 
@@ -200,7 +277,6 @@ pub(super) async fn finish(current: &Weak<Current>, slot: u64) {
 enum Error {
     Denied(String),
     Busy(String),
-    Cancelled(String),
     Unavailable(String),
 }
 
@@ -247,16 +323,34 @@ impl Wifi {
         &self,
         header: &Header<'_>,
         id: &str,
-    ) -> Result<(Arc<Broker>, Operation), Error> {
+    ) -> Result<(Connection, Operation), Error> {
         let sender = header.sender().ok_or_else(denied)?;
-        let broker = self.broker.upgrade().ok_or_else(denied)?;
-        let identity = Operation::bind(&broker.connection, broker.daemon_uid, id)
+        let (bus, uid) = {
+            let broker = self.broker.upgrade().ok_or_else(denied)?;
+            (broker.connection.clone(), broker.daemon_uid)
+        };
+        let identity = Operation::bind(&bus, uid, id)
             .await
             .map_err(|_| denied())?;
         if !identity.matches(sender, id) {
             return Err(denied());
         }
-        Ok((broker, identity))
+        Ok((bus, identity))
+    }
+
+    fn reserve(
+        &self,
+        initiator: OwnedUniqueName,
+        deadline: Instant,
+    ) -> Result<(Reservation, oneshot::Receiver<()>, Arc<Store>), Error> {
+        let broker = self.broker.upgrade().ok_or_else(denied)?;
+        let (generation, revoked) = broker
+            .current
+            .lock()
+            .unwrap()
+            .reserve_preparing(initiator.clone(), deadline)?;
+        let reservation = Reservation::new(Arc::downgrade(&broker.current), initiator, generation);
+        Ok((reservation, revoked, broker.store.clone()))
     }
 }
 
@@ -277,84 +371,94 @@ impl Wifi {
             .checked_add(Duration::from_millis(ttl_ms))
             .filter(|_| ttl_ms != 0)
             .ok_or_else(denied)?;
-        let (broker, mut identity) = self.authorize(&header, operation_id).await?;
-        if UniqueName::try_from(initiator).is_err() || device.as_str() == "/" {
+        let (bus, identity) = self.authorize(&header, operation_id).await?;
+        let name = UniqueName::try_from(initiator).map_err(|_| denied())?;
+        if !initiator.starts_with(':') || device.as_str() == "/" {
             return Err(denied());
         }
-        if uuid.len() != 36 || !(1..=32).contains(&ssid.len()) {
+        if uuid.len() != 36 || !(1..=32).contains(&ssid.len()) || ssid.contains(&0) {
             return Err(unavailable());
         }
-        {
-            let mut active = broker.current.lock().await;
-            active.take_if(|a| a.expired());
-            if active.is_some() {
-                return Err(Error::Busy(String::new()));
-            }
-        }
-        let target = Arc::new(
-            WifiTarget::resolve(&broker.connection, self.provider_uid, uuid, ssid, device)
-                .await
-                .map_err(|_| unavailable())?,
-        );
-        let reference = self
-            .bindings
-            .resolve(uuid, ssid, &target.interface)
-            .ok_or_else(unavailable)?;
-        target.verify().await.map_err(|_| unavailable())?;
-        let store = broker.store.clone();
-        tokio::task::spawn_blocking(move || {
-            store
-                .credential(&Grant::name(Purpose::WifiPsk, reference), OFlags::PATH)
-                .map(drop)
-        })
-        .await
-        .map_err(|_| unavailable())?
-        .map_err(|_| unavailable())?;
-
-        // Serialize publication with Table::take: a guessed slot must never bypass its deadline.
-        let mut active = broker.current.lock().await;
-        active.take_if(|a| a.expired());
-        if active.is_some() {
-            return Err(Error::Busy(String::new()));
-        }
-        let recipient = self.recipient.clone();
-        let bound = target.clone();
-        let registration = broker
-            .admit(operation_id, Purpose::WifiPsk, reference, move |bytes| {
-                recipient(&bound, bytes).map_err(|_| Failure::ServiceUnavailable)
-            })
+        let dbus = DBusProxy::new(&bus).await.map_err(|_| denied())?;
+        let mut disconnect = dbus
+            .receive_name_owner_changed_with_args(&[(0, initiator)])
             .await
             .map_err(|_| denied())?;
-        identity.verify().await.map_err(|_| denied())?;
-        if Instant::now() >= deadline {
-            return Err(Error::Cancelled(String::new()));
+        let client = dbus.get_name_owner(name.into()).await.map_err(|_| denied())?;
+        if client.as_str() != initiator || Instant::now() >= deadline {
+            return Err(denied());
         }
-        let slot = registration.slot();
         let end = async move {
             let mut changes = Box::pin(identity.changes());
             tokio::select! {
                 _ = sleep_until(deadline) => (),
                 _ = changes.next() => (),
+                _ = disconnect.next() => (),
             }
         }
         .boxed()
         .shared();
-        let current = Arc::downgrade(&broker.current);
+        let (reservation, revoked, store) = self.reserve(client, deadline)?;
+        let prepare = async {
+            let target = Arc::new(
+                WifiTarget::resolve(&bus, self.provider_uid, uuid, ssid, device)
+                    .await
+                    .map_err(|_| unavailable())?,
+            );
+            let reference = self
+                .bindings
+                .resolve(uuid, ssid, &target.interface)
+                .ok_or_else(unavailable)?;
+            target.verify().await.map_err(|_| unavailable())?;
+            let (_, operation) = self.authorize(&header, operation_id).await?;
+            tokio::task::spawn_blocking(move || {
+                store
+                    .credential(&Grant::name(Purpose::WifiPsk, reference), OFlags::PATH)
+                    .map(drop)
+            })
+            .await
+            .map_err(|_| unavailable())?
+            .map_err(|_| unavailable())?;
+            Ok((target, reference, operation))
+        };
+        let (target, reference, operation) = tokio::select! {
+            biased;
+            _ = revoked => return Err(denied()),
+            _ = end.clone() => return Err(denied()),
+            result = prepare => result?,
+        };
+
+        // Serialize publication with Table::take: a guessed slot must never bypass its deadline.
+        let broker = self.broker.upgrade().ok_or_else(denied)?;
+        let mut current = broker.current.lock().unwrap();
+        if Instant::now() >= deadline || end.clone().now_or_never().is_some() {
+            return Err(denied());
+        }
+        let recipient = self.recipient.clone();
+        let bound = target.clone();
+        let registration = broker
+            .admit_bound(operation, Purpose::WifiPsk, reference, move |bytes| {
+                recipient(&bound, bytes).map_err(|_| Failure::ServiceUnavailable)
+            })
+            .map_err(|_| denied())?;
+        let slot = registration.slot();
+        let weak = Arc::downgrade(&broker.current);
         let mut revoked = registration.grant.0.subscribe();
         let pending = Pending {
             target,
             deadline,
             end: end.clone(),
         };
-        *active = Some(Admission {
-            registration,
+        current.admissions.insert(slot, Admission {
+            _registration: registration,
+            initiator: reservation.initiator.clone(),
             owner: header.sender().ok_or_else(denied)?.to_owned().into(),
             id: operation_id.into(),
             pending,
         });
         tokio::spawn(async move {
             tokio::select! {
-                _ = end => finish(&current, slot).await,
+                _ = end => finish(&weak, slot),
                 _ = revoked.changed() => (),
             }
         });
@@ -367,17 +471,105 @@ impl Wifi {
         operation_id: &str,
         #[zbus(header)] header: Header<'_>,
     ) -> Result<(), Error> {
-        let (broker, _) = self.authorize(&header, operation_id).await?;
-        let mut active = broker.current.lock().await;
-        let admission = active.as_ref().ok_or_else(denied)?;
-        if admission.slot() != slot
-            || admission.id != operation_id
+        let (_, _identity) = self.authorize(&header, operation_id).await?;
+        let broker = self.broker.upgrade().ok_or_else(denied)?;
+        let mut current = broker.current.lock().unwrap();
+        let admission = current.admissions.get(&slot).ok_or_else(denied)?;
+        if admission.id != operation_id
             || admission.owner.as_str() != header.sender().ok_or_else(denied)?.as_str()
             || admission.expired()
         {
             return Err(denied());
         }
-        active.take();
+        current.admissions.remove(&slot);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Instant, Operations, Reservation};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::sync::oneshot::error::TryRecvError;
+    use zbus::names::OwnedUniqueName;
+
+    fn initiator() -> OwnedUniqueName {
+        OwnedUniqueName::try_from(":1.1").unwrap()
+    }
+
+    #[test]
+    fn elapsed_inflight_reservation_is_reclaimed_and_stale_guard_keeps_replacement() {
+        let current = Arc::new(Mutex::new(Operations::default()));
+        let initiator = initiator();
+        // The in-flight attempt's reservation guard is held exactly as when a
+        // provider check stays suspended past its ttl. Its deadline is already
+        // in the past, but no reclaim has run yet.
+        let stale_deadline = Instant::now() - Duration::from_secs(1);
+        let (stale_generation, mut stale_revoked) = current
+            .lock()
+            .unwrap()
+            .reserve_preparing(initiator.clone(), stale_deadline)
+            .expect("first reservation");
+        let stale_guard =
+            Reservation::new(Arc::downgrade(&current), initiator.clone(), stale_generation);
+        // Nothing resolved before reclaim: the cancel sender is still held.
+        match stale_revoked.try_recv() {
+            Err(TryRecvError::Empty) => (),
+            outcome => panic!("expected pending revoked arm, got {outcome:?}"),
+        }
+        // The retry itself reclaims the elapsed entry: the old attempt's cancel
+        // sender is dropped so its revoked arm resolves, and the retry gets a
+        // live reservation instead of Busy although the stale guard exists.
+        let replacement_deadline = Instant::now() + Duration::from_secs(60);
+        let (replacement_generation, _replacement_revoked) = current
+            .lock()
+            .unwrap()
+            .reserve_preparing(initiator.clone(), replacement_deadline)
+            .expect("retry after elapsed ttl");
+        assert_ne!(replacement_generation, stale_generation);
+        match stale_revoked.try_recv() {
+            Err(TryRecvError::Closed) => (),
+            outcome => panic!("expected reclaimed revoked arm, got {outcome:?}"),
+        }
+        let replacement_guard =
+            Reservation::new(Arc::downgrade(&current), initiator.clone(), replacement_generation);
+        // While the replacement is live the same initiator is Busy.
+        assert!(matches!(
+            current
+                .lock()
+                .unwrap()
+                .reserve_preparing(initiator.clone(), replacement_deadline),
+            Err(super::Error::Busy(_))
+        ));
+        // Dropping the stale guard must not remove the replacement entry.
+        drop(stale_guard);
+        assert_eq!(
+            current.lock().unwrap().preparing.get(&initiator).map(|e| e.generation),
+            Some(replacement_generation),
+            "stale Reservation drop removed the replacement entry"
+        );
+        // Dropping the replacement guard clears only its own entry.
+        drop(replacement_guard);
+        assert!(!current.lock().unwrap().preparing.contains_key(&initiator));
+        // A live entry is still not reclaimed and blocks with Busy; dropping
+        // its guard releases it, with a fresh generation.
+        let (live_generation, _live_revoked) = current
+            .lock()
+            .unwrap()
+            .reserve_preparing(initiator.clone(), replacement_deadline)
+            .expect("live reservation");
+        assert_ne!(live_generation, replacement_generation);
+        assert!(matches!(
+            current
+                .lock()
+                .unwrap()
+                .reserve_preparing(initiator.clone(), replacement_deadline),
+            Err(super::Error::Busy(_))
+        ));
+        let live_guard =
+            Reservation::new(Arc::downgrade(&current), initiator.clone(), live_generation);
+        drop(live_guard);
+        assert!(!current.lock().unwrap().preparing.contains_key(&initiator));
     }
 }

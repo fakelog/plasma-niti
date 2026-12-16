@@ -5,14 +5,21 @@ use niti_secrets::{
 use std::{
     collections::HashMap,
     fs::{self, File, Permissions},
+    mem::MaybeUninit,
     io::{BufRead, BufReader},
     os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
+};
+use rustix::{
+    fd::OwnedFd,
+    fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags},
+    io::Errno,
 };
 use tokio::sync::Notify;
 use zbus::{connection::Builder, interface, Connection, OwnedObjectPath, Proxy};
@@ -26,7 +33,60 @@ const DENIED: &str = "org.niti.MachineSecret1.Error.Denied";
 const UNAVAILABLE: &str = "org.niti.MachineSecret1.Error.Unavailable";
 const WIFI_DENIED: &str = "org.niti.MachineWifi1.Error.Denied";
 const WIFI_UNAVAILABLE: &str = "org.niti.MachineWifi1.Error.Unavailable";
+const BUSY: &str = "org.niti.MachineWifi1.Error.Busy";
 const TTL: u64 = 60_000;
+const MARKER: [u8; 16] = [7; 16];
+
+struct Access {
+    path: PathBuf,
+    fd: Mutex<OwnedFd>,
+}
+
+impl Access {
+    fn new(path: &Path) -> Self {
+        let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)
+            .expect("inotify_init1 failed");
+        inotify::add_watch(&fd, path, WatchFlags::ACCESS).expect("inotify_add_watch failed");
+        Self { path: path.to_owned(), fd: Mutex::new(fd) }
+    }
+
+    fn reset(&self) {
+        let mut fd = self.fd.lock().unwrap();
+        *fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)
+            .expect("inotify_init1 failed");
+        inotify::add_watch(&*fd, &self.path, WatchFlags::ACCESS)
+            .expect("inotify_add_watch failed");
+    }
+
+    fn read(&self) -> bool {
+        let fd = self.fd.lock().unwrap();
+        let mut buffer = [MaybeUninit::uninit(); 1024];
+        let mut reader = inotify::Reader::new(&*fd, &mut buffer);
+        let mut read = false;
+        loop {
+            match reader.next() {
+                Ok(event) => {
+                    assert!(
+                        !event.events().contains(ReadFlags::QUEUE_OVERFLOW),
+                        "inotify queue overflow while observing {}",
+                        self.path.display()
+                    );
+                    assert!(
+                        !event.events().contains(ReadFlags::IGNORED),
+                        "inotify watch unexpectedly removed for {}",
+                        self.path.display()
+                    );
+                    read |= event.events().contains(ReadFlags::ACCESS);
+                }
+                Err(Errno::AGAIN) => return read,
+                Err(error) => panic!(
+                    "inotify read failed while observing {}: {error}",
+                    self.path.display()
+                ),
+            }
+        }
+    }
+}
 
 struct Bus {
     _dir: tempfile::TempDir,
@@ -76,6 +136,15 @@ impl Bus {
             .await
             .unwrap()
     }
+
+    async fn broker_connection(&self) -> Connection {
+        // Start dispatch before the first Prepare can race a newly registered object server.
+        Builder::address(self.address.as_str())
+            .serve_at("/", zbus::fdo::ObjectManager)
+            .build()
+            .await
+            .unwrap()
+    }
 }
 
 impl Drop for Bus {
@@ -91,14 +160,19 @@ struct Gate {
     entered: Notify,
     resume: Notify,
     eap: AtomicBool,
+    vpn: AtomicBool,
+    changed: AtomicBool,
+    settings: AtomicUsize,
+    lookups: AtomicUsize,
 }
 
-struct Manager;
+struct Manager(Arc<Gate>);
 
 #[interface(name = "org.freedesktop.NetworkManager.Settings")]
 impl Manager {
     fn get_connection_by_uuid(&self, uuid: &str) -> OwnedObjectPath {
         assert_eq!(uuid, UUID);
+        self.0.lookups.fetch_add(1, SeqCst);
         PROFILE.try_into().unwrap()
     }
 }
@@ -108,6 +182,7 @@ struct Profile(Arc<Gate>);
 #[interface(name = "org.freedesktop.NetworkManager.Settings.Connection")]
 impl Profile {
     async fn get_settings(&self) -> HashMap<String, HashMap<String, zbus::OwnedVariant>> {
+        self.0.settings.fetch_add(1, SeqCst);
         if self.0.hold.swap(false, SeqCst) {
             self.0.entered.notify_one();
             self.0.resume.notified().await;
@@ -118,6 +193,16 @@ impl Profile {
             "wpa-psk"
         };
         let text = |s: &'static str| zbus::OwnedVariant::from(zbus::Str::from(s));
+        let kind = if self.0.vpn.load(SeqCst) {
+            "vpn"
+        } else {
+            "802-11-wireless"
+        };
+        let uuid = if self.0.changed.load(SeqCst) {
+            "ba90ad7e-3c6d-472d-b4cb-8d6bb0218c65"
+        } else {
+            UUID
+        };
         let mut ssid = zbus::Array::new(&zbus::Signature::from_bytes(b"y").unwrap());
         for byte in b"Lab" {
             ssid.append(zbus::Variant::from(*byte)).unwrap();
@@ -126,8 +211,8 @@ impl Profile {
             (
                 "connection".into(),
                 HashMap::from([
-                    ("uuid".into(), text(UUID)),
-                    ("type".into(), text("802-11-wireless")),
+                    ("uuid".into(), text(uuid)),
+                    ("type".into(), text(kind)),
                 ]),
             ),
             (
@@ -181,19 +266,35 @@ impl<'a> Client<'a> {
 
     async fn prepare(&self, ssid: &[u8]) -> zbus::Result<u64> {
         let initiator = self.wifi.connection().unique_name().unwrap().as_str();
+        self.prepare_for(initiator, ssid).await
+    }
+
+    async fn prepare_for(&self, initiator: &str, ssid: &[u8]) -> zbus::Result<u64> {
         let device = OwnedObjectPath::try_from(DEVICE).unwrap();
-        self.wifi
-            .call("Prepare", &("connect", initiator, UUID, ssid, device, TTL))
-            .await
+        let message = self
+            .wifi
+            .call_method("Prepare", &("connect", initiator, UUID, ssid, device, TTL))
+            .await?;
+        check_reply(&message);
+        message.body().deserialize()
     }
 
     async fn cancel(&self, slot: u64, id: &str) -> zbus::Result<()> {
-        self.wifi.call("Cancel", &(slot, id)).await
+        let message = self.wifi.call_method("Cancel", &(slot, id)).await?;
+        check_reply(&message);
+        message.body().deserialize()
     }
 
     async fn apply(&self, slot: u64, id: &str) -> zbus::Result<()> {
-        self.secret.call("Apply", &(slot, id)).await
+        let message = self.secret.call_method("Apply", &(slot, id)).await?;
+        check_reply(&message);
+        message.body().deserialize()
     }
+}
+
+fn check_reply(message: &zbus::Message) {
+    assert!(message.data().fds().is_empty());
+    assert!(!message.data().bytes().windows(MARKER.len()).any(|w| w == MARKER));
 }
 
 fn expect_error<T>(reply: zbus::Result<T>, expected: &str) {
@@ -201,21 +302,39 @@ fn expect_error<T>(reply: zbus::Result<T>, expected: &str) {
         panic!("expected {expected}");
     };
     assert_eq!(name.as_str(), expected);
-    assert!(message.data().fds().is_empty());
+    check_reply(&message);
+    assert!(message.body().deserialize::<String>().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn only_the_continuous_daemon_owner_can_apply_the_bound_psk_once() {
+struct Fixture {
+    bus: Bus,
+    daemon: Connection,
+    other: Connection,
+    broker: Connection,
+    _nm: Connection,
+    gate: Arc<Gate>,
+    dir: tempfile::TempDir,
+    path: PathBuf,
+    access: Access,
+    count: Arc<AtomicUsize>,
+    service: Option<Arc<Broker>>,
+}
+
+fn bindings() -> Bindings {
+    Bindings::parse(format!("{UUID}\t4c6162\twlan0\t{}\n", "ab".repeat(32)).as_bytes()).unwrap()
+}
+
+async fn setup() -> Fixture {
     let bus = Bus::start();
     let daemon = bus.connect().await;
     let other = bus.connect().await;
-    let broker = bus.connect().await;
+    let broker = bus.broker_connection().await;
     let nm = bus.connect().await;
     let gate = Arc::new(Gate::default());
     daemon.request_name(DAEMON).await.unwrap();
     nm.request_name(NM).await.unwrap();
     nm.object_server()
-        .at("/org/freedesktop/NetworkManager/Settings", Manager)
+        .at("/org/freedesktop/NetworkManager/Settings", Manager(gate.clone()))
         .await
         .unwrap();
     nm.object_server()
@@ -230,38 +349,24 @@ async fn only_the_continuous_daemon_owner_can_apply_the_bound_psk_once() {
         .unwrap();
     let reference = "ab".repeat(32);
     let path = dir.path().join(format!("niti.wifi-psk.{reference}"));
-    let bindings =
-        || Bindings::parse(format!("{UUID}\t4c6162\twlan0\t{reference}\n").as_bytes()).unwrap();
-    let store = || Store::new(File::open(dir.path()).unwrap()).unwrap();
-    let wrong = bus.connect().await;
-    let _wrong = Broker::register_wifi(
-        &wrong,
-        uid.wrapping_add(1),
-        store(),
-        bindings(),
-        uid,
-        |_, _| panic!("wrong daemon UID"),
-    )
-    .await
-    .unwrap();
-    expect_error(
-        Client::new(&daemon, &wrong).await.prepare(b"Lab").await,
-        WIFI_DENIED,
-    );
-
+    fs::write(&path, MARKER).unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(0o400)).unwrap();
+    let access = Access::new(&path);
     let count = Arc::new(AtomicUsize::new(0));
     let calls = count.clone();
     let service = Broker::register_wifi(
         &broker,
         uid,
-        store(),
+        Store::new(File::open(dir.path()).unwrap()).unwrap(),
         bindings(),
         uid,
         move |target, value| {
             assert_eq!(target.profile.as_str(), PROFILE);
             assert_eq!(target.device.as_str(), DEVICE);
             assert_eq!(target.interface, "wlan0");
-            assert!(value == [7; 16]);
+            assert_eq!(target.uuid, UUID);
+            assert_eq!(target.ssid, b"Lab");
+            assert!(value == MARKER);
             if calls.fetch_add(1, SeqCst) == 0 {
                 Ok(())
             } else {
@@ -271,34 +376,107 @@ async fn only_the_continuous_daemon_owner_can_apply_the_bound_psk_once() {
     )
     .await
     .unwrap();
-    let owner = Client::new(&daemon, &broker).await;
-    let stranger = Client::new(&other, &broker).await;
+    Fixture {
+        bus,
+        daemon,
+        other,
+        broker,
+        _nm: nm,
+        gate,
+        dir,
+        path,
+        access,
+        count,
+        service: Some(service),
+    }
+}
+
+#[tokio::test]
+async fn invalid_identities_and_profiles_do_not_read_credentials() {
+    let f = setup().await;
+    let uid = rustix::process::geteuid().as_raw();
+    let wrong = uid.wrapping_add(1);
+    for (daemon, provider, expected) in [(wrong, uid, WIFI_DENIED), (uid, wrong, WIFI_UNAVAILABLE)] {
+        let broker = f.bus.broker_connection().await;
+        let _service = Broker::register_wifi(
+            &broker,
+            daemon,
+            Store::new(File::open(f.dir.path()).unwrap()).unwrap(),
+            bindings(),
+            provider,
+            |_, _| panic!("invalid UID"),
+        )
+        .await
+        .unwrap();
+        let client = Client::new(&f.daemon, &broker).await;
+        let reply = tokio::time::timeout(Duration::from_secs(5), client.prepare(b"Lab"))
+            .await
+            .expect("broker did not answer the initial Prepare");
+        expect_error(reply, expected);
+    }
+    let owner = Client::new(&f.daemon, &f.broker).await;
+    expect_error(owner.prepare(b"L\0b").await, WIFI_UNAVAILABLE);
+    assert_eq!(f.gate.lookups.load(SeqCst), 0);
+    for mode in [&f.gate.eap, &f.gate.vpn] {
+        mode.store(true, SeqCst);
+        expect_error(owner.prepare(b"Lab").await, WIFI_UNAVAILABLE);
+        mode.store(false, SeqCst);
+    }
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    f.gate.changed.store(true, SeqCst);
+    expect_error(owner.apply(slot, "connect").await, UNAVAILABLE);
+    expect_error(owner.apply(slot, "connect").await, DENIED);
+    assert!(!f.access.read());
+    assert_eq!(f.count.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn directory_exposed_after_registration_blocks_both_preflight_and_read() {
+    let f = setup().await;
+    let owner = Client::new(&f.daemon, &f.broker).await;
+    let mode = |bits| fs::set_permissions(f.dir.path(), Permissions::from_mode(bits)).unwrap();
+    mode(0o750);
+    expect_error(owner.prepare(b"Lab").await, WIFI_UNAVAILABLE);
+    mode(0o700);
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    mode(0o750);
+    expect_error(owner.apply(slot, "connect").await, UNAVAILABLE);
+    expect_error(owner.apply(slot, "connect").await, DENIED);
+    assert!(!f.access.read());
+    assert_eq!(f.count.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn only_the_continuous_daemon_owner_can_apply_the_bound_psk_once() {
+    let mut f = setup().await;
+    let Fixture { daemon, broker, other, path, access, gate, count, service, .. } = &mut f;
+    let owner = Client::new(daemon, broker).await;
+    let stranger = Client::new(other, broker).await;
     expect_error(stranger.prepare(b"Lab").await, WIFI_DENIED);
+    fs::remove_file(&path).unwrap();
     expect_error(owner.prepare(b"Lab").await, WIFI_UNAVAILABLE);
-    fs::write(&path, [7; 16]).unwrap();
+    fs::write(&path, MARKER).unwrap();
     fs::set_permissions(&path, Permissions::from_mode(0o400)).unwrap();
+    access.reset();
     expect_error(owner.prepare(b"lab").await, WIFI_UNAVAILABLE);
-    gate.eap.store(true, SeqCst);
-    expect_error(owner.prepare(b"Lab").await, WIFI_UNAVAILABLE);
-    gate.eap.store(false, SeqCst);
 
     let slot = owner.prepare(b"Lab").await.unwrap();
     assert_eq!(count.load(SeqCst), 0);
-    expect_error(
-        owner.prepare(b"Lab").await,
-        "org.niti.MachineWifi1.Error.Busy",
-    );
+    expect_error(owner.prepare(b"Lab").await, BUSY);
     expect_error(stranger.apply(slot, "connect").await, DENIED);
     expect_error(owner.apply(slot, "other").await, DENIED);
     expect_error(stranger.cancel(slot, "connect").await, WIFI_DENIED);
     expect_error(owner.cancel(slot, "other").await, WIFI_DENIED);
+    assert!(!access.read());
     owner.apply(slot, "connect").await.unwrap();
+    assert!(access.read());
     assert_eq!(count.load(SeqCst), 1);
     expect_error(owner.apply(slot, "connect").await, DENIED);
     let next = owner.prepare(b"Lab").await.unwrap();
     assert_ne!(next, slot);
     expect_error(owner.apply(next, "connect").await, UNAVAILABLE);
     expect_error(owner.apply(next, "connect").await, DENIED);
+    access.reset();
 
     let slot = owner.prepare(b"Lab").await.unwrap();
     fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
@@ -313,7 +491,6 @@ async fn only_the_continuous_daemon_owner_can_apply_the_bound_psk_once() {
     daemon.release_name(DAEMON).await.unwrap();
     daemon.request_name(DAEMON).await.unwrap();
     expect_error(owner.apply(slot, "connect").await, DENIED);
-    let mut service = Some(service);
     for cause in ["cancel", "expire", "owner", "drop"] {
         let slot = owner.prepare(b"Lab").await.unwrap();
         gate.hold.store(true, SeqCst);
@@ -342,6 +519,140 @@ async fn only_the_continuous_daemon_owner_can_apply_the_bound_psk_once() {
         gate.resume.notify_one();
         expect_error(reply, DENIED);
         expect_error(owner.apply(slot, "connect").await, DENIED);
+        assert!(!access.read());
     }
     assert_eq!(count.load(SeqCst), 2);
+}
+
+#[tokio::test]
+async fn only_live_unique_names_can_be_initiators() {
+    let f = setup().await;
+    let owner = Client::new(&f.daemon, &f.broker).await;
+    for name in [DAEMON, "org.freedesktop.DBus", ":1.999999"] {
+        expect_error(owner.prepare_for(name, b"Lab").await, WIFI_DENIED);
+    }
+    assert_eq!(f.gate.lookups.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn preparing_reserves_only_the_requesting_initiator() {
+    let f = setup().await;
+    let owner = Client::new(&f.daemon, &f.broker).await;
+    let first = f.other.unique_name().unwrap().as_str();
+    let another = f.bus.connect().await;
+    let second = another.unique_name().unwrap().as_str();
+    f.gate.hold.store(true, SeqCst);
+    let prepare = owner.prepare_for(first, b"Lab");
+    tokio::pin!(prepare);
+    tokio::select! {
+        _ = f.gate.entered.notified() => (),
+        _ = &mut prepare => panic!("Prepare did not wait for validation"),
+    }
+    expect_error(owner.prepare_for(first, b"Lab").await, BUSY);
+    assert_eq!(f.gate.settings.load(SeqCst), 1);
+    let independent = owner.prepare_for(second, b"Lab").await.unwrap();
+    f.gate.resume.notify_one();
+    let original = prepare.await.unwrap();
+    assert_ne!(original, independent);
+    owner.cancel(independent, "connect").await.unwrap();
+    expect_error(owner.prepare_for(first, b"Lab").await, BUSY);
+    let replacement = owner.prepare_for(second, b"Lab").await.unwrap();
+    expect_error(owner.apply(independent, "connect").await, DENIED);
+    owner.apply(original, "connect").await.unwrap();
+    expect_error(owner.prepare_for(second, b"Lab").await, BUSY);
+    owner.cancel(replacement, "connect").await.unwrap();
+}
+
+#[tokio::test]
+async fn pending_prepare_cannot_publish_after_expiry_owner_loss_or_drop() {
+    let mut f = setup().await;
+    let owner = Client::new(&f.daemon, &f.broker).await;
+    for cause in ["expire", "owner", "client", "drop"] {
+        let client = f.bus.connect().await;
+        let name = client.unique_name().unwrap().as_str().to_owned();
+        f.gate.hold.store(true, SeqCst);
+        let prepare = owner.prepare_for(&name, b"Lab");
+        tokio::pin!(prepare);
+        tokio::select! {
+            _ = f.gate.entered.notified() => (),
+            _ = &mut prepare => panic!("Prepare did not wait for validation"),
+        }
+        match cause {
+            "expire" => {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_millis(TTL)).await;
+                tokio::time::resume();
+            }
+            "owner" => {
+                f.daemon.release_name(DAEMON).await.unwrap();
+                f.daemon.request_name(DAEMON).await.unwrap();
+            }
+            "client" => client.close().await.unwrap(),
+            _ => drop(f.service.take()),
+        }
+        let reply = tokio::time::timeout(Duration::from_secs(5), prepare)
+            .await
+            .unwrap();
+        f.gate.resume.notify_one();
+        expect_error(reply, WIFI_DENIED);
+        if f.service.is_some() && cause != "client" {
+            let slot = owner.prepare_for(&name, b"Lab").await.unwrap();
+            owner.cancel(slot, "connect").await.unwrap();
+        }
+        assert!(!f.access.read());
+    }
+}
+
+#[test]
+fn cancellation_reaches_the_already_queued_read_worker() {
+    let queued = Arc::new(Notify::new());
+    let entered = queued.clone();
+    let armed = Arc::new(AtomicBool::new(false));
+    let hold = armed.clone();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(2)
+        .on_thread_start(move || {
+            if hold.load(SeqCst) {
+                entered.notify_one();
+                let _ = wait.lock().unwrap().recv();
+            }
+        })
+        .build()
+        .unwrap();
+    let (_dir, path, access, count) = runtime.block_on(async move {
+        let f = setup().await;
+        let owner = Client::new(&f.daemon, &f.broker).await;
+        let slot = owner.prepare(b"Lab").await.unwrap();
+        // Occupy the preflight worker so Apply must start a second worker.
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (free, blocked) = tokio::sync::oneshot::channel::<()>();
+        tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = blocked.blocking_recv();
+        });
+        ready.await.unwrap();
+        armed.store(true, SeqCst);
+        let apply = owner.apply(slot, "connect");
+        tokio::pin!(apply);
+        tokio::select! {
+            _ = &mut apply => panic!("Apply did not queue a read"),
+            result = tokio::time::timeout(Duration::from_secs(5), queued.notified()) => result.unwrap(),
+        }
+        assert_eq!(f.gate.settings.load(SeqCst), 2);
+        owner.cancel(slot, "connect").await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(5), apply)
+            .await
+            .unwrap();
+        expect_error(reply, DENIED);
+        expect_error(owner.apply(slot, "connect").await, DENIED);
+        drop(release);
+        drop(free);
+        (f.dir, f.path, f.access, f.count)
+    });
+    drop(runtime);
+    assert!(!access.read());
+    assert_eq!(count.load(SeqCst), 0);
 }

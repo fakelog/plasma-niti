@@ -88,11 +88,17 @@ fn private(metadata: &std::fs::Metadata) -> bool {
 
 impl Store {
     pub fn new(directory: File) -> Result<Self, Failure> {
-        let metadata = directory.metadata().map_err(|_| Failure::ServiceUnavailable)?;
+        let store = Self(directory);
+        store.check_directory()?;
+        Ok(store)
+    }
+
+    fn check_directory(&self) -> Result<(), Failure> {
+        let metadata = self.0.metadata().map_err(|_| Failure::ServiceUnavailable)?;
         if !metadata.is_dir() || !private(&metadata) {
             return Err(Failure::ServiceUnavailable);
         }
-        Ok(Self(directory))
+        Ok(())
     }
 
     /// Synchronous: run on the broker's blocking worker, never in the daemon.
@@ -105,6 +111,7 @@ impl Store {
     }
 
     fn credential(&self, name: &str, access: OFlags) -> Result<(File, usize), Failure> {
+        self.check_directory()?;
         let fd = openat(&self.0, name, access | OFlags::CLOEXEC | OFlags::NOFOLLOW, Mode::empty())
             .map_err(|_| Failure::ServiceUnavailable)?;
         let file = File::from(fd);

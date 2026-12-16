@@ -1,25 +1,36 @@
-use niti_secrets::machine::Bindings;
+use niti_secrets::{machine::Bindings, Failure};
 use std::{
     fs::{self, File, Permissions},
     os::unix::fs::{symlink, PermissionsExt},
 };
 
+// Integration tests link the non-test library. Keep the fixture owner override private.
+mod fixture {
+    include!("../src/machine/bindings.rs");
+
+    pub fn load(directory: &File) -> Result<Bindings, Failure> {
+        let uid = rustix::process::geteuid().as_raw();
+        let gid = rustix::process::getegid().as_raw();
+        Bindings::read(directory, (uid, gid))
+    }
+}
+
 const UUID: &str = "ba90ad7e-3c6d-472d-b4cb-8d6bb0218c64";
 
 fn line() -> String {
-    format!("{UUID}\t00ff41\twlan0\t{}\n", "ab".repeat(32))
+    format!("{UUID}\t01ff41\twlan0\t{}\n", "ab".repeat(32))
 }
 
 #[test]
 fn lookup_requires_the_exact_uuid_binary_ssid_and_link() {
     let other = format!("{UUID}\t{}\tx\t{}\n", "ff".repeat(32), "12".repeat(32));
     let table = Bindings::parse((line() + &other).as_bytes()).unwrap();
-    assert_eq!(table.resolve(UUID, b"\x00\xffA", "wlan0"), Some([0xab; 32]));
+    assert_eq!(table.resolve(UUID, b"\x01\xffA", "wlan0"), Some([0xab; 32]));
     assert_eq!(table.resolve(UUID, &[0xff; 32], "x"), Some([0x12; 32]));
-    assert_eq!(table.resolve(UUID, b"\x00\xffa", "wlan0"), None);
-    assert_eq!(table.resolve(UUID, b"\x00\xffA", "wlan1"), None);
+    assert_eq!(table.resolve(UUID, b"\x01\xffa", "wlan0"), None);
+    assert_eq!(table.resolve(UUID, b"\x01\xffA", "wlan1"), None);
     assert_eq!(
-        table.resolve(&UUID.to_uppercase(), b"\x00\xffA", "wlan0"),
+        table.resolve(&UUID.to_uppercase(), b"\x01\xffA", "wlan0"),
         None
     );
 }
@@ -32,7 +43,7 @@ fn distinct_keys_may_share_one_reference_but_keys_must_be_unique() {
     let table = Bindings::parse(rows.as_bytes()).unwrap();
     for interface in ["wlan0", "wlan1"] {
         assert_eq!(
-            table.resolve(UUID, b"\x00\xffA", interface),
+            table.resolve(UUID, b"\x01\xffA", interface),
             Some([0xab; 32])
         );
     }
@@ -68,8 +79,8 @@ fn malformed_or_ambiguous_rows_invalidate_the_whole_file() {
     ] {
         assert!(Bindings::parse(format!("{valid}{bad}").as_bytes()).is_err());
     }
-    for ssid in ["", "0", "abc", "FG", "ffAA", &"ab".repeat(33)] {
-        assert!(Bindings::parse(other.replace("00ff41", ssid).as_bytes()).is_err());
+    for ssid in ["", "0", "abc", "FG", "ffAA", "00ff41", "ff0041", &"ab".repeat(33)] {
+        assert!(Bindings::parse(other.replace("01ff41", ssid).as_bytes()).is_err());
     }
     for name in [
         "",
@@ -91,6 +102,32 @@ fn malformed_or_ambiguous_rows_invalidate_the_whole_file() {
 }
 
 #[test]
+fn missing_directory_means_no_bindings_but_invalid_paths_are_errors() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("niti");
+    let table = Bindings::load(&dir).unwrap();
+    assert_eq!(table.resolve(UUID, b"\x01\xffA", "wlan0"), None);
+
+    let alias = root.path().join("alias");
+    symlink(&dir, &alias).unwrap();
+    assert!(Bindings::load(&alias).is_err());
+    fs::write(&dir, []).unwrap();
+    assert!(Bindings::load(&dir).is_err());
+}
+
+#[test]
+fn production_loaders_require_root_ownership_even_with_correct_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), Permissions::from_mode(0o755)).unwrap();
+    let path = dir.path().join("machine-wifi.conf");
+    fs::write(&path, line()).unwrap();
+    fs::set_permissions(path, Permissions::from_mode(0o644)).unwrap();
+    let root = rustix::process::geteuid().is_root() && rustix::process::getegid().is_root();
+    assert_eq!(Bindings::load(dir.path()).is_ok(), root);
+    assert_eq!(Bindings::from_directory(&File::open(dir.path()).unwrap()).is_ok(), root);
+}
+
+#[test]
 fn loading_is_descriptor_relative_immutable_and_rejects_unsafe_paths() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("niti");
@@ -103,44 +140,48 @@ fn loading_is_descriptor_relative_immutable_and_rejects_unsafe_paths() {
             fs::write(&path, []).unwrap();
             fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
         }
-        let table = Bindings::from_directory(&descriptor).unwrap();
-        assert_eq!(table.resolve(UUID, b"\x00\xffA", "wlan0"), None);
+        let table = fixture::load(&descriptor).unwrap();
+        assert_eq!(table.resolve(UUID, b"\x01\xffA", "wlan0"), None);
     }
     fs::write(&path, line()).unwrap();
-    let table = Bindings::load(&dir).unwrap();
+    let table = fixture::load(&descriptor).unwrap();
     fs::set_permissions(&dir, Permissions::from_mode(0o775)).unwrap();
-    assert!(Bindings::load(&dir).is_err());
+    assert!(fixture::load(&descriptor).is_err());
     fs::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
     fs::set_permissions(&path, Permissions::from_mode(0o664)).unwrap();
-    assert!(Bindings::from_directory(&descriptor).is_err());
+    assert!(fixture::load(&descriptor).is_err());
     fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
     let alias = root.path().join("alias");
     symlink(&dir, &alias).unwrap();
-    assert!(Bindings::load(&alias).is_err());
+    assert!(fixture::Bindings::load(&alias).is_err());
     let other = root.path().join("other");
     fs::hard_link(&path, &other).unwrap();
-    assert!(Bindings::load(&dir).is_err());
+    assert!(fixture::load(&descriptor).is_err());
     fs::remove_file(&path).unwrap();
     symlink(&other, &path).unwrap();
-    assert!(Bindings::load(&dir).is_err());
+    assert!(fixture::load(&descriptor).is_err());
     fs::remove_file(&path).unwrap();
     fs::create_dir(&path).unwrap();
-    assert!(Bindings::load(&dir).is_err());
-    assert_eq!(table.resolve(UUID, b"\x00\xffA", "wlan0"), Some([0xab; 32]));
+    assert!(fixture::load(&descriptor).is_err());
+    assert_eq!(table.resolve(UUID, b"\x01\xffA", "wlan0"), Some([0xab; 32]));
 }
 
 #[test]
 fn size_limit_is_inclusive_for_complete_distinct_rows() {
     let rows: String = (0..512)
-        .map(|n| format!("{UUID}\t{n:010x}\t12345678901234\t{n:064x}\n"))
+        .map(|n| format!("{UUID}\t3132333435\twlan{n:010}\t{n:064x}\n"))
         .collect();
     assert_eq!(rows.len(), 65536);
+    assert!(Bindings::parse(rows.as_bytes()).is_ok());
+    let oversized = rows.replacen("wlan", "wlan0", 1);
+    assert!(Bindings::parse(oversized.as_bytes()).is_err());
     let root = tempfile::tempdir().unwrap();
     fs::set_permissions(root.path(), Permissions::from_mode(0o755)).unwrap();
     let path = root.path().join("machine-wifi.conf");
     fs::write(&path, &rows).unwrap();
     fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
-    assert!(Bindings::load(root.path()).is_ok());
-    fs::write(path, rows.replacen("12345678901234", "123456789012345", 1)).unwrap();
-    assert!(Bindings::load(root.path()).is_err());
+    let descriptor = File::open(root.path()).unwrap();
+    assert!(fixture::load(&descriptor).is_ok());
+    fs::write(path, oversized).unwrap();
+    assert!(fixture::load(&descriptor).is_err());
 }
