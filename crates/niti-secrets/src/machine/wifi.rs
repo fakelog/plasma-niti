@@ -27,7 +27,48 @@ const NM: &str = "org.freedesktop.NetworkManager";
 const WIFI: &str = "802-11-wireless";
 const SECURITY: &str = "802-11-wireless-security";
 
-type Recipient = dyn Fn(&WifiTarget, &[u8]) -> Result<(), Failure> + Send + Sync;
+/// A machine Wi-Fi recipient. The handoff future is lifetime-bound to the
+/// prepared value and the target reference it observes, so neither borrow
+/// outlives the disclosure future that runs inside Apply's biased select.
+pub trait Recipient: Send + Sync {
+    fn disclose<'a>(&self, target: &'a WifiTarget, value: &'a [u8]) -> BoxFuture<'a, Result<(), Failure>>;
+}
+
+impl<F> Recipient for F
+where
+    F: for<'a> Fn(&'a WifiTarget, &'a [u8]) -> BoxFuture<'a, Result<(), Failure>> + Send + Sync + 'static,
+{
+    fn disclose<'a>(&self, target: &'a WifiTarget, value: &'a [u8]) -> BoxFuture<'a, Result<(), Failure>> {
+        self(target, value)
+    }
+}
+
+impl<R> Recipient for Arc<R>
+where
+    R: Recipient + ?Sized,
+{
+    fn disclose<'a>(&self, target: &'a WifiTarget, value: &'a [u8]) -> BoxFuture<'a, Result<(), Failure>> {
+        (**self).disclose(target, value)
+    }
+}
+
+/// Sync adapter kept by `register_wifi`: an immediate closure is a recipient
+/// whose handoff future resolves the moment it is polled. No `WifiTarget`
+/// clone is needed: the target reference is lifetime-bound to `'a` like the
+/// value. Handoff errors normalize to `Unavailable` at the single service
+/// call site, for sync and async recipients alike.
+struct SyncRecipient<F>(Arc<F>);
+
+impl<F> Recipient for SyncRecipient<F>
+where
+    F: Fn(&WifiTarget, &[u8]) -> Result<(), Failure> + Send + Sync + 'static,
+{
+    fn disclose<'a>(&self, target: &'a WifiTarget, value: &'a [u8]) -> BoxFuture<'a, Result<(), Failure>> {
+        let closure = Arc::clone(&self.0);
+        Box::pin(async move { closure(target, value) })
+    }
+}
+
 pub(super) type Current = Mutex<Operations>;
 
 /// One in-flight `Prepare` guard: holding `_cancel` keeps the attempt's
@@ -114,7 +155,7 @@ struct Wifi {
     broker: Weak<Broker>,
     bindings: Bindings,
     provider_uid: u32,
-    recipient: Arc<Recipient>,
+    recipient: Arc<dyn Recipient>,
 }
 
 pub struct WifiTarget {
@@ -250,6 +291,7 @@ pub(super) struct Pending {
     pub target: Arc<WifiTarget>,
     pub deadline: Instant,
     pub end: Shared<BoxFuture<'static, ()>>,
+    pub(super) recipient: Arc<dyn Recipient>,
 }
 
 pub(super) struct Admission {
@@ -289,7 +331,7 @@ fn unavailable() -> Error {
 }
 
 impl Broker {
-    /// The trusted supervisor fixes one nonblocking NetworkManager handoff at registration.
+    /// The trusted supervisor fixes one recipient at registration.
     pub async fn register_wifi(
         connection: &Connection,
         daemon_uid: u32,
@@ -298,12 +340,39 @@ impl Broker {
         provider_uid: u32,
         recipient: impl Fn(&WifiTarget, &[u8]) -> Result<(), Failure> + Send + Sync + 'static,
     ) -> Result<Arc<Self>, Failure> {
+        Self::register_wifi_inner(connection, daemon_uid, store, bindings, provider_uid, SyncRecipient(Arc::new(recipient)))
+            .await
+    }
+
+    /// The general registration path kept for genuinely async recipients: the
+    /// recipient carries the prepared value's lifetime and is run directly
+    /// inside Apply's biased select rather than dispatched to a worker.
+    pub async fn register_wifi_async(
+        connection: &Connection,
+        daemon_uid: u32,
+        store: Store,
+        bindings: Bindings,
+        provider_uid: u32,
+        recipient: impl Recipient + Send + Sync + 'static,
+    ) -> Result<Arc<Self>, Failure> {
+        Self::register_wifi_inner(connection, daemon_uid, store, bindings, provider_uid, recipient).await
+    }
+
+    async fn register_wifi_inner(
+        connection: &Connection,
+        daemon_uid: u32,
+        store: Store,
+        bindings: Bindings,
+        provider_uid: u32,
+        recipient: impl Recipient + Send + Sync + 'static,
+    ) -> Result<Arc<Self>, Failure> {
         let broker = Arc::new(Self::register(connection, daemon_uid, store).await?);
+        let recipient: Arc<dyn Recipient> = Arc::new(recipient);
         let wifi = Wifi {
             broker: Arc::downgrade(&broker),
             bindings,
             provider_uid,
-            recipient: Arc::new(recipient),
+            recipient,
         };
         if connection
             .object_server()
@@ -384,6 +453,14 @@ impl Wifi {
             .receive_name_owner_changed_with_args(&[(0, initiator)])
             .await
             .map_err(|_| denied())?;
+        // Continuous well-known NM ownership watch: armed before `WifiTarget`
+        // resolution (below) and carried by the shared `end` future through
+        // pending Apply, so a permanent NM loss or a release/reacquire of the
+        // same unique name resolves the admission the moment the owner flips.
+        let mut nm_owner = dbus
+            .receive_name_owner_changed_with_args(&[(0, NM)])
+            .await
+            .map_err(|_| denied())?;
         let client = dbus.get_name_owner(name.into()).await.map_err(|_| denied())?;
         if client.as_str() != initiator || Instant::now() >= deadline {
             return Err(denied());
@@ -394,6 +471,7 @@ impl Wifi {
                 _ = sleep_until(deadline) => (),
                 _ = changes.next() => (),
                 _ = disconnect.next() => (),
+                _ = nm_owner.next() => (),
             }
         }
         .boxed()
@@ -434,12 +512,8 @@ impl Wifi {
         if Instant::now() >= deadline || end.clone().now_or_never().is_some() {
             return Err(denied());
         }
-        let recipient = self.recipient.clone();
-        let bound = target.clone();
         let registration = broker
-            .admit_bound(operation, Purpose::WifiPsk, reference, move |bytes| {
-                recipient(&bound, bytes).map_err(|_| Failure::ServiceUnavailable)
-            })
+            .admit_bound(operation, Purpose::WifiPsk, reference, |_| Err(Failure::ServiceUnavailable))
             .map_err(|_| denied())?;
         let slot = registration.slot();
         let weak = Arc::downgrade(&broker.current);
@@ -448,6 +522,7 @@ impl Wifi {
             target,
             deadline,
             end: end.clone(),
+            recipient: self.recipient.clone(),
         };
         current.admissions.insert(slot, Admission {
             _registration: registration,

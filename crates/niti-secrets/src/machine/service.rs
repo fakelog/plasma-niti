@@ -1,4 +1,4 @@
-use super::{wifi, Failure, Grant, Operation, Permit, Purpose, Store};
+use super::{wifi, Failure, Grant, Operation, Permit, Purpose, Recipient, Store};
 use std::sync::{Arc, Weak};
 use zbus::{interface, message::Header, Connection};
 
@@ -99,7 +99,7 @@ impl Service {
     ) -> Result<(), Error> {
         let denied = || Error::Denied(String::new());
         let sender = header.sender().ok_or_else(denied)?;
-        let ((operation, (mut permit, store, provider)), wifi) = {
+        let ((mut operation, (mut permit, store, provider)), wifi) = {
             let current = self.1.upgrade().ok_or_else(denied)?;
             let active = current.lock().unwrap();
             let entry = self.0.upgrade()
@@ -110,13 +110,31 @@ impl Service {
         let result = if let Some(pending) = wifi {
             permit.deadline = Some(pending.deadline);
             let mut revoked = permit.revoked.clone();
+            let end = pending.end.clone();
+            let recipient = pending.recipient.clone();
             let result = tokio::select! {
                 biased;
                 _ = revoked.changed() => Err(Failure::AuthRequired),
-                _ = pending.end => Err(Failure::AuthRequired),
-                result = async {
+                _ = end => Err(Failure::AuthRequired),
+                result = async move {
+                    // NM ownership before the credential read.
                     pending.target.verify().await?;
-                    operation.apply(store, permit, provider).await
+                    let prepared = operation.prepare_read(store, permit).await?;
+                    // Daemon ownership recheck after the credential read.
+                    operation.verify().await?;
+                    // Ownership (initiator + NM) unchanged immediately before
+                    // disclosing the value to the recipient future.
+                    pending.target.verify().await?;
+                    prepared.check()?;
+                    let result = recipient.disclose(&pending.target, prepared.value()).await;
+                    // Recipient failure normalizes to Unavailable — sync and
+                    // async recipients alike, including a Cancelled provider
+                    // result; the handoff finding never becomes Denied.
+                    let result = result.map_err(|_| Failure::ServiceUnavailable);
+                    pending.target.verify().await?;
+                    operation.verify().await?;
+                    prepared.check()?;
+                    result
                 } => result,
             };
             wifi::finish(&self.1, slot);

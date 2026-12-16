@@ -11,7 +11,7 @@ mod service;
 mod wifi;
 pub use bindings::Bindings;
 pub use service::{Broker, Registration, INTERFACE, PATH};
-pub use wifi::{WifiTarget, WIFI_INTERFACE, WIFI_PATH};
+pub use wifi::{Recipient, WifiTarget, WIFI_INTERFACE, WIFI_PATH};
 
 #[derive(Clone, Copy)]
 pub enum Purpose {
@@ -47,6 +47,19 @@ impl Prepared {
     fn dispatch(self, provider: impl FnOnce(&[u8]) -> Result<(), Failure>) -> Result<(), Failure> {
         self.permit.check()?;
         provider(&self.buffer.0[..self.size])
+    }
+
+    /// Disclosure-time guard for the async recipient path: revocation and the
+    /// original `Prepare` deadline are checked again before the prepared value
+    /// is handed to the recipient future.
+    fn check(&self) -> Result<(), Failure> {
+        self.permit.check()
+    }
+
+    /// The prepared value, owned by the disclosure future until the recipient
+    /// future resolves; wiped together with `Prepared` on drop.
+    fn value(&self) -> &[u8] {
+        &self.buffer.0[..self.size]
     }
 }
 
@@ -147,10 +160,25 @@ impl Operation {
         permit: Permit,
         provider: impl FnOnce(&[u8]) -> Result<(), Failure> + Send,
     ) -> Result<(), Failure> {
+        // prepare_read guards daemon ownership before the read; this path's
+        // single post-read daemon recheck happens below.
+        let prepared = self.prepare_read(store, permit).await?;
         self.verify().await?;
-        let prepared = tokio::task::spawn_blocking(move || store.prepare(permit)).await
-            .map_err(|_| Failure::ServiceUnavailable)?;
+        prepared.dispatch(provider)
+    }
+
+    /// Read the provisioned credential on the broker's blocking worker and
+    /// return the prepared buffer. Daemon ownership and the permit's
+    /// revocation/deadline are guarded before the read; the caller runs and
+    /// awaits the actual recipient future directly in its own biased select.
+    async fn prepare_read(
+        &mut self,
+        store: std::sync::Arc<Store>,
+        permit: Permit,
+    ) -> Result<Prepared, Failure> {
         self.verify().await?;
-        prepared?.dispatch(provider)
+        tokio::task::spawn_blocking(move || store.prepare(permit))
+            .await
+            .map_err(|_| Failure::ServiceUnavailable)?
     }
 }

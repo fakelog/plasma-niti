@@ -1,5 +1,6 @@
+use futures::future::BoxFuture;
 use niti_secrets::{
-    machine::{Bindings, Broker, Store},
+    machine::{Bindings, Broker, Recipient, Store, WifiTarget},
     Failure,
 };
 use std::{
@@ -325,6 +326,78 @@ fn bindings() -> Bindings {
 }
 
 async fn setup() -> Fixture {
+    let count = Arc::new(AtomicUsize::new(0));
+    let calls = count.clone();
+    setup_with(count, move |_, _| {
+        if calls.fetch_add(1, SeqCst) == 0 {
+            Ok(())
+        } else {
+            Err(Failure::Cancelled)
+        }
+    })
+    .await
+}
+
+async fn setup_with_async(
+    count: Arc<AtomicUsize>,
+    recipient: impl Recipient + Send + Sync + 'static,
+) -> Fixture {
+    let bus = Bus::start();
+    let daemon = bus.connect().await;
+    let other = bus.connect().await;
+    let broker_connection = bus.broker_connection().await;
+    let nm = bus.connect().await;
+    let gate = Arc::new(Gate::default());
+    daemon.request_name(DAEMON).await.unwrap();
+    nm.request_name(NM).await.unwrap();
+    nm.object_server()
+        .at("/org/freedesktop/NetworkManager/Settings", Manager(gate.clone()))
+        .await
+        .unwrap();
+    nm.object_server()
+        .at(PROFILE, Profile(gate.clone()))
+        .await
+        .unwrap();
+    nm.object_server().at(DEVICE, Device).await.unwrap();
+    let provider_uid = rustix::process::geteuid().as_raw();
+    let dir = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let reference = "ab".repeat(32);
+    let path = dir.path().join(format!("niti.wifi-psk.{reference}"));
+    fs::write(&path, MARKER).unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(0o400)).unwrap();
+    let access = Access::new(&path);
+    let service = Broker::register_wifi_async(
+        &broker_connection,
+        provider_uid,
+        Store::new(File::open(dir.path()).unwrap()).unwrap(),
+        bindings(),
+        provider_uid,
+        recipient,
+    )
+    .await
+    .unwrap();
+    Fixture {
+        bus,
+        daemon,
+        other,
+        broker: broker_connection,
+        _nm: nm,
+        gate,
+        dir,
+        path,
+        access,
+        count,
+        service: Some(service),
+    }
+}
+
+async fn setup_with(
+    count: Arc<AtomicUsize>,
+    recipient: impl Fn(&WifiTarget, &[u8]) -> Result<(), Failure> + Send + Sync + 'static,
+) -> Fixture {
     let bus = Bus::start();
     let daemon = bus.connect().await;
     let other = bus.connect().await;
@@ -352,8 +425,6 @@ async fn setup() -> Fixture {
     fs::write(&path, MARKER).unwrap();
     fs::set_permissions(&path, Permissions::from_mode(0o400)).unwrap();
     let access = Access::new(&path);
-    let count = Arc::new(AtomicUsize::new(0));
-    let calls = count.clone();
     let service = Broker::register_wifi(
         &broker,
         uid,
@@ -367,11 +438,7 @@ async fn setup() -> Fixture {
             assert_eq!(target.uuid, UUID);
             assert_eq!(target.ssid, b"Lab");
             assert!(value == MARKER);
-            if calls.fetch_add(1, SeqCst) == 0 {
-                Ok(())
-            } else {
-                Err(Failure::Cancelled)
-            }
+            recipient(target, value)
         },
     )
     .await
@@ -622,7 +689,7 @@ fn cancellation_reaches_the_already_queued_read_worker() {
         })
         .build()
         .unwrap();
-    let (_dir, path, access, count) = runtime.block_on(async move {
+    let (_dir, _path, access, count) = runtime.block_on(async move {
         let f = setup().await;
         let owner = Client::new(&f.daemon, &f.broker).await;
         let slot = owner.prepare(b"Lab").await.unwrap();
@@ -655,4 +722,294 @@ fn cancellation_reaches_the_already_queued_read_worker() {
     drop(runtime);
     assert!(!access.read());
     assert_eq!(count.load(SeqCst), 0);
+}
+
+fn blocked_recipient(
+    count: Arc<AtomicUsize>,
+) -> (BlockedRecipient, Arc<Notify>, Arc<Notify>, Arc<AtomicUsize>) {
+    let entered = Arc::new(Notify::new());
+    let block = Arc::new(Notify::new());
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let recipient = BlockedRecipient {
+        entered: entered.clone(),
+        block: block.clone(),
+        count: count.clone(),
+        dropped: dropped.clone(),
+    };
+    (recipient, entered, block, dropped)
+}
+
+/// A recipient whose disclosure future resolves immediately with a
+/// provider error, so the handoff failure is the Apply outcome.
+struct FailingRecipient {
+    count: Arc<AtomicUsize>,
+}
+
+fn failing_recipient(count: Arc<AtomicUsize>) -> FailingRecipient {
+    FailingRecipient { count }
+}
+
+/// Acknowledges the disposal of one disclosure future. Incremented exactly
+/// once when the future returned by `disclose` is dropped — whether it
+/// completed or was cancelled — so it is deterministic, response-time
+/// evidence that a pending recipient future stopped existing, instead of a
+/// settled window that merely failed to observe a completion.
+struct DropAck(Arc<AtomicUsize>);
+
+impl Drop for DropAck {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, SeqCst);
+    }
+}
+
+struct BlockedRecipient {
+    entered: Arc<Notify>,
+    block: Arc<Notify>,
+    count: Arc<AtomicUsize>,
+    dropped: Arc<AtomicUsize>,
+}
+
+impl Recipient for BlockedRecipient {
+    fn disclose<'a>(&self, target: &'a WifiTarget, value: &'a [u8]) -> BoxFuture<'a, Result<(), Failure>> {
+        assert_eq!(target.profile.as_str(), PROFILE);
+        assert_eq!(target.device.as_str(), DEVICE);
+        assert_eq!(target.interface, "wlan0");
+        assert_eq!(target.uuid, UUID);
+        assert_eq!(target.ssid, b"Lab");
+        let entered = Arc::clone(&self.entered);
+        let block = Arc::clone(&self.block);
+        let count = Arc::clone(&self.count);
+        let dropped = Arc::clone(&self.dropped);
+        Box::pin(async move {
+            entered.notify_one();
+            // Arm the drop acknowledgement only once the recipient future is
+            // genuinely pending: a disclosure that never reached the gate
+            // produces none, so a response-time observation cannot be
+            // satisfied by an unentered future. The armed guard fires exactly
+            // once, on completion or cancellation alike, and carries no
+            // marker bytes.
+            let ack = DropAck(dropped);
+            block.notified().await;
+            // The marker is read on the far side of a real suspension: the
+            // future genuinely borrows the prepared value across the await,
+            // which is the lifetime bound the disclosure contract relies on,
+            // and the marker itself never leaves this future.
+            assert!(value == MARKER);
+            count.fetch_add(1, SeqCst);
+            drop(ack);
+            Ok(())
+        })
+    }
+}
+
+impl Recipient for FailingRecipient {
+    fn disclose<'a>(&self, target: &'a WifiTarget, value: &'a [u8]) -> BoxFuture<'a, Result<(), Failure>> {
+        assert_eq!(target.profile.as_str(), PROFILE);
+        assert_eq!(target.device.as_str(), DEVICE);
+        assert_eq!(target.interface, "wlan0");
+        assert_eq!(target.uuid, UUID);
+        assert_eq!(target.ssid, b"Lab");
+        assert!(value == MARKER);
+        let count = Arc::clone(&self.count);
+        Box::pin(async move {
+            count.fetch_add(1, SeqCst);
+            Err(Failure::ServiceUnavailable)
+        })
+    }
+}
+
+/// Apply must not answer until the recipient future has actually completed:
+/// a pending recipient future holds Apply, and while the gate holds it the
+/// drop acknowledgement stays unarmed — the response-time observation proves
+/// the future was still alive, not a settled window. Releasing the blocker
+/// is the causal gate; the recipient future borrows the prepared value.
+#[tokio::test]
+async fn apply_awaits_the_actual_recipient_future() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let (recipient, entered, block, dropped) = blocked_recipient(count.clone());
+    let f = setup_with_async(count, recipient).await;
+    let owner = Client::new(&f.daemon, &f.broker).await;
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    f.access.reset();
+    let apply = owner.apply(slot, "connect");
+    tokio::pin!(apply);
+    tokio::select! {
+        _ = entered.notified() => (),
+        _ = &mut apply => panic!("Apply answered before the recipient future was reached"),
+    }
+    // While the gate holds the recipient pending, the disclosure future is
+    // still alive and Apply has not answered: neither the drop
+    // acknowledgement nor the completion evidence has fired, and the
+    // observation is taken at the gate rather than across a settled window.
+    assert_eq!(dropped.load(SeqCst), 0, "the pending recipient future was dropped before the gate was released");
+    assert_eq!(f.count.load(SeqCst), 0);
+    block.notify_one();
+    let reply = tokio::time::timeout(Duration::from_secs(5), apply).await.unwrap().unwrap();
+    assert_eq!(reply, ());
+    assert_eq!(dropped.load(SeqCst), 1, "the recipient future was not dropped when Apply answered");
+    assert_eq!(f.count.load(SeqCst), 1);
+    assert!(f.access.read());
+}
+
+/// The recipient future's own failure is the Apply outcome: Unavailable, and
+/// the one-shot slot stays consumed so the replay is Denied. The value was
+/// read (disclosure was attempted) but never returned to the caller.
+#[tokio::test]
+async fn recipient_future_failure_is_observed_and_consumes_the_slot() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let recipient = failing_recipient(count.clone());
+    let f = setup_with_async(count, recipient).await;
+    let owner = Client::new(&f.daemon, &f.broker).await;
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    f.access.reset();
+    expect_error(owner.apply(slot, "connect").await, UNAVAILABLE);
+    assert_eq!(f.count.load(SeqCst), 1);
+    expect_error(owner.apply(slot, "connect").await, DENIED);
+    assert!(f.access.read());
+}
+
+/// Revocation decided while the recipient future is pending wins before
+/// disclosure and no detached task may complete it later: dropping the
+/// disclosure future is the only cancellation, the drop acknowledgement is
+/// observable together with the Denied response, and releasing the blocker
+/// afterwards must not deliver a late completion; the slot still refuses
+/// replay.
+#[tokio::test]
+async fn cancellation_drops_the_pending_recipient_future_without_late_completion() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let (recipient, entered, block, dropped) = blocked_recipient(count.clone());
+    let f = setup_with_async(count, recipient).await;
+    let owner = Client::new(&f.daemon, &f.broker).await;
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    f.access.reset();
+    let apply = owner.apply(slot, "connect");
+    tokio::pin!(apply);
+    tokio::select! {
+        _ = entered.notified() => (),
+        _ = &mut apply => panic!("Apply answered before the recipient future was reached"),
+    }
+    owner.cancel(slot, "connect").await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), &mut apply).await.unwrap();
+    expect_error(reply, DENIED);
+    assert_eq!(dropped.load(SeqCst), 1, "the pending recipient future was not dropped before Apply answered");
+    block.notify_one();
+    assert_eq!(f.count.load(SeqCst), 0, "a dropped recipient future completed after the gate was released");
+    expect_error(owner.apply(slot, "connect").await, DENIED);
+    assert_eq!(f.count.load(SeqCst), 0);
+}
+
+/// The original Prepare deadline, observed while the recipient future is
+/// pending, denies success; the drop acknowledgement is observable together
+/// with the Denied response, the dropped recipient future completes nothing
+/// after release, and the consumed slot still refuses replay.
+#[tokio::test]
+async fn expiry_drops_the_pending_recipient_future_without_late_completion() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let (recipient, entered, block, dropped) = blocked_recipient(count.clone());
+    let f = setup_with_async(count, recipient).await;
+    let owner = Client::new(&f.daemon, &f.broker).await;
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    f.access.reset();
+    let apply = owner.apply(slot, "connect");
+    tokio::pin!(apply);
+    tokio::select! {
+        _ = entered.notified() => (),
+        _ = &mut apply => panic!("Apply answered before the recipient future was reached"),
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(TTL)).await;
+    tokio::time::resume();
+    let reply = tokio::time::timeout(Duration::from_secs(5), &mut apply).await.unwrap();
+    expect_error(reply, DENIED);
+    assert_eq!(dropped.load(SeqCst), 1, "the pending recipient future was not dropped before Apply answered");
+    block.notify_one();
+    assert_eq!(f.count.load(SeqCst), 0, "a dropped recipient future completed after the gate was released");
+    expect_error(owner.apply(slot, "connect").await, DENIED);
+}
+
+/// Daemon owner loss while the recipient future is pending denies success;
+/// the drop acknowledgement is observable together with the Denied response,
+/// no late completion after release; replay is Denied.
+#[tokio::test]
+async fn daemon_owner_loss_drops_the_pending_recipient_future() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let (recipient, entered, block, dropped) = blocked_recipient(count.clone());
+    let f = setup_with_async(count, recipient).await;
+    let owner = Client::new(&f.daemon, &f.broker).await;
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    f.access.reset();
+    let apply = owner.apply(slot, "connect");
+    tokio::pin!(apply);
+    tokio::select! {
+        _ = entered.notified() => (),
+        _ = &mut apply => panic!("Apply answered before the recipient future was reached"),
+    }
+    f.daemon.release_name(DAEMON).await.unwrap();
+    f.daemon.request_name(DAEMON).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), &mut apply).await.unwrap();
+    expect_error(reply, DENIED);
+    assert_eq!(dropped.load(SeqCst), 1, "the pending recipient future was not dropped before Apply answered");
+    block.notify_one();
+    assert_eq!(f.count.load(SeqCst), 0, "a dropped recipient future completed after the gate was released");
+    expect_error(owner.apply(slot, "connect").await, DENIED);
+    assert_eq!(f.count.load(SeqCst), 0);
+}
+
+/// NM well-known owner loss and reacquire by the same unique name while the
+/// recipient future is pending: the continuous NM ownership watch armed
+/// before resolution resolves the admission immediately, the drop
+/// acknowledgement is observable together with the Denied response, the
+/// recipient future is dropped with no late completion, and replay is Denied.
+#[tokio::test]
+async fn nm_owner_loss_and_same_name_reacquire_drops_the_pending_recipient_future() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let (recipient, entered, block, dropped) = blocked_recipient(count.clone());
+    let f = setup_with_async(count, recipient).await;
+    let owner = Client::new(&f.daemon, &f.broker).await;
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    f.access.reset();
+    let apply = owner.apply(slot, "connect");
+    tokio::pin!(apply);
+    tokio::select! {
+        _ = entered.notified() => (),
+        _ = &mut apply => panic!("Apply answered before the recipient future was reached"),
+    }
+    f._nm.release_name(NM).await.unwrap();
+    f._nm.request_name(NM).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), &mut apply).await.unwrap();
+    expect_error(reply, DENIED);
+    assert_eq!(dropped.load(SeqCst), 1, "the pending recipient future was not dropped before Apply answered");
+    block.notify_one();
+    assert_eq!(f.count.load(SeqCst), 0, "a dropped recipient future completed after the gate was released");
+    expect_error(owner.apply(slot, "connect").await, DENIED);
+    assert_eq!(f.count.load(SeqCst), 0);
+}
+
+/// Initiator loss (unique-name disconnect) while the recipient future is
+/// pending denies success; the drop acknowledgement is observable together
+/// with the Denied response, no late completion after release, replay Denied.
+#[tokio::test]
+async fn initiator_loss_drops_the_pending_recipient_future() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let (recipient, entered, block, dropped) = blocked_recipient(count.clone());
+    let f = setup_with_async(count, recipient).await;
+    let owner = Client::new(&f.daemon, &f.broker).await;
+    let initiator = f.bus.connect().await;
+    let initiator_name = initiator.unique_name().unwrap().as_str().to_owned();
+    let slot = owner.prepare_for(&initiator_name, b"Lab").await.unwrap();
+    f.access.reset();
+    let apply = owner.apply(slot, "connect");
+    tokio::pin!(apply);
+    tokio::select! {
+        _ = entered.notified() => (),
+        _ = &mut apply => panic!("Apply answered before the recipient future was reached"),
+    }
+    initiator.close().await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), &mut apply).await.unwrap();
+    expect_error(reply, DENIED);
+    assert_eq!(dropped.load(SeqCst), 1, "the pending recipient future was not dropped before Apply answered");
+    block.notify_one();
+    assert_eq!(f.count.load(SeqCst), 0, "a dropped recipient future completed after the gate was released");
+    expect_error(owner.apply(slot, "connect").await, DENIED);
+    assert_eq!(f.count.load(SeqCst), 0);
 }
