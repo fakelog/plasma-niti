@@ -302,9 +302,20 @@ pub(super) struct Admission {
     pub pending: Pending,
 }
 
+impl Pending {
+    /// Shared validity probe reused by `Admission::expired` and the service
+    /// disclosure probes: the admission deadline plus the raced expiry,
+    /// daemon, initiator, NM and profile arms (`end`). An already-observed
+    /// event is refused here; a later external signal is only observed at the
+    /// next probe.
+    pub(super) fn expired(&self) -> bool {
+        Instant::now() >= self.deadline || self.end.clone().now_or_never().is_some()
+    }
+}
+
 impl Admission {
     fn expired(&self) -> bool {
-        Instant::now() >= self.pending.deadline || self.pending.end.clone().now_or_never().is_some()
+        self.pending.expired()
     }
 }
 
@@ -453,10 +464,6 @@ impl Wifi {
             .receive_name_owner_changed_with_args(&[(0, initiator)])
             .await
             .map_err(|_| denied())?;
-        // Continuous well-known NM ownership watch: armed before `WifiTarget`
-        // resolution (below) and carried by the shared `end` future through
-        // pending Apply, so a permanent NM loss or a release/reacquire of the
-        // same unique name resolves the admission the moment the owner flips.
         let mut nm_owner = dbus
             .receive_name_owner_changed_with_args(&[(0, NM)])
             .await
@@ -465,7 +472,9 @@ impl Wifi {
         if client.as_str() != initiator || Instant::now() >= deadline {
             return Err(denied());
         }
-        let end = async move {
+        // The expiry/daemon/disconnect/NM-owner arms. The slot is taken below,
+        // before any provider work, so racing initiators keep seeing Busy.
+        let base = async move {
             let mut changes = Box::pin(identity.changes());
             tokio::select! {
                 _ = sleep_until(deadline) => (),
@@ -477,6 +486,11 @@ impl Wifi {
         .boxed()
         .shared();
         let (reservation, revoked, store) = self.reserve(client, deadline)?;
+        let race_base = base.clone();
+        // The slot is already taken before any provider work, so racing
+        // initiators keep seeing Busy; the extended watch below is armed as
+        // soon as the profile subscriptions exist and carries into Apply and
+        // slot reclaim.
         let prepare = async {
             let target = Arc::new(
                 WifiTarget::resolve(&bus, self.provider_uid, uuid, ssid, device)
@@ -487,22 +501,65 @@ impl Wifi {
                 .bindings
                 .resolve(uuid, ssid, &target.interface)
                 .ok_or_else(unavailable)?;
-            target.verify().await.map_err(|_| unavailable())?;
-            let (_, operation) = self.authorize(&header, operation_id).await?;
-            tokio::task::spawn_blocking(move || {
-                store
-                    .credential(&Grant::name(Purpose::WifiPsk, reference), OFlags::PATH)
-                    .map(drop)
-            })
+            // One owned proxy, bound to the validated unique NM owner and the
+            // selected profile path/interface; both signal subscriptions are
+            // awaited separately and kept alive through Apply.
+            let profile_proxy = Proxy::new_owned(
+                bus.clone(),
+                target.owner.clone(),
+                target.profile.clone(),
+                "org.freedesktop.NetworkManager.Settings.Connection",
+            )
             .await
-            .map_err(|_| unavailable())?
-            .map_err(|_| unavailable())?;
-            Ok((target, reference, operation))
+            .map_err(|_| denied())?;
+            let mut updated = profile_proxy
+                .receive_signal("Updated")
+                .await
+                .map_err(|_| denied())?;
+            let mut removed = profile_proxy
+                .receive_signal("Removed")
+                .await
+                .map_err(|_| denied())?;
+            // Single extended watch, armed at subscription readiness: base
+            // expiry/daemon/initiator/NM arms plus profile `Updated`/`Removed`
+            // on exactly this owner/path. It is raced against the whole
+            // remaining validation (settings verification through
+            // reauthorization and preflight) and reused unchanged at
+            // publication, Apply and reclaim.
+            let end = async move {
+                let _guard = profile_proxy;
+                tokio::select! {
+                    _ = base => (),
+                    _ = updated.next() => (),
+                    _ = removed.next() => (),
+                }
+            }
+            .boxed()
+            .shared();
+            let end_race = end.clone();
+            let validate = async {
+                target.verify().await.map_err(|_| unavailable())?;
+                let (_, operation) = self.authorize(&header, operation_id).await?;
+                tokio::task::spawn_blocking(move || {
+                    store
+                        .credential(&Grant::name(Purpose::WifiPsk, reference), OFlags::PATH)
+                        .map(drop)
+                })
+                .await
+                .map_err(|_| unavailable())?
+                .map_err(|_| unavailable())?;
+                Ok((target, reference, operation, end_race))
+            };
+            tokio::select! {
+                biased;
+                _ = end => Err(denied()),
+                result = validate => result,
+            }
         };
-        let (target, reference, operation) = tokio::select! {
+        let (target, reference, operation, end) = tokio::select! {
             biased;
             _ = revoked => return Err(denied()),
-            _ = end.clone() => return Err(denied()),
+            _ = race_base.clone() => return Err(denied()),
             result = prepare => result?,
         };
 

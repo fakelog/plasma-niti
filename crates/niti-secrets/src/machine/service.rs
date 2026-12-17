@@ -112,6 +112,7 @@ impl Service {
             let mut revoked = permit.revoked.clone();
             let end = pending.end.clone();
             let recipient = pending.recipient.clone();
+            let revoked_probe = permit.revoked.clone();
             let result = tokio::select! {
                 biased;
                 _ = revoked.changed() => Err(Failure::AuthRequired),
@@ -119,20 +120,40 @@ impl Service {
                 result = async move {
                     // NM ownership before the credential read.
                     pending.target.verify().await?;
+                    // Validity probe immediately after the NM ownership verify,
+                    // before the blocking credential read is queued.
+                    if pending.expired() || revoked_probe.has_changed().unwrap_or(true) {
+                        return Err(Failure::AuthRequired);
+                    }
                     let prepared = operation.prepare_read(store, permit).await?;
                     // Daemon ownership recheck after the credential read.
                     operation.verify().await?;
+                    // Validity probe after the daemon recheck.
+                    if pending.expired() || revoked_probe.has_changed().unwrap_or(true) {
+                        return Err(Failure::AuthRequired);
+                    }
+                    prepared.check()?;
                     // Ownership (initiator + NM) unchanged immediately before
-                    // disclosing the value to the recipient future.
+                    // disclosing the value to the recipient future: no await
+                    // between this recheck, the probes and the disclosure.
                     pending.target.verify().await?;
+                    if pending.expired() || revoked_probe.has_changed().unwrap_or(true) {
+                        return Err(Failure::AuthRequired);
+                    }
                     prepared.check()?;
                     let result = recipient.disclose(&pending.target, prepared.value()).await;
                     // Recipient failure normalizes to Unavailable — sync and
                     // async recipients alike, including a Cancelled provider
                     // result; the handoff finding never becomes Denied.
                     let result = result.map_err(|_| Failure::ServiceUnavailable);
+                    // Post-handoff ownership rechecks.
                     pending.target.verify().await?;
                     operation.verify().await?;
+                    // Validity probe after all final verification awaits,
+                    // ahead of the final permit check and the success return.
+                    if pending.expired() || revoked_probe.has_changed().unwrap_or(true) {
+                        return Err(Failure::AuthRequired);
+                    }
                     prepared.check()?;
                     result
                 } => result,

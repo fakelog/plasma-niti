@@ -1,6 +1,6 @@
 use futures::future::BoxFuture;
 use niti_secrets::{
-    machine::{Bindings, Broker, Recipient, Store, WifiTarget},
+    machine::{Bindings, Broker, Recipient, Store, WifiTarget, WIFI_INTERFACE, WIFI_PATH},
     Failure,
 };
 use std::{
@@ -27,6 +27,7 @@ use zbus::{connection::Builder, interface, Connection, OwnedObjectPath, Proxy};
 
 const NM: &str = "org.freedesktop.NetworkManager";
 const PROFILE: &str = "/org/freedesktop/NetworkManager/Settings/4";
+const PROFILE_OTHER: &str = "/org/freedesktop/NetworkManager/Settings/5";
 const UUID: &str = "ba90ad7e-3c6d-472d-b4cb-8d6bb0218c64";
 const DEVICE: &str = "/org/freedesktop/NetworkManager/Devices/2";
 const DAEMON: &str = "org.niti.v1";
@@ -1012,4 +1013,187 @@ async fn initiator_loss_drops_the_pending_recipient_future() {
     assert_eq!(f.count.load(SeqCst), 0, "a dropped recipient future completed after the gate was released");
     expect_error(owner.apply(slot, "connect").await, DENIED);
     assert_eq!(f.count.load(SeqCst), 0);
+}
+
+/// An `org.freedesktop.NetworkManager.Settings.Connection.Updated` event for
+/// the admitted profile between the Prepare snapshot and the Apply snapshot
+/// invalidates the grant before credential disclosure: the Apply-time verify
+/// reads the changed settings and answers Unavailable, the disclosure future
+/// is never created (drop acknowledgement and completion evidence stay at
+/// zero), the credential is never read, and the consumed slot still refuses
+/// replay.
+#[tokio::test]
+async fn settings_update_between_snapshots_invalidates_grant_before_disclosure() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let (recipient, _entered, block, dropped) = blocked_recipient(count.clone());
+    let f = setup_with_async(count, recipient).await;
+    let owner = Client::new(&f.daemon, &f.broker).await;
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    f.access.reset();
+    // From now on the settings object reports different content: the profile
+    // was Updated between the two snapshots.
+    f.gate.changed.store(true, SeqCst);
+    let apply = owner.apply(slot, "connect");
+    let reply = tokio::time::timeout(Duration::from_secs(5), apply).await.unwrap();
+    expect_error(reply, UNAVAILABLE);
+    assert_eq!(f.gate.settings.load(SeqCst), 2, "both snapshots read the settings object");
+    assert_eq!(dropped.load(SeqCst), 0, "the disclosure future was never created");
+    assert_eq!(f.count.load(SeqCst), 0, "the recipient never ran");
+    assert!(!f.access.read(), "no credential was read before the grant was invalidated");
+    block.notify_one();
+    assert_eq!(f.count.load(SeqCst), 0, "the unreleased disclosure future stays uncompleted");
+    expect_error(owner.apply(slot, "connect").await, DENIED);
+    assert_eq!(f.count.load(SeqCst), 0);
+}
+
+async fn emit_settings_signal(bus: &Connection, path: &str, member: &str) {
+    bus.emit_signal(
+        None::<&str>,
+        path,
+        "org.freedesktop.NetworkManager.Settings.Connection",
+        member,
+        &(),
+    )
+    .await
+    .unwrap();
+}
+
+/// Harmless, side-effect-free success round trip to the broker's actual
+/// unique name: the zbus object server answers `org.freedesktop.DBus.Peer.Ping`
+/// on any path (D-Bus spec), so the reply proves the broker's read loop
+/// finished processing everything this connection sent before the call —
+/// the causal delivery proof for the signal emitted just before it.
+async fn broker_ping_roundtrip(bus: &Connection, broker: &Connection) {
+    let unique = broker.unique_name().unwrap();
+    let ping = Proxy::new(bus, unique.as_str(), "/", "org.freedesktop.DBus.Peer")
+        .await
+        .unwrap();
+    ping.call_method("Ping", &()).await.unwrap();
+}
+
+/// An `Updated` signal for the admitted profile, queued while Apply's
+/// GetSettings verification is held at the fixture gate (after Prepare,
+/// before disclosure) and followed by a broker round trip while the gate
+/// still holds: only the signal can revoke (the settings content is restored
+/// and the TTL is 60s), so Apply must answer Denied *before* the gate is
+/// released — no credential read, no recipient, no replay.
+#[tokio::test]
+async fn profile_updated_signal_queued_during_verification_revokes_grant_even_with_restored_settings() {
+    let f = setup().await;
+    let owner = Client::new(&f.daemon, &f.broker).await;
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    f.access.reset();
+    // Apply-time verification starts but cannot finish: its GetSettings is
+    // held at the fixture gate. Pin does not poll — drive `apply` against the
+    // gate's enter notifier, failing on any premature response, and bound the
+    // gate wait by the 5s failure deadline.
+    f.gate.hold.store(true, SeqCst);
+    let apply = owner.apply(slot, "connect");
+    tokio::pin!(apply);
+    let reached_gate = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = f.gate.entered.notified() => true,
+            _ = &mut apply => false,
+        }
+    })
+    .await
+    .expect("Apply never reached the gated GetSettings");
+    assert!(reached_gate, "Apply answered before verification reached the gated GetSettings");
+    // The select runs with the gate held; restore the settings content and
+    // queue the profile's `Updated` signal on the connection that owns NM —
+    // the only sender the admission's signal watch is bound to.
+    f.gate.changed.store(true, SeqCst);
+    emit_settings_signal(&f._nm, PROFILE, "Updated").await;
+    f.gate.changed.store(false, SeqCst);
+    broker_ping_roundtrip(&f._nm, &f.broker).await;
+    // Causal, no sleeps: the gate still holds GetSettings through the Denied
+    // arrival (resume happens only after), the 5s timeout is far below the
+    // 60s TTL, and no owner loss/disconnect/expiry happens, so a Denied reply
+    // here is only possible through the signal's invalidation being consumed
+    // by Apply's select before disclosure could proceed.
+    let reply = tokio::time::timeout(Duration::from_secs(5), &mut apply).await.unwrap();
+    expect_error(reply, DENIED);
+    // Releasing the gate afterwards must change nothing: the slot was
+    // already consumed by the Denied reply.
+    f.gate.resume.notify_one();
+    assert!(!f.access.read(), "no credential was read before the grant was revoked by the signal");
+    assert_eq!(f.count.load(SeqCst), 0, "the recipient never ran");
+    expect_error(owner.apply(slot, "connect").await, DENIED);
+    assert_eq!(f.count.load(SeqCst), 0);
+}
+
+/// A `Removed` signal for the admitted profile while the recipient future is
+/// pending: the Denied reply is the causal proof — with the recipient held
+/// at its gate and the 5s timeout far below the 60s TTL, no arm can resolve
+/// other than the signal's invalidation. The drop acknowledgement must be
+/// observable at the response; releasing the blocker afterwards delivers no
+/// late completion, and the consumed slot refuses replay.
+#[tokio::test]
+async fn profile_removed_signal_drops_pending_recipient_before_response() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let (recipient, entered, block, dropped) = blocked_recipient(count.clone());
+    let f = setup_with_async(count, recipient).await;
+    let owner = Client::new(&f.daemon, &f.broker).await;
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    f.access.reset();
+    let apply = owner.apply(slot, "connect");
+    tokio::pin!(apply);
+    tokio::select! {
+        _ = entered.notified() => (),
+        _ = &mut apply => panic!("Apply answered before the recipient future was reached"),
+    }
+    // The selected profile is Removed on the owning fixture connection while
+    // the recipient future is held pending; the broker round trip after the
+    // emit proves delivery before the reply is awaited.
+    emit_settings_signal(&f._nm, PROFILE, "Removed").await;
+    broker_ping_roundtrip(&f._nm, &f.broker).await;
+    let reply = tokio::time::timeout(Duration::from_secs(5), &mut apply).await.unwrap();
+    expect_error(reply, DENIED);
+    assert_eq!(dropped.load(SeqCst), 1, "the pending recipient future was not dropped before Apply answered");
+    block.notify_one();
+    assert_eq!(f.count.load(SeqCst), 0, "a dropped recipient future completed after the gate was released");
+    expect_error(owner.apply(slot, "connect").await, DENIED);
+    assert_eq!(f.count.load(SeqCst), 0);
+}
+
+/// `Updated`/`Removed` on an unrelated path, and on the admitted path from a
+/// foreign sender, must not revoke a pending admission: delivery of each
+/// emit is proven by a successful harmless round trip to the broker's actual
+/// unique name on the emitting connection before the recipient is released —
+/// the live Apply still resolves Ok on release with one completion and the
+/// drop acknowledgement at the response, and the consumed slot refuses replay.
+#[tokio::test]
+async fn unrelated_path_and_foreign_sender_signals_do_not_revoke_pending_admission() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let (recipient, entered, block, dropped) = blocked_recipient(count.clone());
+    let f = setup_with_async(count, recipient).await;
+    let owner = Client::new(&f.daemon, &f.broker).await;
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    f.access.reset();
+    let apply = owner.apply(slot, "connect");
+    tokio::pin!(apply);
+    tokio::select! {
+        _ = entered.notified() => (),
+        _ = &mut apply => panic!("Apply answered before the recipient future was reached"),
+    }
+    // The rightful NM owner emits both members on the unrelated path; the
+    // broker round trip after the emits proves they were delivered.
+    emit_settings_signal(&f._nm, PROFILE_OTHER, "Updated").await;
+    emit_settings_signal(&f._nm, PROFILE_OTHER, "Removed").await;
+    broker_ping_roundtrip(&f._nm, &f.broker).await;
+    // A different sender emits both members on the admitted path; its own
+    // broker round trip proves delivery before the recipient is released.
+    emit_settings_signal(&f.other, PROFILE, "Updated").await;
+    emit_settings_signal(&f.other, PROFILE, "Removed").await;
+    broker_ping_roundtrip(&f.other, &f.broker).await;
+    // The live admission survived every signal: release its gate. The reply
+    // is the causal barrier — no sleeps.
+    block.notify_one();
+    let reply = tokio::time::timeout(Duration::from_secs(5), apply).await.unwrap().unwrap();
+    assert_eq!(reply, ());
+    assert_eq!(dropped.load(SeqCst), 1, "the pending recipient future was not dropped when Apply answered");
+    assert_eq!(f.count.load(SeqCst), 1);
+    assert!(f.access.read());
+    expect_error(owner.apply(slot, "connect").await, DENIED);
+    assert_eq!(f.count.load(SeqCst), 1);
 }
