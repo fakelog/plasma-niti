@@ -1,126 +1,113 @@
-//! `org.niti.v1.Wifi` (MED-130): Wi-Fi PSK connect/disconnect on `/org/niti/v1`.
-//!
-//! The daemon never owns a secret. It resolves the single `wpa-psk` profile in
-//! NetworkManager, chooses one circuit by policy (user session broker today,
-//! machine broker when configured), registers the operation for
-//! `Secret.AuthorizeSecret(op, "wifi_psk")` and lets only the selected broker
-//! apply the secret. A missing session or an unavailable machine store fails
-//! explicitly; there is no fallback between circuits.
+//! Wi-Fi PSK activation through a session broker. Only the broker sees the PSK.
 
 pub mod nm;
 pub mod provider;
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use async_trait::async_trait;
-use niti_core::{ApiError, ConnectionState, DaemonApi, DisconnectReason};
-use niti_secrets::user::client::SessionBroker;
-use niti_secrets::{session, Failure};
-use zbus::{interface, message::Header, Connection};
+use futures::StreamExt;
+use niti_core::{
+    ApiError, ConnectionState, DaemonApi, OperationId, WifiCleanup, WifiDisconnect,
+    WifiDisconnectReservation, WifiRequestError, WifiTargetIdentity,
+};
+use niti_secrets::{
+    session,
+    user::client::SessionBroker,
+    Failure,
+};
+use tokio::{sync::oneshot, time::Instant};
+use zbus::{interface, message::Header, names::OwnedUniqueName, Connection, OwnedObjectPath};
 
 use crate::api::{dictionary, parse_operation_id, text, Dictionary};
 use crate::authorization::{error, Authorizer, NitiError, NitiResult as Result};
 use crate::connection::Registry;
 use crate::events::EventPublisher;
-use crate::other::secrets::{Broker, Channel, Operations, Request, Scope, Use};
-use provider::NetworkProvider;
+use crate::other::secrets::{Broker, Channel, Operations, Registration, Request, Scope, Use};
+use provider::{DisconnectFailure, LinkState, NetworkProvider, WifiTarget};
 
 const TTL_MS: u64 = 60_000;
+const RETRY_MS: u64 = 100;
 const CONNECT_ACTION: &str = "org.niti.v1.connection.connect";
 const DISCONNECT_ACTION: &str = "org.niti.v1.connection.disconnect";
+
+async fn next_cleanup_change(
+    changes: &mut Option<futures::stream::BoxStream<'static, ()>>,
+    wait_ms: u64,
+) -> bool {
+    if let Some(stream) = changes.as_mut() {
+        match tokio::time::timeout(Duration::from_millis(wait_ms), stream.next()).await {
+            Ok(Some(())) => return true,
+            Ok(None) => *changes = None,
+            Err(_) => {}
+        }
+    } else {
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+    }
+    false
+}
+
+async fn broker_owner_bound(client: &SessionBroker) -> niti_core::Result<()> {
+    // `check_owner` drains the NameOwnerChanged subscription held since
+    // `SessionBroker::bind` and re-reads the live owner, so a released,
+    // replaced or even transiently lost name fails closed.
+    client.check_owner().await.map_err(|_| ApiError::AuthRequired)
+}
 
 struct Entry {
     client: Arc<SessionBroker>,
     slot: u64,
+    deadline: Instant,
+    revoked: oneshot::Sender<()>,
 }
 
-/// Per-user session broker slots for `Secret.AuthorizeSecret` dispatch. Each
-/// entry exists only while its Wi-Fi operation is live.
+#[derive(Default)]
 pub struct SessionBrokers {
-    entries: StdMutex<HashMap<String, Entry>>,
-}
-
-/// The machine circuit has no configured secret store yet (MED-126): it fails
-/// explicitly and never falls back to the user circuit.
-pub struct UnavailableMachine;
-
-impl Default for SessionBrokers {
-    fn default() -> Self {
-        Self {
-            entries: StdMutex::new(HashMap::new()),
-        }
-    }
+    entries: Mutex<HashMap<String, Entry>>,
 }
 
 impl SessionBrokers {
     pub fn new() -> Self {
         Self::default()
     }
-
-    fn insert(&self, operation: &str, client: Arc<SessionBroker>, slot: u64) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(operation.to_owned(), Entry { client, slot });
-    }
-
-    fn remove(&self, operation: &str) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(operation);
-    }
 }
 
 #[async_trait]
 impl Broker for SessionBrokers {
     fn open(&self, _: &Request) -> niti_core::Result<Channel> {
-        // Only the asynchronous open_async path may wait on the session broker.
         Err(ApiError::ServiceUnavailable)
     }
 
     async fn open_async(&self, request: &Request) -> niti_core::Result<Channel> {
-        let (client, slot) = {
-            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = entries
-                .get(request.operation.as_str())
-                .ok_or(ApiError::InvalidArg)?;
-            (entry.client.clone(), entry.slot)
+        let operation = request.operation.as_str();
+        let (client, slot, deadline) = {
+            let entries = self.entries.lock().unwrap();
+            let entry = entries.get(operation).ok_or(ApiError::InvalidArg)?;
+            (entry.client.clone(), entry.slot, entry.deadline)
         };
-        let secret = client
-            .open(slot, request.operation.as_str())
-            .await
-            .map_err(failure_error)?;
-        let ttl_ms = secret
-            .deadline
-            .saturating_duration_since(std::time::Instant::now())
-            .as_millis() as u64;
-        if ttl_ms == 0 {
-            return Err(ApiError::ServiceUnavailable);
-        }
-        Ok((secret.fd, request.operation.as_str().to_owned(), ttl_ms))
+        let secret = client.open(slot, operation).await.map_err(failure_error)?;
+        let ttl = remaining(deadline.min(Instant::from_std(secret.deadline)))?;
+        Ok((secret.fd, operation.to_owned(), ttl))
     }
 
     fn revoke(&self, request: &Request) {
-        let entry = self
+        // Registration::drop also runs on success. Only the worker can request rollback.
+        if let Some(entry) = self
             .entries
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(request.operation.as_str());
-        if let Some(entry) = entry {
-            let operation = request.operation.as_str().to_owned();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _ = entry.client.cancel(entry.slot, &operation).await;
-                });
-            }
+            .unwrap()
+            .remove(request.operation.as_str())
+        {
+            let _ = entry.revoked.send(());
         }
     }
 }
+
+pub struct UnavailableMachine;
 
 #[async_trait]
 impl Broker for UnavailableMachine {
@@ -129,6 +116,16 @@ impl Broker for UnavailableMachine {
     }
 
     fn revoke(&self, _: &Request) {}
+}
+
+fn remaining(deadline: Instant) -> niti_core::Result<u64> {
+    let ttl = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis() as u64;
+    if ttl == 0 {
+        return Err(ApiError::ServiceUnavailable);
+    }
+    Ok(ttl)
 }
 
 fn failure_error(failure: Failure) -> ApiError {
@@ -145,19 +142,23 @@ fn rollback_error(error: ApiError) -> ApiError {
         ApiError::InvalidArg
         | ApiError::AuthRequired
         | ApiError::ServiceUnavailable
-        | ApiError::Conflict
-        | ApiError::Failed => error,
+        | ApiError::Conflict => error,
         _ => ApiError::Failed,
     }
 }
 
-fn operation_conflict(operation_id: &niti_core::OperationId) -> NitiError {
-    NitiError::Conflict(operation_id.as_str().to_owned())
+fn request_error(failure: WifiRequestError, caller_token: bool) -> NitiError {
+    match failure {
+        WifiRequestError::Conflict(Some(id)) if caller_token => NitiError::Conflict(id.to_string()),
+        WifiRequestError::Conflict(_) => error(ApiError::Conflict),
+        WifiRequestError::Api(failure) => error(failure),
+    }
 }
 
-/// Configuration passed by the daemon entry point: the session broker table
-/// shared with `Operations` (through its user broker), the daemon UID and the
-/// provider adapter.
+fn reply(operation: &OperationId) -> Dictionary {
+    dictionary([("operation_id", text(operation.as_str()))])
+}
+
 pub struct WifiConfig {
     pub sessions: Arc<SessionBrokers>,
     pub daemon_uid: u32,
@@ -177,20 +178,10 @@ pub struct WifiApi {
     pub daemon_uid: u32,
 }
 
-fn valid_args(link_name: &str, ssid: &str) -> bool {
-    niti_core::valid_interface_name(link_name)
-        && !ssid.is_empty()
-        && !ssid.bytes().any(|byte| byte == 0)
-}
-
-async fn rollback_provider(
-    provider: &Arc<dyn NetworkProvider>,
-    link: &str,
-    target: &provider::WifiTarget,
-) {
-    if provider.confirm_active(link, target).await == Ok(true) {
-        let _ = provider.disconnect(link).await;
-    }
+enum Recovery {
+    Disconnect(WifiDisconnectReservation),
+    Refusal(WifiDisconnectReservation, ApiError),
+    Activation(WifiCleanup),
 }
 
 #[interface(name = "org.niti.v1.Wifi")]
@@ -203,12 +194,13 @@ impl WifiApi {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<Dictionary> {
-        let mut attempt = self
+        let deadline = Instant::now() + Duration::from_millis(TTL_MS);
+        let attempt = self
             .authorizer
             .begin(connection, &header, CONNECT_ACTION, None)
             .await?;
         let result = self
-            .connect_wifi_inner(ssid, link_name, operation_id, &header, &mut attempt)
+            .connect_wifi_inner(ssid, link_name, operation_id, &header, &attempt, deadline)
             .await;
         attempt.finish(result, "Accepted")
     }
@@ -236,326 +228,530 @@ impl WifiApi {
         link_name: &str,
         operation_id: String,
         header: &Header<'_>,
-        attempt: &mut crate::audit::Attempt,
+        attempt: &crate::audit::Attempt,
+        deadline: Instant,
     ) -> Result<Dictionary> {
-        if !valid_args(link_name, ssid) {
-            return Err(error(ApiError::InvalidArg));
-        }
-        let op_id = parse_operation_id(operation_id).unwrap_or_default();
+        let caller_token = !operation_id.is_empty();
+        let on_error = |failure| request_error(failure, caller_token);
+        let operation = parse_operation_id(operation_id).unwrap_or_default();
         let sender = header
             .sender()
             .ok_or_else(|| error(ApiError::AuthRequired))?;
         let uid = attempt.uid().ok_or_else(|| error(ApiError::AuthRequired))?;
-
-        // Replays and token conflicts are resolved by the single state authority
-        // before any provider or broker step; a replay never allocates a grant.
-        if self
+        remaining(deadline).map_err(error)?;
+        if let Some(existing) = self
             .api
-            .operation_record(&op_id)
+            .state()
+            .check_wifi_connect(link_name, ssid, &operation, deadline)
             .await
-            .map_err(error)?
-            .is_some()
+            .map_err(on_error)?
         {
-            if let Err(failure) = self
-                .api
-                .start_wifi_connect(link_name, ssid, Some(op_id.clone()))
-                .await
-            {
-                return Err(if failure == ApiError::Conflict {
-                    operation_conflict(&op_id)
-                } else {
-                    error(failure)
-                });
-            }
-            return Ok(dictionary([("operation_id", text(op_id.as_str()))]));
+            return Ok(reply(&existing.operation_id));
         }
-        match self.api.get_link(link_name).await {
-            Ok(link) => {
-                if link.link_type != "wifi" {
-                    return Err(error(ApiError::Conflict));
-                }
-                if link.state == ConnectionState::Connected {
-                    if link.ssid.as_deref() == Some(ssid) {
-                        return Ok(dictionary([("operation_id", text(op_id.as_str()))]));
-                    }
-                    return Err(error(ApiError::Conflict));
-                }
-                if link.state != ConnectionState::Disconnected {
-                    return Err(self.link_conflict(link_name, &op_id).await);
-                }
+        let prepared = tokio::time::timeout_at(deadline, async {
+            let target = self.provider.psk_profile(link_name, ssid).await?;
+            if target.interface != link_name || target.ssid != ssid {
+                return Err(ApiError::Conflict);
             }
-            Err(ApiError::NotFound) => {}
-            Err(failure) => return Err(error(failure)),
-        }
-
-        // Validate the provider target and the single circuit before the
-        // operation exists, so method-level refusals leave no state behind.
-        let target = self
-            .provider
-            .psk_profile(link_name, ssid)
-            .await
-            .map_err(error)?;
-        let client = Arc::new(
-            SessionBroker::bind(&self.connection, self.daemon_uid, uid)
+            let client = Arc::new(
+                SessionBroker::bind(&self.connection, self.daemon_uid, uid)
+                    .await
+                    .map_err(failure_error)?,
+            );
+            let session =
+                session::verify(&self.connection, sender.as_str(), client.owner(), uid, None)
+                    .await
+                    .map_err(|_| ApiError::AuthRequired)?;
+            target.ownership.check()?;
+            let slot = client
+                .prepare(
+                    operation.as_str(),
+                    sender.as_str(),
+                    &target.uuid,
+                    &target.ssid,
+                    target.device.clone(),
+                    target.nm_owner.as_str(),
+                    target.profile.clone(),
+                    &target.interface,
+                    deadline,
+                )
                 .await
-                .map_err(|failure| error(failure_error(failure)))?,
-        );
-        session::verify(&self.connection, sender.as_str(), client.owner(), uid, None)
-            .await
-            .map_err(|_| error(ApiError::AuthRequired))?;
-        let slot = client
-            .prepare(
-                op_id.as_str(),
-                sender.as_str(),
-                &target.uuid,
-                ssid,
-                target.device.clone(),
-                TTL_MS,
-            )
-            .await
-            .map_err(|failure| error(failure_error(failure)))?;
-
-        let started = match self
-            .api
-            .start_wifi_connect(link_name, ssid, Some(op_id.clone()))
-            .await
-        {
-            Ok(started) => started,
-            Err(ApiError::Conflict) => {
-                let _ = client.cancel(slot, op_id.as_str()).await;
-                return Err(self.link_conflict(link_name, &op_id).await);
-            }
+                .map_err(failure_error)?;
+            Ok(Worker {
+                wifi: self.clone(),
+                target,
+                client,
+                slot,
+                session,
+                deadline,
+                request: Request {
+                    operation: operation.clone(),
+                    sender: sender.to_owned().into(),
+                    uid,
+                    scope: Scope::User {
+                        uid,
+                        session: "local".to_owned(),
+                    },
+                    usage: Use::WifiPsk,
+                },
+            })
+        })
+        .await
+        .map_err(|_| error(ApiError::ServiceUnavailable))?;
+        let worker = match prepared {
+            Ok(worker) => worker,
             Err(failure) => {
-                let _ = client.cancel(slot, op_id.as_str()).await;
+                // Another admission may have committed while the broker was busy.
+                remaining(deadline).map_err(error)?;
+                if let Some(existing) = self
+                    .api
+                    .state()
+                    .check_wifi_connect(link_name, ssid, &operation, deadline)
+                    .await
+                    .map_err(on_error)?
+                {
+                    return Ok(reply(&existing.operation_id));
+                }
                 return Err(error(failure));
             }
         };
-        if !started.changed {
-            let _ = client.cancel(slot, op_id.as_str()).await;
-            return Ok(dictionary([("operation_id", text(op_id.as_str()))]));
-        }
-        let mut cancelled = self.registry.hold_wifi(link_name, &op_id).await;
-        match self
-            .api
-            .advance_state(
-                link_name,
-                ConnectionState::PreparingCredentials,
-                Some(op_id.clone()),
-            )
+        let cancelled = match self
+            .registry
+            .start_wifi(&self.api, &worker.target, &operation, deadline)
             .await
         {
-            Ok(advanced) if advanced.state == ConnectionState::PreparingCredentials => {}
-            Ok(advanced) => {
-                let _ = client.cancel(slot, op_id.as_str()).await;
-                self.registry.release(&op_id).await;
-                if advanced.state != ConnectionState::Disconnected {
-                    let _ = self
+            Ok(Some(cancelled)) => cancelled,
+            other => {
+                let _ = worker.client.cancel(worker.slot, operation.as_str()).await;
+                return other.map(|_| reply(&operation)).map_err(on_error);
+            }
+        };
+        let grant = worker.admit().await;
+        let _ = self.publisher.publish_new().await;
+        tokio::spawn(worker.run(cancelled, grant));
+        Ok(reply(&operation))
+    }
+
+    async fn disconnect_wifi_inner(&self, link: &str, operation_id: String) -> Result<Dictionary> {
+        let caller_token = !operation_id.is_empty();
+        let operation = parse_operation_id(operation_id).unwrap_or_default();
+        let state = self.api.state();
+        let reservation = match state
+            .reserve_wifi_disconnect(link, &operation)
+            .await
+            .map_err(|failure| request_error(failure, caller_token))?
+        {
+            WifiDisconnect::Replay(id) | WifiDisconnect::Noop(id) => return Ok(reply(&id)),
+            WifiDisconnect::Reserved(reservation) => reservation,
+        };
+        let outcome = match self.provider.disconnect(link).await {
+            Ok(()) => Ok(()),
+            Err(DisconnectFailure::Refused(failure)) => Err(failure),
+            Err(DisconnectFailure::Indeterminate) => {
+                let _ = state.mark_wifi_disconnect_indeterminate(&reservation).await;
+                self.reconcile(Recovery::Disconnect(reservation));
+                return Err(error(ApiError::ServiceUnavailable));
+            }
+        };
+        if state
+            .finish_wifi_disconnect(&reservation, outcome)
+            .await
+            .is_err()
+        {
+            self.reconcile(match outcome {
+                Ok(()) => Recovery::Disconnect(reservation),
+                Err(failure) => Recovery::Refusal(reservation, failure),
+            });
+            return Err(error(ApiError::ServiceUnavailable));
+        }
+        outcome.map_err(error)?;
+        let _ = self.publisher.publish_new().await;
+        Ok(reply(&reservation.operation_id))
+    }
+
+    pub(crate) async fn recover_pending(&self) -> niti_core::Result<()> {
+        // Enumerate before exposing Wifi: a running RPC must never race its own recovery.
+        let state = self.api.state();
+        let deadline = Instant::now() + Duration::from_millis(TTL_MS);
+        let cleanups = state.pending_wifi_cleanups(deadline).await?;
+        for reservation in state.pending_wifi_disconnects().await? {
+            self.reconcile(Recovery::Disconnect(reservation));
+        }
+        for cleanup in cleanups {
+            self.reconcile(Recovery::Activation(cleanup));
+        }
+        Ok(())
+    }
+
+    fn reconcile(&self, pending: Recovery) {
+        let wifi = self.clone();
+        tokio::spawn(async move {
+            // Re-evaluate the current exact state after subscription
+            // errors and failed attempts; an event only shortens the wait.
+            let mut wait = RETRY_MS;
+            let mut observed = None;
+            let mut changes: Option<futures::stream::BoxStream<'static, ()>> = None;
+            loop {
+                if changes.is_none() {
+                    changes = wifi.provider.recovery_changes().await.ok();
+                }
+                let outcome = match &pending {
+                    Recovery::Disconnect(reservation) => wifi.resolve_disconnect(reservation).await,
+                    Recovery::Refusal(reservation, failure) => wifi
                         .api
                         .state()
-                        .fail_connect(link_name, &op_id, ApiError::ServiceUnavailable)
-                        .await;
+                        .finish_wifi_disconnect(reservation, Err(*failure))
+                        .await
+                        .map_err(|_| ApiError::ServiceUnavailable),
+                    Recovery::Activation(cleanup) => wifi.resolve_cleanup(cleanup, &mut observed).await,
+                };
+                if outcome.is_ok() {
+                    let _ = wifi.publisher.publish_new().await;
+                    return;
                 }
-                let _ = self.publisher.publish_new().await;
-                return Ok(dictionary([("operation_id", text(op_id.as_str()))]));
-            }
-            Err(failure) => {
-                let _ = client.cancel(slot, op_id.as_str()).await;
-                self.registry.release(&op_id).await;
-                let _ = self
-                    .api
-                    .state()
-                    .fail_connect(link_name, &op_id, rollback_error(failure))
-                    .await;
-                let _ = self.publisher.publish_new().await;
-                return Err(error(failure));
-            }
-        }
-        if matches!(cancelled.try_recv(), Ok(())) {
-            let _ = client.cancel(slot, op_id.as_str()).await;
-            self.registry.release(&op_id).await;
-            return Ok(dictionary([("operation_id", text(op_id.as_str()))]));
-        }
-        let registration = match self.operations.register_until(
-            Request {
-                operation: op_id.clone(),
-                sender: sender.to_owned().into(),
-                uid,
-                scope: Scope::User {
-                    uid,
-                    session: "local".to_owned(),
-                },
-                usage: Use::WifiPsk,
-            },
-            Some(tokio::time::Instant::now() + Duration::from_millis(TTL_MS)),
-        ) {
-            Ok(registration) => registration,
-            Err(failure) => {
-                let _ = client.cancel(slot, op_id.as_str()).await;
-                self.registry.release(&op_id).await;
-                let _ = self
-                    .api
-                    .state()
-                    .fail_connect(link_name, &op_id, rollback_error(failure))
-                    .await;
-                let _ = self.publisher.publish_new().await;
-                return Err(error(failure));
-            }
-        };
-        if matches!(cancelled.try_recv(), Ok(())) {
-            let _ = client.cancel(slot, op_id.as_str()).await;
-            drop(registration);
-            self.registry.release(&op_id).await;
-            return Ok(dictionary([("operation_id", text(op_id.as_str()))]));
-        }
-        self.sessions.insert(op_id.as_str(), client.clone(), slot);
-        let _ = self.publisher.publish_new().await;
-
-        let api = self.api.clone();
-        let provider = self.provider.clone();
-        let publisher = self.publisher.clone();
-        let registry = self.registry.clone();
-        let sessions = Arc::clone(&self.sessions);
-        let link = link_name.to_owned();
-        let op = op_id.clone();
-        let target = target.clone();
-        tokio::spawn(async move {
-            let _registration = registration;
-            let mut cancelled = cancelled;
-            let run = client.run(slot, op.as_str());
-            tokio::pin!(run);
-            let outcome = tokio::select! {
-                biased;
-                _ = &mut cancelled => {
-                    let _ = client.cancel(slot, op.as_str()).await;
-                    None
-                }
-                outcome = &mut run => Some(outcome),
-            };
-            sessions.remove(op.as_str());
-            match outcome {
-                None => {
-                    rollback_provider(&provider, &link, &target).await;
-                }
-                Some(Ok(())) => match provider.confirm_active(&link, &target).await {
-                    Ok(true) => {
-                        let mut rollback_provider_needed = false;
-                        let mut failure = None;
-                        if matches!(cancelled.try_recv(), Ok(())) {
-                            rollback_provider_needed = true;
-                        }
-                        if !rollback_provider_needed {
-                            for state in [
-                                ConnectionState::StartingProvider,
-                                ConnectionState::Connecting,
-                                ConnectionState::ApplyingNetworkPolicy,
-                                ConnectionState::Connected,
-                            ] {
-                                if matches!(cancelled.try_recv(), Ok(())) {
-                                    rollback_provider_needed = true;
-                                    break;
-                                }
-                                match api.advance_state(&link, state, Some(op.clone())).await {
-                                    Ok(advanced) if advanced.changed => {
-                                        let _ = publisher.publish_new().await;
-                                    }
-                                    Ok(advanced) if advanced.state == state => {}
-                                    Ok(_) => {
-                                        rollback_provider_needed = true;
-                                        break;
-                                    }
-                                    Err(error) => {
-                                        rollback_provider_needed = true;
-                                        failure = Some(rollback_error(error));
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if rollback_provider_needed {
-                            rollback_provider(&provider, &link, &target).await;
-                        }
-                        if let Some(error) = failure {
-                            let _ = api.state().fail_connect(&link, &op, error).await;
-                            let _ = publisher.publish_new().await;
+                match changes.as_mut() {
+                    Some(stream) => {
+                        let next =
+                            tokio::time::timeout(Duration::from_millis(wait), stream.next()).await;
+                        if matches!(next, Ok(None)) {
+                            changes = None;
                         }
                     }
-                    Ok(false) => {
-                        let _ = api
-                            .state()
-                            .fail_connect(&link, &op, ApiError::ServiceUnavailable)
-                            .await;
-                        let _ = publisher.publish_new().await;
-                    }
-                    Err(error) => {
-                        rollback_provider(&provider, &link, &target).await;
-                        let _ = api
-                            .state()
-                            .fail_connect(&link, &op, rollback_error(error))
-                            .await;
-                        let _ = publisher.publish_new().await;
-                    }
-                },
-                Some(Err(failure)) => {
-                    rollback_provider(&provider, &link, &target).await;
-                    let _ = api
-                        .state()
-                        .fail_connect(&link, &op, failure_error(failure))
-                        .await;
-                    let _ = publisher.publish_new().await;
+                    None => tokio::time::sleep(Duration::from_millis(wait)).await,
                 }
+                wait = (wait * 2).min(1_000);
             }
-            registry.release(&op).await;
         });
-        Ok(dictionary([("operation_id", text(op_id.as_str()))]))
     }
 
-    async fn link_conflict(&self, link_name: &str, token: &niti_core::OperationId) -> NitiError {
-        match self
-            .api
-            .state()
-            .active_operation_for_link(link_name)
-            .await
-        {
-            Ok(Some(active)) => operation_conflict(&active),
-            _ => operation_conflict(token),
-        }
-    }
-
-    async fn disconnect_wifi_inner(
+    async fn resolve_cleanup(
         &self,
-        link_name: &str,
-        operation_id: String,
-    ) -> Result<Dictionary> {
-        if !niti_core::valid_interface_name(link_name) {
-            return Err(error(ApiError::InvalidArg));
-        }
-        let op_id = parse_operation_id(operation_id).unwrap_or_default();
-        let link = self.api.get_link(link_name).await.map_err(error)?;
-        if link.link_type != "wifi" {
-            return Err(error(ApiError::NotFound));
-        }
-        let disconnect_provider = match self
-            .api
-            .state()
-            .wifi_disconnect_preflight(link_name, &op_id)
-            .await
-        {
-            Ok(action) => action,
-            Err(ApiError::Conflict) => return Err(self.link_conflict(link_name, &op_id).await),
-            Err(failure) => return Err(error(failure)),
+        cleanup: &WifiCleanup,
+        observed: &mut Option<OwnedObjectPath>,
+    ) -> niti_core::Result<()> {
+        let deadline = Instant::now() + Duration::from_millis(TTL_MS);
+        let expected = cleanup.target.as_ref().ok_or(ApiError::ServiceUnavailable)?;
+        let receipt = cleanup.receipt.as_deref()
+            .map(OwnedObjectPath::try_from).transpose().map_err(|_| ApiError::Failed)?;
+        let target = if receipt.is_none() && cleanup.evidence_resolves() {
+            self.disconnected_target(&cleanup.link_name, &cleanup.ssid, Some(expected)).await?
+        } else {
+            let target = self.provider.psk_profile(&cleanup.link_name, &cleanup.ssid).await?;
+            if &target.identity() != expected || target.ssid != cleanup.ssid {
+                return Err(ApiError::ServiceUnavailable);
+            }
+            self.provider.confirm_cleanup(&target, receipt.as_ref(), observed).await?;
+            target
         };
-        if disconnect_provider {
-            self.provider.disconnect(link_name).await.map_err(error)?;
+        let state = self.api.state();
+        tokio::select! {
+            biased;
+            _ = target.ownership.invalidated() => Err(ApiError::ServiceUnavailable),
+            result = async {
+                if cleanup.evidence_resolves() {
+                    state.finish_wifi_cleanup(cleanup, cleanup.receipt.as_deref(), deadline).await
+                } else {
+                    let path = observed.as_ref().ok_or(ApiError::ServiceUnavailable)?;
+                    state.finish_observed_wifi_cleanup(cleanup, path.as_str(), deadline).await
+                }
+            } => result,
         }
-        let result = self
-            .api
-            .disconnect(link_name, DisconnectReason::Requested, Some(op_id.clone()))
+    }
+
+    async fn resolve_disconnect(
+        &self,
+        reservation: &WifiDisconnectReservation,
+    ) -> niti_core::Result<()> {
+        let link = self.api.get_link(&reservation.link_name).await?;
+        let ssid = link.ssid.ok_or(ApiError::ServiceUnavailable)?;
+        let state = self.api.state();
+        // The provider can still be processing the original Disconnect.
+        let Ok(target) = self
+            .disconnected_target(&link.name, &ssid, reservation.target.as_ref())
             .await
-            .map_err(error)?;
-        let _ = self.publisher.publish_new().await;
-        Ok(dictionary([(
-            "operation_id",
-            text(result.operation_id.as_str()),
-        )]))
+        else {
+            state
+                .mark_wifi_disconnect_indeterminate(reservation)
+                .await?;
+            return Err(ApiError::ServiceUnavailable);
+        };
+        tokio::select! {
+            biased;
+            _ = target.ownership.invalidated() => Err(ApiError::ServiceUnavailable),
+            result = state.finish_wifi_disconnect(reservation, Ok(())) => result.map_err(|_| ApiError::ServiceUnavailable),
+        }
+    }
+
+    async fn disconnected_target(
+        &self,
+        link: &str,
+        ssid: &str,
+        expected: Option<&WifiTargetIdentity>,
+    ) -> niti_core::Result<WifiTarget> {
+        let expected = expected.ok_or(ApiError::ServiceUnavailable)?;
+        let (target, state) = self.provider.link_state(link, ssid).await?;
+        if state != LinkState::Disconnected
+            || target.interface != link
+            || target.ssid != ssid
+            || &target.identity() != expected
+        {
+            return Err(ApiError::ServiceUnavailable);
+        }
+        Ok(target)
+    }
+}
+
+struct Worker {
+    wifi: WifiApi,
+    target: WifiTarget,
+    client: Arc<SessionBroker>,
+    slot: u64,
+    session: (OwnedUniqueName, OwnedObjectPath),
+    deadline: Instant,
+    request: Request,
+}
+
+impl Worker {
+    async fn advance(&self, state: ConnectionState) -> niti_core::Result<()> {
+        self.wifi
+            .registry
+            .advance_wifi(&self.wifi.api, &self.target, &self.request.operation, state)
+            .await
+    }
+
+    async fn admit(&self) -> niti_core::Result<(Registration, oneshot::Receiver<()>)> {
+        self.advance(ConnectionState::PreparingCredentials).await?;
+        remaining(self.deadline)?;
+        let (revoked, receiver) = oneshot::channel();
+        let operation = self.request.operation.as_str();
+        self.wifi.sessions.entries.lock().unwrap().insert(
+            operation.to_owned(),
+            Entry {
+                client: self.client.clone(),
+                slot: self.slot,
+                deadline: self.deadline,
+                revoked,
+            },
+        );
+        let grant = self
+            .wifi
+            .operations
+            .register_until(self.request.clone(), Some(self.deadline));
+        match grant {
+            Ok(registration) => Ok((registration, receiver)),
+            Err(failure) => {
+                self.wifi.sessions.revoke(&self.request);
+                Err(failure)
+            }
+        }
+    }
+
+    async fn run(
+        self,
+        mut cancelled: oneshot::Receiver<()>,
+        grant: niti_core::Result<(Registration, oneshot::Receiver<()>)>,
+    ) {
+        let mut receipt = None;
+        let result = match grant {
+            Err(failure) => Err(failure),
+            Ok((registration, mut revoked)) => {
+                let result = tokio::select! {
+                    biased;
+                    _ = &mut cancelled => Err(ApiError::Cancelled),
+                    _ = &mut revoked => Err(ApiError::ServiceUnavailable),
+                    _ = tokio::time::sleep_until(self.deadline) => Err(ApiError::ServiceUnavailable),
+                    _ = self.target.ownership.invalidated() => Err(ApiError::Conflict),
+                    result = self.activate(&mut receipt) => result,
+                };
+                drop(registration);
+                result
+            }
+        };
+        match result {
+            Ok(active) => {
+                let _ = self.wifi.publisher.publish_new().await;
+                self.save(&active).await;
+            }
+            Err(failure) => {
+                // Missing slot/receipt never proves that no activation was
+                // dispatched. Only exact provider-confirmed cleanup may release
+                // the admission; otherwise it stays durable cleanup-pending.
+                self.cleanup(receipt.as_ref()).await;
+                // Retry the journal commit separately. Never repeat a provider
+                // action after cleanup or let the activation deadline release the link.
+                let mut wait = RETRY_MS;
+                loop {
+                    if self
+                        .wifi
+                        .registry
+                        .rollback_wifi(
+                            &self.wifi.api,
+                            &self.request.operation,
+                            &self.target,
+                            receipt.as_ref(),
+                            rollback_error(failure),
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        let _ = self.wifi.publisher.publish_new().await;
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                    wait = (wait * 2).min(1_000);
+                }
+            }
+        }
+    }
+
+    async fn activate(
+        &self,
+        receipt: &mut Option<OwnedObjectPath>,
+    ) -> niti_core::Result<OwnedObjectPath> {
+        // Persist the dispatch boundary before the broker can actually send
+        // the activation (MED-130): after a restart, a device snapshot alone
+        // can no longer retire this cleanup from absence.
+        self
+            .wifi
+            .api
+            .mark_wifi_connect_dispatched(&self.request.operation)
+            .await?;
+        let active = self
+            .client
+            .run(self.slot, self.request.operation.as_str())
+            .await
+            .map_err(failure_error)?;
+        *receipt = Some(active.clone());
+        // Record the exact receipt as soon as it is known; only an exact
+        // receipt may later retire a possibly-dispatched cleanup.
+        self
+            .wifi
+            .api
+            .note_wifi_connect_receipt(&self.request.operation, active.as_str())
+            .await?;
+        for state in [
+            ConnectionState::StartingProvider,
+            ConnectionState::Connecting,
+            ConnectionState::ApplyingNetworkPolicy,
+        ] {
+            self.advance(state).await?;
+            let _ = self.wifi.publisher.publish_new().await;
+        }
+        if !self
+            .wifi
+            .provider
+            .confirm_active(&self.target, &active)
+            .await?
+        {
+            return Err(ApiError::ServiceUnavailable);
+        }
+        // The broker's well-known name can be released while its unique
+        // connection and session live on; verify the binding before commit.
+        broker_owner_bound(&self.client).await.map_err(|_| ApiError::AuthRequired)?;
+        let session = session::verify(
+            &self.wifi.connection,
+            self.request.sender.as_str(),
+            self.client.owner(),
+            self.request.uid,
+            None,
+        )
+        .await
+        .map_err(|_| ApiError::AuthRequired)?;
+        if session != self.session {
+            return Err(ApiError::AuthRequired);
+        }
+        // The session verification is async: re-check the held owner
+        // subscription so a release during it fails closed before Connected.
+        broker_owner_bound(&self.client).await.map_err(|_| ApiError::AuthRequired)?;
+        tokio::select! {
+            biased;
+            _ = self.client.invalidated() => return Err(ApiError::AuthRequired),
+            result = self.advance(ConnectionState::Connected) => result?,
+        }
+        Ok(active)
+    }
+
+    // Refusing to persist must never touch the committed activation: after
+    // Connected has committed, Cancel would undo it and provider cleanup is a
+    // second lifecycle event. Discard the stage without authorizing a write.
+    async fn save(&self, active: &OwnedObjectPath) {
+        // The binding must still hold before the terminal Save. An invalidated
+        // binding fails closed without Save or Cancel on the bus.
+        if broker_owner_bound(&self.client).await.is_err() {
+            eprintln!("Wi-Fi persistence refused: broker binding invalidated: org.niti.error.AuthRequired");
+            return;
+        }
+        // Re-check after the async owner verification before calling save.
+        let refused = Instant::now() >= self.deadline || self.target.ownership.check().is_err();
+        if refused {
+            eprintln!("Wi-Fi persistence refused: org.niti.error.ServiceUnavailable");
+            // Deliver the one-shot terminal decision so the broker releases
+            // its stage/receipt and a late Cancel cannot undo Connected.
+            let _ = self
+                .client
+                .discard(self.slot, self.request.operation.as_str(), active)
+                .await;
+            return;
+        }
+        let save = self
+            .client
+            .save(self.slot, self.request.operation.as_str(), active);
+        tokio::pin!(save);
+        tokio::select! {
+            biased;
+            // Poll the started Save before the timeout branch can decide, so a
+            // not-yet-polled Save never starts after expiry.
+            result = &mut save => {
+                if result.is_err() || Instant::now() >= self.deadline || self.target.ownership.check().is_err() {
+                    eprintln!("Wi-Fi persistence failed: org.niti.error.ServiceUnavailable");
+                }
+            }
+            _ = tokio::time::sleep_until(self.deadline) => {
+                eprintln!("Wi-Fi persistence indeterminate: org.niti.error.ServiceUnavailable");
+                let _ = save.await;
+            }
+        }
+    }
+
+    async fn cleanup(&self, receipt: Option<&OwnedObjectPath>) {
+        let mut wait = RETRY_MS;
+        let mut changes = None;
+        let mut observed = None;
+        let mut drained = false;
+        let mut lost = false;
+        loop {
+            if changes.is_none() {
+                changes = self.wifi.provider.recovery_changes().await.ok();
+            }
+            if !drained && !lost {
+                match self.client.cancel(self.slot, self.request.operation.as_str()).await {
+                    Ok(()) => drained = true,
+                    Err(Failure::ServiceUnavailable) => {
+                        // A live worker can still be collecting a late receipt.
+                        // Keep retrying even after the activation deadline.
+                        lost = broker_owner_bound(&self.client).await.is_err();
+                    }
+                    Err(_) => lost = true,
+                }
+            }
+            let provider = &self.wifi.provider;
+            let confirmed = if drained {
+                provider.settled_cleanup(&self.target, receipt).await.is_ok()
+            } else if lost {
+                // Passive observation only. Never direct Cancel to a replacement
+                // broker or disconnect the whole device on an uncertain reply.
+                provider.confirm_cleanup(&self.target, receipt, &mut observed).await.is_ok()
+            } else {
+                false
+            };
+            if confirmed {
+                return;
+            }
+            if next_cleanup_change(&mut changes, wait).await {
+                wait = RETRY_MS;
+            } else {
+                wait = (wait * 2).min(1_000);
+            }
+        }
     }
 }

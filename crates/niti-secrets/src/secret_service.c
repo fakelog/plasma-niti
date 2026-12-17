@@ -23,7 +23,7 @@ static SecretService *open_encrypted_session(void)
 
 // The session broker uses only the persistent default collection, never a prompt or a fallback.
 int niti_wifi_secret(const char *profile, const char *input, size_t length,
-                     char *output, size_t capacity)
+                     char *output, size_t capacity, int (*authorize)(void *), void *context)
 {
     g_autoptr(GError) error = NULL;
     g_autoptr(SecretService) service = open_encrypted_session();
@@ -52,7 +52,7 @@ int niti_wifi_secret(const char *profile, const char *input, size_t length,
         return -1;
     if (input) {
         g_autoptr(SecretValue) value = secret_value_new(input, length, "text/plain");
-        if (!value)
+        if (!value || !authorize || !authorize(context))
             return -1;
         g_autoptr(SecretItem) item = secret_item_create_sync(
             collection, NULL, attrs, "Niti Wi-Fi", value, SECRET_ITEM_CREATE_REPLACE, NULL, &error);

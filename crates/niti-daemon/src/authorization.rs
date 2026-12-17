@@ -174,7 +174,7 @@ pub fn error(error: ApiError) -> NitiError {
         ApiError::InvalidRequest => "Некорректный запрос.",
         ApiError::InvalidArg => "Параметр не прошёл проверку контракта.",
         ApiError::NotFound => "Объект не найден.",
-        ApiError::Conflict => "Объект занят другой операцией.",
+        ApiError::Conflict => "",
         ApiError::NotInstalled => "Требуемый компонент не установлен.",
         ApiError::ServiceUnavailable => "Служба недоступна.",
         _ => "Не удалось выполнить операцию.",

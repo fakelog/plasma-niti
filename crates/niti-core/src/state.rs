@@ -6,7 +6,7 @@ use crate::types::{
     StateChange,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -69,7 +69,34 @@ pub enum WifiDisconnect {
 pub struct WifiDisconnectReservation {
     pub operation_id: OperationId,
     pub link_name: String,
+    pub target: Option<WifiTargetIdentity>,
     generation: OperationId,
+}
+
+/// A unique NetworkManager name and object paths are scoped to one bus instance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WifiTargetIdentity {
+    pub bus_id: String,
+    pub nm_owner: String,
+    pub device: String,
+    pub interface: String,
+    pub profile: String,
+    pub uuid: String,
+}
+
+#[derive(Deserialize)]
+struct WifiConnectPayload {
+    link_name: String,
+    ssid: String,
+    target: Option<WifiTargetIdentity>,
+    #[serde(default)]
+    dispatch: Option<String>,
+    #[serde(default)]
+    receipt: Option<String>,
+}
+
+fn wifi_connect_payload(payload: &str) -> rusqlite::Result<WifiConnectPayload> {
+    serde_json::from_str(payload).map_err(|_| rusqlite::Error::InvalidQuery)
 }
 
 /// Interrupted activation. Only the original broker can confirm exact cleanup;
@@ -80,6 +107,51 @@ pub struct WifiCleanup {
     pub link_name: String,
     pub ssid: String,
     pub state: ConnectionState,
+    pub target: Option<WifiTargetIdentity>,
+    /// Persisted dispatch boundary (MED-130). `None` is a legacy row that never
+    /// recorded a dispatch decision and is conservatively treated as
+    /// possibly-dispatched.
+    pub dispatch: Option<String>,
+    /// Exact activation receipt path persisted when the provider confirmed the
+    /// dispatch; `None` when no activation object is known.
+    pub receipt: Option<String>,
+}
+
+/// Persisted dispatch evidence for an interrupted Wi-Fi activation (MED-130).
+/// `NotDispatched` proves no provider activation was sent; `Exact` carries
+/// the provider activation object that may retire a possibly-dispatched op.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WifiDispatch {
+    NotDispatched,
+    PossiblyDispatched,
+    Exact(String),
+}
+
+impl WifiCleanup {
+    /// Resolve the persisted dispatch boundary into evidence. A legacy row
+    /// (no dispatch marker) is conservatively possibly-dispatched.
+    pub fn evidence(&self) -> WifiDispatch {
+        dispatch_evidence(self.dispatch.as_deref(), self.receipt.as_deref())
+    }
+
+    /// A possibly-dispatched activation with no exact receipt can never be
+    /// retired from a device snapshot alone.
+    pub fn evidence_resolves(&self) -> bool {
+        matches!(
+            self.evidence(),
+            WifiDispatch::NotDispatched | WifiDispatch::Exact(_)
+        )
+    }
+}
+
+fn dispatch_evidence(dispatch: Option<&str>, receipt: Option<&str>) -> WifiDispatch {
+    if let Some(receipt) = receipt.filter(|receipt| !receipt.is_empty()) {
+        return WifiDispatch::Exact(receipt.to_owned());
+    }
+    match dispatch {
+        Some("not_dispatched") => WifiDispatch::NotDispatched,
+        _ => WifiDispatch::PossiblyDispatched,
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -199,6 +271,15 @@ impl StateManager {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| ApiError::Failed)?;
 
+        // A crash can lose the reply even when the provider is still processing
+        // the request. A subsequent Connected snapshot cannot prove refusal.
+        tx.execute(
+            "UPDATE operations SET error = 'indeterminate'
+             WHERE operation_kind = 'disconnect' AND target_type = 'link'
+               AND status = 'running' AND result IS NOT NULL AND error IS NULL",
+            [],
+        ).map_err(|_| ApiError::Failed)?;
+
         let mut running_ops = Vec::new();
         {
             let mut stmt = tx
@@ -234,6 +315,9 @@ impl StateManager {
                     serde_json::from_str(&payload).map_err(|_| ApiError::Failed)?;
                 // Only staged admission writes deadline_ns. Both protocols can
                 // reach PreparingCredentials; the legacy daemon has no cleanup worker.
+                // A staged activation is never retired by a restart: its persisted
+                // dispatch boundary (MED-130) decides whether exact cleanup evidence
+                // can resolve it, so cleanup_pending stays durable until then.
                 if request.get("deadline_ns").is_some() {
                     tx.execute(
                         "UPDATE operations SET error = 'cleanup_pending'
@@ -253,7 +337,7 @@ impl StateManager {
                 .map_err(|_| ApiError::Failed)?;
 
             let profile_id = profile_id_str.map(|p| ProfileId::new(p).ok()).flatten();
-            self.retire_interrupted_connect(&tx, &op_id, &target_id, profile_id.clone())?;
+            self.retire_interrupted_connect(&tx, &op_id, &target_id, profile_id.clone(), None)?;
             recovered.push((target_id, profile_id));
         }
 
@@ -267,21 +351,27 @@ impl StateManager {
         operation: &str,
         link: &str,
         profile_id: Option<ProfileId>,
+        failure: Option<ApiError>,
     ) -> Result<()> {
+        let (status, outcome, reason, error) = match failure {
+            None => ("cancelled", "process_lost", DisconnectReason::Lost, None),
+            Some(ApiError::Cancelled) => ("cancelled", "cancelled", DisconnectReason::Cancelled, None),
+            Some(error) => ("completed", "failed", DisconnectReason::Failed, Some(error)),
+        };
         let changed = tx.execute(
-            "UPDATE operations SET status = 'cancelled', completed_at = datetime('now'),
-                    error = 'process_lost'
+            "UPDATE operations SET status = ?, completed_at = datetime('now'),
+                    error = ?
              WHERE id = ? AND operation_kind = 'connect' AND target_id = ? AND status = 'running'",
-            params![operation, link],
+            params![status, outcome, operation, link],
         ).map_err(|_| ApiError::Failed)?;
         if changed != 1 {
             return Err(ApiError::Conflict);
         }
         let changed = tx.execute(
-            "UPDATE connection_states SET state = 'Disconnected', reason = 'lost',
-                    error = NULL, updated_at = datetime('now')
+            "UPDATE connection_states SET state = 'Disconnected', reason = ?,
+                    error = ?, updated_at = datetime('now')
              WHERE link_name = ? AND operation_id = ?",
-            params![link, operation],
+            params![reason.to_string(), error.map(|e| e.code()), link, operation],
         ).map_err(|_| ApiError::Failed)?;
         if changed != 1 {
             return Err(ApiError::Conflict);
@@ -299,8 +389,8 @@ impl StateManager {
                 profile_id,
                 state: ConnectionState::Disconnected,
                 operation_id: Some(OperationId::from_string(operation.to_owned())),
-                reason: Some(DisconnectReason::Lost),
-                error: None,
+                reason: Some(reason),
+                error,
             },
         )?;
         Ok(())
@@ -311,7 +401,7 @@ impl StateManager {
         let conn = self.conn.lock().await;
         check_deadline(Some(deadline), Instant::now())?;
         let mut stmt = conn.prepare(
-            "SELECT o.id, o.target_id, c.ssid, c.state
+            "SELECT o.id, o.target_id, c.ssid, c.state, o.payload
              FROM operations o JOIN links l ON l.name = o.target_id
              JOIN connection_states c ON c.link_name = l.name AND c.operation_id = o.id
              WHERE o.target_type = 'link' AND l.link_type = 'wifi'
@@ -320,11 +410,16 @@ impl StateManager {
         ).map_err(|_| ApiError::Failed)?;
         let rows = stmt.query_map([], |row| {
             let state: String = row.get(3)?;
+            let payload: String = row.get(4)?;
+            let parsed = wifi_connect_payload(&payload).map_err(|_| rusqlite::Error::InvalidQuery)?;
             Ok(WifiCleanup {
                 operation_id: OperationId::from_string(row.get(0)?),
                 link_name: row.get(1)?,
                 ssid: row.get(2)?,
                 state: state.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                target: parsed.target,
+                dispatch: parsed.dispatch,
+                receipt: parsed.receipt,
             })
         }).map_err(|_| ApiError::Failed)?;
         let pending = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| ApiError::Failed)?;
@@ -332,29 +427,260 @@ impl StateManager {
         Ok(pending)
     }
 
-    /// Call only after confirmed cleanup of this exact operation, outside the state lock.
-    pub async fn finish_wifi_cleanup(&self, cleanup: &WifiCleanup, deadline: Instant) -> Result<()> {
+    /// Persisted dispatch boundary for an interrupted Wi-Fi activation (MED-130).
+    /// A legacy row (no dispatch marker) is conservatively possibly-dispatched.
+    fn wifi_dispatch_state(payload: &str) -> (Option<String>, Option<String>) {
+        let dispatch = serde_json::from_str::<serde_json::Value>(payload)
+            .ok()
+            .and_then(|v| v.get("dispatch").and_then(|d| d.as_str().map(str::to_owned)));
+        let receipt = serde_json::from_str::<serde_json::Value>(payload)
+            .ok()
+            .and_then(|v| v.get("receipt").and_then(|r| r.as_str().map(str::to_owned)));
+        (dispatch, receipt)
+    }
+
+    /// Record that the provider activation for this operation was reached and
+    /// carries the exact activation object path (the only receipt that may
+    /// retire a possibly-dispatched cleanup after a restart). Idempotent: the
+    /// same receipt re-recorded after a failed terminal commit is a no-op,
+    /// and a different receipt for an already-exact row is refused so a
+    /// replayed activation path can never overwrite the real one.
+    pub async fn mark_wifi_connect_receipt(
+        &self,
+        operation_id: &OperationId,
+        receipt: &str,
+    ) -> Result<()> {
+        self.note_wifi_connect_receipt(operation_id, receipt).await
+    }
+
+    /// Record that the provider activation for this operation was reached and
+    /// carries the exact activation object path (the only receipt that may
+    /// retire a possibly-dispatched cleanup after a restart). Idempotent: the
+    /// same receipt re-recorded after a failed terminal commit is a no-op,
+    /// and a different receipt for an already-exact row is refused so a
+    /// replayed activation path can never overwrite the real one.
+    pub async fn note_wifi_connect_receipt(
+        &self,
+        operation_id: &OperationId,
+        receipt: &str,
+    ) -> Result<()> {
+        if receipt.is_empty() || receipt == "/" {
+            return Err(ApiError::InvalidArg);
+        }
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ApiError::Failed)?;
+        let stored: Option<(String, String)> = tx
+            .query_row(
+                "SELECT payload, status FROM operations
+                 WHERE id = ? AND operation_kind = 'connect' AND target_type = 'link'",
+                params![operation_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+        let Some((payload, status)) = stored else {
+            return Err(ApiError::Conflict);
+        };
+        if status != "running" {
+            return Err(ApiError::Conflict);
+        }
+        let mut value: serde_json::Value =
+            serde_json::from_str(&payload).map_err(|_| ApiError::Failed)?;
+        let (dispatch, known) = Self::wifi_dispatch_state(&payload);
+        if dispatch.as_deref() == Some("exact") && known.as_deref() == Some(receipt) {
+            tx.commit().map_err(|_| ApiError::Failed)?;
+            return Ok(());
+        }
+        if dispatch.as_deref() == Some("exact") {
+            return Err(ApiError::Conflict);
+        }
+        value["dispatch"] = serde_json::Value::String("exact".to_owned());
+        value["receipt"] = serde_json::Value::String(receipt.to_owned());
+        tx.execute(
+            "UPDATE operations SET payload = ?
+             WHERE id = ? AND operation_kind = 'connect' AND target_type = 'link' AND status = 'running'",
+            params![value.to_string(), operation_id.as_str()],
+        ).map_err(|_| ApiError::Failed)?;
+        tx.commit().map_err(|_| ApiError::Failed)
+    }
+
+    /// Record that a provider activation may have been dispatched without an
+    /// exact receipt; a device snapshot can no longer retire this cleanup.
+    pub async fn mark_wifi_connect_dispatched(&self, operation_id: &OperationId) -> Result<()> {
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ApiError::Failed)?;
+        let payload: Option<String> = tx
+            .query_row(
+                "SELECT payload FROM operations
+                 WHERE id = ? AND operation_kind = 'connect' AND target_type = 'link' AND status = 'running'",
+                params![operation_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+        let Some(payload) = payload else {
+            return Err(ApiError::Conflict);
+        };
+        let (dispatch, _) = Self::wifi_dispatch_state(&payload);
+        match dispatch.as_deref() {
+            Some("possibly_dispatched") | Some("exact") => {
+                tx.commit().map_err(|_| ApiError::Failed)?;
+                return Ok(());
+            }
+            _ => {}
+        }
+        let mut value: serde_json::Value =
+            serde_json::from_str(&payload).map_err(|_| ApiError::Failed)?;
+        value["dispatch"] = serde_json::Value::String("possibly_dispatched".to_owned());
+        tx.execute(
+            "UPDATE operations SET payload = ?
+             WHERE id = ? AND operation_kind = 'connect' AND target_type = 'link' AND status = 'running'",
+            params![value.to_string(), operation_id.as_str()],
+        ).map_err(|_| ApiError::Failed)?;
+        tx.commit().map_err(|_| ApiError::Failed)
+    }
+
+    /// The live worker has drained its broker or independently verified provider
+    /// cleanup. Match the same operation, target and receipt inside the commit.
+    pub async fn finish_wifi_rollback(
+        &self,
+        operation: &OperationId,
+        target: &WifiTargetIdentity,
+        receipt: Option<&str>,
+        failure: ApiError,
+    ) -> Result<()> {
+        if failure != ApiError::Cancelled && !Self::valid_connect_rollback(failure, true) {
+            return Err(ApiError::InvalidArg);
+        }
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ApiError::Failed)?;
+        let (payload, state): (String, String) = tx.query_row(
+            "SELECT o.payload, c.state FROM operations o
+             JOIN connection_states c ON c.operation_id = o.id AND c.link_name = o.target_id
+             WHERE o.id = ? AND o.status = 'running' AND o.operation_kind = 'connect'
+               AND o.target_type = 'link' AND o.target_id = ?",
+            params![operation.as_str(), target.interface],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(|_| ApiError::Failed)?.ok_or(ApiError::Conflict)?;
+        let request = wifi_connect_payload(&payload).map_err(|_| ApiError::Failed)?;
+        if !Self::is_intermediate_state(state.parse().map_err(|_| ApiError::Failed)?)
+            || request.target.as_ref() != Some(target)
+            || request.receipt.as_deref() != receipt
+        {
+            return Err(ApiError::Conflict);
+        }
+        self.retire_interrupted_connect(
+            &tx, operation.as_str(), &target.interface, None, Some(failure),
+        )?;
+        tx.commit().map_err(|_| ApiError::Failed)
+    }
+
+    /// Retire an interrupted Wi-Fi activation whose dispatch boundary is
+    /// resolved (MED-130). `confirmed_receipt` is the provider-confirmed
+    /// terminal activation object path the caller observed before calling:
+    /// `finish_wifi_cleanup` is only reached after the provider snapshot in
+    /// the daemon recovery worker (`resolve_cleanup`), never from a device
+    /// name alone.
+    ///  - `NotDispatched`: retires only with `None`; a claimed receipt means an
+    ///    activation was sent, so it must be recorded through
+    ///    `note_wifi_connect_receipt` first (that upgrades the marker).
+    ///  - `Exact(receipt)`: retires only when `confirmed_receipt == Some(receipt)`.
+    ///  - `PossiblyDispatched`: never retires from a device snapshot alone.
+    /// The evidence is read from the persisted row inside the transaction, not
+    /// from the caller snapshot. The terminal commit is idempotent: a row
+    /// already retired by an earlier attempt returns `Ok` so a retry after a
+    /// failed SQLite commit never repeats the provider observation and never
+    /// loops the recovery worker.
+    pub async fn finish_wifi_cleanup(
+        &self,
+        cleanup: &WifiCleanup,
+        confirmed_receipt: Option<&str>,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.commit_wifi_cleanup(cleanup, confirmed_receipt, None, deadline).await
+    }
+
+    /// A passive observation (matching active object, then terminal object and
+    /// disconnected device) cannot be used as a dispatch receipt.
+    pub async fn finish_observed_wifi_cleanup(
+        &self,
+        cleanup: &WifiCleanup,
+        observed: &str,
+        deadline: Instant,
+    ) -> Result<()> {
+        if observed.is_empty() || observed == "/" || cleanup.evidence_resolves() {
+            return Err(ApiError::Conflict);
+        }
+        self.commit_wifi_cleanup(cleanup, None, Some(observed), deadline).await
+    }
+
+    async fn commit_wifi_cleanup(
+        &self,
+        cleanup: &WifiCleanup,
+        confirmed_receipt: Option<&str>,
+        observed: Option<&str>,
+        deadline: Instant,
+    ) -> Result<()> {
         let mut conn = self.conn.lock().await;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| ApiError::Failed)?;
         check_deadline(Some(deadline), Instant::now())?;
-        let pending: bool = tx.query_row(
-            "SELECT EXISTS (
-                SELECT 1 FROM operations o JOIN links l ON l.name = o.target_id
-                JOIN connection_states c ON c.link_name = l.name AND c.operation_id = o.id
-                WHERE o.target_type = 'link' AND l.link_type = 'wifi'
-                  AND o.operation_kind = 'connect' AND o.status = 'running'
-                  AND o.error = 'cleanup_pending' AND o.id = ? AND o.target_id = ?
-                  AND c.ssid = ? AND c.state = ?
-             )",
+        let target = cleanup.target.as_ref().ok_or(ApiError::Conflict)?;
+        let row: Option<(String, String, Option<String>)> = tx.query_row(
+            "SELECT o.payload, o.status, o.error
+             FROM operations o JOIN links l ON l.name = o.target_id
+             JOIN connection_states c ON c.link_name = l.name AND c.operation_id = o.id
+             WHERE o.target_type = 'link' AND l.link_type = 'wifi'
+               AND o.operation_kind = 'connect' AND o.id = ? AND o.target_id = ?
+               AND c.ssid = ? AND c.state = ?",
             params![cleanup.operation_id.as_str(), cleanup.link_name, cleanup.ssid, cleanup.state.to_string()],
-            |row| row.get(0),
-        ).map_err(|_| ApiError::Failed)?;
-        if !pending || !Self::is_intermediate_state(cleanup.state) {
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional().map_err(|_| ApiError::Failed)?;
+        let Some((payload, status, error)) = row else {
+            // Only a retry of the same retired generation is idempotent.
+            let retired = tx.query_row(
+                "SELECT 1 FROM operations o JOIN connection_states c ON c.operation_id = o.id
+                 WHERE o.id = ? AND o.status = 'cancelled' AND o.error = 'process_lost'
+                   AND c.link_name = ? AND c.state = 'Disconnected' AND c.ssid = ?",
+                params![cleanup.operation_id.as_str(), cleanup.link_name, cleanup.ssid],
+                |_| Ok(()),
+            ).optional().map_err(|_| ApiError::Failed)?;
+            return retired.ok_or(ApiError::Conflict);
+        };
+        if status != "running" || error.as_deref() != Some("cleanup_pending") {
             return Err(ApiError::Conflict);
         }
+        let request = wifi_connect_payload(&payload).map_err(|_| ApiError::Failed)?;
+        if !Self::is_intermediate_state(cleanup.state)
+            || request.link_name != cleanup.link_name
+            || request.ssid != cleanup.ssid
+            || target.interface != cleanup.link_name
+            || request.target.as_ref() != Some(target)
+        {
+            return Err(ApiError::Conflict);
+        }
+        // Gate on the persisted dispatch boundary (re-read inside the
+        // transaction) and the caller's provider-confirmed terminal receipt.
+        let evidence = dispatch_evidence(request.dispatch.as_deref(), request.receipt.as_deref());
+        match &evidence {
+            WifiDispatch::NotDispatched => {
+                if confirmed_receipt.is_some() {
+                    return Err(ApiError::Conflict);
+                }
+            }
+            WifiDispatch::Exact(receipt) => {
+                if confirmed_receipt != Some(receipt.as_str()) {
+                    return Err(ApiError::Conflict);
+                }
+            }
+            WifiDispatch::PossiblyDispatched if observed.is_some() => {}
+            WifiDispatch::PossiblyDispatched => return Err(ApiError::Conflict),
+        }
         check_deadline(Some(deadline), Instant::now())?;
-        self.retire_interrupted_connect(&tx, cleanup.operation_id.as_str(), &cleanup.link_name, None)?;
+        self.retire_interrupted_connect(&tx, cleanup.operation_id.as_str(), &cleanup.link_name, None, None)?;
         check_deadline(Some(deadline), Instant::now())?;
         tx.commit().map_err(|_| ApiError::Failed)
     }
@@ -563,6 +889,55 @@ impl StateManager {
 
         Ok(())
     }
+
+    /// Pruned terminal rows remain in `operations` as tombstones with
+    /// `status = 'pruned'`; replay paths refuse them before treating a missing
+    /// active row as a fresh request (MED-130). Rows referenced by current
+    /// connection state stay intact so disconnecting the active link still
+    /// resolves its generation.
+    fn operation_is_pruned(conn: &Connection, operation_id: &OperationId) -> Result<bool> {
+        let status: Option<String> = conn
+            .query_row(
+                "SELECT status FROM operations WHERE id = ?",
+                params![operation_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+        Ok(status.as_deref() == Some("pruned"))
+    }
+
+    /// Prune terminal operation rows older than `before_completed_at` into
+    /// non-replayable tombstones without a schema change. Returns rows pruned.
+    /// Housekeeping owns calling this; replays only read tombstones.
+    pub async fn prune_terminal_operations(&self, before_completed_at: &str) -> Result<u64> {
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ApiError::Failed)?;
+        let pruned = tx
+            .execute(
+                "UPDATE operations
+                 SET status = 'pruned', payload = '{}', result = NULL,
+                     error = 'pruned', target_id = ''
+                 WHERE status NOT IN ('running', 'pending', 'pruned')
+                   AND operation_kind <> 'trust'
+                   AND completed_at IS NOT NULL AND completed_at < ?
+                   AND id NOT IN (
+                       SELECT operation_id FROM connection_states
+                       WHERE operation_id IS NOT NULL AND operation_id <> ''
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM operations r
+                       WHERE r.operation_kind = 'disconnect' AND r.status = 'running'
+                         AND r.result = operations.id
+                   )",
+                params![before_completed_at],
+            )
+            .map_err(|_| ApiError::Failed)?;
+        tx.commit().map_err(|_| ApiError::Failed)?;
+        Ok(pruned as u64)
+    }
+
 
     /// Migration 002: Wi-Fi link runtime state (MED-130). Wi-Fi links carry an SSID and no
     /// Niti profile; the column is advisory (never rendered, never indexed, never secret).
@@ -1060,6 +1435,12 @@ impl StateManager {
         let mut conn = self.conn.lock().await;
         let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
 
+        // A pruned terminal token is a tombstone: it must never replay as a
+        // fresh request after housekeeping pruned it (MED-130).
+        if Self::operation_is_pruned(&tx, operation_id)? {
+            return Err(ApiError::Conflict);
+        }
+
         // Check idempotency - same operation_id with operation_kind + target + payload
         let existing: Option<(String, String, String, String)> = tx
             .query_row(
@@ -1283,7 +1664,7 @@ impl StateManager {
         ssid: &str,
         operation_id: &OperationId,
     ) -> Result<ConnectResult> {
-        self.begin_wifi_connect(link_name, ssid, operation_id, None)
+        self.begin_wifi_connect(link_name, ssid, operation_id, None, None)
             .await
             .map_err(|error| match error {
                 WifiRequestError::Conflict(_) => ApiError::Conflict,
@@ -1360,7 +1741,18 @@ impl StateManager {
         operation_id: &OperationId,
         deadline: Instant,
     ) -> WifiResult<ConnectResult> {
-        self.begin_wifi_connect(link_name, ssid, operation_id, Some(deadline)).await
+        self.begin_wifi_connect(link_name, ssid, operation_id, Some(deadline), None).await
+    }
+
+    pub async fn start_wifi_connect_targeted_until(
+        &self,
+        link_name: &str,
+        ssid: &str,
+        operation_id: &OperationId,
+        deadline: Instant,
+        target: &WifiTargetIdentity,
+    ) -> WifiResult<ConnectResult> {
+        self.begin_wifi_connect(link_name, ssid, operation_id, Some(deadline), Some(target)).await
     }
 
     async fn begin_wifi_connect(
@@ -1369,10 +1761,16 @@ impl StateManager {
         ssid: &str,
         operation_id: &OperationId,
         deadline: Option<Instant>,
+        target: Option<&WifiTargetIdentity>,
     ) -> WifiResult<ConnectResult> {
         let mut conn = self.conn.lock().await;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| ApiError::Failed)?;
+        // A pruned terminal token is a tombstone: it must never replay as a
+        // fresh activation after housekeeping pruned it (MED-130).
+        if Self::operation_is_pruned(&tx, operation_id)? {
+            return Err(WifiRequestError::Conflict(Some(operation_id.clone())));
+        }
         if let Some(result) = Self::wifi_connect_admission(
             &tx, link_name, ssid, operation_id, deadline, Instant::now,
         )? {
@@ -1381,11 +1779,28 @@ impl StateManager {
             return Ok(result);
         }
         check_deadline(deadline, Instant::now())?;
-        let mut payload = serde_json::json!({ "link_name": link_name, "ssid": ssid });
+        let mut payload = serde_json::json!({
+            "link_name": link_name,
+            "ssid": ssid,
+            "dispatch": "not_dispatched",
+            "receipt": null,
+        });
         if let Some(end) = deadline {
             let nanos = u64::try_from(end.duration_since(self.epoch).as_nanos())
                 .map_err(|_| ApiError::InvalidArg)?;
             payload["deadline_ns"] = nanos.into();
+        }
+        if let Some(target) = target {
+            if target.interface != link_name
+                || target.bus_id.is_empty()
+                || target.nm_owner.is_empty()
+                || target.device.is_empty()
+                || target.profile.is_empty()
+                || target.uuid.is_empty()
+            {
+                return Err(ApiError::InvalidArg.into());
+            }
+            payload["target"] = serde_json::to_value(target).map_err(|_| ApiError::Failed)?;
         }
 
         // Ensure the link row exists as a Wi-Fi link carrying the SSID.
@@ -1487,6 +1902,9 @@ impl StateManager {
             Some(v) => v,
             None => return Err(ApiError::NotFound),
         };
+        if op_status == "pruned" {
+            return Err(ApiError::Conflict);
+        }
         if error.as_deref() == Some("cleanup_pending") {
             return Err(ApiError::ServiceUnavailable);
         }
@@ -1556,6 +1974,30 @@ impl StateManager {
             return Err(ApiError::InvalidArg);
         }
 
+        // Reaching StartingProvider means the provider activation was sent.
+        // Persist that boundary before any later restart can see a device
+        // snapshot, unless an exact receipt is already recorded (MED-130).
+        if target_state == ConnectionState::StartingProvider && payload.get("ssid").is_some() {
+            let has_receipt = payload
+                .get("receipt")
+                .and_then(|value| value.as_str())
+                .is_some_and(|receipt| !receipt.is_empty());
+            if !has_receipt
+                && payload.get("dispatch").and_then(|value| value.as_str())
+                    != Some("possibly_dispatched")
+            {
+                let mut value = payload.clone();
+                value["dispatch"] = serde_json::Value::String("possibly_dispatched".to_owned());
+                tx.execute(
+                    "UPDATE operations SET payload = ?
+                     WHERE id = ? AND operation_kind = 'connect' AND target_type = 'link'
+                       AND status = 'running'",
+                    params![value.to_string(), operation_id.as_str()],
+                )
+                .map_err(|_| ApiError::Failed)?;
+            }
+        }
+
         // Update connection state
         let is_terminal = target_state == ConnectionState::Connected;
 
@@ -1607,6 +2049,27 @@ impl StateManager {
             is_terminal,
             changed: true,
         })
+    }
+
+    // Generic cancellation and failure do not carry provider evidence.
+    // Commit the exclusion before returning an error to their callers.
+    fn defer_wifi_cleanup(tx: &Transaction<'_>, operation: &OperationId) -> Result<bool> {
+        let payload: String = tx.query_row(
+            "SELECT payload FROM operations WHERE id = ?",
+            params![operation.as_str()], |row| row.get(0),
+        ).map_err(|_| ApiError::Failed)?;
+        let Ok(request) = wifi_connect_payload(&payload) else {
+            return Ok(false);
+        };
+        if matches!(dispatch_evidence(request.dispatch.as_deref(), request.receipt.as_deref()),
+                    WifiDispatch::NotDispatched) {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE operations SET error = 'cleanup_pending' WHERE id = ? AND status = 'running'",
+            params![operation.as_str()],
+        ).map_err(|_| ApiError::Failed)?;
+        Ok(true)
     }
 
     // Caller verifies the active connect within this transaction.
@@ -1661,7 +2124,14 @@ impl StateManager {
         operation_id: &OperationId,
     ) -> Result<ConnectResult> {
         let mut conn = self.conn.lock().await;
-        let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ApiError::Failed)?;
+
+        // A pruned terminal token is a tombstone: it must never replay as a
+        // fresh request after housekeeping pruned it (MED-130).
+        if Self::operation_is_pruned(&tx, operation_id)? {
+            return Err(ApiError::Conflict);
+        }
 
         let link_type: String = tx
             .query_row(
@@ -1723,6 +2193,10 @@ impl StateManager {
             if kind == "connect" && status == "running" {
                 if reason != DisconnectReason::Failed {
                     return Err(ApiError::Conflict);
+                }
+                if Self::defer_wifi_cleanup(&tx, operation_id)? {
+                    tx.commit().map_err(|_| ApiError::Failed)?;
+                    return Err(ApiError::ServiceUnavailable);
                 }
                 let result = self.rollback_connect_failed(
                     &tx,
@@ -1927,6 +2401,10 @@ impl StateManager {
         operation_id: &OperationId,
         ssid: Option<&str>,
     ) -> WifiResult<bool> {
+        // A pruned terminal token must never replay as a fresh operation (MED-130).
+        if Self::operation_is_pruned(tx, operation_id)? {
+            return Err(WifiRequestError::Conflict(Some(operation_id.clone())));
+        }
         let existing = tx
             .query_row(
                 "SELECT operation_kind, target_type, target_id, payload, status, error,
@@ -2023,6 +2501,19 @@ impl StateManager {
         Ok(())
     }
 
+    fn disconnect_target(
+        conn: &Connection,
+        generation: &str,
+        link_name: &str,
+    ) -> Result<Option<WifiTargetIdentity>> {
+        conn.query_row(
+            "SELECT payload FROM operations WHERE id = ? AND operation_kind = 'connect'
+             AND target_type = 'link' AND target_id = ? AND status = 'completed'",
+            params![generation, link_name],
+            |row| Ok(wifi_connect_payload(&row.get::<_, String>(0)?)?.target),
+        ).map_err(|_| ApiError::Failed)
+    }
+
     pub async fn reserve_wifi_disconnect(
         &self,
         link_name: &str,
@@ -2044,6 +2535,7 @@ impl StateManager {
             WifiDisconnect::Noop(operation_id.clone())
         } else {
             let generation = link.generation.ok_or(ApiError::Failed)?;
+            let target = Self::disconnect_target(&tx, &generation, link_name)?;
             let payload = serde_json::json!({"link_name": link_name, "reason": "requested"});
             // While running, result pins the unique connect token that owns Connected.
             tx.execute(
@@ -2054,6 +2546,7 @@ impl StateManager {
             WifiDisconnect::Reserved(WifiDisconnectReservation {
                 operation_id: operation_id.clone(),
                 link_name: link_name.to_owned(),
+                target,
                 generation: OperationId::from_string(generation),
             })
         };
@@ -2065,19 +2558,40 @@ impl StateManager {
     pub async fn pending_wifi_disconnects(&self) -> Result<Vec<WifiDisconnectReservation>> {
         let conn = self.conn.lock().await;
         let mut stmt = conn.prepare(
-            "SELECT id, target_id, result FROM operations
-             WHERE target_type = 'link' AND operation_kind = 'disconnect' AND status = 'running'
-             AND result IS NOT NULL",
+            "SELECT d.id, d.target_id, d.result, c.payload FROM operations d
+             JOIN operations c ON c.id = d.result AND c.operation_kind = 'connect'
+               AND c.target_type = 'link' AND c.target_id = d.target_id AND c.status = 'completed'
+             WHERE d.target_type = 'link' AND d.operation_kind = 'disconnect' AND d.status = 'running'",
         ).map_err(|_| ApiError::Failed)?;
         let rows = stmt.query_map([], |row| Ok(WifiDisconnectReservation {
             operation_id: OperationId::from_string(row.get(0)?),
             link_name: row.get(1)?,
             generation: OperationId::from_string(row.get(2)?),
+            target: wifi_connect_payload(&row.get::<_, String>(3)?)?.target,
         })).map_err(|_| ApiError::Failed)?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| ApiError::Failed)
     }
 
-    /// Only pass definitive provider outcomes. Uncertain outcomes retain the reservation.
+    /// A lost reply leaves the reservation exclusive. Only confirmation of
+    /// disconnection, not continued connectivity, can settle it afterward.
+    pub async fn mark_wifi_disconnect_indeterminate(
+        &self,
+        reservation: &WifiDisconnectReservation,
+    ) -> Result<()> {
+        let conn = self.conn.lock().await;
+        let changed = conn.execute(
+            "UPDATE operations SET error = 'indeterminate'
+             WHERE id = ? AND operation_kind = 'disconnect' AND target_type = 'link'
+               AND target_id = ? AND status = 'running' AND result = ?",
+            params![reservation.operation_id.as_str(), reservation.link_name, reservation.generation.as_str()],
+        ).map_err(|_| ApiError::Failed)?;
+        if changed != 1 {
+            return Err(ApiError::Conflict);
+        }
+        Ok(())
+    }
+
+    /// Only a definitive response to the original provider call can establish refusal.
     pub async fn finish_wifi_disconnect(
         &self,
         reservation: &WifiDisconnectReservation,
@@ -2086,7 +2600,12 @@ impl StateManager {
         let mut conn = self.conn.lock().await;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| WifiReconciliationRequired)?;
-        let WifiDisconnectReservation { operation_id, link_name, generation } = reservation;
+        let WifiDisconnectReservation { operation_id, link_name, generation, target } = reservation;
+        let stored = Self::disconnect_target(&tx, generation.as_str(), link_name)
+            .map_err(|_| WifiReconciliationRequired)?;
+        if stored.as_ref() != target.as_ref() {
+            return Err(WifiReconciliationRequired);
+        }
         let (status, error) = match outcome {
             Ok(()) => ("completed", None),
             Err(failure) => ("failed", Some(serde_json::to_string(&failure)
@@ -2096,10 +2615,11 @@ impl StateManager {
             "UPDATE operations SET status = ?, error = ?, result = NULL, completed_at = datetime('now')
              WHERE id = ? AND operation_kind = 'disconnect' AND target_type = 'link'
                AND target_id = ? AND status = 'running' AND result = ?
+               AND (? OR error IS NULL)
                AND EXISTS (SELECT 1 FROM connection_states c JOIN links l ON l.name = c.link_name
                            WHERE c.link_name = operations.target_id AND l.link_type = 'wifi'
                              AND c.state = 'Connected' AND c.operation_id = operations.result)",
-            params![status, error, operation_id.as_str(), link_name, generation.as_str()],
+            params![status, error, operation_id.as_str(), link_name, generation.as_str(), outcome.is_ok()],
         ).map_err(|_| WifiReconciliationRequired)?;
         if changed != 1 {
             return Err(WifiReconciliationRequired);
@@ -2175,7 +2695,8 @@ impl StateManager {
         preparing_only: bool,
     ) -> Result<ConnectResult> {
         let mut conn = self.conn.lock().await;
-        let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ApiError::Failed)?;
 
         let link_exists: bool = tx
             .query_row(
@@ -2240,6 +2761,10 @@ impl StateManager {
             });
         }
 
+        if Self::defer_wifi_cleanup(&tx, operation_id)? {
+            tx.commit().map_err(|_| ApiError::Failed)?;
+            return Err(ApiError::ServiceUnavailable);
+        }
         let result =
             self.rollback_connect_failed(&tx, link_name, operation_id, error, event_profile_id)?;
         tx.commit().map_err(|_| ApiError::Failed)?;
@@ -2250,7 +2775,8 @@ impl StateManager {
     /// Returns true if operation was cancelled, false if already completed/unknown
     pub async fn cancel_operation(&self, operation_id: &OperationId) -> Result<bool> {
         let mut conn = self.conn.lock().await;
-        let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ApiError::Failed)?;
 
         // Get operation details
         let op: Option<(String, String, String, String)> = tx
@@ -2274,6 +2800,11 @@ impl StateManager {
 
         if op_status != "running" || op_kind != "connect" {
             // Already completed/cancelled/other kind - accepted=false, no event
+            tx.commit().map_err(|_| ApiError::Failed)?;
+            return Ok(false);
+        }
+
+        if Self::defer_wifi_cleanup(&tx, operation_id)? {
             tx.commit().map_err(|_| ApiError::Failed)?;
             return Ok(false);
         }
@@ -2408,6 +2939,9 @@ impl StateManager {
         kind: &str,
         id: &CredentialId,
     ) -> Result<bool> {
+        if Self::operation_is_pruned(tx, operation_id)? {
+            return Err(ApiError::Conflict);
+        }
         match tx
             .query_row(
                 "SELECT operation_kind = ? AND target_id = ? FROM operations WHERE id = ?",
@@ -5000,6 +5534,17 @@ mod tests {
         Instant::now() + std::time::Duration::from_secs(60)
     }
 
+    fn wifi_target() -> WifiTargetIdentity {
+        WifiTargetIdentity {
+            bus_id: "fixture-bus".into(),
+            nm_owner: ":1.4".into(),
+            device: "/org/freedesktop/NetworkManager/Devices/4".into(),
+            interface: "wlan0".into(),
+            profile: "/org/freedesktop/NetworkManager/Settings/5".into(),
+            uuid: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+
     async fn connected_wifi(manager: &StateManager, link: &str) -> OperationId {
         let connect = OperationId::new();
         manager.start_wifi_connect(link, "CafeNetwork", &connect).await.unwrap();
@@ -5200,6 +5745,136 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recovered_inflight_disconnect_cannot_be_failed_by_connected_observation() {
+        let (manager, dir) = create_test_manager().await;
+        connected_wifi(&manager, "wlan0").await;
+        let token = OperationId::new();
+        let before = wifi_event_count(&manager).await;
+        let _sent = reserve(&manager, &token).await;
+        drop(manager);
+
+        let manager = StateManager::new(Some(get_temp_path(&dir))).await.unwrap();
+        let pending = manager.pending_wifi_disconnects().await.unwrap().pop().unwrap();
+        assert_eq!(
+            manager.finish_wifi_disconnect(&pending, Err(ApiError::ServiceUnavailable)).await,
+            Err(WifiReconciliationRequired)
+        );
+        assert_eq!(
+            manager.reserve_wifi_disconnect("wlan0", &token).await,
+            Ok(WifiDisconnect::Replay(token.clone()))
+        );
+        assert_eq!(
+            manager.reserve_wifi_disconnect("wlan0", &OperationId::new()).await,
+            Err(WifiRequestError::Conflict(Some(token)))
+        );
+        assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::Connected);
+        assert_eq!(wifi_event_count(&manager).await, before);
+        manager.finish_wifi_disconnect(&pending, Ok(())).await.unwrap();
+        assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::Disconnected);
+        assert_eq!(wifi_event_count(&manager).await, before + 1);
+    }
+
+    #[tokio::test]
+    async fn wifi_cleanup_without_saved_target_cannot_retire_by_name() {
+        let (manager, dir) = create_test_manager().await;
+        let token = OperationId::new();
+        manager.start_wifi_connect_until("wlan0", "CafeNetwork", &token, wifi_deadline()).await.unwrap();
+        manager.advance_state("wlan0", ConnectionState::PreparingCredentials, &token).await.unwrap();
+        let before = wifi_event_count(&manager).await;
+        drop(manager);
+
+        let manager = StateManager::new(Some(get_temp_path(&dir))).await.unwrap();
+        let cleanup = manager.pending_wifi_cleanups(wifi_deadline()).await.unwrap().pop().unwrap();
+        assert_eq!(
+            manager.finish_wifi_cleanup(&cleanup, None, wifi_deadline()).await,
+            Err(ApiError::Conflict)
+        );
+        assert_eq!(wifi_event_count(&manager).await, before);
+    }
+
+    #[tokio::test]
+    async fn wifi_cleanup_cannot_retire_original_device_by_replacement_name() {
+        let (manager, dir) = create_test_manager().await;
+        let token = OperationId::new();
+        let original = wifi_target();
+        manager.start_wifi_connect_targeted_until(
+            "wlan0", "CafeNetwork", &token, wifi_deadline(), &original,
+        ).await.unwrap();
+        manager.advance_state("wlan0", ConnectionState::PreparingCredentials, &token).await.unwrap();
+        let before = wifi_event_count(&manager).await;
+        drop(manager);
+
+        let manager = StateManager::new(Some(get_temp_path(&dir))).await.unwrap();
+        let mut cleanup = manager.pending_wifi_cleanups(wifi_deadline()).await.unwrap().pop().unwrap();
+        assert_eq!(cleanup.target.as_ref(), Some(&original));
+        let replacement = WifiTargetIdentity {
+            device: "/org/freedesktop/NetworkManager/Devices/9".into(),
+            ..original.clone()
+        };
+        let renamed = WifiTargetIdentity { interface: "wlan1".into(), ..original.clone() };
+        let restarted = WifiTargetIdentity { bus_id: "new-bus".into(), ..original.clone() };
+        for observed in [replacement, renamed, restarted] {
+            cleanup.target = Some(observed);
+            assert_eq!(
+                manager.finish_wifi_cleanup(&cleanup, None, wifi_deadline()).await,
+                Err(ApiError::Conflict)
+            );
+        }
+        assert_eq!(wifi_event_count(&manager).await, before);
+        assert_eq!(
+            manager.reserve_wifi_disconnect("wlan0", &OperationId::new()).await,
+            Err(WifiRequestError::Conflict(Some(token)))
+        );
+        cleanup.target = Some(original);
+        manager.finish_wifi_cleanup(&cleanup, None, wifi_deadline()).await.unwrap();
+        assert_eq!(wifi_event_count(&manager).await, before + 1);
+        assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::Disconnected);
+    }
+
+    #[tokio::test]
+    async fn lost_disconnect_reply_keeps_exact_target_exclusive_until_confirmed() {
+        let (manager, dir) = create_test_manager().await;
+        let connect = OperationId::new();
+        let target = wifi_target();
+        manager.start_wifi_connect_targeted_until(
+            "wlan0", "CafeNetwork", &connect, wifi_deadline(), &target,
+        ).await.unwrap();
+        for state in [
+            ConnectionState::PreparingCredentials,
+            ConnectionState::StartingProvider,
+            ConnectionState::Connecting,
+            ConnectionState::ApplyingNetworkPolicy,
+            ConnectionState::Connected,
+        ] {
+            manager.advance_state("wlan0", state, &connect).await.unwrap();
+        }
+        let before = wifi_event_count(&manager).await;
+        let reservation = reserve(&manager, &OperationId::new()).await;
+        assert_eq!(reservation.target.as_ref(), Some(&target));
+        manager.mark_wifi_disconnect_indeterminate(&reservation).await.unwrap();
+        assert_eq!(
+            manager.finish_wifi_disconnect(&reservation, Err(ApiError::ServiceUnavailable)).await,
+            Err(WifiReconciliationRequired)
+        );
+        drop(manager);
+        let manager = StateManager::new(Some(get_temp_path(&dir))).await.unwrap();
+        let mut pending = manager.pending_wifi_disconnects().await.unwrap().pop().unwrap();
+        assert_eq!(pending, reservation);
+        pending.target.as_mut().unwrap().nm_owner = ":1.8".into();
+        assert_eq!(
+            manager.finish_wifi_disconnect(&pending, Ok(())).await,
+            Err(WifiReconciliationRequired)
+        );
+        assert_eq!(wifi_event_count(&manager).await, before);
+        manager.finish_wifi_disconnect(&reservation, Ok(())).await.unwrap();
+        assert_eq!(wifi_event_count(&manager).await, before + 1);
+        assert_eq!(
+            manager.mark_wifi_disconnect_indeterminate(&reservation).await,
+            Err(ApiError::Conflict)
+        );
+    }
+
+    #[tokio::test]
     async fn failed_wifi_finish_preserves_exclusion_until_reconciled_after_restart() {
         let (manager, dir) = create_test_manager().await;
         connected_wifi(&manager, "wlan0").await;
@@ -5258,7 +5933,9 @@ mod tests {
     async fn wifi_unresolved_activation_survives_restart_until_exact_cleanup() {
         let (manager, dir) = create_test_manager().await;
         let token = OperationId::new();
-        manager.start_wifi_connect_until("wlan0", "CafeNetwork", &token, wifi_deadline()).await.unwrap();
+        manager.start_wifi_connect_targeted_until(
+            "wlan0", "CafeNetwork", &token, wifi_deadline(), &wifi_target(),
+        ).await.unwrap();
         manager.advance_state("wlan0", ConnectionState::PreparingCredentials, &token).await.unwrap();
         let before = wifi_event_count(&manager).await;
         drop(manager);
@@ -5295,7 +5972,7 @@ mod tests {
         assert_eq!(cleanup.ssid, "CafeNetwork");
         assert_eq!(cleanup.state, ConnectionState::PreparingCredentials);
         assert_eq!(
-            manager.finish_wifi_cleanup(&cleanup, Instant::now()).await,
+            manager.finish_wifi_cleanup(&cleanup, None, Instant::now()).await,
             Err(ApiError::ServiceUnavailable)
         );
         assert_eq!(wifi_event_count(&manager).await, before);
@@ -5303,7 +5980,7 @@ mod tests {
 
         let manager = StateManager::new(Some(get_temp_path(&dir))).await.unwrap();
         assert_eq!(wifi_event_count(&manager).await, before);
-        manager.finish_wifi_cleanup(&cleanup, wifi_deadline()).await.unwrap();
+        manager.finish_wifi_cleanup(&cleanup, None, wifi_deadline()).await.unwrap();
         assert!(manager.pending_wifi_cleanups(wifi_deadline()).await.unwrap().is_empty());
         assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::Disconnected);
         let events = wifi_connection_events(&manager, before).await;
@@ -5312,10 +5989,210 @@ mod tests {
         assert_eq!(wifi_event_payload(&events[0])["reason"], "lost");
         connected_wifi(&manager, "wlan0").await;
         assert_eq!(
-            manager.finish_wifi_cleanup(&cleanup, wifi_deadline()).await,
+            manager.finish_wifi_cleanup(&cleanup, None, wifi_deadline()).await,
             Err(ApiError::Conflict)
         );
         assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::Connected);
+    }
+
+    #[tokio::test]
+    async fn wifi_cleanup_exact_receipt_gate_retires_only_on_caller_confirmed_evidence() {
+        let (manager, dir) = create_test_manager().await;
+        let token = OperationId::new();
+        manager.start_wifi_connect_targeted_until(
+            "wlan0", "CafeNetwork", &token, wifi_deadline(), &wifi_target(),
+        ).await.unwrap();
+        manager.advance_state("wlan0", ConnectionState::PreparingCredentials, &token).await.unwrap();
+        // Reaching StartingProvider persists the dispatch boundary (possibly_dispatched).
+        manager.advance_state("wlan0", ConnectionState::StartingProvider, &token).await.unwrap();
+        let before = wifi_event_count(&manager).await;
+        drop(manager);
+
+        let manager = StateManager::new(Some(get_temp_path(&dir))).await.unwrap();
+        let mut pending = manager.pending_wifi_cleanups(wifi_deadline()).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        let cleanup = pending.pop().unwrap();
+        assert!(matches!(cleanup.evidence(), WifiDispatch::PossiblyDispatched));
+        assert!(!cleanup.evidence_resolves());
+
+        // A possibly-dispatched activation is never retired from a device
+        // snapshot alone, with or without a caller receipt claim.
+        assert_eq!(
+            manager.finish_wifi_cleanup(&cleanup, None, wifi_deadline()).await,
+            Err(ApiError::Conflict)
+        );
+        assert_eq!(
+            manager.finish_wifi_cleanup(&cleanup, Some("/org/freedesktop/NetworkManager/ActiveConnection/9"), wifi_deadline()).await,
+            Err(ApiError::Conflict)
+        );
+        assert_eq!(wifi_event_count(&manager).await, before);
+        assert_eq!(manager.pending_wifi_cleanups(wifi_deadline()).await.unwrap().len(), 1);
+
+        // The broker Run returned the exact activation path: persist it. This
+        // upgrades the persisted boundary to Exact.
+        manager.mark_wifi_connect_receipt(&token, "/org/freedesktop/NetworkManager/ActiveConnection/1").await.unwrap();
+        let (dispatch, receipt) = StateManager::wifi_dispatch_state(
+            &manager.conn.lock().await.query_row(
+                "SELECT payload FROM operations WHERE id = ?",
+                params![token.as_str()],
+                |row| row.get::<_, String>(0),
+            ).unwrap(),
+        );
+        assert_eq!(dispatch.as_deref(), Some("exact"));
+        assert_eq!(receipt.as_deref(), Some("/org/freedesktop/NetworkManager/ActiveConnection/1"));
+
+        // Wrong caller-confirmed evidence still refuses.
+        assert_eq!(
+            manager.finish_wifi_cleanup(&cleanup, Some("/org/freedesktop/NetworkManager/ActiveConnection/9"), wifi_deadline()).await,
+            Err(ApiError::Conflict)
+        );
+        assert_eq!(wifi_event_count(&manager).await, before);
+
+        // Caller-confirmed exact receipt (provider terminal observation) retires.
+        manager.finish_wifi_cleanup(&cleanup, Some("/org/freedesktop/NetworkManager/ActiveConnection/1"), wifi_deadline()).await.unwrap();
+        assert!(manager.pending_wifi_cleanups(wifi_deadline()).await.unwrap().is_empty());
+        assert_eq!(wifi_event_count(&manager).await, before + 1);
+        assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::Disconnected);
+
+        // Idempotent terminal commit: a retry after a failed SQLite commit
+        // returns Ok without repeating anything or looping the recovery worker.
+        assert_eq!(
+            manager.finish_wifi_cleanup(&cleanup, Some("/org/freedesktop/NetworkManager/ActiveConnection/1"), wifi_deadline()).await,
+            Ok(())
+        );
+        assert_eq!(wifi_event_count(&manager).await, before + 1);
+    }
+
+    #[tokio::test]
+    async fn wifi_cleanup_not_dispatched_refuses_receipt_claim_and_retries() {
+        let (manager, dir) = create_test_manager().await;
+        let token = OperationId::new();
+        manager.start_wifi_connect_targeted_until(
+            "wlan0", "CafeNetwork", &token, wifi_deadline(), &wifi_target(),
+        ).await.unwrap();
+        manager.advance_state("wlan0", ConnectionState::PreparingCredentials, &token).await.unwrap();
+        let before = wifi_event_count(&manager).await;
+        drop(manager);
+
+        let manager = StateManager::new(Some(get_temp_path(&dir))).await.unwrap();
+        let cleanup = manager.pending_wifi_cleanups(wifi_deadline()).await.unwrap().pop().unwrap();
+        assert!(matches!(cleanup.evidence(), WifiDispatch::NotDispatched));
+        assert!(cleanup.evidence_resolves());
+        // A receipt claim contradicts the not-dispatched marker: record the
+        // receipt through mark_wifi_connect_receipt first (upgrades marker).
+        assert_eq!(
+            manager.finish_wifi_cleanup(&cleanup, Some("/org/freedesktop/NetworkManager/ActiveConnection/1"), wifi_deadline()).await,
+            Err(ApiError::Conflict)
+        );
+        manager.finish_wifi_cleanup(&cleanup, None, wifi_deadline()).await.unwrap();
+        assert!(manager.pending_wifi_cleanups(wifi_deadline()).await.unwrap().is_empty());
+        // Retry after the terminal commit is a no-op.
+        assert_eq!(
+            manager.finish_wifi_cleanup(&cleanup, None, wifi_deadline()).await,
+            Ok(())
+        );
+        assert_eq!(wifi_event_count(&manager).await, before + 1);
+    }
+
+    #[tokio::test]
+    async fn pruned_terminal_tokens_refuse_replay_in_connect_and_disconnect() {
+        let (manager, _dir) = create_test_manager().await;
+        let token = connected_wifi(&manager, "wlan0").await;
+        let other = OperationId::new();
+        assert_eq!(manager.prune_terminal_operations("9999-01-01T00:00:00Z").await.unwrap(), 0);
+        // Disconnect retires the link's generation so pruning may tombstone it.
+        manager.disconnect("wlan0", DisconnectReason::Requested, &OperationId::new()).await.unwrap();
+        assert_eq!(manager.prune_terminal_operations("9999-01-01T00:00:00Z").await.unwrap(), 1);
+        let pruned: bool = manager.conn.lock().await.query_row(
+            "SELECT status = 'pruned' FROM operations WHERE id = ?",
+            params![token.as_str()],
+            |row| row.get(0),
+        ).unwrap();
+        assert!(pruned);
+
+        // Replaying the pruned connect token as a fresh connect is refused.
+        let replay = manager.start_wifi_connect_targeted_until(
+            "wlan0", "CafeNetwork", &token, wifi_deadline(), &wifi_target(),
+        ).await;
+        assert!(matches!(replay, Err(WifiRequestError::Conflict(Some(t))) if t == token));
+        let connect = manager.start_connect(
+            "wlan0", &ProfileId::new("pruned-profile".to_string()).unwrap(), &token,
+        ).await;
+        assert!(matches!(connect, Err(ApiError::Conflict)));
+        // Replaying the pruned token as a disconnect is refused.
+        let disconnect_result = manager.disconnect("wlan0", DisconnectReason::Requested, &token).await;
+        assert!(matches!(disconnect_result, Err(ApiError::Conflict)));
+
+        // A genuinely fresh token still works on its own.
+        manager.start_wifi_connect("wlan0", "CafeNetwork", &other).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wifi_fail_connect_keeps_unresolved_activation_durable() {
+        let (manager, _dir) = create_test_manager().await;
+        let token = OperationId::new();
+        manager.start_wifi_connect_targeted_until(
+            "wlan0", "CafeNetwork", &token, wifi_deadline(), &wifi_target(),
+        ).await.unwrap();
+        manager.advance_state("wlan0", ConnectionState::PreparingCredentials, &token).await.unwrap();
+        manager.advance_state("wlan0", ConnectionState::StartingProvider, &token).await.unwrap();
+        // Activation may have reached the provider: a broker failure must not
+        // retire the row as clean; it stays durable as cleanup_pending.
+        assert!(matches!(
+            manager.fail_connect("wlan0", &token, ApiError::Failed).await,
+            Err(ApiError::ServiceUnavailable)
+        ));
+        let row = manager.conn.lock().await.query_row(
+            "SELECT status, error FROM operations WHERE id = ?",
+            params![token.as_str()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        ).unwrap();
+        assert_eq!(row.0, "running");
+        assert_eq!(row.1.as_deref(), Some("cleanup_pending"));
+        assert_eq!(manager.pending_wifi_cleanups(wifi_deadline()).await.unwrap().len(), 1);
+        // Not-dispatched activations may still be retired as failures.
+        let clean = OperationId::new();
+        manager.start_wifi_connect_targeted_until(
+            "wlan1", "CafeNetwork", &clean, wifi_deadline(),
+            &WifiTargetIdentity { interface: "wlan1".into(), ..wifi_target() },
+        ).await.unwrap();
+        manager.fail_connect("wlan1", &clean, ApiError::Failed).await.unwrap();
+        let error: String = manager.conn.lock().await.query_row(
+            "SELECT error FROM operations WHERE id = ?",
+            params![clean.as_str()],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(error, "failed");
+    }
+
+    #[tokio::test]
+    async fn cancel_refuses_to_retire_possibly_dispatched_wifi_activation() {
+        let (manager, _dir) = create_test_manager().await;
+        let token = OperationId::new();
+        manager.start_wifi_connect_targeted_until(
+            "wlan0", "CafeNetwork", &token, wifi_deadline(), &wifi_target(),
+        ).await.unwrap();
+        manager.advance_state("wlan0", ConnectionState::PreparingCredentials, &token).await.unwrap();
+        manager.advance_state("wlan0", ConnectionState::StartingProvider, &token).await.unwrap();
+        // Cancellation cannot clear a possibly-dispatched activation: the row
+        // stays durable as cleanup_pending for exact-evidence recovery.
+        assert!(!manager.cancel_operation(&token).await.unwrap());
+        let row = manager.conn.lock().await.query_row(
+            "SELECT status, error FROM operations WHERE id = ?",
+            params![token.as_str()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        ).unwrap();
+        assert_eq!(row.0, "running");
+        assert_eq!(row.1.as_deref(), Some("cleanup_pending"));
+        assert_eq!(manager.pending_wifi_cleanups(wifi_deadline()).await.unwrap().len(), 1);
+
+        // Not-dispatched activations are still cancellable.
+        let clean = OperationId::new();
+        manager.start_wifi_connect_targeted_until(
+            "wlan1", "CafeNetwork", &clean, wifi_deadline(),
+            &WifiTargetIdentity { interface: "wlan1".into(), ..wifi_target() },
+        ).await.unwrap();
+        assert!(manager.cancel_operation(&clean).await.unwrap());
     }
 
     #[tokio::test]
@@ -5324,7 +6201,8 @@ mod tests {
         let (manager, _dir) = create_test_manager().await;
         let token = OperationId::new();
         let deadline = Instant::now() + std::time::Duration::from_secs(60);
-        manager.start_wifi_connect_until("wlan0", "CafeNetwork", &token, deadline)
+        let target = wifi_target();
+        manager.start_wifi_connect_targeted_until("wlan0", "CafeNetwork", &token, deadline, &target)
             .await.unwrap();
         for state in [
             ConnectionState::PreparingCredentials,
@@ -5349,7 +6227,8 @@ mod tests {
         assert!(matches!(commit, Err(ApiError::ServiceUnavailable)));
         assert_eq!(wifi_event_count(&manager).await, before);
         assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::ApplyingNetworkPolicy);
-        assert!(manager.cancel_operation(&token).await.unwrap());
+        assert!(!manager.cancel_operation(&token).await.unwrap());
+        manager.finish_wifi_rollback(&token, &target, None, ApiError::Cancelled).await.unwrap();
         assert!(!manager.advance_state("wlan0", ConnectionState::Connected, &token).await.unwrap().changed);
         assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::Disconnected);
     }

@@ -176,6 +176,7 @@ pub async fn register_interfaces_with_wifi(
             connection: connection.clone(),
             daemon_uid: config.daemon_uid,
         };
+        wifi.recover_pending().await?;
         connection.object_server().at(OBJECT_PATH, wifi).await?;
     }
     connection

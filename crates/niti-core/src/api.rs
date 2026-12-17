@@ -1,6 +1,6 @@
 use crate::error::{ApiError, Result};
 use crate::providers::ProviderRegistry;
-use crate::state::{StateManager, WifiResult};
+use crate::state::{StateManager, WifiCleanup, WifiResult, WifiTargetIdentity};
 use crate::types::{
     AdvanceResult, CommittedEvent, ConnectResult, ConnectionState, CredentialId,
     CredentialMetadata, DeleteProfileResult, DisconnectReason, Link, OperationId, Profile,
@@ -145,9 +145,66 @@ impl DaemonApi {
             .await
     }
 
+    pub async fn start_wifi_connect_targeted_until(
+        &self,
+        link_name: &str,
+        ssid: &str,
+        operation_id: &OperationId,
+        deadline: tokio::time::Instant,
+        target: &WifiTargetIdentity,
+    ) -> WifiResult<ConnectResult> {
+        self.state
+            .start_wifi_connect_targeted_until(link_name, ssid, operation_id, deadline, target)
+            .await
+    }
+
     /// Read-only lookup of an existing operation token: (kind, target_id).
     pub async fn operation_record(&self, operation_id: &OperationId) -> Result<Option<(String, String)>> {
         self.state.operation_record(operation_id).await
+    }
+
+    /// Persist that a provider activation may have been dispatched for this
+    /// Wi-Fi connect without an exact receipt (MED-130). A disconnection
+    /// snapshot can no longer retire its cleanup after a restart.
+    pub async fn mark_wifi_connect_dispatched(&self, operation_id: &OperationId) -> Result<()> {
+        self.state.mark_wifi_connect_dispatched(operation_id).await
+    }
+
+    /// Persist the exact activation receipt path for this Wi-Fi connect
+    /// (MED-130). This receipt is the only evidence that may retire a
+    /// possibly-dispatched cleanup after a restart. `mark_wifi_connect_receipt`
+    /// is the canonical name for daemon workers; `note_wifi_connect_receipt`
+    /// remains as an alias.
+    pub async fn mark_wifi_connect_receipt(
+        &self,
+        operation_id: &OperationId,
+        receipt: &str,
+    ) -> Result<()> {
+        self.state.mark_wifi_connect_receipt(operation_id, receipt).await
+    }
+
+    /// Alias for `mark_wifi_connect_receipt` (MED-130).
+    pub async fn note_wifi_connect_receipt(
+        &self,
+        operation_id: &OperationId,
+        receipt: &str,
+    ) -> Result<()> {
+        self.state.mark_wifi_connect_receipt(operation_id, receipt).await
+    }
+
+    /// Retire an interrupted Wi-Fi activation once the dispatch boundary is
+    /// resolved (MED-130). `confirmed_receipt` is the provider-confirmed
+    /// terminal activation path the caller observed (the daemon recovery
+    /// worker passes the persisted receipt after its provider snapshot).
+    /// Returns `Ok` when the row was already retired by an earlier attempt so
+    /// a retry after a failed SQLite commit does not loop.
+    pub async fn finish_wifi_cleanup(
+        &self,
+        cleanup: &WifiCleanup,
+        confirmed_receipt: Option<&str>,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        self.state.finish_wifi_cleanup(cleanup, confirmed_receipt, deadline).await
     }
 
     /// Advance a connect operation to the next state

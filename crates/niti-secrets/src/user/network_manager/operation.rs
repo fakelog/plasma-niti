@@ -1,5 +1,6 @@
-use super::{Agent, Failure, UserChannel};
-use crate::{operation::Operation, user::{Broker, Registration}, Authorization};
+use super::{activation::Activation, Agent, Binding, Failure, UserChannel};
+use crate::{operation::Operation, user::{store::Stage, Broker, Registration}, Authorization};
+use futures::{future::BoxFuture, stream::BoxStream, FutureExt, StreamExt};
 use std::future::Future;
 use tokio::sync::{oneshot, watch};
 use zbus::{names::OwnedUniqueName, Connection, OwnedObjectPath};
@@ -17,6 +18,123 @@ pub struct WifiOperation {
     channel: oneshot::Receiver<UserChannel>,
     authorization: watch::Receiver<()>,
     target: Target,
+}
+
+#[derive(Default)]
+pub(in crate::user) struct Dispatch {
+    target: Option<Activation>,
+    agent: Option<Agent>,
+    pending: Option<BoxFuture<'static, zbus::Result<zbus::Message>>>,
+    uncertain: bool,
+    deactivation_sent: bool,
+    /// Read-only recovery evidence. Only a Run receipt in `active` can
+    /// authorize DeactivateConnection.
+    observed: Option<OwnedObjectPath>,
+    pub(in crate::user) active: Option<OwnedObjectPath>,
+}
+
+impl Dispatch {
+    pub(in crate::user) fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(in crate::user) fn needs_cleanup(&self) -> bool {
+        self.pending() || self.uncertain || self.active.is_some()
+    }
+
+    /// Take a receipt snapshot without holding the admission lock across D-Bus calls.
+    /// A disconnected device alone would allow reuse of a still-live receipt.
+    pub(in crate::user) fn retired_probe(
+        &self,
+    ) -> Option<BoxFuture<'static, Result<bool, Failure>>> {
+        let target = self.target.clone()?;
+        let active = self.active.clone()?;
+        Some(async move { target.receipt_absent(&active).await }.boxed())
+    }
+
+    pub(in crate::user) fn revoke(&self) {
+        if let Some(agent) = &self.agent { agent.revoke(); }
+    }
+
+    pub(in crate::user) async fn close(&mut self) {
+        if let Some(agent) = self.agent.take() { agent.close().await; }
+    }
+
+    pub(in crate::user) async fn receive(&mut self) -> Result<OwnedObjectPath, Failure> {
+        let reply = self.pending.as_mut().unwrap().await;
+        self.pending = None;
+        match reply {
+            Ok(message) => {
+                if let Ok(active) = message.body().deserialize::<OwnedObjectPath>() {
+                    if active.as_str() != "/" {
+                        self.active = Some(active.clone());
+                        return Ok(active);
+                    }
+                }
+                self.uncertain = true;
+            }
+            Err(zbus::Error::MethodError(name, _, _)) => {
+                // Only definitive pre-dispatch verdicts about this exact
+                // ActivateConnection request (explicit profile/permission
+                // refusals) count as a refusal; connection-level and
+                // ambiguous provider errors leave the reply unknown so
+                // cleanup stays exclusive and resolves by receipt proof.
+                let definitive_refusal = matches!(name.as_str(),
+                    "org.freedesktop.DBus.Error.AccessDenied"
+                    | "org.freedesktop.DBus.Error.UnknownMethod"
+                    | "org.freedesktop.DBus.Error.InvalidArgs"
+                    | "org.freedesktop.NetworkManager.Error.PermissionDenied"
+                    | "org.freedesktop.NetworkManager.Error.InvalidConnection"
+                    | "org.freedesktop.NetworkManager.Error.ConnectionNotRegistered"
+                    | "org.freedesktop.NetworkManager.Error.AlreadyConnected"
+                    | "org.freedesktop.NetworkManager.Error.DeviceNotAvailable");
+                if !definitive_refusal { self.uncertain = true; }
+            }
+            Err(error) => self.uncertain = !matches!(zbus::fdo::Error::from(error),
+                zbus::fdo::Error::AccessDenied(_) | zbus::fdo::Error::UnknownMethod(_)
+                | zbus::fdo::Error::InvalidArgs(_)),
+        }
+        Err(Failure::ServiceUnavailable)
+    }
+
+    pub(in crate::user) async fn cleanup_events(&mut self) -> BoxStream<'static, ()> {
+        // A missed signal or a temporarily unavailable provider must not
+        // strand the worker. Timer ticks trigger a fresh read, never proof.
+        let poll = futures::stream::unfold((), |_| async move {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            Some(((), ()))
+        });
+        if let Some(target) = &self.target {
+            if let Ok(events) = target.cleanup_events(self.active.clone()).await {
+                return futures::stream::select(events, poll).boxed();
+            }
+        }
+        poll.boxed()
+    }
+
+    pub(in crate::user) async fn cleanup(&mut self) -> Result<(), Failure> {
+        if self.pending() { return Err(Failure::ServiceUnavailable); }
+        self.resolve_uncertain().await?;
+        if let Some(active) = &self.active {
+            self.target.as_ref().ok_or(Failure::ServiceUnavailable)?
+                .cleanup(active, &mut self.deactivation_sent).await?;
+        }
+        Ok(())
+    }
+
+    /// A disconnected snapshot may predate dispatch. Require evidence
+    /// about a matching activation and its subsequent disappearance.
+    async fn resolve_uncertain(&mut self) -> Result<(), Failure> {
+        if !self.uncertain { return Ok(()); }
+        let target = self.target.as_ref().ok_or(Failure::ServiceUnavailable)?;
+        let resolved = match &self.active {
+            Some(active) => target.receipt_absent(active).await?,
+            None => target.settled_disconnected(&mut self.observed).await?,
+        };
+        if !resolved { return Err(Failure::ServiceUnavailable); }
+        self.uncertain = false;
+        Ok(())
+    }
 }
 
 impl Broker {
@@ -44,22 +162,32 @@ impl WifiOperation {
         self.registration.deadline
     }
 
+    pub(in crate::user) fn constrain(&mut self, deadline: tokio::time::Instant) {
+        self.registration.deadline = self.registration.deadline.min(deadline);
+    }
+
     pub(in crate::user) fn revoked(&self) -> impl Future<Output = ()> + 'static {
         let mut authorization = self.authorization.clone();
         async move { let _ = authorization.changed().await; }
     }
 
     pub(in crate::user) async fn run_bound(
-        mut self,
+        &mut self,
         dedicated: Connection,
         mut identity: Operation,
-    ) -> Result<(), Failure> {
+        mut binding: Binding,
+        dispatch: &mut Dispatch,
+    ) -> Result<Stage, Failure> {
         let channel = tokio::select! {
             biased;
             _ = identity.invalidated() => return Err(Failure::AuthRequired),
             channel = self.wait_open() => channel?,
         };
-        self.activate(dedicated, channel, |_, _, _| identity.verify()).await
+        identity.verify().await?;
+        binding.watch_broker(identity.changes())?;
+        binding.activation.same_bus(&dedicated).await?;
+        self.activate(dedicated, channel, Some(binding), dispatch,
+            |_, _, _| std::future::ready(Ok(()))).await
     }
 
     async fn wait_open(&mut self) -> Result<UserChannel, Failure> {
@@ -81,52 +209,67 @@ impl WifiOperation {
         F: Future<Output = Result<(), Failure>>,
     {
         let channel = self.wait_open().await?;
-        self.activate(dedicated, channel, authorize).await
+        let mut dispatch = Dispatch::default();
+        let result = self.activate(dedicated, channel, None, &mut dispatch, authorize).await;
+        dispatch.close().await;
+        result.map(|_| ())
     }
 
     async fn activate<F>(
-        mut self,
+        &mut self,
         dedicated: Connection,
-        channel: UserChannel,
+        mut channel: UserChannel,
+        binding: Option<Binding>,
+        dispatch: &mut Dispatch,
         authorize: impl FnOnce(OwnedUniqueName, OwnedObjectPath, OwnedObjectPath) -> F,
-    ) -> Result<(), Failure>
+    ) -> Result<Stage, Failure>
     where
         F: Future<Output = Result<(), Failure>>,
     {
         let (confirm, confirmation) = oneshot::channel();
+        let target = &self.target;
+        channel.pending.deadline = self.registration.deadline;
         let prepare = async {
-            Agent::register_checked(dedicated.clone(), self.target.provider_uid, &self.target.uuid,
-                &self.target.ssid, self.target.device.clone(), channel, confirmation, authorize).await
+            let binding = match binding {
+                Some(binding) => binding,
+                None => Binding::new(&dedicated, target.provider_uid, &target.uuid, &target.ssid,
+                    target.device.clone()).await?,
+            };
+            let activation = binding.activation.clone();
+            let (agent, result) = Agent::register_checked(dedicated.clone(), binding, channel, confirmation,
+                true, authorize).await?;
+            Ok::<_, Failure>((activation, agent, result))
         };
-        let (agent, mut result) = tokio::select! {
+        let (activation, agent, mut result) = tokio::select! {
             biased;
             _ = self.authorization.changed() => return Err(Failure::AuthRequired),
             _ = tokio::time::sleep_until(self.registration.deadline) => return Err(Failure::ServiceUnavailable),
             ready = prepare => ready?,
         };
-        let activate = async {
+        let owner = agent.owner.clone();
+        let path = agent.path.clone();
+        let device = self.target.device.clone();
+        dispatch.target = Some(activation);
+        dispatch.agent = Some(agent);
+        let nm = zbus::Proxy::new_owned(dedicated, owner,
+            "/org/freedesktop/NetworkManager", super::NM).await.map_err(|_| Failure::ServiceUnavailable)?;
+        let request = async move {
             let any_ap = zbus::ObjectPath::try_from("/").unwrap();
-            let reply = dedicated.call_method(Some(agent.owner.as_str()),
-                "/org/freedesktop/NetworkManager", Some(super::NM), "ActivateConnection",
-                &(&agent.path, &self.target.device, any_ap)).await.map_err(|_| Failure::ServiceUnavailable)?;
-            reply.body().deserialize::<OwnedObjectPath>().map_err(|_| Failure::ServiceUnavailable)
+            nm.call_method("ActivateConnection", &(&path, &device, any_ap)).await
         };
-        let outcome = tokio::select! {
+        let activate = async {
+            dispatch.pending = Some(request.boxed());
+            dispatch.receive().await
+        };
+        tokio::select! {
             biased;
             _ = self.authorization.changed() => Err(Failure::AuthRequired),
             _ = tokio::time::sleep_until(self.registration.deadline) => Err(Failure::ServiceUnavailable),
             finished = &mut result => finished.map_err(|_| Failure::ServiceUnavailable)?,
             activation = activate => {
-                match activation {
-                    Err(failure) => Err(failure),
-                    Ok(path) => {
-                        let _ = confirm.send(Ok(path));
-                        result.await.map_err(|_| Failure::ServiceUnavailable)?
-                    }
-                }
+                let _ = confirm.send(Ok(activation?));
+                result.await.map_err(|_| Failure::ServiceUnavailable)?
             }
-        };
-        agent.close().await;
-        outcome
+        }
     }
 }

@@ -5,6 +5,35 @@ pub const NAME: &str = "org.freedesktop.NetworkManager";
 pub const PATH: &str = "/org/freedesktop/NetworkManager/Settings/4";
 pub const UUID: &str = "ba90ad7e-3c6d-472d-b4cb-8d6bb0218c64";
 pub const SECURITY: &str = "802-11-wireless-security";
+
+#[cfg(feature = "secret-service")]
+pub fn deadline_after(ms: u64) -> u64 {
+    #[repr(C)]
+    struct Timespec { tv_sec: i64, tv_nsec: i64 }
+    const CLOCK_MONOTONIC: i32 = 1;
+    extern "C" {
+        fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
+    }
+    let mut time = Timespec { tv_sec: 0, tv_nsec: 0 };
+    assert_eq!(unsafe { clock_gettime(CLOCK_MONOTONIC, &mut time) }, 0);
+    time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000 + ms
+}
+
+#[cfg(feature = "secret-service")]
+pub fn no_leak(root: &std::path::Path, marker: &[u8]) {
+    let clean = |bytes: &[u8]| !bytes.windows(marker.len()).any(|v| v == marker);
+    assert!(std::env::args_os().all(|v| clean(v.as_encoded_bytes())));
+    assert!(std::env::vars_os().all(|(k, v)| clean(k.as_encoded_bytes()) && clean(v.as_encoded_bytes())));
+    for entry in std::fs::read_dir(root).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        if kind.is_file() {
+            assert!(clean(&std::fs::read(entry.path()).unwrap()));
+        } else if kind.is_dir() {
+            no_leak(&entry.path(), marker);
+        }
+    }
+}
 pub type Reply = HashMap<String, HashMap<String, OwnedVariant>>;
 
 pub struct Manager;
@@ -67,6 +96,7 @@ impl Registry {
 #[derive(Clone)]
 pub struct Device {
     pub active: std::sync::Arc<std::sync::Mutex<Option<&'static str>>>,
+    pub iface: &'static str,
     pub managed: bool,
     pub kind: u32,
 }
@@ -74,7 +104,7 @@ pub struct Device {
 #[cfg(feature = "secret-service")]
 impl Default for Device {
     fn default() -> Self {
-        Self { active: Default::default(), managed: true, kind: 2 }
+        Self { active: Default::default(), iface: "wlan0", managed: true, kind: 2 }
     }
 }
 
@@ -82,7 +112,7 @@ impl Default for Device {
 #[interface(name = "org.freedesktop.NetworkManager.Device")]
 impl Device {
     #[zbus(property)]
-    fn interface(&self) -> &str { "wlan0" }
+    fn interface(&self) -> &str { self.iface }
     #[zbus(property)]
     fn device_type(&self) -> u32 { self.kind }
     #[zbus(property)]

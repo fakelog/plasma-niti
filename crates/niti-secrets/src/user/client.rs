@@ -16,7 +16,7 @@ use futures::{FutureExt, Stream, StreamExt};
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use zbus::{fdo::DBusProxy, names::OwnedUniqueName, Connection, OwnedFd, OwnedObjectPath, Proxy};
 
 /// Well-known name prefix of the per-user session broker.
@@ -53,8 +53,24 @@ impl SecretFd {
     }
 }
 
-fn well_known(uid: u32) -> String {
+pub fn well_known(uid: u32) -> String {
     format!("{WELL_KNOWN_PREFIX}.u{uid}")
+}
+
+/// Absolute CLOCK_MONOTONIC milliseconds carried as the wire `Prepare` deadline.
+pub fn monotonic_ms() -> Result<u64, Failure> {
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let secs = u64::try_from(ts.tv_sec).map_err(|_| Failure::ServiceUnavailable)?;
+    let nanos = u64::try_from(ts.tv_nsec).map_err(|_| Failure::ServiceUnavailable)?;
+    Ok(secs * 1000 + nanos / 1_000_000)
+}
+
+/// Absolute CLOCK_MONOTONIC as a `Duration`, for broker-side deadline math.
+pub fn monotonic() -> Result<std::time::Duration, Failure> {
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    let secs = u64::try_from(ts.tv_sec).map_err(|_| Failure::ServiceUnavailable)?;
+    let nanos = u64::try_from(ts.tv_nsec).map_err(|_| Failure::ServiceUnavailable)?;
+    Ok(std::time::Duration::from_secs(secs) + std::time::Duration::from_nanos(nanos))
 }
 
 fn unavailable(_: zbus::Error) -> Failure {
@@ -72,17 +88,15 @@ fn fdo_failure(err: zbus::fdo::Error) -> Failure {
 
 type Watch = std::sync::Mutex<Pin<Box<dyn Stream<Item = ()> + Send>>>;
 
-/// Drain observations already queued for the watched name. A stream that ended
-/// means the bus connection lost its watch: the owner can no longer be trusted.
-fn drain(changes: &Watch) -> Result<(), Failure> {
+/// Latch the first ownership change, including release and reacquisition
+/// by the same unique connection. An ended watch also fails closed.
+fn check_generation(changes: &Watch) -> Result<(), Failure> {
     let mut changes = changes.lock().unwrap_or_else(|e| e.into_inner());
-    loop {
-        match changes.next().now_or_never() {
-            Some(Some(())) => continue,
-            Some(None) => return Err(Failure::AuthRequired),
-            None => return Ok(()),
-        }
+    if changes.next().now_or_never().is_some() {
+        *changes = Box::pin(futures::stream::empty());
+        return Err(Failure::AuthRequired);
     }
+    Ok(())
 }
 
 /// Maps the broker's typed D-Bus errors onto the crate's `Failure` space.
@@ -103,6 +117,11 @@ pub fn map_error(err: zbus::Error) -> Failure {
             if name.as_str() == "org.niti.UserWifi1.Error.Cancelled" =>
         {
             Failure::Cancelled
+        }
+        zbus::Error::MethodError(name, _, _)
+            if name.as_str() == "org.niti.UserWifi1.Error.InvalidArg" =>
+        {
+            Failure::InvalidArg
         }
         zbus::Error::MethodError(name, _, _)
             if name.as_str() == "org.niti.UserWifi1.Error.Unavailable"
@@ -160,6 +179,14 @@ impl SessionBroker {
         let bus = bus.clone();
         let unique = bus.unique_name().ok_or(Failure::AuthRequired)?;
         let dbus = DBusProxy::new(&bus).await.map_err(unavailable)?;
+        let name = well_known(uid);
+        let broker_changes = dbus.receive_name_owner_changed_with_args(&[(0, name.as_str())])
+            .await.map_err(unavailable)?;
+        let daemon_changes = dbus.receive_name_owner_changed_with_args(&[(0, DAEMON)])
+            .await.map_err(unavailable)?;
+        let changes: Watch = Mutex::new(Box::pin(futures::stream::select(
+            broker_changes.map(|_| ()), daemon_changes.map(|_| ()),
+        )));
         let daemon_owner: OwnedUniqueName = dbus
             .get_name_owner(DAEMON.try_into().unwrap())
             .await
@@ -174,7 +201,6 @@ impl SessionBroker {
         if self_uid != daemon_uid {
             return Err(Failure::AuthRequired);
         }
-        let name = well_known(uid);
         let owner: OwnedUniqueName = dbus
             .get_name_owner(name.as_str().try_into().unwrap())
             .await
@@ -186,17 +212,7 @@ impl SessionBroker {
         if owner_uid != uid {
             return Err(Failure::AuthRequired);
         }
-        let mut changes: Pin<Box<dyn Stream<Item = ()> + Send>> = Box::pin(
-            dbus.receive_name_owner_changed_with_args(&[(0, name.as_str())])
-                .await
-                .map_err(unavailable)?
-                .map(|_| ()),
-        );
-        // Drain stale observations already queued for the name — its own
-        // acquisition may be delivered after this subscription — before
-        // binding.
-        let changes = Mutex::new(changes);
-        drain(&changes)?;
+        check_generation(&changes)?;
         Ok(Self {
             bus,
             uid,
@@ -211,13 +227,19 @@ impl SessionBroker {
         self.owner.as_str()
     }
 
+    /// Watch both well-known names while the daemon queues the Connected commit.
+    pub async fn invalidated(&self) {
+        std::future::poll_fn(|cx| {
+            let mut stream = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+            stream.as_mut().poll_next(cx).map(|_| {
+                *stream = Box::pin(futures::stream::empty());
+            })
+        }).await
+    }
+
     /// Fail the call when the well-known name's owner was lost or replaced.
-    ///
-    /// Queued observations are drained, then the live owner is re-verified, so
-    /// a retained stale observation of the broker's own acquisition cannot
-    /// masquerade as owner loss.
-    async fn check(&self) -> Result<(), Failure> {
-        drain(&self.changes)?;
+    pub async fn check_owner(&self) -> Result<(), Failure> {
+        check_generation(&self.changes)?;
         let dbus = DBusProxy::new(&self.bus).await.map_err(unavailable)?;
         let current: OwnedUniqueName = dbus
             .get_name_owner(well_known(self.uid).as_str().try_into().unwrap())
@@ -226,7 +248,7 @@ impl SessionBroker {
         if current.as_str() != self.owner.as_str() {
             return Err(Failure::AuthRequired);
         }
-        Ok(())
+        check_generation(&self.changes)
     }
 
     async fn wifi(&self) -> zbus::Result<Proxy<'_>> {
@@ -244,9 +266,17 @@ impl SessionBroker {
     }
 
     /// `org.niti.UserWifi1.Prepare`: publish the daemon's policy decision for
-    /// an existing profile. The returned slot and the deadline (now + ttl_ms)
-    /// feed the later `open`/`run` calls. Only one operation is admitted at a
-    /// time; a second concurrent `prepare` reports [`Failure::ServiceUnavailable`].
+    /// an existing profile. The returned slot and the client-side deadline
+    /// (the caller's own `deadline`, never extended) feed the later
+    /// `open`/`run` calls. Only one operation is admitted at a time; a second
+    /// concurrent `prepare` reports [`Failure::ServiceUnavailable`].
+    ///
+    /// `deadline` is the daemon-sided monotonic deadline. The wire carries
+    /// CLOCK_MONOTONIC milliseconds sampled once from the destination clock so
+    /// scheduling delay can only shorten the lease; the broker treats the
+    /// value as its own monotonic expiry. The client-side deadline kept for
+    /// `open` is the caller's `deadline` itself: no second clock sample and no
+    /// transport delay can extend it past what the daemon requested.
     pub async fn prepare(
         &self,
         operation_id: &str,
@@ -254,15 +284,21 @@ impl SessionBroker {
         uuid: &str,
         ssid: &str,
         device: OwnedObjectPath,
-        ttl_ms: u64,
+        nm_owner: &str,
+        profile: OwnedObjectPath,
+        interface: &str,
+        deadline: tokio::time::Instant,
     ) -> Result<u64, Failure> {
-        self.check().await?;
         if operation_id.is_empty()
             || initiator.is_empty()
             || uuid.is_empty()
             || ssid.is_empty()
+            || ssid.len() > 32
+            || ssid.contains('\0')
             || device.as_str() == "/"
-            || ttl_ms == 0
+            || zbus::names::UniqueName::try_from(nm_owner).is_err()
+            || profile.as_str() == "/"
+            || !super::network_manager::valid_interface(interface)
         {
             return Err(Failure::InvalidArg);
         }
@@ -271,6 +307,7 @@ impl SessionBroker {
         // contract admits only a unique name (§6.1).
         let unique =
             zbus::names::UniqueName::try_from(initiator).map_err(|_| Failure::InvalidArg)?;
+        self.check_owner().await?;
         let dbus = DBusProxy::new(&self.bus).await.map_err(unavailable)?;
         let initiator_uid: u32 = dbus
             .get_connection_unix_user(unique.into())
@@ -279,50 +316,80 @@ impl SessionBroker {
         if initiator_uid != self.uid {
             return Err(Failure::AuthRequired);
         }
-        let deadline = Instant::now()
-            .checked_add(Duration::from_millis(ttl_ms))
-            .ok_or(Failure::InvalidArg)?;
+        // Sample the destination clock once (single CLOCK_MONOTONIC read) so
+        // scheduling delay can only shorten the wire lease.
+        let clock_ms = monotonic_ms()?;
+        let remaining = deadline.checked_duration_since(tokio::time::Instant::now())
+            .filter(|d| !d.is_zero()).ok_or(Failure::ServiceUnavailable)?;
+        let remaining_ms = u64::try_from(remaining.as_millis()).ok().ok_or(Failure::InvalidArg)?;
+        let deadline_ms = clock_ms.checked_add(remaining_ms).ok_or(Failure::InvalidArg)?;
         let slot: u64 = self
             .wifi()
             .await
             .map_err(map_error)?
             .call(
                 "Prepare",
-                &(operation_id, initiator, uuid, ssid, device, ttl_ms),
+                &(operation_id, initiator, uuid, ssid, device, nm_owner, profile, interface, deadline_ms),
             )
             .await
             .map_err(map_error)?;
-        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = Some(deadline);
+        // Keep the daemon's own deadline for `open`: a second sample or the
+        // broker round trip could only move it later than the expiry the
+        // broker actually honors, so the caller's bound is stored verbatim.
+        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = Some(deadline.into_std());
         Ok(slot)
     }
 
     /// `org.niti.UserWifi1.Run`: start waiting for `Open` and apply the
     /// operation once. Ordering of `open` and `run` is free; the broker's
-    /// deadline covers both.
-    pub async fn run(&self, slot: u64, operation_id: &str) -> Result<(), Failure> {
-        self.check().await?;
+    /// deadline covers both. The returned receipt is the broker's `Run`
+    /// reply: an active-connection object path on success, or a `Failure`
+    /// mapped through `map_error`.
+    pub async fn run(&self, slot: u64, operation_id: &str) -> Result<zbus::OwnedObjectPath, Failure> {
+        self.check_owner().await?;
         let wifi = self.wifi().await.map_err(map_error)?;
-        wifi.call("Run", &(slot, operation_id))
+        let receipt: zbus::OwnedObjectPath = wifi
+            .call("Run", &(slot, operation_id))
             .await
-            .map_err(map_error)
+            .map_err(map_error)?;
+        if receipt.as_str() == "/" {
+            return Err(Failure::ServiceUnavailable);
+        }
+        Ok(receipt)
     }
 
     /// `org.niti.UserWifi1.Cancel`: revoke an unfinished admission. A later
     /// call with the same slot and operation id is denied.
     pub async fn cancel(&self, slot: u64, operation_id: &str) -> Result<(), Failure> {
-        self.check().await?;
+        self.check_owner().await?;
         let wifi = self.wifi().await.map_err(map_error)?;
         wifi.call("Cancel", &(slot, operation_id))
             .await
             .map_err(map_error)
     }
 
+    /// Release the stage after Connected without authorizing persistence.
+    pub async fn discard(&self, slot: u64, id: &str, receipt: &OwnedObjectPath) -> Result<(), Failure> {
+        self.check_owner().await?;
+        self.wifi().await.map_err(map_error)?
+            .call("Discard", &(slot, id, receipt)).await.map_err(map_error)
+    }
+
+    /// Only the daemon that committed Connected may consume this exact receipt.
+    pub async fn save(&self, slot: u64, operation_id: &str, receipt: &OwnedObjectPath) -> Result<(), Failure> {
+        self.check_owner().await?;
+        let wifi = self.wifi().await.map_err(map_error)?;
+        // Even after expiry the broker must consume the terminal decision for this receipt.
+        wifi.call::<_, _, ()>("Save", &(slot, operation_id, receipt)).await.map_err(map_error)
+    }
+
+
     /// `org.niti.UserSecret1.Open`: take the write end of the channel for
     /// `slot`/`operation_id`. The daemon writes the secret and forwards the
     /// descriptor to the initiator; it never reads it. The returned deadline is
     /// the `prepare` ttl; the broker stops honoring the channel after it.
     pub async fn open(&self, slot: u64, operation_id: &str) -> Result<SecretFd, Failure> {
-        self.check().await?;
+        self.check_owner().await?;
         let deadline = *self.deadline.lock().unwrap_or_else(|e| e.into_inner());
         let deadline = deadline.ok_or(Failure::AuthRequired)?;
         let fd: OwnedFd = self

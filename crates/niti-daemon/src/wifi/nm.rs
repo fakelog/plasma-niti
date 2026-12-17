@@ -1,8 +1,9 @@
 //! NetworkManager adapter for the Wi-Fi provider boundary. Read-only except for
 //! the explicit disconnect; no secret ever crosses this module.
 
-use super::provider::{NetworkProvider, WifiTarget};
+use super::provider::{DisconnectFailure, LinkState, NetworkProvider, Ownership, WifiTarget};
 use async_trait::async_trait;
+use futures::StreamExt;
 use niti_core::ApiError;
 use std::collections::HashMap;
 use zbus::{
@@ -16,17 +17,121 @@ const DEVICE: &str = "org.freedesktop.NetworkManager.Device";
 const SETTINGS_IFACE: &str = "org.freedesktop.NetworkManager.Settings";
 const CONNECTION: &str = "org.freedesktop.NetworkManager.Settings.Connection";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
-const NETWORKD: &str = "org.freedesktop.network1";
-const LINK: &str = "org.freedesktop.network1.Link";
-const IWD: &str = "net.connman.iwd";
-const WPA: &str = "fi.w1.wpa_supplicant1";
-const MODEM_MANAGER: &str = "org.freedesktop.ModemManager1";
 const WIFI_DEVICE: u32 = 2;
+const DEVICE_DISCONNECTED: u32 = 30;
 const DEVICE_ACTIVATED: u32 = 100;
 const ACTIVE_CONNECTION_ACTIVATED: u32 = 2;
 const ACTIVE_CONNECTION: &str = "org.freedesktop.NetworkManager.Connection.Active";
 const SECURITY: &str = "802-11-wireless-security";
+// Activation object life cycle states. Only a gone or fully deactivated
+// activation object is terminal proof; a settled device observation is not.
+const ACTIVE_CONNECTION_DEACTIVATED: u32 = 4;
 type Settings = HashMap<String, HashMap<String, OwnedVariant>>;
+
+fn unavailable(_: zbus::Error) -> ApiError {
+    ApiError::ServiceUnavailable
+}
+
+fn object_gone(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::MethodError(name, _, _) => matches!(
+            name.as_str(),
+            "org.freedesktop.DBus.Error.UnknownObject"
+        ),
+        zbus::Error::FDO(err) => matches!(
+            &**err,
+            zbus::fdo::Error::UnknownObject(_)
+        ),
+        _ => false,
+    }
+}
+
+async fn provider_updates(
+    connection: &Connection,
+    owner: &OwnedUniqueName,
+) -> Result<futures::stream::BoxStream<'static, ()>, ApiError> {
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(owner.clone())
+        .build()
+        .map_err(unavailable)?;
+    let signals = zbus::MessageStream::for_match_rule(rule, connection, None)
+        .await
+        .map_err(unavailable)?;
+    let updates = signals.filter_map(|event| {
+        let relevant = event.is_ok_and(|message| {
+            matches!(
+                message.header().member().map(|m| m.as_str()),
+                Some(
+                    "PropertiesChanged"
+                        | "StateChanged"
+                        | "InterfacesAdded"
+                        | "InterfacesRemoved"
+                        | "InterfaceAdded"
+                        | "InterfaceRemoved"
+                        | "LinkNew"
+                        | "LinkRemoved"
+                        | "DeviceAdded"
+                        | "DeviceRemoved"
+                        | "NewConnection"
+                        | "Updated"
+                        | "Removed"
+                )
+            )
+        });
+        std::future::ready(relevant.then_some(()))
+    });
+    Ok(updates.boxed())
+}
+
+async fn watch_properties(
+    watch: &Ownership,
+    proxy: &Proxy<'static>,
+    interface: &'static str,
+    keys: &'static [&'static str],
+) -> Result<(), ApiError> {
+    let updates = proxy
+        .receive_signal("PropertiesChanged")
+        .await
+        .map_err(unavailable)?;
+    watch.watch(
+        updates
+            .filter_map(move |message| {
+                type Update = (String, HashMap<String, OwnedVariant>, Vec<String>);
+                let invalid = match message.body().deserialize::<Update>() {
+                    Ok((name, values, removed)) => {
+                        name == interface
+                            && values
+                                .keys()
+                                .chain(&removed)
+                                .any(|k| keys.contains(&k.as_str()))
+                    }
+                    Err(_) => true,
+                };
+                std::future::ready(invalid.then_some(()))
+            })
+            .boxed(),
+    );
+    Ok(())
+}
+
+async fn watch_signals(
+    watch: &Ownership,
+    proxy: &Proxy<'static>,
+    signals: &[&'static str],
+) -> Result<(), ApiError> {
+    for &signal in signals {
+        watch.watch(
+            proxy
+                .receive_signal(signal)
+                .await
+                .map_err(unavailable)?
+                .map(|_| ())
+                .boxed(),
+        );
+    }
+    Ok(())
+}
 
 pub struct NetworkManager {
     bus: Connection,
@@ -55,110 +160,34 @@ impl NetworkManager {
     }
 
     /// ADR 0008: NetworkManager exclusively owns the interface right now.
-    async fn exclusive_owner(&self, link: &str) -> Result<OwnedUniqueName, ApiError> {
+    async fn exclusive_owner(&self, link: &str) -> Result<(OwnedUniqueName, Ownership), ApiError> {
+        let (nm, mut watch) = self.watch_owner().await?;
+        let (snapshot, changes) =
+            niti_secrets::user::network_manager::ownership::observe(&self.bus, link)
+                .await
+                .map_err(|failure| match failure {
+                    niti_secrets::Failure::AuthRequired => ApiError::Conflict,
+                    other => super::failure_error(other),
+                })?;
+        watch.snapshot = Some(snapshot);
+        watch.watch(changes);
+        watch.check()?;
+        Ok((nm, watch))
+    }
+
+    async fn watch_owner(&self) -> Result<(OwnedUniqueName, Ownership), ApiError> {
         let bus = DBusProxy::new(&self.bus)
             .await
             .map_err(|_| ApiError::ServiceUnavailable)?;
-        let nm = owner(&bus, NM).await?.ok_or(ApiError::ServiceUnavailable)?;
-        if let Some(networkd) = owner(&bus, NETWORKD).await? {
-            let manager = Proxy::new_owned(
-                self.bus.clone(),
-                networkd.clone(),
-                "/org/freedesktop/network1",
-                "org.freedesktop.network1.Manager",
-            )
+        let watch = Ownership::default();
+        let changes = bus
+            .receive_name_owner_changed_with_args(&[(0, NM)])
             .await
-            .map_err(|_| ApiError::ServiceUnavailable)?;
-            let links: Vec<(i32, String, OwnedObjectPath)> =
-                manager
-                    .call("ListLinks", &())
-                    .await
-                    .map_err(|_| ApiError::ServiceUnavailable)?;
-            let matching: Vec<OwnedObjectPath> = links
-                .into_iter()
-                .filter(|(_, name, _)| name == link)
-                .map(|(_, _, path)| path)
-                .collect();
-            if matching.len() > 1 {
-                return Err(ApiError::Conflict);
-            }
-            for path in matching {
-                let props = Proxy::new_owned(self.bus.clone(), networkd.clone(), path, PROPERTIES)
-                    .await
-                    .map_err(|_| ApiError::ServiceUnavailable)?;
-                let state: OwnedVariant = props
-                    .call("Get", &(LINK, "AdministrativeState"))
-                    .await
-                    .map_err(|_| ApiError::ServiceUnavailable)?;
-                if state.downcast_ref::<&str>().ok() != Some("unmanaged") {
-                    return Err(ApiError::Conflict);
-                }
-            }
-        }
-        if let Some(iwd) = owner(&bus, IWD).await? {
-            let objects: HashMap<OwnedObjectPath, Settings> = self
-                .bus
-                .call_method(
-                    Some(iwd.as_str()),
-                    "/",
-                    Some("org.freedesktop.DBus.ObjectManager"),
-                    "GetManagedObjects",
-                    &(),
-                )
-                .await
-                .map_err(|_| ApiError::ServiceUnavailable)?
-                .body()
-                .deserialize()
-                .map_err(|_| ApiError::ServiceUnavailable)?;
-            for interfaces in objects.values() {
-                if let Some(device) = interfaces.get("net.connman.iwd.Device") {
-                    let name = device
-                        .get("Name")
-                        .and_then(|value| value.downcast_ref::<&str>().ok())
-                        .filter(|name| !name.is_empty())
-                        .ok_or(ApiError::ServiceUnavailable)?;
-                    if name == link {
-                        return Err(ApiError::Conflict);
-                    }
-                }
-            }
-        }
-        for (name, interface, property) in [
-            (WPA, "fi.w1.wpa_supplicant1.Interface", "Ifname"),
-            (MODEM_MANAGER, "org.freedesktop.ModemManager1.Modem", "Device"),
-        ] {
-            if let Some(service) = owner(&bus, name).await? {
-                let objects: HashMap<OwnedObjectPath, Settings> = self
-                    .bus
-                    .call_method(
-                        Some(service.as_str()),
-                        "/",
-                        Some("org.freedesktop.DBus.ObjectManager"),
-                        "GetManagedObjects",
-                        &(),
-                    )
-                    .await
-                    .map_err(|_| ApiError::ServiceUnavailable)?
-                    .body()
-                    .deserialize()
-                    .map_err(|_| ApiError::ServiceUnavailable)?;
-                for interfaces in objects.values() {
-                    if let Some(object) = interfaces.get(interface) {
-                        if let Some(value) = object.get(property) {
-                            let value = value
-                                .downcast_ref::<&str>()
-                                .ok()
-                                .filter(|value| !value.is_empty())
-                                .ok_or(ApiError::ServiceUnavailable)?;
-                            if value == link {
-                                return Err(ApiError::Conflict);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(nm)
+            .map_err(unavailable)?;
+        watch.watch(changes.map(|_| ()).boxed());
+        let nm = owner(&bus, NM).await?.ok_or(ApiError::ServiceUnavailable)?;
+        watch.check()?;
+        Ok((nm, watch))
     }
 
     async fn property(
@@ -177,23 +206,41 @@ impl NetworkManager {
             .map_err(|_| ApiError::ServiceUnavailable)
     }
 
-    async fn device(&self, nm: &OwnedUniqueName, link: &str) -> Result<OwnedObjectPath, ApiError> {
+    async fn device(
+        &self,
+        nm: &OwnedUniqueName,
+        link: &str,
+        watch: &Ownership,
+    ) -> Result<OwnedObjectPath, ApiError> {
         let manager = Proxy::new_owned(self.bus.clone(), nm.clone(), NM_PATH, NM)
             .await
             .map_err(|_| ApiError::ServiceUnavailable)?;
+        watch_signals(watch, &manager, &["DeviceAdded", "DeviceRemoved"]).await?;
         let devices: Vec<OwnedObjectPath> = manager
             .call("GetDevices", &())
             .await
             .map_err(|_| ApiError::ServiceUnavailable)?;
+        let mut matching = None;
         for path in devices {
             let props = Proxy::new_owned(self.bus.clone(), nm.clone(), path.clone(), PROPERTIES)
                 .await
                 .map_err(|_| ApiError::ServiceUnavailable)?;
+            watch_properties(
+                watch,
+                &props,
+                DEVICE,
+                &["Interface", "DeviceType", "Managed"],
+            )
+            .await?;
             let iface: OwnedVariant = props
                 .call("Get", &(DEVICE, "Interface"))
                 .await
                 .map_err(|_| ApiError::ServiceUnavailable)?;
-            if iface.downcast_ref::<&str>().ok() == Some(link) {
+            if iface
+                .downcast_ref::<&str>()
+                .map_err(|_| ApiError::ServiceUnavailable)?
+                == link
+            {
                 let kind: OwnedVariant = props
                     .call("Get", &(DEVICE, "DeviceType"))
                     .await
@@ -207,30 +254,188 @@ impl NetworkManager {
                 {
                     return Err(ApiError::Conflict);
                 }
-                return Ok(path);
+                if path.as_str() == "/" || matching.replace(path).is_some() {
+                    return Err(ApiError::Conflict);
+                }
             }
         }
-        Err(ApiError::NotFound)
+        watch.check()?;
+        matching.ok_or(ApiError::NotFound)
+    }
+
+    async fn settled_active(
+        &self,
+        nm: &OwnedUniqueName,
+        device: &OwnedObjectPath,
+        watch: &Ownership,
+    ) -> Result<Option<OwnedObjectPath>, ApiError> {
+        let props = Proxy::new_owned(self.bus.clone(), nm.clone(), device.clone(), PROPERTIES)
+            .await
+            .map_err(unavailable)?;
+        watch_properties(watch, &props, DEVICE, &["State", "ActiveConnection"]).await?;
+        let state = self.property(nm, device, DEVICE, "State").await?;
+        let active = self
+            .property(nm, device, DEVICE, "ActiveConnection")
+            .await?;
+        let active = OwnedObjectPath::try_from(active).map_err(|_| ApiError::ServiceUnavailable)?;
+        watch.check()?;
+        match state.downcast_ref::<u32>().ok() {
+            Some(DEVICE_DISCONNECTED) if active.as_str() == "/" => Ok(None),
+            Some(DEVICE_ACTIVATED) if active.as_str() != "/" => Ok(Some(active)),
+            _ => Err(ApiError::ServiceUnavailable),
+        }
+    }
+
+    /// Return true only for a live, activated object matching this target.
+    /// False requires a terminal state or an absent object.
+    async fn receipt_active(
+        &self,
+        nm: &OwnedUniqueName,
+        watch: &Ownership,
+        target: &WifiTarget,
+        receipt: &OwnedObjectPath,
+    ) -> Result<bool, ApiError> {
+        if receipt.as_str() == "/" {
+            return Err(ApiError::ServiceUnavailable);
+        }
+        // The Properties interface is the only one that answers Get; the
+        // ACTIVE_CONNECTION proxy has no Get and answering UnknownMethod
+        // must not be misread as an absent object (object_gone is
+        // UnknownObject-only).
+        let active = match Proxy::new_owned(
+            self.bus.clone(),
+            nm.clone(),
+            receipt.clone(),
+            ACTIVE_CONNECTION,
+        )
+        .await
+        {
+            Ok(proxy) => proxy,
+            Err(error) if object_gone(&error) => {
+                watch.check()?;
+                return Ok(false);
+            }
+            Err(_) => return Err(ApiError::ServiceUnavailable),
+        };
+        if let Err(error) = watch_signals(&watch, &active, &["StateChanged"]).await {
+            return Err(error);
+        }
+        let props = match Proxy::new_owned(
+            self.bus.clone(),
+            nm.clone(),
+            receipt.clone(),
+            PROPERTIES,
+        )
+        .await
+        {
+            Ok(props) => props,
+            Err(error) if object_gone(&error) => {
+                watch.check()?;
+                return Ok(false);
+            }
+            Err(_) => return Err(ApiError::ServiceUnavailable),
+        };
+        if let Err(error) = watch_properties(
+            &watch,
+            &props,
+            ACTIVE_CONNECTION,
+            &["State", "Connection", "Uuid", "Devices"],
+        )
+        .await
+        {
+            return Err(error);
+        }
+        let state: Result<OwnedVariant, zbus::Error> =
+            props.call("Get", &(ACTIVE_CONNECTION, "State")).await;
+        match &state {
+            Ok(value) => match value.downcast_ref::<u32>().ok() {
+                Some(ACTIVE_CONNECTION_DEACTIVATED) => {
+                    watch.check()?;
+                    return Ok(false);
+                }
+                Some(ACTIVE_CONNECTION_ACTIVATED) => {}
+                _ => return Err(ApiError::ServiceUnavailable),
+            },
+            Err(error) if object_gone(error) => {
+                watch.check()?;
+                return Ok(false);
+            }
+            Err(_) => return Err(ApiError::ServiceUnavailable),
+        }
+        let connection: Result<OwnedVariant, zbus::Error> =
+            props.call("Get", &(ACTIVE_CONNECTION, "Connection")).await;
+        let uuid: Result<OwnedVariant, zbus::Error> =
+            props.call("Get", &(ACTIVE_CONNECTION, "Uuid")).await;
+        let devices: Result<OwnedVariant, zbus::Error> =
+            props.call("Get", &(ACTIVE_CONNECTION, "Devices")).await;
+        let connection = match connection {
+            Ok(value) => OwnedObjectPath::try_from(value).ok(),
+            Err(error) if object_gone(&error) => {
+                watch.check()?;
+                return Ok(false);
+            }
+            Err(_) => return Err(ApiError::ServiceUnavailable),
+        };
+        let uuid = match uuid {
+            Ok(value) => value.downcast_ref::<&str>().map(str::to_owned).ok(),
+            Err(error) if object_gone(&error) => {
+                watch.check()?;
+                return Ok(false);
+            }
+            Err(_) => return Err(ApiError::ServiceUnavailable),
+        };
+        let devices = match devices {
+            Ok(value) => Vec::<OwnedObjectPath>::try_from(value).ok(),
+            Err(error) if object_gone(&error) => {
+                watch.check()?;
+                return Ok(false);
+            }
+            Err(_) => return Err(ApiError::ServiceUnavailable),
+        };
+        watch.check()?;
+        if connection.as_ref() != Some(&target.profile)
+            || uuid.as_deref() != Some(target.uuid.as_str())
+            || devices.as_deref() != Some(std::slice::from_ref(&target.device))
+        {
+            return Err(ApiError::ServiceUnavailable);
+        }
+        Ok(true)
     }
 }
 
 #[async_trait]
 impl NetworkProvider for NetworkManager {
     async fn psk_profile(&self, link: &str, ssid: &str) -> Result<WifiTarget, ApiError> {
-        let nm = self.exclusive_owner(link).await?;
-        let device = self.device(&nm, link).await?;
+        let (nm, ownership) = self.exclusive_owner(link).await?;
+        let device = self.device(&nm, link, &ownership).await?;
+        let props = Proxy::new_owned(self.bus.clone(), nm.clone(), device.clone(), PROPERTIES)
+            .await
+            .map_err(unavailable)?;
+        watch_properties(&ownership, &props, DEVICE, &["AvailableConnections"]).await?;
+        let available = self
+            .property(&nm, &device, DEVICE, "AvailableConnections")
+            .await?;
+        let available = Vec::<OwnedObjectPath>::try_from(available)
+            .map_err(|_| ApiError::ServiceUnavailable)?;
         let settings = Proxy::new_owned(self.bus.clone(), nm.clone(), SETTINGS, SETTINGS_IFACE)
             .await
             .map_err(|_| ApiError::ServiceUnavailable)?;
+        watch_signals(
+            &ownership,
+            &settings,
+            &["NewConnection", "ConnectionRemoved"],
+        )
+        .await?;
         let paths: Vec<OwnedObjectPath> = settings
             .call("ListConnections", &())
             .await
             .map_err(|_| ApiError::ServiceUnavailable)?;
         let mut matches = Vec::new();
-        for path in paths {
+        for path in paths.into_iter().filter(|path| available.contains(path)) {
             let proxy = Proxy::new_owned(self.bus.clone(), nm.clone(), path.clone(), CONNECTION)
                 .await
                 .map_err(|_| ApiError::ServiceUnavailable)?;
+            watch_signals(&ownership, &proxy, &["Updated", "Removed"]).await?;
             let data: Settings = proxy
                 .call("GetSettings", &())
                 .await
@@ -239,72 +444,230 @@ impl NetworkProvider for NetworkManager {
                 matches.push((uuid, path));
             }
         }
+        ownership.check()?;
         match matches.len() {
             0 => Err(ApiError::NotFound),
             1 => {
                 let (uuid, profile) = matches.remove(0);
+                if profile.as_str() == "/" {
+                    return Err(ApiError::ServiceUnavailable);
+                }
                 Ok(WifiTarget {
+                    bus_id: self.bus.server_guid().to_string(),
+                    nm_owner: nm,
                     uuid,
                     profile,
                     device,
+                    interface: link.to_owned(),
+                    ssid: ssid.to_owned(),
+                    ownership,
                 })
             }
             _ => Err(ApiError::Conflict),
         }
     }
 
-    async fn confirm_active(&self, link: &str, target: &WifiTarget) -> Result<bool, ApiError> {
-        let nm = self.exclusive_owner(link).await?;
-        match self.device(&nm, link).await {
-            Ok(path) if path == target.device => {}
-            Ok(_) | Err(ApiError::NotFound) => return Ok(false),
-            Err(error) => return Err(error),
+    async fn confirm_active(
+        &self,
+        target: &WifiTarget,
+        receipt: &OwnedObjectPath,
+    ) -> Result<bool, ApiError> {
+        target.ownership.check()?;
+        if receipt.as_str() == "/" {
+            return Ok(false);
         }
-        let state = self
-            .property(&nm, &target.device, DEVICE, "State")
-            .await?;
+        let nm = &target.nm_owner;
+        let active_proxy = Proxy::new_owned(
+            self.bus.clone(),
+            nm.clone(),
+            receipt.clone(),
+            ACTIVE_CONNECTION,
+        )
+        .await
+        .map_err(unavailable)?;
+        watch_signals(&target.ownership, &active_proxy, &["StateChanged"]).await?;
+        for (path, interface, keys) in [
+            (&target.device, DEVICE, &["State", "ActiveConnection"][..]),
+            (
+                receipt,
+                ACTIVE_CONNECTION,
+                &["State", "Connection", "Uuid", "Devices"][..],
+            ),
+        ] {
+            let props = Proxy::new_owned(self.bus.clone(), nm.clone(), path.clone(), PROPERTIES)
+                .await
+                .map_err(unavailable)?;
+            watch_properties(&target.ownership, &props, interface, keys).await?;
+        }
+        let current = self.psk_profile(&target.interface, &target.ssid).await?;
+        if current.nm_owner != *nm
+            || current.device != target.device
+            || current.profile != target.profile
+            || current.uuid != target.uuid
+            || current.ownership.snapshot != target.ownership.snapshot
+        {
+            return Ok(false);
+        }
+        let state = self.property(nm, &target.device, DEVICE, "State").await?;
         if state.downcast_ref::<u32>().ok() != Some(DEVICE_ACTIVATED) {
             return Ok(false);
         }
         let active = self
-            .property(&nm, &target.device, DEVICE, "ActiveConnection")
+            .property(nm, &target.device, DEVICE, "ActiveConnection")
             .await?;
         let Ok(active) = OwnedObjectPath::try_from(active) else {
             return Ok(false);
         };
-        if active.as_str() == "/" {
+        if &active != receipt {
             return Ok(false);
         }
         let connection = self
-            .property(&nm, &active, ACTIVE_CONNECTION, "Connection")
+            .property(nm, receipt, ACTIVE_CONNECTION, "Connection")
             .await?;
         let uuid = self
-            .property(&nm, &active, ACTIVE_CONNECTION, "Uuid")
+            .property(nm, receipt, ACTIVE_CONNECTION, "Uuid")
             .await?;
         let devices = self
-            .property(&nm, &active, ACTIVE_CONNECTION, "Devices")
+            .property(nm, receipt, ACTIVE_CONNECTION, "Devices")
             .await?;
         let state = self
-            .property(&nm, &active, ACTIVE_CONNECTION, "State")
+            .property(nm, receipt, ACTIVE_CONNECTION, "State")
             .await?;
         let connection = OwnedObjectPath::try_from(connection).ok();
         let devices = Vec::<OwnedObjectPath>::try_from(devices).ok();
-        Ok(state.downcast_ref::<u32>().ok() == Some(ACTIVE_CONNECTION_ACTIVATED)
-            && connection.as_ref() == Some(&target.profile)
-            && uuid.downcast_ref::<&str>().ok() == Some(target.uuid.as_str())
-            && devices.as_deref() == Some(std::slice::from_ref(&target.device)))
+        target.ownership.check()?;
+        Ok(
+            state.downcast_ref::<u32>().ok() == Some(ACTIVE_CONNECTION_ACTIVATED)
+                && connection.as_ref() == Some(&target.profile)
+                && uuid.downcast_ref::<&str>().ok() == Some(target.uuid.as_str())
+                && devices.as_deref() == Some(std::slice::from_ref(&target.device)),
+        )
     }
 
-    async fn disconnect(&self, link: &str) -> Result<(), ApiError> {
-        let nm = self.exclusive_owner(link).await?;
-        let device = self.device(&nm, link).await?;
+    async fn confirm_cleanup(
+        &self,
+        target: &WifiTarget,
+        receipt: Option<&OwnedObjectPath>,
+        observed: &mut Option<OwnedObjectPath>,
+    ) -> Result<(), ApiError> {
+        let (nm, watch) = self.watch_owner().await?;
+        if nm != target.nm_owner
+            || self.device(&nm, &target.interface, &watch).await? != target.device
+        {
+            return Err(ApiError::ServiceUnavailable);
+        }
+        let current = self.settled_active(&nm, &target.device, &watch).await?;
+        if let Some(receipt) = receipt {
+            if current.as_ref() == Some(receipt)
+                || self.receipt_active(&nm, &watch, target, receipt).await?
+            {
+                return Err(ApiError::ServiceUnavailable);
+            }
+        } else if let Some(active) = current {
+            // Do not infer ownership or issue a disconnect. Require a complete
+            // matching activation followed by terminal evidence on this bus.
+            if observed.is_none() && self.receipt_active(&nm, &watch, target, &active).await? {
+                *observed = Some(active);
+            }
+            return Err(ApiError::ServiceUnavailable);
+        } else {
+            let previous = observed.as_ref().ok_or(ApiError::ServiceUnavailable)?;
+            if self.receipt_active(&nm, &watch, target, previous).await? {
+                return Err(ApiError::ServiceUnavailable);
+            }
+        }
+        watch.check()
+    }
+
+    async fn settled_cleanup(
+        &self,
+        target: &WifiTarget,
+        receipt: Option<&OwnedObjectPath>,
+    ) -> Result<(), ApiError> {
+        if receipt.is_some() {
+            return self.confirm_cleanup(target, receipt, &mut None).await;
+        }
+        let (nm, watch) = self.watch_owner().await?;
+        if nm != target.nm_owner
+            || self.device(&nm, &target.interface, &watch).await? != target.device
+        {
+            return Err(ApiError::ServiceUnavailable);
+        }
+        self.settled_active(&nm, &target.device, &watch)
+            .await
+            .map(|_| ())
+    }
+
+    async fn disconnect(&self, link: &str) -> Result<(), DisconnectFailure> {
+        let (nm, watch) = self.exclusive_owner(link).await?;
+        let device = self.device(&nm, link, &watch).await?;
         let proxy = Proxy::new_owned(self.bus.clone(), nm, device, DEVICE)
             .await
             .map_err(|_| ApiError::ServiceUnavailable)?;
+        watch.check()?;
         proxy
             .call::<_, _, ()>("Disconnect", &())
             .await
-            .map_err(|_| ApiError::ServiceUnavailable)
+            .map_err(|err| {
+                // Only documented definitive NetworkManager verdicts about
+                // this exact device/activation are a refusal. UnknownMethod
+                // and a generic Failed are ambiguous (the call may not have
+                // reached the provider, or its outcome is unclassified);
+                // transport and name-owner outcomes stay indeterminate.
+                let definitive = matches!(&err, zbus::Error::MethodError(name, _, _)
+                    if matches!(name.as_str(),
+                        "org.freedesktop.NetworkManager.PermissionDenied"
+                            | "org.freedesktop.NetworkManager.ConnectionNotAvailable"
+                            | "org.freedesktop.NetworkManager.UnknownDevice"
+                            | "org.freedesktop.NetworkManager.Device.NotActive"
+                            | "org.freedesktop.NetworkManager.Device.NotAllowed"
+                            | "org.freedesktop.NetworkManager.Device.InvalidConnection"
+                    ));
+                if definitive {
+                    DisconnectFailure::Refused(ApiError::ServiceUnavailable)
+                } else {
+                    DisconnectFailure::Indeterminate
+                }
+            })
+    }
+
+    async fn link_state(
+        &self,
+        link: &str,
+        ssid: &str,
+    ) -> Result<(WifiTarget, LinkState), ApiError> {
+        let target = self.psk_profile(link, ssid).await?;
+        let active = self
+            .settled_active(&target.nm_owner, &target.device, &target.ownership)
+            .await?;
+        let state = match active {
+            None => LinkState::Disconnected,
+            Some(active) if self.confirm_active(&target, &active).await? => LinkState::Connected,
+            Some(_) => return Err(ApiError::ServiceUnavailable),
+        };
+        Ok((target, state))
+    }
+
+    async fn recovery_changes(&self) -> Result<futures::stream::BoxStream<'static, ()>, ApiError> {
+        let bus = DBusProxy::new(&self.bus).await.map_err(unavailable)?;
+        let mut changes = futures::stream::SelectAll::new();
+        for name in [
+            NM,
+            "org.freedesktop.network1",
+            "net.connman.iwd",
+            "fi.w1.wpa_supplicant1",
+            "org.freedesktop.ModemManager1",
+        ] {
+            let names = bus
+                .receive_name_owner_changed_with_args(&[(0, name)])
+                .await
+                .map_err(unavailable)?;
+            changes.push(names.map(|_| ()).boxed());
+            if let Some(name) = owner(&bus, name).await? {
+                changes.push(provider_updates(&self.bus, &name).await?);
+            }
+        }
+        Ok(changes.boxed())
     }
 }
 
@@ -365,7 +728,10 @@ mod tests {
             );
         }
         let mut security = HashMap::new();
-        security.insert("key-mgmt".to_string(), OwnedVariant::from(Str::from("wpa-psk")));
+        security.insert(
+            "key-mgmt".to_string(),
+            OwnedVariant::from(Str::from("wpa-psk")),
+        );
         security.insert("psk-flags".to_string(), OwnedVariant::from(1u32));
         HashMap::from([
             ("connection".to_string(), connection),
@@ -388,8 +754,14 @@ mod tests {
             is_psk_profile(&profile(Some("wlan0")), "Lab", "wlan0").as_deref(),
             Some("uuid-1")
         );
-        assert_eq!(is_psk_profile(&profile(Some("wlan1")), "Lab", "wlan0"), None);
-        assert_eq!(is_psk_profile(&profile(Some("wlan0")), "lab", "wlan0"), None);
+        assert_eq!(
+            is_psk_profile(&profile(Some("wlan1")), "Lab", "wlan0"),
+            None
+        );
+        assert_eq!(
+            is_psk_profile(&profile(Some("wlan0")), "lab", "wlan0"),
+            None
+        );
     }
 
     #[test]
@@ -397,8 +769,16 @@ mod tests {
         for (group, key, value) in [
             (SECURITY, "psk-flags", OwnedVariant::from(0u32)),
             (SECURITY, "psk-flags", OwnedVariant::from(2u32)),
-            (SECURITY, "key-mgmt", OwnedVariant::from(Str::from("wpa-eap"))),
-            ("connection", "type", OwnedVariant::from(Str::from("802-3-ethernet"))),
+            (
+                SECURITY,
+                "key-mgmt",
+                OwnedVariant::from(Str::from("wpa-eap")),
+            ),
+            (
+                "connection",
+                "type",
+                OwnedVariant::from(Str::from("802-3-ethernet")),
+            ),
         ] {
             let mut data = profile(Some("wlan0"));
             data.get_mut(group).unwrap().insert(key.to_string(), value);

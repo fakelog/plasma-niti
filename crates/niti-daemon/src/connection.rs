@@ -28,7 +28,7 @@ struct Target {
     link: String,
     profile: Option<ProfileId>,
     registration: Option<Registration>,
-    cancel: tokio::sync::oneshot::Sender<()>,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 pub(crate) struct Preparation {
@@ -69,7 +69,7 @@ impl Registry {
             link: link.to_owned(),
             profile: Some(profile.id.clone()),
             registration: None,
-            cancel,
+            cancel: Some(cancel),
         };
         if !started.changed {
             // A replay may recover a cancellation target, never a credential grant.
@@ -99,19 +99,78 @@ impl Registry {
         Ok(Some(Preparation { admission, cancelled }))
     }
 
-    pub(crate) async fn hold_wifi(&self, link: &str, operation: &OperationId) -> tokio::sync::oneshot::Receiver<()> {
+    pub(crate) async fn start_wifi(
+        &self,
+        api: &DaemonApi,
+        target: &crate::wifi::provider::WifiTarget,
+        operation: &OperationId,
+        deadline: tokio::time::Instant,
+    ) -> niti_core::WifiResult<Option<tokio::sync::oneshot::Receiver<()>>> {
+        let mut targets = self.targets.lock().await;
+        target.ownership.check()?;
+        let started = api.start_wifi_connect_targeted_until(
+            &target.interface, &target.ssid, operation, deadline, &target.identity(),
+        ).await?;
+        if !started.changed {
+            return Ok(None);
+        }
         let (cancel, cancelled) = tokio::sync::oneshot::channel();
-        self.targets.lock().await.insert(operation.to_string(), Target {
-            link: link.to_owned(),
+        targets.insert(operation.to_string(), Target {
+            link: target.interface.clone(),
             profile: None,
             registration: None,
-            cancel,
+            cancel: Some(cancel),
         });
-        cancelled
+        Ok(Some(cancelled))
     }
 
-    pub(crate) async fn release(&self, operation: &OperationId) {
-        self.targets.lock().await.remove(operation.as_str());
+    pub(crate) async fn advance_wifi(
+        &self,
+        api: &DaemonApi,
+        target: &crate::wifi::provider::WifiTarget,
+        operation: &OperationId,
+        state: ConnectionState,
+    ) -> niti_core::Result<()> {
+        let mut targets = self.targets.lock().await;
+        let entry = targets.get(operation.as_str()).ok_or(ApiError::Cancelled)?;
+        if entry.cancel.is_none() {
+            return Err(ApiError::Cancelled);
+        }
+        let advanced = tokio::select! {
+            biased;
+            _ = target.ownership.invalidated() => return Err(ApiError::Conflict),
+            result = api.state().advance_state(&target.interface, state, operation) => result?,
+        };
+        if !advanced.changed || advanced.state != state {
+            return Err(ApiError::ServiceUnavailable);
+        }
+        if state == ConnectionState::Connected {
+            targets.remove(operation.as_str());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn rollback_wifi(
+        &self,
+        api: &DaemonApi,
+        operation: &OperationId,
+        target: &crate::wifi::provider::WifiTarget,
+        receipt: Option<&zbus::OwnedObjectPath>,
+        failure: ApiError,
+    ) -> niti_core::Result<()> {
+        let mut targets = self.targets.lock().await;
+        let entry = targets.get(operation.as_str()).ok_or(ApiError::ServiceUnavailable)?;
+        let outcome = if entry.cancel.is_none() { ApiError::Cancelled } else { failure };
+        // Cancellation or a transient write failure may have interrupted
+        // journaling immediately after Run returned its exact receipt.
+        if let Some(path) = receipt {
+            api.note_wifi_connect_receipt(operation, path.as_str()).await?;
+        }
+        api.state().finish_wifi_rollback(
+            operation, &target.identity(), receipt.map(|path| path.as_str()), outcome,
+        ).await?;
+        targets.remove(operation.as_str());
+        Ok(())
     }
 
     pub(crate) async fn finish_credentials(&self, id: &OperationId) -> bool {
@@ -624,18 +683,41 @@ impl ConnectionApi {
         operation_id: &str,
     ) -> Result<(Dictionary, bool, Option<niti_core::ProfileId>)> {
         let mut targets = self.cancellation_registry.targets.lock().await;
+        let operation = OperationId::from_string(operation_id.to_owned());
+        let wifi = match targets.get_mut(operation_id) {
+            Some(target) if target.profile.is_none() => {
+                Some(target.cancel.take().is_some_and(|cancel| cancel.send(()).is_ok()))
+            }
+            Some(_) => None,
+            None => {
+                // A persisted Wi-Fi operation without its worker has no proof of cleanup.
+                match self.api.operation_record(&operation).await.map_err(error)? {
+                    Some((kind, link)) if kind == "connect" => match self.api.get_link(&link).await {
+                        Ok(link) if link.link_type == "wifi" => Some(false),
+                        Ok(_) | Err(ApiError::NotFound) => None,
+                        Err(failure) => return Err(error(failure)),
+                    },
+                    _ => Some(false),
+                }
+            }
+        };
+        if let Some(accepted) = wifi {
+            return Ok((
+                dictionary([("accepted", crate::api::boolean(accepted))]),
+                accepted,
+                None,
+            ));
+        }
         let pending = targets.get_mut(operation_id)
             .and_then(|target| target.registration.take()).is_some();
-        let accepted = self
-            .api
-            .cancel_operation(&OperationId::from_string(operation_id.to_string()))
-            .await
-            .map_err(error)?;
+        let accepted = self.api.cancel_operation(&operation).await.map_err(error)?;
 
         let target = if accepted { targets.remove(operation_id) } else { None };
         drop(targets);
         let typed_profile_id = target.and_then(|target| {
-            let _ = target.cancel.send(());
+            if let Some(cancel) = target.cancel {
+                let _ = cancel.send(());
+            }
             target.profile
         });
         if accepted {
