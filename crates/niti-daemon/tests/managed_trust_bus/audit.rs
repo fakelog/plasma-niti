@@ -143,7 +143,7 @@ impl AuditFixture {
     ) -> Self {
         let daemon = connect(&bus.address()).await;
         let daemon_name = daemon.unique_name().unwrap().to_string();
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = super::private_bus::isolated_temp_dir().unwrap();
         let state = Arc::new(
             StateManager::new(Some(dir.path().to_str().unwrap().to_owned()))
                 .await

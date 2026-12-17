@@ -1,4 +1,5 @@
 use super::*;
+use super::private_bus::assert_private_bus_address;
 use niti_core::TrustRequest;
 use niti_core::trust_store::dispatch::{LaunchRequest, SessionRunner, TrustLauncher};
 use niti_helper::managed_trust::dispatch::{execute, read_helper_input};
@@ -104,7 +105,7 @@ async fn session_launch_replaces_stdin_before_exec_and_claims_once() {
     let name = std::thread::current().name().unwrap().to_owned();
     if let Ok(stage) = std::env::var(STAGE) {
         let address = std::env::var(ADDRESS).unwrap();
-        assert!(address.starts_with("unix:path=/tmp/") && address.ends_with("/bus"));
+        assert_private_bus_address(&address);
         let connection = connect(&address).await;
         let uid = rustix::process::getuid().as_raw();
         if stage == "arm" {
@@ -145,7 +146,7 @@ async fn session_launch_replaces_stdin_before_exec_and_claims_once() {
             }
             let mut command = Command::new(std::env::current_exe().unwrap());
             command.current_dir(&self.tree).args(["--exact", &self.name, "--nocapture"]).env_clear()
-                .env(STAGE, "arm").env(ADDRESS, &self.address).stdin(Stdio::piped());
+                .env(STAGE, "arm").env(ADDRESS, &self.address).env("TMPDIR", std::env::temp_dir()).stdin(Stdio::piped());
             if let Some(path) = std::env::var_os("LD_LIBRARY_PATH") {
                 command.env("LD_LIBRARY_PATH", path);
             }
@@ -266,7 +267,7 @@ async fn only_the_process_armed_before_exec_can_claim() {
         let mut input = String::new();
         std::io::stdin().lock().read_line(&mut input).unwrap();
         let (address, id, uid): (String, String, u32) = serde_json::from_str(&input).unwrap();
-        assert!(address.starts_with("unix:path=/tmp/") && address.ends_with("/bus"));
+        assert_private_bus_address(&address);
         let connection = connect(&address).await;
         let proxy = Proxy::new(&connection, "org.niti.v1", PATH, INTERFACE).await.unwrap();
         if phase == "arm" {
@@ -301,7 +302,7 @@ async fn only_the_process_armed_before_exec_can_claim() {
         let (mut pipe, child_pipe) = UnixStream::pair().unwrap();
         let mut child = Command::new(exe);
         child.args(["--exact", &name, "--nocapture"]).env_clear().env(stage, "arm")
-            .stdin(Stdio::from(OwnedFd::from(child_pipe)));
+            .env("TMPDIR", std::env::temp_dir()).stdin(Stdio::from(OwnedFd::from(child_pipe)));
         if let Some(path) = std::env::var_os("LD_LIBRARY_PATH") {
             child.env("LD_LIBRARY_PATH", path);
         }

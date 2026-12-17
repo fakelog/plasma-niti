@@ -103,7 +103,7 @@ async fn set(api: &Proxy<'_>, id: &str, trusted: bool, token: &str) -> Result<St
 
 #[tokio::test]
 async fn authorization_precedes_validation_reservation_and_replay() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = super::private_bus::isolated_temp_dir().unwrap();
     let store = Arc::new(FixtureStore::default());
     let fixture = Fixture::start(&dir, &store).await;
     let denied = fixture.proxy(DENIED_PATH).await;
@@ -128,7 +128,7 @@ async fn authorization_precedes_validation_reservation_and_replay() {
 
 #[tokio::test]
 async fn ambiguous_reservations_block_recovery_but_not_completed_replay() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = super::private_bus::isolated_temp_dir().unwrap();
     let store = Arc::new(FixtureStore::default());
     let fixture = Fixture::start(&dir, &store).await;
     let api = fixture.proxy(OBJECT_PATH).await;
@@ -156,7 +156,7 @@ async fn ambiguous_reservations_block_recovery_but_not_completed_replay() {
 
 #[tokio::test]
 async fn foreign_uid_cannot_obtain_a_pending_or_terminal_result() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = super::private_bus::isolated_temp_dir().unwrap();
     let store = Arc::new(FixtureStore::default());
     let fixture = Fixture::start(&dir, &store).await;
     let api = fixture.proxy(OBJECT_PATH).await;
@@ -188,7 +188,7 @@ async fn foreign_uid_cannot_obtain_a_pending_or_terminal_result() {
 
 #[tokio::test]
 async fn snapshots_follow_managed_changes_but_not_no_ops() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = super::private_bus::isolated_temp_dir().unwrap();
     let store = Arc::new(FixtureStore::default());
     let fixture = Fixture::start(&dir, &store).await;
     let api = fixture.proxy(OBJECT_PATH).await;
@@ -227,7 +227,7 @@ async fn snapshots_follow_managed_changes_but_not_no_ops() {
 
 #[tokio::test]
 async fn restart_before_dispatch_never_converts_an_unknown_token_to_a_write_or_rollback() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = super::private_bus::isolated_temp_dir().unwrap();
     let store = Arc::new(FixtureStore::default());
     let before = Fixture::start(&dir, &store).await;
     let request = TrustRequest::new(before.uid().await, ID, true, "reserved".into()).unwrap();
@@ -258,7 +258,7 @@ async fn restart_before_dispatch_never_converts_an_unknown_token_to_a_write_or_r
 
 #[tokio::test]
 async fn only_a_definitive_not_applied_receipt_frees_an_undispatched_reservation() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = super::private_bus::isolated_temp_dir().unwrap();
     let store = Arc::new(FixtureStore::default());
     let before = Fixture::start(&dir, &store).await;
     let request = TrustRequest::new(before.uid().await, ID, true, "reserved".into()).unwrap();
@@ -308,7 +308,7 @@ async fn only_a_definitive_not_applied_receipt_frees_an_undispatched_reservation
 
 #[tokio::test]
 async fn lost_commit_ack_recovers_only_a_matching_receipt_and_emits_once() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = super::private_bus::isolated_temp_dir().unwrap();
     let store = Arc::new(FixtureStore::default());
     store.lose_reply();
     {
@@ -350,7 +350,7 @@ async fn lost_commit_ack_recovers_only_a_matching_receipt_and_emits_once() {
 
 #[tokio::test]
 async fn only_confirmed_rollback_is_terminal_and_replay_does_not_reapply() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = super::private_bus::isolated_temp_dir().unwrap();
     let store = Arc::new(FixtureStore::default());
     let fixture = Fixture::start(&dir, &store).await;
     let api = fixture.proxy(OBJECT_PATH).await;
@@ -370,7 +370,7 @@ async fn only_confirmed_rollback_is_terminal_and_replay_does_not_reapply() {
 
 #[tokio::test]
 async fn startup_unblocks_after_matching_rollback_without_reapplying_or_emitting() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = super::private_bus::isolated_temp_dir().unwrap();
     let store = Arc::new(FixtureStore::default());
     store.rollback();
     store.lose_reply();
@@ -403,7 +403,7 @@ async fn startup_unblocks_after_matching_rollback_without_reapplying_or_emitting
 
 #[tokio::test]
 async fn lost_reply_with_empty_token_reconciles_on_startup_via_outcome_lookup() {
-    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = super::private_bus::isolated_temp_dir().unwrap();
     let store = Arc::new(FixtureStore::default());
     store.lose_reply();
     let token = {
