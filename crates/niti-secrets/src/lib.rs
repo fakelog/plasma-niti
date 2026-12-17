@@ -5,13 +5,16 @@ mod operation;
 pub mod session;
 pub mod user;
 
-use std::{os::fd::OwnedFd, time::Duration};
-use tokio::{
-    io::AsyncReadExt,
-    net::unix::pipe,
-    sync::{oneshot, watch},
-    time::{sleep_until, Instant},
+use std::{
+    io,
+    os::fd::OwnedFd,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll, Waker},
+    time::Duration,
 };
+use tokio::{io::{AsyncRead, ReadBuf}, net::unix::pipe, sync::{oneshot, watch}, time::{sleep_until, Instant}};
+use futures::future::poll_fn;
 
 const LIMIT: usize = 4096;
 
@@ -45,11 +48,87 @@ impl Drop for Lease {
     }
 }
 
+/// Shared handle to the single reader end of an input channel.
+///
+/// Every holder — the broker table entry while `Open` is outstanding, the
+/// hand-off on its way to the worker, and the worker's `Pending` — shares the
+/// same slot, so a revocation takes the sole reader out of the slot and drops
+/// it, which physically closes the descriptor no matter where the channel is
+/// queued. The close is permanent: there is no put-back, so it cannot be
+/// resurrected after an acknowledgement. A blocked reader is woken by the
+/// revocation so its select observes the closed slot instead of waiting on EOF.
+pub(crate) struct Reader(Arc<Mutex<Slot>>);
+
+impl Clone for Reader {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+struct Slot {
+    reader: Option<pipe::Receiver>,
+    waker: Option<Waker>,
+}
+
+impl Reader {
+    pub(crate) fn new(reader: pipe::Receiver) -> Self {
+        Self(Arc::new(Mutex::new(Slot { reader: Some(reader), waker: None })))
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.lock().unwrap().reader.is_none()
+    }
+
+    /// Physically close the reader. Idempotent and permanent: a closed reader
+    /// is a no-op, and no holder can reopen it. Wakes any blocked reader so
+    /// its select observes the closed slot.
+    pub(crate) fn close(&self) {
+        let waker = {
+            let mut guard = self.0.lock().unwrap();
+            let waker = guard.waker.take();
+            guard.reader = None;
+            waker
+        };
+        if let Some(waker) = waker { waker.wake(); }
+    }
+
+    /// One non-blocking poll of the reader, taken under the slot lock for the
+    /// duration of the poll only (never across an await). A closed slot
+    /// resolves the poll with a broken-pipe error so a revoked reader fails
+    /// instead of blocking on EOF; a blocked poll registers its waker so a
+    /// later revocation wakes it.
+    pub(crate) fn poll_read(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+        let mut guard = self.0.lock().unwrap();
+        let reader = match guard.reader.as_mut() {
+            Some(reader) => reader,
+            None => return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "reader revoked"))),
+        };
+        let mut read_buf = ReadBuf::new(buf);
+        let poll = Pin::new(reader).poll_read(cx, &mut read_buf);
+        match poll {
+            Poll::Pending => {
+                guard.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buf.filled().len())),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+        }
+    }
+}
+
 pub struct Pending {
-    reader: pipe::Receiver,
+    reader: Reader,
     cancelled: oneshot::Receiver<()>,
     authorization: watch::Receiver<()>,
     deadline: Instant,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        // The worker is done with the channel: close the reader physically,
+        // even while a revoker handle survives, and wake any blocked reader.
+        self.reader.close();
+    }
 }
 
 /// Owned by the broker for one verified session or machine authorization.
@@ -71,7 +150,7 @@ pub fn channel(authorization: &Authorization, ttl_ms: u64) -> Result<(OwnedFd, L
     let fd = writer.into_blocking_fd().map_err(|_| Failure::ServiceUnavailable)?;
     let (sender, cancelled) = oneshot::channel();
     let authorization = authorization.0.subscribe();
-    Ok((fd, Lease(Some(sender)), Pending { reader, cancelled, authorization, deadline }))
+    Ok((fd, Lease(Some(sender)), Pending { reader: Reader::new(reader), cancelled, authorization, deadline }))
 }
 
 impl Pending {
@@ -82,6 +161,10 @@ impl Pending {
     ) -> Result<(), Failure> {
         let (buffer, size) = self.receive_checked(std::future::pending(), std::future::ready(Ok(()))).await?;
         commit(&buffer.0[..size])
+    }
+
+    pub(crate) fn reader(&self) -> Reader {
+        self.reader.clone()
     }
 
     async fn receive_checked(
@@ -101,8 +184,8 @@ impl Pending {
                 _ = &mut invalidated => return Err(Failure::AuthRequired),
                 _ = self.authorization.changed() => return Err(Failure::AuthRequired),
                 _ = &mut expiry => return Err(Failure::ServiceUnavailable),
-                read = self.reader.read(&mut buffer.0[used..]) => {
-                    read.map_err(|_| Failure::ServiceUnavailable)?
+                result = poll_fn(|cx| self.reader.poll_read(cx, &mut buffer.0[used..])) => {
+                    result.map_err(|_| Failure::ServiceUnavailable)?
                 }
             };
             if count == 0 {
@@ -127,7 +210,7 @@ impl Pending {
         }
     }
 
-    fn check_live(&mut self) -> Result<(), Failure> {
+    pub(crate) fn check_live(&mut self) -> Result<(), Failure> {
         if !matches!(self.cancelled.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
             return Err(Failure::Cancelled);
         }

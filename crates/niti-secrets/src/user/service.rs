@@ -27,6 +27,7 @@ pub struct Registration {
     table: Weak<Table>,
     slot: u64,
     _lease: Lease,
+    pub(crate) reader: crate::Reader,
     #[cfg(feature = "secret-service")]
     pub(super) deadline: tokio::time::Instant,
 }
@@ -34,6 +35,10 @@ pub struct Registration {
 impl Registration {
     pub fn slot(&self) -> u64 {
         self.slot
+    }
+
+    pub(crate) fn reader(&self) -> crate::Reader {
+        self.reader.clone()
     }
 }
 
@@ -56,6 +61,10 @@ impl Broker {
         Ok(Self { connection: connection.clone(), daemon_uid, table })
     }
 
+    pub(crate) fn revoke_slot(&self, slot: u64) {
+        self.table.revoke(slot);
+    }
+
     pub async fn admit(
         &self,
         id: &str,
@@ -72,9 +81,10 @@ impl Broker {
         #[cfg(feature = "secret-service")]
         let deadline = channel.pending.deadline;
         let (send, receive) = oneshot::channel();
+        let reader = channel.reader();
         let slot = self.table.insert(operation, Entry { writer: writer.into(), channel, send })?;
         Ok((Registration {
-            table: Arc::downgrade(&self.table), slot, _lease: lease,
+            table: Arc::downgrade(&self.table), slot, _lease: lease, reader,
             #[cfg(feature = "secret-service")]
             deadline,
         }, receive))
@@ -103,6 +113,7 @@ impl Service {
             .await.map_err(|_| denied())?;
         operation.verify().await.map_err(|_| denied())?;
         channel.pending.check_live().map_err(|_| denied())?;
+        if channel.reader().is_closed() { return Err(denied()); }
         use futures::FutureExt;
         if channel.changes.next().now_or_never().is_some() {
             return Err(denied());

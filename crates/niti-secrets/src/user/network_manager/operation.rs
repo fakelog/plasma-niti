@@ -158,6 +158,10 @@ impl WifiOperation {
         self.registration.slot()
     }
 
+    pub(crate) fn reader(&self) -> crate::Reader {
+        self.registration.reader()
+    }
+
     pub(in crate::user) fn deadline(&self) -> tokio::time::Instant {
         self.registration.deadline
     }

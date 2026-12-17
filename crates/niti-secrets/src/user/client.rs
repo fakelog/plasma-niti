@@ -5,8 +5,8 @@
 //! same bus. The client resolves that name to its unique owner, verifies the
 //! owner's UID and the daemon's own sender identity, targets the resolved
 //! unique name only (never the spoofable well-known name) and watches for
-//! owner loss. It exposes the `org.niti.UserWifi1` `Prepare`/`Run`/`Cancel`
-//! methods and the `org.niti.UserSecret1.Open` call, returning the write end
+//! owner loss. It exposes the `org.niti.UserWifi1` `Prepare`/`Run`/`Save`,
+//! `Discard`/`RevokeInput`/`Cancel` methods and the `org.niti.UserSecret1.Open` call, returning the write end
 //! of the channel together with the operation deadline for the daemon's
 //! `Secret.AuthorizeSecret` path. The daemon never reads the returned
 //! descriptor; it forwards it to the initiator.
@@ -364,6 +364,18 @@ impl SessionBroker {
         self.check_owner().await?;
         let wifi = self.wifi().await.map_err(map_error)?;
         wifi.call("Cancel", &(slot, operation_id))
+            .await
+            .map_err(map_error)
+    }
+
+    /// `org.niti.UserWifi1.RevokeInput`: physically close outstanding secret
+    /// input for `slot`/`operation_id`, independently of the provider drain.
+    /// Same unique-owner/identity semantics as [`Self::cancel`]; a separate
+    /// `Cancel` remains necessary and unchanged.
+    pub async fn revoke_input(&self, slot: u64, operation_id: &str) -> Result<(), Failure> {
+        self.check_owner().await?;
+        let wifi = self.wifi().await.map_err(map_error)?;
+        wifi.call("RevokeInput", &(slot, operation_id))
             .await
             .map_err(map_error)
     }

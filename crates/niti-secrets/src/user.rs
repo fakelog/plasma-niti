@@ -86,6 +86,10 @@ impl UserChannel {
         self.pending.receive_checked(async { self.changes.next().await; }, check).await
     }
 
+    pub(crate) fn reader(&self) -> crate::Reader {
+        self.pending.reader()
+    }
+
     pub async fn receive(
         mut self,
         commit: impl FnOnce(&[u8]) -> Result<(), Failure>,

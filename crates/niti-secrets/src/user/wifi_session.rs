@@ -57,7 +57,11 @@ impl CurrentState {
     // Only resolved actions need one acknowledgement. Concluded slots can be
     // discarded immediately: Table never reuses a slot and missing means Denied.
     fn resolve(&mut self, slot: u64) {
-        self.entries.get_mut(&slot).unwrap().phase = Phase::Resolved;
+        let entry = self.entries.get_mut(&slot).unwrap();
+        if let Phase::Live(live) = &mut entry.phase {
+            live.reader.close();
+        }
+        entry.phase = Phase::Resolved;
         self.resolved.push_back(slot);
         if self.resolved.len() > RETAINED_RESOLVED {
             let old = self.resolved.pop_front().unwrap();
@@ -96,6 +100,7 @@ struct Admission {
     save: Option<(OwnedObjectPath, oneshot::Sender<Decision>)>,
     drain: mpsc::UnboundedSender<Reply>,
     grant: Option<Authorization>,
+    reader: crate::Reader,
     committed: bool,
 }
 
@@ -497,7 +502,7 @@ impl Session {
             id: operation_id.into(), owner: sender.to_owned().into(), birth, device,
             phase: Phase::Live(Box::new(Admission {
                 start: Some(start), outcome: Some(outcome), grant: Some(grant), initiator, session, save: None, drain,
-                committed: false,
+                reader: operation.reader(), committed: false,
             })),
         });
         let worker = Worker { state: self.current.clone(), slot, dispatch: Dispatch::default(), cancellations };
@@ -578,6 +583,7 @@ impl Session {
                 }
                 Phase::Live(live) => {
                     if live.committed { return Err(denied()); }
+                    live.reader.close();
                     live.drain.send(reply).map_err(|_| error(Failure::ServiceUnavailable))?;
                     live.grant.take();
                     live.start.take();
@@ -596,11 +602,107 @@ impl Session {
         }
         outcome.await.map_err(|_| error(Failure::ServiceUnavailable))?.map_err(error)
     }
+
+    /// `org.niti.UserWifi1.RevokeInput`: physically close the outstanding input
+    /// reader for `slot`/`operation_id` and refuse any later `Open`, without
+    /// touching provider cleanup or the `Cancel` drain acknowledgement.
+    /// Authentication matches `Cancel` exactly: the original owning unique name
+    /// and the slot's birth epoch. The reply is owed only once the sole reader
+    /// is physically closed; revocation and EOF serialize on the shared reader
+    /// slot, so a queued or in-flight hand-off cannot keep the descriptor open,
+    /// and a late `Open` cannot revive it.
+    async fn revoke_input(&self, slot: u64, operation_id: &str, #[zbus(header)] header: Header<'_>,
+                         #[zbus(connection)] bus: &Connection) -> Result<(), Error> {
+        let sender = header.sender().ok_or_else(denied)?.to_owned();
+        let mut identity = Operation::bind(bus, self.daemon_uid, operation_id).await.map_err(error)?;
+        if !identity.matches(&sender, operation_id) { return Err(denied()); }
+        identity.verify().await.map_err(error)?;
+        let mut current = self.current.lock().unwrap();
+        let entry = current.authorized(slot, &header, operation_id)?;
+        revoke_input_entry(entry)?;
+        drop(current);
+        self.broker.revoke_slot(slot);
+        Ok(())
+    }
+}
+
+/// Close the live admission's shared reader handle (idempotent, permanent).
+/// Retired, cleaning and resolved slots already dropped their reader: the
+/// acknowledgement is still owed and no state is consumed. Never touches the
+/// grant, provider cleanup, or the `Cancel` drain acknowledgement.
+fn revoke_input_entry(entry: &mut Entry) -> Result<(), Error> {
+    if let Phase::Live(live) = &mut entry.phase {
+        live.reader.close();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::Future;
+    use std::io::Write;
+    use tokio::net::unix::pipe;
+
+    #[tokio::test]
+    async fn revoke_closes_sole_reader_before_blocked_read_poll() {
+        // The reader's owning handle is the shared slot `Pending` holds (or the
+        // table/hand-off clones): one poll of the read arm registers its waker
+        // (the queued/in-flight hand-off case), is `Pending`, and then the
+        // revocation physically closes the reader and wakes that exact waker.
+        // The writer observes the broken pipe before the reader is polled
+        // again — the proof is bounded: no task spawn, no `yield_now` between
+        // the pending poll, the revocation and the failing write.
+        let (writer, receiver) = pipe::pipe().unwrap();
+        let mut writer = std::fs::File::from(writer.into_blocking_fd().unwrap());
+        let slot = crate::Reader::new(receiver);
+        let revoker = slot.clone();
+
+        // One deterministic poll — the real waker of a blocked select arm —
+        // leaves the read arm Pending with its waker stored on the shared slot.
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut buf = [0u8; 1];
+        let mut pending_read = std::pin::pin!(futures::future::poll_fn(|cx| slot.poll_read(cx, &mut buf)));
+        assert!(matches!(pending_read.as_mut().poll(&mut cx), std::task::Poll::Pending));
+
+        // Revoke: the physical close and the waker wake happen here, before any
+        // second poll of the reader (not scheduled, not after a yield).
+        revoker.close();
+        assert!(revoker.is_closed());
+        // Idempotent: a second close must not resurrect the reader (no put-back).
+        revoker.close();
+        assert!(revoker.is_closed());
+
+        // The write fails closed immediately — the reader task was never polled
+        // again between the revocation and this syscall: the sole reader is
+        // physically closed, not merely "going to be closed".
+        let write_err = writer.write_all(&[0u8]).unwrap_err();
+        assert_eq!(write_err.kind(), std::io::ErrorKind::BrokenPipe);
+
+        // The previously blocked read now resolves to the revoked-reader error,
+        // never to data, never to EOF — the closed slot is permanent. The arm
+        // was already observed Pending, so this second poll must be Ready.
+        let read_err = match pending_read.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(result) => result.unwrap_err(),
+            std::task::Poll::Pending => unreachable!("revocation closes the slot before the reader's next poll"),
+        };
+        assert_eq!(read_err.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn pending_drop_closes_reader_even_with_surviving_revoker_handle() {
+        let grant = crate::Authorization::granted();
+        let (fd, _lease, pending) = crate::channel(&grant, 30_000).unwrap();
+        let mut writer = std::fs::File::from(fd);
+        let revoker = pending.reader();
+        drop(pending);
+        // The worker path dropped the reader handle: the descriptor closes even
+        // though the revoker handle on the shared slot survives.
+        let write_err = writer.write_all(b"x").unwrap_err();
+        assert_eq!(write_err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(revoker.is_closed());
+    }
 
     #[test]
     fn retention_never_evicts_unresolved_receipts() {

@@ -1046,6 +1046,7 @@ async fn many_operations_keep_slot_table_bounded_and_refuse_pruned_replays() {
     for (slot, id) in [(last_slot, last_id), (first_slot, first_id)] {
         assert_denied(proxy.call::<_, _, ()>("Cancel", &(slot, id.as_str())).await);
         assert_denied(proxy.call::<_, _, ()>("Cancel", &(slot, id.as_str())).await);
+        assert_denied(proxy.call::<_, _, ()>("RevokeInput", &(slot, id.as_str())).await);
         assert_denied(proxy.call::<_, _, ()>("Save", &(slot, id.as_str(), &receipt)).await);
     }
     let next = client.prepare("after-pruning", &initiator, UUID, "Lab", device, provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
@@ -1313,10 +1314,11 @@ async fn cancel_refuses_late_calls_and_owner_loss_is_detected() {
     client.cancel(slot, "cancelled").await.unwrap();
 
     // After the permit is removed, calls with its number are Denied.
-        assert_eq!(client.run(slot, "cancelled").await, Err(Failure::AuthRequired));
+    assert_eq!(client.run(slot, "cancelled").await, Err(Failure::AuthRequired));
     assert_eq!(client.open(slot, "cancelled").await, Err(Failure::AuthRequired));
     assert_eq!(client.open(slot, "cancelled").await, Err(Failure::AuthRequired));
     assert_eq!(client.cancel(slot, "cancelled").await, Err(Failure::AuthRequired));
+    assert_eq!(client.revoke_input(slot, "cancelled").await, Err(Failure::AuthRequired));
 
     // Reacquisition by the same connection is still a different ownership epoch.
     broker
@@ -1328,6 +1330,53 @@ async fn cancel_refuses_late_calls_and_owner_loss_is_detected() {
         .await
         .unwrap();
     assert_eq!(client.prepare("after-loss", &initiator, UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await, Err(Failure::AuthRequired));
+    // The cancelled old slot and a different operation id are also denied, so
+    // they do not prove the latched ownership epoch itself. Fresh live slot
+    // prepared through a freshly bound client on the same daemon connection:
+    // the stale client's epoch fails closed on it, the fresh one succeeds.
+    let fresh = client::SessionBroker::bind(&daemon, uid, uid).await.unwrap();
+    let live_slot = fresh.prepare("live-epoch", &initiator, UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
+    assert_eq!(client.revoke_input(live_slot, "live-epoch").await, Err(Failure::AuthRequired));
+    assert_eq!(fresh.revoke_input(live_slot, "live-epoch").await, Ok(()));
+    assert_eq!(fresh.cancel(live_slot, "live-epoch").await, Ok(()));
+}
+
+#[tokio::test]
+async fn revoke_input_closes_secret_input_and_keeps_cancel_cleanup_separate() {
+    let uid = rustix::process::getuid().as_raw();
+    let (bus, broker, daemon, _login, mut provider) = setup(uid).await;
+    register_broker(&broker, uid, bus.address().to_owned()).await;
+    let client = client::SessionBroker::bind(&daemon, uid, uid).await.unwrap();
+    let device: zbus::OwnedObjectPath = DEVICE.try_into().unwrap();
+    let initiator = broker.unique_name().unwrap().as_str().to_owned();
+    let id = "revoke-input";
+    let slot = client.prepare(id, &initiator, UUID, "Lab", device, provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
+
+    // A foreign sender cannot revoke the live input, even with the exact slot
+    // and operation id; the broker's unique owner denies it.
+    let stranger = connect(bus.address()).await;
+    let direct = zbus::Proxy::new(
+        &stranger,
+        broker.unique_name().unwrap().as_str(),
+        client::WIFI_PATH,
+        client::WIFI_INTERFACE,
+    ).await.unwrap();
+    assert_denied(direct.call::<_, _, ()>("RevokeInput", &(slot, id)).await);
+
+    // The authorized daemon with a wrong operation id is denied and leaves
+    // the live admission intact.
+    assert_eq!(client.revoke_input(slot, "wrong-operation").await, Err(Failure::AuthRequired));
+
+    // The exact authorized RevokeInput closes the secret input before Open.
+    assert_eq!(client.revoke_input(slot, id).await, Ok(()));
+    assert_eq!(client.open(slot, id).await, Err(Failure::AuthRequired));
+
+    // RevokeInput does not replace Cancel: the separate cleanup still succeeds.
+    assert_eq!(client.cancel(slot, id).await, Ok(()));
+
+    // Nothing was activated or registered with the provider.
+    assert!(provider.activations.try_recv().is_err());
+    assert!(provider.registrations.try_recv().is_err());
 }
 
 #[tokio::test]
