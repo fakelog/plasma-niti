@@ -29,6 +29,16 @@ jobs:
           git clone --no-tags --single-branch --branch "${{ github.event.pull_request.head.ref || github.ref_name }}" "https://github.com/${{ github.event.pull_request.head.repo.full_name || github.repository }}.git" .
           git checkout "${{ github.event.pull_request.head.sha || github.sha }}"
 
+      - name: Install build and test dependencies
+        run: sudo apt-get update && sudo apt-get install -y libsecret-1-dev pkg-config python3-dbus python3-gi dbus make
+
+      - name: Set up isolated TMPDIR
+        run: |
+          set -euo pipefail
+          tmpdir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/niti-tmp.XXXXXXXXX")"
+          chmod 700 "$tmpdir"
+          printf 'TMPDIR=%s\n' "$tmpdir" >> "$GITHUB_ENV"
+
       - name: Run policy and helper bridge tests
         run: |
           set -euo pipefail
@@ -41,11 +51,14 @@ jobs:
           python3 -B -m unittest discover -s tests -p test_upstream_sync.py
           node --test tests/polkit.test.mjs
 
+      - name: Run package staging tests
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s tests -p test_trust_package.py
+          python3 -B -m unittest discover -s tests -p test_machine_package.py
+
       - name: Run workspace test suite
         run: cargo test --locked --workspace
-
-      - name: Install secret-service build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libsecret-1-dev pkg-config python3-dbus python3-gi dbus
 
       - name: Run secret-service feature tests
         run: cargo test --locked -p niti-secrets --features secret-service

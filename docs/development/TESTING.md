@@ -174,6 +174,32 @@ Rust-каталог, KCM и проверку `DESTDIR` ([MED-63](https://linear.
 - KCM сети: `kcm/build-kcm.sh` (сборка, не тест). Переходный
   `kcm_certificates` исключён из рецепта пакета.
 
+**Проверки упаковки в задании `workspace`.** В выделенной ВМ из корня
+репозитория выполните:
+
+```sh
+python3 -B -m unittest discover -s tests -p test_trust_package.py
+python3 -B -m unittest discover -s tests -p test_machine_package.py
+```
+
+`test_trust_package.py` вызывает `_build_niti` с подменённой командой
+`cargo` и проверяет результат `_package_niti` во временном каталоге
+`tempfile`. `test_machine_package.py` проверяет `package()` целиком
+на фикстурах и запускает приватную шину D-Bus. Для этой проверки
+нужно свободное место в `/tmp` независимо от `TMPDIR`. Установка
+пакета в систему не требуется.
+
+Перед запуском Rust-тестов в ВМ задайте короткий приватный каталог:
+путь сокета `dbus-daemon` должен помещаться в `sockaddr_un.sun_path`.
+Если квота `/tmp` исчерпана, используйте вместо него короткий путь
+в рабочем каталоге ВМ.
+
+```sh
+tmpdir=$(mktemp -d /tmp/niti-tmp.XXXXXXXXX) || exit 1
+export TMPDIR="$tmpdir"
+cargo test --offline --locked --workspace
+```
+
 ### 1.4 Первый срез Sfera
 
 `sfera/tests/e2e/run-e2e.sh` собирает брокер и запускает
