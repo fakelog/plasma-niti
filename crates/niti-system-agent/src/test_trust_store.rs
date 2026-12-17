@@ -518,6 +518,7 @@ async fn user_secret_policy_limits_methods_on_the_unique_session_owner() {
     impl Wifi {
         fn prepare(&self) {}
         fn run(&self) {}
+        fn save(&self) {}
         fn cancel(&self) {}
         fn open(&self) {}
     }
@@ -542,10 +543,11 @@ async fn user_secret_policy_limits_methods_on_the_unique_session_owner() {
         let owner = server.unique_name().unwrap().as_str();
         let writer = Proxy::new(&client, owner, "/org/niti/UserSecret1", "org.niti.UserSecret1").await.unwrap();
         let wifi = Proxy::new(&client, owner, "/org/niti/UserWifi1", "org.niti.UserWifi1").await.unwrap();
-        for (proxy, method) in [(&writer, "Open"), (&wifi, "Prepare"), (&wifi, "Run"), (&wifi, "Cancel")] {
+        for (proxy, method) in [(&writer, "Open"), (&wifi, "Prepare"), (&wifi, "Run"), (&wifi, "Save"), (&wifi, "Cancel")] {
             let reply = proxy.call::<_, _, ()>(method, &()).await;
             if authorized { reply.unwrap(); } else { assert_denied(reply); }
         }
+        assert_denied(writer.call::<_, _, ()>("Save", &()).await);
         assert_denied(writer.call::<_, _, ()>("Run", &()).await);
         assert_denied(wifi.call::<_, _, ()>("Open", &()).await);
     }
