@@ -224,6 +224,46 @@ scenario!(lost_login_session_does_not_fall_back_to_machine, rig, {
     rig.wait_n("Connected", 2).await;
 });
 
+scenario!(absent_user_broker_fails_without_machine_fallback, rig, {
+    rig.close_broker().await;
+    rig.wait_broker_name_released().await;
+    rejected(rig.connect("Lab", "wlan0", "connect").await, "org.niti.error.AuthRequired", None);
+    rig.assert_machine_untouched();
+    let result = rig.snapshot().await;
+    assert!(result.events.is_empty());
+    assert_eq!(result.count("Prepare"), 0);
+    assert_eq!(result.count("activate"), 0);
+    assert_eq!(result.current, "/");
+    result.no_write();
+    result.no_disconnect();
+});
+
+scenario!(unavailable_secret_service_fails_save_without_rollback_or_write, rig, {
+    rig.mode("store-unavailable").await;
+    rig.submit().await;
+    rig.wait("Save:Unavailable").await;
+    rig.state("wlan0", "Connected").await;
+    let slot = rig.snapshot().await.slot;
+    rejected(rig.save(false, slot, "connect", ACTIVE).await, DENIED, None);
+    rig.assert_machine_untouched();
+    let result = rig.snapshot().await;
+    result.lifecycle(6, None);
+    result.no_write();
+    result.no_disconnect();
+    assert_eq!(result.current, ACTIVE);
+    result.ordered(&["Connected", "save-state:Connected", "Save", "Save:Unavailable"]);
+    assert_eq!(result.count("Cancel"), 0);
+    assert_eq!(result.count(&format!("deactivate:{ACTIVE}")), 0);
+    assert!(!rig.cancel("connect").await);
+    rig.mode("").await;
+    rig.connected("wlan1", "next", 1).await;
+    rig.wait_n("Connected", 2).await;
+    rig.state("wlan0", "Connected").await;
+    let next = rig.snapshot().await;
+    assert_eq!(next.count("write"), 1);
+    assert_eq!(next.count("persisted"), 1);
+});
+
 scenario!(session_loss_during_confirmation_rolls_back_before_reporting_failure, rig, {
     rig.mode("hold-confirm").await;
     rig.submit().await;

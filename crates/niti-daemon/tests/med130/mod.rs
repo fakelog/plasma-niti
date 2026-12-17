@@ -5,17 +5,21 @@ use std::{
     io::{Read, Write},
     os::fd::OwnedFd,
     process::Command,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
+use async_trait::async_trait;
 use futures::StreamExt;
-use niti_core::{AgentClientConfig, DaemonApi, StateManager, SystemAgentClient};
+use niti_core::{AgentClientConfig, ApiError, DaemonApi, StateManager, SystemAgentClient};
 use niti_daemon::{
     agent::SystemAgentProxy,
     authorization::Authorizer,
-    other::secrets::Operations,
-    wifi::{nm::NetworkManager, SessionBrokers, UnavailableMachine, WifiConfig},
+    other::secrets::{Broker, Channel, Operations, Request},
+    wifi::{nm::NetworkManager, SessionBrokers, WifiConfig},
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -37,6 +41,34 @@ const STATE: &str = "org.niti.v1.Connection";
 const USER: &str = "org.niti.UserWifi1";
 const USER_PATH: &str = "/org/niti/UserWifi1";
 type Dictionary = HashMap<String, OwnedVariant>;
+
+#[derive(Default)]
+pub struct MachineProbe {
+    calls: AtomicUsize,
+}
+
+impl MachineProbe {
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl Broker for MachineProbe {
+    fn open(&self, _: &Request) -> niti_core::Result<Channel> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(ApiError::ServiceUnavailable)
+    }
+
+    async fn open_async(&self, _: &Request) -> niti_core::Result<Channel> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(ApiError::ServiceUnavailable)
+    }
+
+    fn revoke(&self, _: &Request) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+    }
+}
 
 pub fn isolated<F: Future<Output = ()>>(test: impl FnOnce(Arc<Rig>) -> F) {
     let name = std::thread::current().name().unwrap().to_owned();
@@ -77,6 +109,7 @@ pub fn isolated<F: Future<Output = ()>>(test: impl FnOnce(Arc<Rig>) -> F) {
         .block_on(async {
             let rig = Arc::new(Rig::new(marker).await);
             test(rig.clone()).await;
+            rig.assert_machine_untouched();
             let trace = rig.snapshot().await;
             let journal = rig.api.drain_events(0).await.unwrap();
             rig.clean(format!("{journal:?}").as_bytes());
@@ -116,6 +149,7 @@ pub struct Rig {
     api: Arc<DaemonApi>,
     fixture: Proxy<'static>,
     owner: String,
+    machine: Arc<MachineProbe>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -219,6 +253,7 @@ impl Rig {
         let state = StateManager::new(Some(env::var("NITI_STATE_DIR").unwrap())).await.unwrap();
         let api = Arc::new(DaemonApi::new(Arc::new(state)));
         let sessions = Arc::new(SessionBrokers::new());
+        let machine = Arc::new(MachineProbe::default());
         let agent = SystemAgentProxy::new(&daemon).await.unwrap();
         niti_daemon::register_interfaces_with_wifi(
             daemon.clone(),
@@ -226,7 +261,7 @@ impl Rig {
             Arc::new(SystemAgentClient::new(AgentClientConfig::default(), Arc::new(agent))),
             Authorizer::system(&daemon).await.unwrap(),
             "M4".to_owned(),
-            Some(Operations::new(sessions.clone(), Arc::new(UnavailableMachine))),
+            Some(Operations::new(sessions.clone(), machine.clone())),
             Some(WifiConfig {
                 sessions,
                 daemon_uid: uid,
@@ -235,7 +270,11 @@ impl Rig {
         )
         .await
         .unwrap();
-        Self { marker, session, _login: login, daemon, broker, client, api, fixture, owner }
+        Self { marker, session, _login: login, daemon, broker, client, api, fixture, owner, machine }
+    }
+
+    pub fn assert_machine_untouched(&self) {
+        assert_eq!(self.machine.calls(), 0, "machine broker called on user Wi-Fi path");
     }
 
     fn clean(&self, bytes: &[u8]) {
@@ -346,8 +385,10 @@ impl Rig {
             caller.call_method(Some(DAEMON), ROOT, Some("org.niti.v1.Secret"),
                                "AuthorizeSecret", &(id, "wifi_psk")).await,
         )?;
-        let (fd, _, ttl): (zbus::OwnedFd, String, u64) = reply.body().deserialize().unwrap();
+        let (fd, token, ttl): (zbus::OwnedFd, String, u64) = reply.body().deserialize().unwrap();
         assert!(ttl > 0);
+        let token_matches = token.as_str() == id;
+        assert!(token_matches, "AuthorizeSecret token mismatched requested operation id");
         Ok((fs::File::from(OwnedFd::from(fd)), ttl))
     }
 

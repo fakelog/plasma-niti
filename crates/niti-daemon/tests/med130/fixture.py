@@ -507,6 +507,10 @@ class Control(Object):
     @method(CONTROL, in_signature="s")
     def Mode(self, mode):
         trace.mode = mode
+        if mode == "store-unavailable":
+            storage.STORE.mode = "unavailable"
+        elif mode == "":
+            storage.STORE.mode = "ok"
         if mode in ("store-failure", "store-timeout"):
             attributes = {"xdg:schema": "org.kde.niti.Secret", "application": "plasma-niti",
                           "profile": "wifi:Lab", "key": "psk"}
