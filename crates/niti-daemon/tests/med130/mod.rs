@@ -41,7 +41,7 @@ type Dictionary = HashMap<String, OwnedVariant>;
 pub fn isolated<F: Future<Output = ()>>(test: impl FnOnce(Arc<Rig>) -> F) {
     let name = std::thread::current().name().unwrap().to_owned();
     if env::var("NITI_PRIVATE_WIFI_CASE").as_deref() != Ok(name.as_str()) {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = tempfile::tempdir_in(env::temp_dir()).unwrap();
         let status = Command::new("python3")
             .env_clear()
             .env("HOME", dir.path())
@@ -59,7 +59,13 @@ pub fn isolated<F: Future<Output = ()>>(test: impl FnOnce(Arc<Rig>) -> F) {
     let root = env::current_dir().unwrap();
     for kind in ["system", "session"] {
         let var = format!("DBUS_{}_BUS_ADDRESS", kind.to_uppercase());
-        assert_eq!(env::var(var).unwrap(), format!("unix:path={}/{kind}", root.display()));
+        let address = env::var(var).unwrap();
+        let path = address.strip_prefix("unix:path=").unwrap_or(address.as_str());
+        assert!(
+            !path.contains(['&', ',', ';', ':', '<', '>', '"', '\'', ' ']),
+            "unsafe private bus address characters"
+        );
+        assert_eq!(address, format!("unix:path={}/{kind}", root.display()));
     }
     let mut marker = Vec::new();
     std::io::stdin().read_to_end(&mut marker).unwrap();

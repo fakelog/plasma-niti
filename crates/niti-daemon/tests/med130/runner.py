@@ -1,11 +1,14 @@
 """Start non-activating private buses before the component process initializes GLib."""
 
 from contextlib import ExitStack
+import errno
 import os
 from pathlib import Path
 import secrets
+import selectors
 import subprocess
 import sys
+import time
 
 
 root = Path.cwd()
@@ -30,24 +33,210 @@ def inspect_tree():
                 clean(item.read_bytes())
 
 
-def stop(child):
-    child.terminate()
-    out, err = child.communicate()
-    clean(out)
-    clean(err)
-    if err and child.args[0] == "python3":
-        sys.stderr.buffer.write(err)
-        raise AssertionError("fixture error")
+STARTUP_TIMEOUT = 30
+TEARDOWN_TIMEOUT = 30
+
+
+class _Child:
+    """Single owner of one child: nonblocking selector drains both pipes.
+
+    Startup succeeds only on a full newline-terminated stdout line while the
+    child is alive; partial EOF or early exit fails. Teardown has its own
+    independent absolute deadline, reserves time for the forced kill and its
+    wait, reaches EOF on both pipes within that budget, and marks the child
+    reaped only after reaping is confirmed. Reader errors and raw child output
+    never escape: failures are redacted.
+    """
+
+    def __init__(self, child):
+        self.child = child
+        self.out = bytearray()
+        self.err = bytearray()
+        self.eof = set()
+        self.first_line_raw = None
+        self.reaped = False
+        self.forced = False
+        self.selector = None
+        try:
+            self.selector = selectors.DefaultSelector()
+            for stream in (child.stdout, child.stderr):
+                os.set_blocking(stream.fileno(), False)
+                self.selector.register(stream, selectors.EVENT_READ)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if self.selector is not None:
+            try:
+                self.selector.close()
+            except BaseException:
+                pass
+            self.selector = None
+        for stream in (self.child.stdout, self.child.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except BaseException:
+                    pass
+
+    def _read(self, stream):
+        try:
+            chunk = os.read(stream.fileno(), 65536)
+        except BlockingIOError:
+            return
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR):
+                return
+            raise AssertionError("fixture reader error") from None
+        if chunk:
+            (self.out if stream is self.child.stdout else self.err).extend(chunk)
+            return
+        self.eof.add(stream)
+        try:
+            self.selector.unregister(stream)
+        except (KeyError, ValueError):
+            pass
+        stream.close()
+
+    def _find_line(self):
+        if self.first_line_raw is not None:
+            return self.first_line_raw
+        end = self.out.find(b"\n")
+        if end < 0:
+            return None
+        self.first_line_raw = bytes(self.out[:end + 1])
+        return self.first_line_raw
+
+    def _scan(self, teardown=False):
+        clean(bytes(self.out))
+        clean(bytes(self.err))
+        if teardown and self.err and self.child.args[0] == "python3":
+            raise AssertionError("fixture error")
+
+    def _wait_exit(self, deadline):
+        if self.child.poll() is not None:
+            return True
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        try:
+            self.child.wait(left)
+        except subprocess.TimeoutExpired:
+            return self.child.poll() is not None
+        return True
+
+    def _drain_pipes(self, deadline, final=False):
+        while self.selector is not None and self.selector.get_map():
+            if self.child.stdout in self.eof and self.child.stderr in self.eof:
+                return
+            left = deadline - time.monotonic()
+            if left <= 0:
+                if final:
+                    raise AssertionError("fixture teardown drain incomplete")
+                return
+            events = self.selector.select(timeout=min(left, 0.05))
+            for key, _ in events:
+                self._read(key.fileobj)
+
+    def teardown(self, deadline):
+        if self.reaped:
+            self.close()
+            return
+        try:
+            start = time.monotonic()
+            total = max(deadline - start, 0.0)
+            grace = start + total / 3
+            kill = start + total * 2 / 3
+            if self.child.poll() is None:
+                self.child.terminate()
+            self._wait_exit(grace)
+            self._drain_pipes(kill)
+            if self.child.poll() is None:
+                self.child.kill()
+                self.forced = True
+            self._wait_exit(deadline)
+            if self.child.poll() is None:
+                raise AssertionError("fixture child not reaped")
+            self.reaped = True
+            self._drain_pipes(deadline, final=True)
+            if self.forced:
+                raise AssertionError("fixture forced kill")
+        finally:
+            try:
+                self._scan(teardown=True)
+            finally:
+                self.close()
+
+    def _fail(self, message):
+        try:
+            self.teardown(time.monotonic() + TEARDOWN_TIMEOUT)
+        except AssertionError as exc:
+            message = str(exc)
+        self._scan()
+        raise AssertionError(message)
+
+    def line(self):
+        deadline = time.monotonic() + STARTUP_TIMEOUT
+        while True:
+            ready = self._find_line()
+            if ready is not None:
+                if self.child.poll() is not None:
+                    self._fail("fixture startup failed")
+                self._scan()
+                return ready
+            if self.child.stdout in self.eof or self.child.poll() is not None:
+                self._fail("fixture startup failed")
+            left = deadline - time.monotonic()
+            if left <= 0:
+                self._fail("fixture startup stalled")
+            try:
+                events = self.selector.select(timeout=min(left, 0.05))
+                for key, _ in events:
+                    self._read(key.fileobj)
+            except AssertionError as exc:
+                self._fail(str(exc))
+
+    def drain(self):
+        try:
+            self.teardown(time.monotonic() + TEARDOWN_TIMEOUT)
+        finally:
+            try:
+                self._scan(teardown=True)
+            finally:
+                self.close()
 
 
 def start(stack, command, expected, data=b""):
     child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE)
-    stack.callback(stop, child)
-    child.stdin.write(data)
-    child.stdin.close()
-    child.stdin = None
-    assert clean(child.stdout.readline()).startswith(expected), "fixture startup failed"
+    try:
+        owner = _Child(child)
+    except BaseException as exc:
+        try:
+            if child.poll() is None:
+                child.kill()
+            child.wait(5)
+        except BaseException:
+            raise AssertionError("fixture construction cleanup failed") from None
+        raise
+
+    def fallback():
+        owner.teardown(time.monotonic() + TEARDOWN_TIMEOUT)
+
+    stack.callback(fallback)
+    try:
+        if data:
+            child.stdin.write(data)
+        child.stdin.close()
+    finally:
+        child.stdin = None
+    try:
+        line = owner.line()
+    except BaseException:
+        fallback()
+        raise
+    assert line.startswith(expected), "fixture startup failed"
 
 
 def run_components():
@@ -80,6 +269,21 @@ def run_components():
         assert b"broker binding invalidated" not in result.stderr, "persistence refused with the broker binding valid"
 
 
+def _safe_path_address(path):
+    """Reject paths whose bytes are unsafe in a unix:path= address or XML.
+
+    A TMPDIR containing '&', ',', ';', ':', '<', '>', quotes or spaces would
+    break the D-Bus address grammar or the config XML: refuse explicitly
+    before any daemon is spawned rather than escaping, so coverage stays on
+    the real isolated directory and no silent fallback is introduced.
+    """
+    unsafe = set(b"&,:;<>'\" \t")
+    raw = os.fsencode(path)
+    if raw.translate(None, bytes(unsafe)) != raw:
+        raise AssertionError("unsupported TMPDIR characters")
+    return "unix:path=" + str(path)
+
+
 with ExitStack() as stack:
     os.environ["PATH"] = os.defpath
     path_keys = ("HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
@@ -87,7 +291,7 @@ with ExitStack() as stack:
     for key in path_keys:
         os.environ[key] = str(root)
     for kind in ("system", "session"):
-        address = "unix:path=" + str(root / kind)
+        address = _safe_path_address(root / kind)
         os.environ[f"DBUS_{kind.upper()}_BUS_ADDRESS"] = address
         config = root / (kind + ".conf")
         config.write_text(
