@@ -9,11 +9,14 @@ use rustix::{
     io::Errno,
 };
 use std::{
+    cell::RefCell,
     collections::HashMap,
     fs::{self, File, Permissions},
+    io::{Read, Write},
     mem::MaybeUninit,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         Arc, Mutex,
@@ -22,6 +25,123 @@ use std::{
 };
 use tokio::sync::Notify;
 use zbus::{connection::Builder, interface, Connection, OwnedObjectPath, Proxy};
+
+// Per-run canary harness for the MED-126 leak regression below. It mirrors
+// `crates/niti-daemon/tests/common/leaks.rs` lines 11-75 (re-exec the current
+// test binary as a single isolated child, feed the canary on stdin — never
+// argv/env — capture stdout/stderr, scan them plus a fixture tree), with one
+// addition this contour needs: the only legitimate holder of the canary is
+// the designated private credential file. The isolated child scans the actual
+// live `Fixture.dir` and private bus directory directly while they still
+// exist here, skipping exactly the designated credential path (known in the
+// child as `Fixture.path`); it never walks an ambient TMPDIR or /tmp. The
+// parent scans the child's captured output plus the artifacts the child left
+// behind under its own isolated root. No child-written skip file is involved.
+const LEAK_COMPLETE: &str = "isolated secret checks completed";
+const LEAK_CHILD: &str = "NITI_TEST_LEAK_CHILD";
+
+struct Marker(Vec<u8>);
+
+impl Marker {
+    fn isolated() -> Option<Self> {
+        if std::env::var_os(LEAK_CHILD).is_some() {
+            let mut bytes = Vec::new();
+            std::io::stdin().read_to_end(&mut bytes).unwrap();
+            assert!(!bytes.is_empty());
+            assert_eq!(bytes.len(), 16, "the leak canary is exactly 16 bytes");
+            // The isolated child's replies must be scanned for the actual
+            // per-run canary, not the compile-time `MARKER`.
+            set_reply_marker(&bytes);
+            return Some(Self(bytes));
+        }
+
+        let marker = Self::random();
+        let root = tempfile::tempdir().unwrap();
+        let name = std::thread::current().name().unwrap().to_owned();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .current_dir(root.path())
+            .env_clear()
+            .env(LEAK_CHILD, "1")
+            .env("HOME", root.path())
+            .env("TMPDIR", root.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(marker.bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "isolated secret check failed");
+        assert!(
+            output.stdout.windows(LEAK_COMPLETE.len()).any(|s| s == LEAK_COMPLETE.as_bytes()),
+            "isolated secret check did not complete"
+        );
+        marker.check("stdout", &output.stdout);
+        marker.check("stderr", &output.stderr);
+        // The fixture and bus directories were live inside the isolated
+        // child, where the test's own tree walk scanned them (skipping only
+        // the designated credential); this parent pass covers the artifacts
+        // the child left under the root. No child-written skip file needed.
+        marker.tree(root.path(), &[]);
+        None
+    }
+
+    fn random() -> Self {
+        let mut bytes = [0u8; 16];
+        let mut source = std::fs::File::open("/dev/urandom")
+            .expect("the leak canary needs /dev/urandom");
+        source.read_exact(&mut bytes).expect("the leak canary needs /dev/urandom");
+        Self(bytes.to_vec())
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    fn check(&self, sink: &str, data: &[u8]) {
+        assert!(
+            !data.windows(self.0.len()).any(|chunk| chunk == self.bytes()),
+            "synthetic marker in {sink}"
+        );
+    }
+
+    fn complete(&self) {
+        println!("{LEAK_COMPLETE}");
+    }
+
+    fn process(&self) {
+        self.check("argv", &std::fs::read("/proc/self/cmdline").unwrap());
+        self.check("initial environment", &std::fs::read("/proc/self/environ").unwrap());
+        for (key, value) in std::env::vars_os() {
+            self.check("environment name", key.as_encoded_bytes());
+            self.check("environment value", value.as_encoded_bytes());
+        }
+    }
+
+    fn tree(&self, root: &Path, skip: &[u8]) {
+        for entry in std::fs::read_dir(root).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            self.check("artifact name", entry.file_name().as_encoded_bytes());
+            if path.as_os_str().as_encoded_bytes() == skip {
+                continue;
+            }
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                self.tree(&path, skip);
+            } else if kind.is_file() {
+                self.check("artifact", &std::fs::read(&path).unwrap());
+            } else if kind.is_symlink() {
+                self.check(
+                    "link",
+                    std::fs::read_link(&path).unwrap().as_os_str().as_encoded_bytes(),
+                );
+            }
+        }
+    }
+
+}
 
 #[path = "common/startup.rs"]
 mod startup;
@@ -39,6 +159,27 @@ const WIFI_UNAVAILABLE: &str = "org.niti.MachineWifi1.Error.Unavailable";
 const BUSY: &str = "org.niti.MachineWifi1.Error.Busy";
 const TTL: u64 = 60_000;
 const MARKER: [u8; 16] = [7; 16];
+
+thread_local! {
+    /// The credential bytes every D-Bus reply — success and failure alike —
+    /// is scanned for, on top of the FD rejection below. The compile-time
+    /// `MARKER` is the default, so older tests keep their exact behaviour;
+    /// the isolated canary run installs its own per-run canary here before
+    /// any reply is produced, so its replies are checked against the real
+    /// secret rather than a fixed constant.
+    static REPLY_MARKER: RefCell<[u8; 16]> = const { RefCell::new(MARKER) };
+}
+
+fn reply_marker() -> [u8; 16] {
+    REPLY_MARKER.with(|marker| *marker.borrow())
+}
+
+fn set_reply_marker(bytes: &[u8]) {
+    assert_eq!(bytes.len(), 16, "the reply marker is exactly 16 bytes");
+    let mut marker = [0u8; 16];
+    marker.copy_from_slice(bytes);
+    REPLY_MARKER.with(|slot| *slot.borrow_mut() = marker);
+}
 
 struct Access {
     path: PathBuf,
@@ -275,8 +416,12 @@ impl<'a> Client<'a> {
 }
 
 fn check_reply(message: &zbus::Message) {
-    assert!(message.data().fds().is_empty());
-    assert!(!message.data().bytes().windows(MARKER.len()).any(|w| w == MARKER));
+    let marker = reply_marker();
+    assert!(message.data().fds().is_empty(), "reply carried a file descriptor");
+    assert!(
+        !message.data().bytes().windows(marker.len()).any(|w| w == marker),
+        "synthetic marker in reply bytes"
+    );
 }
 
 fn expect_error<T>(reply: zbus::Result<T>, expected: &str) {
@@ -1176,4 +1321,173 @@ async fn unrelated_path_and_foreign_sender_signals_do_not_revoke_pending_admissi
     assert!(f.access.read());
     expect_error(owner.apply(slot, "connect").await, DENIED);
     assert_eq!(f.count.load(SeqCst), 1);
+}
+
+/// `setup_with` variant whose fixture credential holds the leak canary
+/// instead of the compile-time `MARKER`: the recipient asserts the disclosed
+/// value equals the canary, every reply (bytes and FDs) is scanned through
+/// `check_reply` against the per-run canary, and the canary file path is the
+/// designated credential the child's live tree walk must skip.
+async fn setup_with_credential(
+    count: Arc<AtomicUsize>,
+    credential: Vec<u8>,
+    recipient: impl Fn(&WifiTarget, &[u8]) -> Result<(), Failure> + Send + Sync + 'static,
+) -> Fixture {
+    let bus = Bus::start();
+    let daemon = bus.connect().await;
+    let other = bus.connect().await;
+    let broker = bus.broker_connection().await;
+    let nm = bus.connect().await;
+    let gate = Arc::new(Gate::default());
+    daemon.request_name(DAEMON).await.unwrap();
+    nm.request_name(NM).await.unwrap();
+    nm.object_server()
+        .at("/org/freedesktop/NetworkManager/Settings", Manager(gate.clone()))
+        .await
+        .unwrap();
+    nm.object_server()
+        .at(PROFILE, Profile(gate.clone()))
+        .await
+        .unwrap();
+    nm.object_server().at(DEVICE, Device).await.unwrap();
+    let uid = rustix::process::geteuid().as_raw();
+    let dir = tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let reference = "ab".repeat(32);
+    let path = dir.path().join(format!("niti.wifi-psk.{reference}"));
+    fs::write(&path, &credential).unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(0o400)).unwrap();
+    let access = Access::new(&path);
+    let service = Broker::register_wifi(
+        &broker,
+        uid,
+        Store::new(File::open(dir.path()).unwrap()).unwrap(),
+        bindings(),
+        uid,
+        move |target, value| {
+            assert_eq!(target.profile.as_str(), PROFILE);
+            assert_eq!(target.device.as_str(), DEVICE);
+            assert_eq!(target.interface, "wlan0");
+            assert_eq!(target.uuid, UUID);
+            assert_eq!(target.ssid, b"Lab");
+            assert!(value == credential.as_slice());
+            recipient(target, value)
+        },
+    )
+    .await
+    .unwrap();
+    Fixture {
+        bus,
+        daemon,
+        other,
+        broker,
+        _nm: nm,
+        gate,
+        dir,
+        path,
+        access,
+        count,
+        service: Some(service),
+    }
+}
+
+/// MED-126 isolated leak regression for the existing private-bus
+/// `MachineWifi1.Prepare` -> `MachineSecret1.Apply` contour: for every
+/// outcome TESTING.md §2.10 names (success, `Denied`, `Unavailable`,
+/// cancellation, expiry, daemon-owner loss) the canary must be absent from
+/// the running process argv and initial environment, from the isolated
+/// child's captured stdout/stderr, from every reply's bytes and FDs, and
+/// from every fixture file except the single designated private credential
+/// — which is the one place the canary legitimately lives (the value never
+/// passes through the daemon, which receives only the result; no `login1`,
+/// session check, user stash or client fd exists in this contour).
+///
+/// Gaps, reported rather than fabricated: this library fixture has no SQLite
+/// store (no WAL is ever created), no audit log and no event journal; those
+/// sinks belong to the daemon contour acceptance runs and are asserted by
+/// `crates/niti-daemon/tests/common/leaks.rs` there. Nothing here asserts
+/// on them.
+#[tokio::test]
+async fn machine_wifi_prepare_apply_leaves_canary_only_in_designated_credential() {
+    let Some(marker) = Marker::isolated() else { return };
+    let credential = marker.bytes().to_vec();
+    let count = Arc::new(AtomicUsize::new(0));
+    let count_for_closure = count.clone();
+    let f = setup_with_credential(count.clone(), credential.clone(), move |_target, value| {
+        assert!(value == credential.as_slice());
+        count_for_closure.fetch_add(1, SeqCst);
+        Ok(())
+    })
+    .await;
+
+    let owner = Client::new(&f.daemon, &f.broker).await;
+    let stranger = Client::new(&f.other, &f.broker).await;
+
+    // Success: the credential is read and disclosed to the recipient; the
+    // reply carries neither the canary bytes nor an FD. A replay of the
+    // consumed grant is Denied.
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    owner.apply(slot, "connect").await.unwrap();
+    assert_eq!(count.load(SeqCst), 1);
+    assert!(f.access.read(), "success disclosure did not read the credential");
+    expect_error(owner.apply(slot, "connect").await, DENIED);
+
+    // Denied: a foreign sender's Apply grants nothing and reads nothing.
+    f.access.reset();
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    expect_error(stranger.apply(slot, "connect").await, DENIED);
+    assert!(!f.access.read(), "denied disclosure read the credential");
+    owner.cancel(slot, "connect").await.unwrap();
+    expect_error(owner.apply(slot, "connect").await, DENIED);
+
+    // Unavailable: unreadable credential refused before any read.
+    f.access.reset();
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    fs::set_permissions(&f.path, Permissions::from_mode(0o644)).unwrap();
+    expect_error(owner.apply(slot, "connect").await, UNAVAILABLE);
+    fs::set_permissions(&f.path, Permissions::from_mode(0o400)).unwrap();
+    assert!(!f.access.read(), "unavailable disclosure read the credential");
+
+    // Cancellation, expiry and daemon-owner loss while Apply waits at the
+    // verification gate: each resolves Denied with no credential read.
+    f.access.reset();
+    for cause in ["cancel", "expire", "owner"] {
+        let slot = owner.prepare(b"Lab").await.unwrap();
+        f.gate.hold.store(true, SeqCst);
+        let apply = owner.apply(slot, "connect");
+        tokio::pin!(apply);
+        tokio::select! {
+            _ = f.gate.entered.notified() => (),
+            _ = &mut apply => panic!("Apply answered before provider validation was reached"),
+        }
+        match cause {
+            "cancel" => owner.cancel(slot, "connect").await.unwrap(),
+            "expire" => {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_millis(TTL)).await;
+                tokio::time::resume();
+            }
+            _ => {
+                f.daemon.release_name(DAEMON).await.unwrap();
+                f.daemon.request_name(DAEMON).await.unwrap();
+            }
+        }
+        let reply = tokio::time::timeout(Duration::from_secs(5), apply).await.unwrap();
+        expect_error(reply, DENIED);
+        f.gate.resume.notify_one();
+        expect_error(owner.apply(slot, "connect").await, DENIED);
+        assert!(!f.access.read(), "{cause} disclosure read the credential");
+    }
+    assert_eq!(count.load(SeqCst), 1, "only the success disclosure read the credential");
+
+    marker.process();
+    // Live scan: the two actual fixture directories (the store directory and
+    // the private bus directory) are still live here, so both are walked
+    // directly; only the designated private credential (the one place the
+    // canary legitimately lives) is skipped inside the store directory.
+    marker.tree(f.dir.path(), f.path.as_os_str().as_encoded_bytes());
+    marker.tree(f.bus._dir.path(), &[]);
+    marker.complete();
 }
