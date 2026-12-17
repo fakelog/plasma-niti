@@ -337,27 +337,47 @@ impl WifiApi {
         let operation = parse_operation_id(operation_id).unwrap_or_default();
         let state = self.api.state();
         let reservation = match state
-            .reserve_wifi_disconnect(link, &operation)
+            .reserve_exact_wifi_disconnect(link, &operation)
             .await
             .map_err(|failure| request_error(failure, caller_token))?
         {
             WifiDisconnect::Replay(id) | WifiDisconnect::Noop(id) => return Ok(reply(&id)),
             WifiDisconnect::Reserved(reservation) => reservation,
         };
-        let outcome = match self.provider.disconnect(link).await {
-            Ok(()) => Ok(()),
-            Err(DisconnectFailure::Refused(failure)) => Err(failure),
-            Err(DisconnectFailure::Indeterminate) => {
-                let _ = state.mark_wifi_disconnect_indeterminate(&reservation).await;
-                self.reconcile(Recovery::Disconnect(reservation));
-                return Err(error(ApiError::ServiceUnavailable));
+        // Every refusal below is persisted through finish_wifi_disconnect so
+        // the running token is never stranded; only a transaction failure
+        // hands the reservation to recovery.
+        let prepared = self.exact_disconnect_target(&reservation).await;
+        let (outcome, held) = match &prepared {
+            Ok((target, receipt)) => {
+                let outcome = match self.provider.disconnect(target, receipt).await {
+                    Ok(()) => Ok(()),
+                    Err(DisconnectFailure::Refused(failure)) => Err(failure),
+                    Err(DisconnectFailure::Indeterminate) => {
+                        // The dispatch outcome is unknown; never retry it. The
+                        // reservation stays exclusive for recovery, which publishes
+                        // only exact terminal + device-down evidence.
+                        let _ = state.mark_wifi_disconnect_indeterminate(&reservation).await;
+                        self.reconcile(Recovery::Disconnect(reservation));
+                        return Err(error(ApiError::ServiceUnavailable));
+                    }
+                };
+                (outcome, Some(target))
             }
+            Err(failure) => (Err(*failure), None),
         };
-        if state
-            .finish_wifi_disconnect(&reservation, outcome)
-            .await
-            .is_err()
-        {
+        // Hold the stable ownership watch through the journal commit so a
+        // takeover cannot publish a false Disconnected. A refusal publishes
+        // nothing, so it is never gated on invalidation.
+        let committed = match (outcome, held) {
+            (Ok(()), Some(target)) => tokio::select! {
+                biased;
+                _ = target.ownership.invalidated() => false,
+                result = state.finish_wifi_disconnect(&reservation, outcome) => result.is_ok(),
+            },
+            _ => state.finish_wifi_disconnect(&reservation, outcome).await.is_ok(),
+        };
+        if !committed {
             self.reconcile(match outcome {
                 Ok(()) => Recovery::Disconnect(reservation),
                 Err(failure) => Recovery::Refusal(reservation, failure),
@@ -367,6 +387,35 @@ impl WifiApi {
         outcome.map_err(error)?;
         let _ = self.publisher.publish_new().await;
         Ok(reply(&reservation.operation_id))
+    }
+
+    /// Resolve the exact persisted generation target and receipt before
+    /// dispatch. A reservation row from before exact evidence is required can
+    /// never authorize a provider action, and neither can a mismatched
+    /// generation; provider lookups keep their public error classification.
+    async fn exact_disconnect_target(
+        &self,
+        reservation: &WifiDisconnectReservation,
+    ) -> niti_core::Result<(WifiTarget, OwnedObjectPath)> {
+        let receipt = reservation
+            .receipt
+            .as_deref()
+            .filter(|receipt| !receipt.is_empty())
+            .and_then(|receipt| OwnedObjectPath::try_from(receipt).ok())
+            .ok_or(ApiError::ServiceUnavailable)?;
+        let link = self.api.get_link(&reservation.link_name).await?;
+        let ssid = link.ssid.ok_or(ApiError::ServiceUnavailable)?;
+        let target = self
+            .provider
+            .psk_profile(&reservation.link_name, &ssid)
+            .await?;
+        if reservation.target.as_ref() != Some(&target.identity())
+            || target.ssid != ssid
+            || target.interface != reservation.link_name
+        {
+            return Err(ApiError::Conflict);
+        }
+        Ok((target, receipt))
     }
 
     pub(crate) async fn recover_pending(&self) -> niti_core::Result<()> {
@@ -475,6 +524,30 @@ impl WifiApi {
                 .await?;
             return Err(ApiError::ServiceUnavailable);
         };
+        // Fail closed on a missing receipt: only exact terminal evidence may
+        // publish Disconnected, and a persisted receipt is part of it.
+        let receipt = match reservation.receipt.as_deref() {
+            Some(receipt) if !receipt.is_empty() => receipt,
+            _ => {
+                state.mark_wifi_disconnect_indeterminate(reservation).await?;
+                return Err(ApiError::ServiceUnavailable);
+            }
+        };
+        let receipt: OwnedObjectPath = match receipt.try_into().ok() {
+            Some(receipt) => receipt,
+            None => {
+                state.mark_wifi_disconnect_indeterminate(reservation).await?;
+                return Err(ApiError::ServiceUnavailable);
+            }
+        };
+        // The exact receipt must be terminal or gone, never still live, and
+        // ownership (bus/unique owner, generation snapshot) plus the exclusive
+        // device are re-pinned through the same exact-cleanup evidence used for
+        // committed cleanups. Fail closed on missing evidence.
+        if self.provider.settled_cleanup(&target, Some(&receipt)).await.is_err() {
+            state.mark_wifi_disconnect_indeterminate(reservation).await?;
+            return Err(ApiError::ServiceUnavailable);
+        }
         tokio::select! {
             biased;
             _ = target.ownership.invalidated() => Err(ApiError::ServiceUnavailable),

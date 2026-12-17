@@ -231,13 +231,21 @@ class Agents(Object):
         trace.record("unregistered")
 
 
-def disconnect(link, done, failed, device_wide=False):
+def disconnect(link, done, failed, device_wide=False, sender=None):
     def finish():
         if trace.mode == "disconnect-failure":
             # Device.Disconnect and exact receipt cleanup exercise different
-            # paths. Fail this cleanup attempt while the receipt is still live.
-            error = NM + ".Device.NotActive" if device_wide else "org.freedesktop.DBus.Error.Failed"
+            # paths. A definitive NetworkManager verdict about this exact
+            # activation reaches the daemon's own dispatch as a refusal; other
+            # callers keep the prior device-wide/Failed behavior.
+            error = NM + ".PermissionDenied" if sender == trace.daemon else (
+                NM + ".Device.NotActive" if device_wide else "org.freedesktop.DBus.Error.Failed")
             failed(dbus.DBusException("provider unavailable", name=error))
+            return
+        if trace.mode == "disconnect-ambiguous":
+            # The call reached the provider but its outcome is unclassified:
+            # a generic provider failure, never a definitive activation verdict.
+            failed(dbus.DBusException("provider unavailable", name="org.freedesktop.DBus.Error.Failed"))
             return
         if device_wide or link.current == link.active:
             link.current = path("/")
@@ -312,7 +320,7 @@ class Manager(Object):
         trace.check(self.connection == nm, "deactivated replacement owner")
         trace.check(sender != trace.daemon or "Connected" in trace.entries, "daemon attempted rollback")
         link = next(l for l in links if l.active == active)
-        disconnect(link, done, failed)
+        disconnect(link, done, failed, sender=sender)
 
     @dbus.service.signal(NM, signature="o")
     def DeviceRemoved(self, device):

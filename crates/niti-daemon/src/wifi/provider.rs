@@ -113,8 +113,19 @@ pub trait NetworkProvider: Send + Sync {
         target: &WifiTarget,
         receipt: Option<&OwnedObjectPath>,
     ) -> Result<(), ApiError>;
-    /// Disconnect the active connection on `link` through the owning provider.
-    async fn disconnect(&self, link: &str) -> Result<(), DisconnectFailure>;
+    /// Disconnect the exact activation identified by `receipt` on `target`.
+    ///
+    /// The persisted generation target (`target`) is re-validated before any
+    /// dispatch: the bus/unique owner must still pin this interface, the
+    /// exclusive device, profile UUID and SSID must still resolve to this
+    /// target, and `receipt` must still be the exact live activation. A
+    /// missing or mismatched receipt or target fails closed without dispatch.
+    /// Only `DeactivateConnection(receipt)` is dispatched on the pinned owner;
+    /// `Device.Disconnect` would drop a replacement activation that is not
+    /// ours. The single dispatch is never retried, and `Ok` is returned only
+    /// once the exact terminal and device-down evidence is confirmed; an
+    /// unconfirmed outcome is left exclusive for recovery.
+    async fn disconnect(&self, target: &WifiTarget, receipt: &OwnedObjectPath) -> Result<(), DisconnectFailure>;
 
     /// Keep the observed generation watched through the journal commit.
     async fn link_state(&self, link: &str, ssid: &str)

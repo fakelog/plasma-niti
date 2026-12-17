@@ -190,6 +190,83 @@ impl NetworkManager {
         Ok((nm, watch))
     }
 
+    /// Exact pre-dispatch binding for one persisted activation, observed on a
+    /// temporary watch so a normal deactivation cannot invalidate the stable
+    /// ownership held through the commit.
+    ///
+    /// Re-validates bus/unique owner, exclusive device, the profile binding
+    /// (exact SSID bytes/interface/UUID) and the live exact receipt. Mismatch
+    /// fails closed as `Conflict` without dispatch; provider errors keep their
+    /// public classification (`NotFound`, `Conflict`, `ServiceUnavailable`).
+    async fn disconnect_binding(
+        &self,
+        target: &WifiTarget,
+        receipt: &OwnedObjectPath,
+    ) -> Result<(), DisconnectFailure> {
+        let (nm, watch) = self.exclusive_owner(&target.interface).await?;
+        if nm != target.nm_owner || watch.snapshot != target.ownership.snapshot {
+            return Err(DisconnectFailure::Refused(ApiError::Conflict));
+        }
+        if self.device(&nm, &target.interface, &watch).await? != target.device {
+            return Err(DisconnectFailure::Refused(ApiError::Conflict));
+        }
+        let profile = Proxy::new_owned(self.bus.clone(), nm.clone(), target.profile.clone(), CONNECTION)
+            .await
+            .map_err(unavailable)?;
+        watch_signals(&watch, &profile, &["Updated", "Removed"]).await?;
+        let data: Settings = match profile.call("GetSettings", &()).await {
+            Ok(data) => data,
+            Err(error) if object_gone(&error) => {
+                return Err(DisconnectFailure::Refused(ApiError::NotFound));
+            }
+            Err(_) => return Err(DisconnectFailure::Refused(ApiError::ServiceUnavailable)),
+        };
+        if is_psk_profile(&data, &target.ssid, &target.interface).as_deref() != Some(target.uuid.as_str()) {
+            return Err(DisconnectFailure::Refused(ApiError::Conflict));
+        }
+        if self.settled_active(&nm, &target.device, &watch).await? != Some(receipt.clone()) {
+            return Err(DisconnectFailure::Refused(ApiError::Conflict));
+        }
+        if !self.receipt_active(&nm, &watch, target, receipt).await? {
+            return Err(DisconnectFailure::Refused(ApiError::Conflict));
+        }
+        watch.check()?;
+        Ok(())
+    }
+
+    /// Fresh post-action down evidence for the persisted receipt: the exclusive
+    /// device settled down and the exact receipt is terminal or gone. The
+    /// post-action watches are installed on the retained `target.ownership`, so
+    /// a device or receipt change during the journal wait invalidates the
+    /// commit; `Ok(true)` only confirms the state and never dispatches.
+    async fn settled_disconnect(
+        &self,
+        target: &WifiTarget,
+        receipt: &OwnedObjectPath,
+    ) -> Result<bool, ApiError> {
+        let (nm, watch) = self.exclusive_owner(&target.interface).await?;
+        if nm != target.nm_owner
+            || watch.snapshot != target.ownership.snapshot
+            || self.device(&nm, &target.interface, &watch).await? != target.device
+        {
+            return Ok(false);
+        }
+        // The device must have settled down (State 30, no active connection).
+        if self.settled_active(&nm, &target.device, &target.ownership).await?.is_some() {
+            return Ok(false);
+        }
+        // The exact receipt must be terminal or gone, never a live activation.
+        if self.receipt_active(&nm, &target.ownership, target, receipt).await? {
+            return Ok(false);
+        }
+        if watch.snapshot != target.ownership.snapshot {
+            return Ok(false);
+        }
+        watch.check()?;
+        target.ownership.check()?;
+        Ok(true)
+    }
+
     async fn property(
         &self,
         nm: &OwnedUniqueName,
@@ -598,37 +675,51 @@ impl NetworkProvider for NetworkManager {
             .map(|_| ())
     }
 
-    async fn disconnect(&self, link: &str) -> Result<(), DisconnectFailure> {
-        let (nm, watch) = self.exclusive_owner(link).await?;
-        let device = self.device(&nm, link, &watch).await?;
-        let proxy = Proxy::new_owned(self.bus.clone(), nm, device, DEVICE)
+    async fn disconnect(&self, target: &WifiTarget, receipt: &OwnedObjectPath) -> Result<(), DisconnectFailure> {
+        if receipt.as_str() == "/" {
+            return Err(DisconnectFailure::Refused(ApiError::Conflict));
+        }
+        // Dispatch exactly DeactivateConnection(receipt) on the pinned owner.
+        // Device.Disconnect would drop a replacement activation that is not ours.
+        let manager = Proxy::new_owned(self.bus.clone(), target.nm_owner.clone(), NM_PATH, NM)
             .await
-            .map_err(|_| ApiError::ServiceUnavailable)?;
-        watch.check()?;
-        proxy
-            .call::<_, _, ()>("Disconnect", &())
-            .await
-            .map_err(|err| {
-                // Only documented definitive NetworkManager verdicts about
-                // this exact device/activation are a refusal. UnknownMethod
-                // and a generic Failed are ambiguous (the call may not have
-                // reached the provider, or its outcome is unclassified);
-                // transport and name-owner outcomes stay indeterminate.
-                let definitive = matches!(&err, zbus::Error::MethodError(name, _, _)
-                    if matches!(name.as_str(),
-                        "org.freedesktop.NetworkManager.PermissionDenied"
-                            | "org.freedesktop.NetworkManager.ConnectionNotAvailable"
-                            | "org.freedesktop.NetworkManager.UnknownDevice"
-                            | "org.freedesktop.NetworkManager.Device.NotActive"
-                            | "org.freedesktop.NetworkManager.Device.NotAllowed"
-                            | "org.freedesktop.NetworkManager.Device.InvalidConnection"
-                    ));
-                if definitive {
-                    DisconnectFailure::Refused(ApiError::ServiceUnavailable)
-                } else {
-                    DisconnectFailure::Indeterminate
-                }
-            })
+            .map_err(unavailable)?;
+        // Check the actual watched binding immediately before dispatch, after
+        // proxy creation: bus/unique owner, exclusive device, profile binding
+        // and the live exact receipt must all still hold, and the temporary
+        // watch must not have observed a change since observation.
+        self.disconnect_binding(target, receipt).await?;
+        // The retained ownership generation must also still hold: a transient
+        // profile-uniqueness change invalidates it even if it returned.
+        target.ownership.check().map_err(DisconnectFailure::from)?;
+        manager.call::<_, _, ()>("DeactivateConnection", receipt).await.map_err(|err| {
+            // Only documented definitive NetworkManager verdicts about this
+            // exact activation are a refusal. UnknownMethod and a generic
+            // Failed are ambiguous (the call may not have reached the
+            // provider, or its outcome is unclassified); transport and
+            // name-owner outcomes stay indeterminate. The dispatch is never
+            // retried.
+            let definitive = matches!(&err, zbus::Error::MethodError(name, _, _)
+                if matches!(name.as_str(),
+                    "org.freedesktop.NetworkManager.PermissionDenied"
+                        | "org.freedesktop.NetworkManager.ConnectionNotAvailable"
+                        | "org.freedesktop.NetworkManager.UnknownDevice"
+                        | "org.freedesktop.NetworkManager.Device.NotActive"
+                        | "org.freedesktop.NetworkManager.Device.NotAllowed"
+                        | "org.freedesktop.NetworkManager.Device.InvalidConnection"
+                ));
+            if definitive {
+                DisconnectFailure::Refused(ApiError::ServiceUnavailable)
+            } else {
+                DisconnectFailure::Indeterminate
+            }
+        })?;
+        // Only return confirmed Disconnected after exact terminal and
+        // device-down evidence; leave the reservation exclusive otherwise.
+        match self.settled_disconnect(target, receipt).await {
+            Ok(true) => Ok(()),
+            Ok(false) | Err(_) => Err(DisconnectFailure::Indeterminate),
+        }
     }
 
     async fn link_state(

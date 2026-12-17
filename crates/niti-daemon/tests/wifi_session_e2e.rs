@@ -649,6 +649,7 @@ scenario!(storage_failure_consumes_stage_without_rollback_or_restore, rig, {
     rig.state("wlan0", "Connected").await;
     let slot = rig.snapshot().await.slot;
     rejected(rig.save(false, slot, "connect", ACTIVE).await, DENIED, None);
+    rig.assert_machine_untouched();
     let result = rig.snapshot().await;
     result.lifecycle(6, None);
     result.no_disconnect();
@@ -756,7 +757,11 @@ scenario!(expired_connect_noop_cannot_consume_a_fresh_token, rig, {
     rig.mode("").await;
     rig.disconnect("wlan0", "fresh").await.unwrap();
     rig.wait("Disconnected").await;
-    assert_eq!(rig.snapshot().await.count("device-disconnect:wlan0"), 1);
+    let result = rig.snapshot().await;
+    result.no_disconnect();
+    assert_eq!(result.count(&format!("deactivate:{ACTIVE}")), 1);
+    assert_eq!(result.count(&format!("deactivate:{REPLACEMENT}")), 0);
+    assert_eq!(result.count("Disconnected"), 1);
 });
 
 scenario!(disconnect_tokens_cannot_be_reused_after_reconnect, rig, {
@@ -779,9 +784,10 @@ scenario!(disconnect_tokens_cannot_be_reused_after_reconnect, rig, {
     }
     rig.state("wlan0", "Connected").await;
     let result = rig.snapshot().await;
-    assert_eq!(result.count("device-disconnect:wlan0"), 1);
+    result.no_disconnect();
     assert_eq!(result.count("Disconnected"), 1);
-    assert_eq!(result.count(&format!("deactivate:{ACTIVE}")), 0);
+    assert_eq!(result.count(&format!("deactivate:{ACTIVE}")), 1);
+    assert_eq!(result.count(&format!("deactivate:{REPLACEMENT}")), 0);
     assert_eq!(result.current, ACTIVE);
     assert_eq!(result.count("write"), 2);
     assert_eq!(result.count("persisted"), 2);
@@ -805,9 +811,12 @@ scenario!(disconnect_reservation_excludes_other_links_and_competing_tokens, rig,
     rig.wait("Disconnected").await;
     rig.state("wlan0", "Disconnected").await;
     rig.state("wlan1", "Connected").await;
+    const OTHER_ACTIVE: &str = "/org/freedesktop/NetworkManager/ActiveConnection/8";
     let result = rig.snapshot().await;
-    assert_eq!(result.count("device-disconnect:wlan0"), 1);
-    assert_eq!(result.count("device-disconnect:wlan1"), 0);
+    result.no_disconnect();
+    assert_eq!(result.count(&format!("deactivate:{ACTIVE}")), 1);
+    assert_eq!(result.count(&format!("deactivate:{OTHER_ACTIVE}")), 0);
+    assert_eq!(result.count(&format!("deactivate:{REPLACEMENT}")), 0);
     assert_eq!(result.count("Disconnected"), 1);
 });
 
@@ -816,13 +825,100 @@ scenario!(refused_disconnect_preserves_connected_and_releases_reservation, rig, 
     rig.mode("disconnect-failure").await;
     rejected(rig.disconnect("wlan0", "failed").await, UNAVAILABLE, None);
     rig.state("wlan0", "Connected").await;
-    rig.snapshot().await.lifecycle(6, None);
+    let refused = rig.snapshot().await;
+    refused.lifecycle(6, None);
+    refused.no_disconnect();
+    // The refusal dispatched exactly DeactivateConnection(ACTIVE) once on the
+    // exact receipt path; no device-wide call and no false Disconnected.
+    assert_eq!(refused.count(&format!("deactivate:{ACTIVE}")), 1);
+    assert_eq!(refused.count(&format!("deactivate:{REPLACEMENT}")), 0);
+    assert_eq!(refused.count("Disconnected"), 0);
+    assert_eq!(refused.current, ACTIVE);
     rig.mode("").await;
+    // A definitive refusal is recorded: replaying the same token returns the
+    // stored refusal without a second provider call.
     rejected(rig.disconnect("wlan0", "failed").await, UNAVAILABLE, None);
-    assert_eq!(rig.snapshot().await.count("device-disconnect:wlan0"), 1);
+    let replayed = rig.snapshot().await;
+    replayed.no_disconnect();
+    assert_eq!(replayed.count(&format!("deactivate:{ACTIVE}")), 1);
+    assert_eq!(replayed.count("Disconnected"), 0);
+    // The recorded refusal released the reservation: a different token is
+    // admitted, dispatches the exact receipt path once, and settles.
     rig.disconnect("wlan0", "again").await.unwrap();
     rig.wait("Disconnected").await;
-    assert_eq!(rig.snapshot().await.count("device-disconnect:wlan0"), 2);
+    let result = rig.snapshot().await;
+    result.no_disconnect();
+    assert_eq!(result.count(&format!("deactivate:{ACTIVE}")), 2);
+    assert_eq!(result.count(&format!("deactivate:{REPLACEMENT}")), 0);
+    assert_eq!(result.count("Disconnected"), 1);
+    assert_eq!(result.current, "/");
+    rig.state("wlan0", "Disconnected").await;
+});
+
+scenario!(ambiguous_disconnect_failure_preserves_connected_and_keeps_reservation_exclusive, rig, {
+    rig.connected("wlan0", "connect", 1).await;
+    rig.mode("disconnect-ambiguous").await;
+    rejected(rig.disconnect("wlan0", "failed").await, UNAVAILABLE, None);
+    rig.state("wlan0", "Connected").await;
+    let refused = rig.snapshot().await;
+    refused.lifecycle(6, None);
+    refused.no_disconnect();
+    assert_eq!(refused.count(&format!("deactivate:{ACTIVE}")), 1);
+    assert_eq!(refused.count(&format!("deactivate:{REPLACEMENT}")), 0);
+    assert_eq!(refused.count("Disconnected"), 0);
+    assert_eq!(refused.current, ACTIVE);
+    rig.mode("").await;
+    // The dispatch is never retried: the recorded token replays without a
+    // second provider call and without settling anything.
+    rig.disconnect("wlan0", "failed").await.unwrap();
+    let replayed = rig.snapshot().await;
+    replayed.no_disconnect();
+    assert_eq!(replayed.count(&format!("deactivate:{ACTIVE}")), 1);
+    assert_eq!(replayed.count("Disconnected"), 0);
+    // The unresolved reservation keeps the link exclusive for recovery: a
+    // different token is refused instead of being admitted.
+    rejected(rig.disconnect("wlan0", "again").await, CONFLICT, Some("failed"));
+    let result = rig.snapshot().await;
+    result.no_disconnect();
+    assert_eq!(result.count(&format!("deactivate:{ACTIVE}")), 1);
+    assert_eq!(result.count(&format!("deactivate:{REPLACEMENT}")), 0);
+    assert_eq!(result.count("Disconnected"), 0);
+    assert_eq!(result.current, ACTIVE);
+    rig.state("wlan0", "Connected").await;
+});
+
+scenario!(held_deactivation_survives_live_replacement_without_retry, rig, {
+    rig.connected("wlan0", "connect", 1).await;
+    rig.mode("hold-disconnect").await;
+    let first = rig.clone();
+    let winner = tokio::spawn(async move { first.disconnect("wlan0", "owner").await });
+    rig.wait("disconnect-pending").await;
+    // While the exact-receipt deactivation is held, the replacement becomes
+    // the live activation on the same device and owner.
+    rig.change("replacement").await;
+    rig.release("disconnect-pending").await;
+    // The delivered dispatch cannot settle: the receipt is no longer the live
+    // activation, so the call fails closed instead of reporting Disconnected.
+    rejected(winner.await.unwrap(), UNAVAILABLE, None);
+    let result = rig.snapshot().await;
+    // Exactly one DeactivateConnection(ACTIVE) reached the pinned owner.
+    assert_eq!(result.count(&format!("deactivate:{ACTIVE}")), 1);
+    assert_eq!(result.count(&format!("deactivate:{REPLACEMENT}")), 0);
+    result.no_disconnect();
+    // No false Disconnected while the replacement is the live activation, and
+    // the replacement survives as the current activation.
+    assert_eq!(result.count("Disconnected"), 0);
+    assert_eq!(result.current, REPLACEMENT);
+    rig.state("wlan0", "Connected").await;
+    // No retry: the recorded row replays without another provider call and the
+    // exact-path count stays one.
+    rig.disconnect("wlan0", "owner").await.unwrap();
+    let replayed = rig.snapshot().await;
+    assert_eq!(replayed.count(&format!("deactivate:{ACTIVE}")), 1);
+    assert_eq!(replayed.count(&format!("deactivate:{REPLACEMENT}")), 0);
+    replayed.no_disconnect();
+    assert_eq!(replayed.count("Disconnected"), 0);
+    assert_eq!(replayed.current, REPLACEMENT);
 });
 
 scenario!(lost_disconnect_reply_reconciles_without_repeating_provider_action, rig, {
@@ -833,9 +929,43 @@ scenario!(lost_disconnect_reply_reconciles_without_repeating_provider_action, ri
     rig.state("wlan0", "Disconnected").await;
     rig.disconnect("wlan0", "lost").await.unwrap();
     let result = rig.snapshot().await;
-    assert_eq!(result.count("device-disconnect:wlan0"), 1);
+    result.no_disconnect();
+    assert_eq!(result.count(&format!("deactivate:{ACTIVE}")), 1);
+    assert_eq!(result.count(&format!("deactivate:{REPLACEMENT}")), 0);
     assert_eq!(result.count("Disconnected"), 1);
     assert_eq!(result.current, "/");
     assert_eq!(result.events[6], serde_json::json!({"link_name":"wlan0", "state":"Disconnected",
                                                    "reason":"requested", "operation_id":"lost"}));
+});
+
+scenario!(disconnect_refuses_pre_dispatch_replacement_without_deactivating, rig, {
+    rig.connected("wlan0", "connect", 1).await;
+    // A replacement activation is live on the same device and owner before
+    // any disconnect dispatch: the persisted receipt is no longer the live
+    // activation, so the disconnect must fail closed without dispatching.
+    rig.change("replacement").await;
+    let before = rig.snapshot().await;
+    rejected(rig.disconnect("wlan0", "owner").await, CONFLICT, None);
+    let result = rig.snapshot().await;
+    result.no_disconnect();
+    assert_eq!(result.count(&format!("deactivate:{ACTIVE}")), 0);
+    assert_eq!(result.count(&format!("deactivate:{REPLACEMENT}")), 0);
+    assert_eq!(result.count("Disconnected"), 0);
+    assert_eq!(result.current, REPLACEMENT);
+    rig.state("wlan0", "Connected").await;
+    assert_eq!(result.count("write"), before.count("write"));
+    // The refused reservation is settled, not stranded: replaying the same
+    // token returns the recorded refusal...
+    rejected(rig.disconnect("wlan0", "owner").await, CONFLICT, None);
+    // ...and the link still admits a fresh reservation for another token
+    // (nothing held the link hostage), refused for the same exact reason.
+    rejected(rig.disconnect("wlan0", "second").await, CONFLICT, None);
+    let settled = rig.snapshot().await;
+    settled.no_disconnect();
+    assert_eq!(settled.count(&format!("deactivate:{ACTIVE}")), 0);
+    assert_eq!(settled.count(&format!("deactivate:{REPLACEMENT}")), 0);
+    assert_eq!(settled.count("Disconnected"), 0);
+    assert_eq!(settled.current, REPLACEMENT);
+    assert_eq!(settled.count("write"), before.count("write"));
+    rig.state("wlan0", "Connected").await;
 });

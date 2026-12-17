@@ -79,6 +79,7 @@ struct Provider {
     device: Mutex<&'static str>,
     ssid: Mutex<Option<String>>,
     disconnected: Mutex<Vec<String>>,
+    disconnected_receipts: Mutex<Vec<String>>,
     active: Mutex<bool>,
     confirm_error: Mutex<Option<ApiError>>,
     confirmed: Mutex<Vec<String>>,
@@ -102,6 +103,7 @@ impl Provider {
             device: Mutex::new(DEVICE),
             ssid: Mutex::new(None),
             disconnected: Mutex::new(Vec::new()),
+            disconnected_receipts: Mutex::new(Vec::new()),
             active: Mutex::new(true),
             confirm_error: Mutex::new(None),
             confirmed: Mutex::new(Vec::new()),
@@ -196,9 +198,13 @@ impl NetworkProvider for Provider {
         Ok(())
     }
 
-    async fn disconnect(&self, link: &str) -> Result<(), DisconnectFailure> {
-        self.disconnected.lock().unwrap().push(link.to_owned());
+    async fn disconnect(&self, target: &WifiTarget, receipt: &OwnedObjectPath) -> Result<(), DisconnectFailure> {
+        self.disconnected.lock().unwrap().push(target.interface.clone());
+        self.disconnected_receipts.lock().unwrap().push(receipt.to_string());
         wait_gate(&self.disconnect_gate).await;
+        if target.nm_owner != self.owner {
+            return Err(DisconnectFailure::Indeterminate);
+        }
         if let Some(failure) = self.refusal.lock().unwrap().take() {
             return Err(failure);
         }
@@ -722,7 +728,9 @@ async fn restart_during_held_disconnect_keeps_reservation_until_provider_finishe
     let (entered, resume) = gate(&h.provider.disconnect_gate);
     let provider = h.provider.clone();
     let pending = tokio::spawn(async move {
-        assert!(provider.disconnect("wlan0").await.is_ok());
+        let target = provider.psk_profile("wlan0", "Lab").await.unwrap();
+        let receipt: OwnedObjectPath = ACTIVE.try_into().unwrap();
+        assert!(provider.disconnect(&target, &receipt).await.is_ok());
         *provider.recovery.lock().unwrap() = Ok(LinkState::Disconnected);
         provider.changed.notify_one();
     });
@@ -743,6 +751,11 @@ async fn restart_during_held_disconnect_keeps_reservation_until_provider_finishe
     assert_eq!(event["state"].downcast_ref::<&str>().unwrap(), "Disconnected");
     assert_eq!(event["reason"].downcast_ref::<&str>().unwrap(), "requested");
     assert_eq!(h.provider.disconnected.lock().unwrap().as_slice(), ["wlan0"]);
+    assert_eq!(
+        h.provider.disconnected_receipts.lock().unwrap().as_slice(),
+        &[ACTIVE.to_owned()],
+        "the disconnect must carry the exact original activation receipt"
+    );
 }
 
 #[tokio::test]
@@ -818,11 +831,21 @@ async fn disconnect_rollback_transaction_failure_retains_exclusion_without_repea
     assert!(matches!(err, zbus::Error::MethodError(name, _, _)
         if name.as_str() == "org.niti.error.ServiceUnavailable"));
     assert_eq!(h.provider.disconnected.lock().unwrap().as_slice(), ["wlan0"]);
+    assert_eq!(
+        h.provider.disconnected_receipts.lock().unwrap().as_slice(),
+        &[ACTIVE.to_owned()],
+        "the provider disconnect must carry the exact original activation receipt"
+    );
     let err = call_dict(&h.client, "DisconnectWifi", &("wlan0", "competitor")).await.unwrap_err();
     assert!(matches!(err, zbus::Error::MethodError(name, detail, _)
         if name.as_str() == "org.niti.error.Conflict" && detail.as_deref() == Some("winner")));
     assert_eq!(h.provider.disconnected.lock().unwrap().as_slice(), ["wlan0"],
         "recovery retries must not repeat the provider disconnect");
+    assert_eq!(
+        h.provider.disconnected_receipts.lock().unwrap().as_slice(),
+        &[ACTIVE.to_owned()],
+        "recovery retries must not repeat the provider disconnect with a different receipt"
+    );
     *h.provider.recovery.lock().unwrap() = Ok(LinkState::Disconnected);
     db.execute("DROP TRIGGER abort_disconnect_finish", []).unwrap();
     h.provider.changed.notify_one();
@@ -834,6 +857,7 @@ async fn disconnect_rollback_transaction_failure_retains_exclusion_without_repea
     };
     assert_eq!(terminal["operation_id"].downcast_ref::<&str>().unwrap(), "winner");
     assert_eq!(h.provider.disconnected.lock().unwrap().as_slice(), ["wlan0"]);
+    assert_eq!(h.provider.disconnected_receipts.lock().unwrap().as_slice(), &[ACTIVE.to_owned()]);
     assert_eq!(
         h.api.get_connection_state("wlan0").await.unwrap(),
         niti_core::ConnectionState::Disconnected
@@ -1022,11 +1046,63 @@ async fn disconnect_reservation_admits_one_provider_action_and_cannot_be_cancell
                 && detail.as_deref().filter(|s| !s.is_empty()) == expected));
     }
     assert_eq!(h.provider.disconnected.lock().unwrap().as_slice(), ["wlan0"]);
+    assert_eq!(
+        h.provider.disconnected_receipts.lock().unwrap().as_slice(),
+        &[ACTIVE.to_owned()]
+    );
     resume.send(()).unwrap();
     wait(winner).await.unwrap().unwrap();
     let event = next_state(&mut events).await;
     assert_eq!(event["reason"].downcast_ref::<&str>().unwrap(), "requested");
     assert_eq!(event["state"].downcast_ref::<&str>().unwrap(), "Disconnected");
+    assert_eq!(
+        h.provider.disconnected_receipts.lock().unwrap().as_slice(),
+        &[ACTIVE.to_owned()],
+        "a replayed disconnect must not dispatch the provider again"
+    );
+    assert!(next_state_or_none(&mut events).await.is_none());
+}
+
+#[tokio::test]
+async fn disconnect_wifi_pins_the_original_activation_receipt_and_requires_device_down_evidence() {
+    let h = setup().await;
+    connect_with_channel(&h, "seed").await;
+    wait(h.state.saved.notified()).await;
+    let connection = connection(&h).await;
+    let mut events = Box::pin(connection.receive_signal("ConnectionStateChanged").await.unwrap());
+    let (ready, resume) = gate(&h.provider.disconnect_gate);
+    let client = h.client.clone();
+    let winner = tokio::spawn(async move {
+        call_dict(&client, "DisconnectWifi", &("wlan0", "pin")).await
+    });
+    wait(ready).await.unwrap();
+    assert_eq!(h.provider.disconnected.lock().unwrap().as_slice(), ["wlan0"]);
+    assert_eq!(
+        h.provider.disconnected_receipts.lock().unwrap().as_slice(),
+        &[ACTIVE.to_owned()],
+        "the provider must be dispatched with the exact original receipt, never a device path"
+    );
+    resume.send(()).unwrap();
+    wait(winner).await.unwrap().unwrap();
+    let event = next_state(&mut events).await;
+    assert_eq!(event["operation_id"].downcast_ref::<&str>().unwrap(), "pin");
+    assert_eq!(event["state"].downcast_ref::<&str>().unwrap(), "Disconnected");
+    assert_eq!(event["reason"].downcast_ref::<&str>().unwrap(), "requested");
+    assert_eq!(h.provider.disconnected_receipts.lock().unwrap().as_slice(), &[ACTIVE.to_owned()]);
+    assert_eq!(h.provider.disconnected.lock().unwrap().as_slice(), ["wlan0"]);
+    assert!(next_state_or_none(&mut events).await.is_none());
+
+    // A replayed token must not re-dispatch the provider with any receipt.
+    let replay = call_dict(&h.client, "DisconnectWifi", &("wlan0", "pin")).await.unwrap();
+    assert_eq!(replay["operation_id"].downcast_ref::<&str>().unwrap(), "pin");
+    assert_eq!(h.provider.disconnected.lock().unwrap().as_slice(), ["wlan0"]);
+    assert_eq!(h.provider.disconnected_receipts.lock().unwrap().as_slice(), &[ACTIVE.to_owned()]);
+
+    // A fresh token on the settled link is a no-op: never another provider dispatch.
+    let noop = call_dict(&h.client, "DisconnectWifi", &("wlan0", "new")).await.unwrap();
+    assert_eq!(noop["operation_id"].downcast_ref::<&str>().unwrap(), "new");
+    assert_eq!(h.provider.disconnected.lock().unwrap().as_slice(), ["wlan0"]);
+    assert_eq!(h.provider.disconnected_receipts.lock().unwrap().as_slice(), &[ACTIVE.to_owned()]);
     assert!(next_state_or_none(&mut events).await.is_none());
 }
 
@@ -1051,6 +1127,7 @@ async fn refusal_releases_reservation_but_lost_reply_keeps_it() {
     assert!(matches!(err, zbus::Error::MethodError(name, detail, _)
         if name.as_str() == "org.niti.error.Conflict" && detail.as_deref() == Some("lost")));
     assert_eq!(h.provider.disconnected.lock().unwrap().len(), 2);
+    assert_eq!(h.provider.disconnected_receipts.lock().unwrap().as_slice(), &[ACTIVE.to_owned(), ACTIVE.to_owned()]);
     wait(h.provider.observed.notified()).await;
     *h.provider.recovery.lock().unwrap() = Ok(LinkState::Disconnected);
     h.provider.changed.notify_one();
@@ -1290,6 +1367,11 @@ async fn connect_wifi_forwards_secret_once_and_reaches_connected() {
         *harness.provider.disconnected.lock().unwrap(),
         vec!["wlan0".to_owned()]
     );
+    assert_eq!(
+        *harness.provider.disconnected_receipts.lock().unwrap(),
+        vec![ACTIVE.to_owned()],
+        "the daemon must pass the exact original activation receipt to the provider"
+    );
     let disconnected = next_state(&mut events).await;
     assert_eq!(
         disconnected["state"].downcast_ref::<&str>().unwrap(),
@@ -1456,25 +1538,10 @@ async fn disconnect_wifi_validates_tokens_before_provider_action() {
     .await
     .unwrap();
 
-    let connect = niti_core::OperationId::from_string("seed-connect".to_owned());
-    harness
-        .api
-        .start_wifi_connect("wlan0", "Lab", Some(connect.clone()))
-        .await
-        .unwrap();
-    for state in [
-        niti_core::ConnectionState::PreparingCredentials,
-        niti_core::ConnectionState::StartingProvider,
-        niti_core::ConnectionState::Connecting,
-        niti_core::ConnectionState::ApplyingNetworkPolicy,
-        niti_core::ConnectionState::Connected,
-    ] {
-        harness
-            .api
-            .advance_state("wlan0", state, Some(connect.clone()))
-            .await
-            .unwrap();
-    }
+    // Real successful activation: the exact persisted target and receipt the
+    // disconnect must pin exist, so the provider dispatch is evidence-backed.
+    connect_with_channel(&harness, "seed-connect").await;
+    wait(harness.state.saved.notified()).await;
     let mut events = Box::pin(
         connection
             .receive_signal("ConnectionStateChanged")
@@ -1486,7 +1553,7 @@ async fn disconnect_wifi_validates_tokens_before_provider_action() {
     let err = call_dict(
         &harness.client,
         "DisconnectWifi",
-        &("wlan0", connect.as_str()),
+        &("wlan0", "seed-connect"),
     )
     .await
     .unwrap_err();
@@ -1531,6 +1598,67 @@ async fn disconnect_wifi_validates_tokens_before_provider_action() {
     assert_eq!(
         harness.api.get_connection_state("wlan0").await.unwrap(),
         niti_core::ConnectionState::Disconnected
+    );
+}
+
+#[tokio::test]
+async fn disconnect_wifi_without_persisted_evidence_refuses_without_dispatching() {
+    let harness = setup().await;
+    let connection = Proxy::new(
+        &harness.daemon,
+        "org.niti.v1",
+        "/org/niti/v1",
+        "org.niti.v1.Connection",
+    )
+    .await
+    .unwrap();
+
+    // A hand-seeded Connected state with no broker activation: no exact
+    // persisted target/receipt exists, so disconnect evidence is missing.
+    let operation = niti_core::OperationId::from_string("manual-connect".to_owned());
+    harness
+        .api
+        .start_wifi_connect("wlan0", "Lab", Some(operation.clone()))
+        .await
+        .unwrap();
+    for state in [
+        niti_core::ConnectionState::PreparingCredentials,
+        niti_core::ConnectionState::StartingProvider,
+        niti_core::ConnectionState::Connecting,
+        niti_core::ConnectionState::ApplyingNetworkPolicy,
+        niti_core::ConnectionState::Connected,
+    ] {
+        harness
+            .api
+            .advance_state("wlan0", state, Some(operation.clone()))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        harness.api.get_connection_state("wlan0").await.unwrap(),
+        niti_core::ConnectionState::Connected
+    );
+
+    let err = call_dict(&harness.client, "DisconnectWifi", &("wlan0", "new"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, zbus::Error::MethodError(name, _, _)
+            if name.as_str() == "org.niti.error.ServiceUnavailable"),
+        "missing persisted evidence must refuse the disconnect"
+    );
+    assert!(
+        harness.provider.disconnected.lock().unwrap().is_empty(),
+        "a refused disconnect must not dispatch the provider"
+    );
+    assert!(
+        harness.provider.disconnected_receipts.lock().unwrap().is_empty(),
+        "a refused disconnect must not dispatch the provider with any receipt"
+    );
+    assert_eq!(
+        harness.api.get_connection_state("wlan0").await.unwrap(),
+        niti_core::ConnectionState::Connected,
+        "the connection must survive an evidence-less disconnect"
     );
 }
 
@@ -1731,25 +1859,10 @@ async fn storage_failure_after_activation_rolls_back_and_reports_failed() {
 #[tokio::test]
 async fn disconnect_replay_after_reconnect_keeps_the_new_connection() {
     let harness = setup().await;
-    let first = niti_core::OperationId::from_string("first".to_owned());
-    harness
-        .api
-        .start_wifi_connect("wlan0", "Lab", Some(first.clone()))
-        .await
-        .unwrap();
-    for state in [
-        niti_core::ConnectionState::PreparingCredentials,
-        niti_core::ConnectionState::StartingProvider,
-        niti_core::ConnectionState::Connecting,
-        niti_core::ConnectionState::ApplyingNetworkPolicy,
-        niti_core::ConnectionState::Connected,
-    ] {
-        harness
-            .api
-            .advance_state("wlan0", state, Some(first.clone()))
-            .await
-            .unwrap();
-    }
+    // The first connection is a real successful activation so its exact
+    // persisted target/receipt backs the disconnect evidence.
+    connect_with_channel(&harness, "first").await;
+    wait(harness.state.saved.notified()).await;
     let _ = call_dict(&harness.client, "DisconnectWifi", &("wlan0", "disc"))
         .await
         .unwrap();
@@ -1941,12 +2054,49 @@ mod nm_provider {
     const ACTIVE_PATH: &str = "/org/freedesktop/NetworkManager/ActiveConnection/9";
     const REPLACEMENT_PATH: &str = "/org/freedesktop/NetworkManager/ActiveConnection/17";
 
-    struct Manager;
+    const DEVICE_DISCONNECTED: u32 = 30;
+    const ACTIVE_DEACTIVATED: u32 = 4;
+
+    struct Manager {
+        device_state: Arc<AtomicU32>,
+        active: Arc<Mutex<OwnedObjectPath>>,
+        active_state: Arc<AtomicU32>,
+        disconnect_mode: Arc<AtomicU32>,
+        deactivated: Arc<Mutex<Vec<OwnedObjectPath>>>,
+    }
 
     #[interface(name = "org.freedesktop.NetworkManager")]
     impl Manager {
         fn get_devices(&self) -> Vec<OwnedObjectPath> {
             vec![DEVICE_PATH.try_into().unwrap()]
+        }
+
+        async fn deactivate_connection(&self, active: OwnedObjectPath) -> Result<(), DeviceError> {
+            // Record every dispatch attempt exactly once, before any guard,
+            // so erroneous dispatches rejected by NM stay visible.
+            self.deactivated.lock().unwrap().push(active.clone());
+            if *self.active.lock().unwrap() != active {
+                return Err(DeviceError::NotActive("fixture refusal".into()));
+            }
+            match self.disconnect_mode.load(Ordering::SeqCst) {
+                // Acknowledged dispatch that leaves the activation live is not
+                // evidence: the provider's settled_cleanup must still fail.
+                4 => Ok(()),
+                0 => {
+                    // Exact terminal and device-down evidence for success.
+                    self.device_state.store(DEVICE_DISCONNECTED, Ordering::SeqCst);
+                    *self.active.lock().unwrap() = "/".try_into().unwrap();
+                    self.active_state.store(ACTIVE_DEACTIVATED, Ordering::SeqCst);
+                    Ok(())
+                }
+                1 => Err(DeviceError::NotActive("fixture refusal".into())),
+                2 => Err(DeviceError::ZBus(zbus::Error::FDO(Box::new(
+                    zbus::fdo::Error::Failed("fixture ambiguous".into()),
+                )))),
+                _ => Err(DeviceError::ZBus(zbus::Error::FDO(Box::new(
+                    zbus::fdo::Error::UnknownMethod("fixture dispatch".into()),
+                )))),
+            }
         }
     }
 
@@ -2005,6 +2155,7 @@ mod nm_provider {
         state: Arc<AtomicU32>,
         active: Arc<Mutex<OwnedObjectPath>>,
         disconnect_mode: Arc<AtomicU32>,
+        disconnect_calls: Arc<AtomicU32>,
     }
 
     #[interface(name = "org.freedesktop.NetworkManager.Device")]
@@ -2040,6 +2191,7 @@ mod nm_provider {
         }
 
         async fn disconnect(&self) -> Result<(), DeviceError> {
+            self.disconnect_calls.fetch_add(1, Ordering::SeqCst);
             match self.disconnect_mode.load(Ordering::SeqCst) {
                 0 => Ok(()),
                 1 => Err(DeviceError::NotActive("fixture refusal".into())),
@@ -2088,7 +2240,10 @@ mod nm_provider {
         device_state: Arc<AtomicU32>,
         device_active: Arc<Mutex<OwnedObjectPath>>,
         active_state: Arc<AtomicU32>,
+        replacement_active_state: Arc<AtomicU32>,
         disconnect_mode: Arc<AtomicU32>,
+        deactivated: Arc<Mutex<Vec<OwnedObjectPath>>>,
+        device_disconnect_calls: Arc<AtomicU32>,
     }
 
     impl Fixture {
@@ -2100,10 +2255,22 @@ mod nm_provider {
             let device_active: Arc<Mutex<OwnedObjectPath>> =
                 Arc::new(Mutex::new("/".try_into().unwrap()));
             let active_state = Arc::new(AtomicU32::new(1));
+            let replacement_active_state = Arc::new(AtomicU32::new(1));
             let disconnect_mode = Arc::new(AtomicU32::new(0));
+            let deactivated: Arc<Mutex<Vec<OwnedObjectPath>>> = Arc::new(Mutex::new(Vec::new()));
+            let device_disconnect_calls = Arc::new(AtomicU32::new(0));
             server
                 .object_server()
-                .at(NM_ROOT, Manager)
+                .at(
+                    NM_ROOT,
+                    Manager {
+                        device_state: device_state.clone(),
+                        active: device_active.clone(),
+                        active_state: active_state.clone(),
+                        disconnect_mode: disconnect_mode.clone(),
+                        deactivated: deactivated.clone(),
+                    },
+                )
                 .await
                 .unwrap();
             server
@@ -2118,24 +2285,17 @@ mod nm_provider {
                 .unwrap();
             server
                 .object_server()
-                .at(
-                    DEVICE_PATH,
-                    Device {
-                        state: device_state.clone(),
-                        active: device_active.clone(),
-                        disconnect_mode: disconnect_mode.clone(),
-                    },
-                )
+                .at(DEVICE_PATH, Device { state: device_state.clone(), active: device_active.clone(), disconnect_mode: disconnect_mode.clone(), disconnect_calls: device_disconnect_calls.clone() })
                 .await
                 .unwrap();
             server
                 .object_server()
-                .at(
-                    ACTIVE_PATH,
-                    Active {
-                        state: active_state.clone(),
-                    },
-                )
+                .at(ACTIVE_PATH, Active { state: active_state.clone() })
+                .await
+                .unwrap();
+            server
+                .object_server()
+                .at(REPLACEMENT_PATH, Active { state: replacement_active_state.clone() })
                 .await
                 .unwrap();
             server.request_name(NM_NAME).await.unwrap();
@@ -2148,7 +2308,10 @@ mod nm_provider {
                 device_state,
                 device_active,
                 active_state,
+                replacement_active_state,
                 disconnect_mode,
+                deactivated,
+                device_disconnect_calls,
             }
         }
 
@@ -2174,8 +2337,87 @@ mod nm_provider {
             self.active_state.store(state, Ordering::SeqCst);
         }
 
+        fn set_replacement_active_state(&self, state: u32) {
+            self.replacement_active_state.store(state, Ordering::SeqCst);
+        }
+
         fn set_disconnect_mode(&self, mode: u32) {
             self.disconnect_mode.store(mode, Ordering::SeqCst);
+        }
+
+        fn deactivated(&self) -> Vec<String> {
+            self.deactivated
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|path| path.to_string())
+                .collect()
+        }
+
+        fn device_disconnect_calls(&self) -> u32 {
+            self.device_disconnect_calls.load(Ordering::SeqCst)
+        }
+
+        /// Transfer NM_NAME to another live server serving the same paths with
+        /// the same shared counters, without touching the original target.
+        async fn mirror_nm_owner(&self) -> Connection {
+            let mirror = connect(&self._bus.address()).await;
+            mirror
+                .object_server()
+                .at(
+                    NM_ROOT,
+                    Manager {
+                        device_state: self.device_state.clone(),
+                        active: self.device_active.clone(),
+                        active_state: self.active_state.clone(),
+                        disconnect_mode: self.disconnect_mode.clone(),
+                        deactivated: self.deactivated.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            mirror
+                .object_server()
+                .at(SETTINGS_PATH, Settings)
+                .await
+                .unwrap();
+            mirror
+                .object_server()
+                .at(PROFILE_PATH, Profile)
+                .await
+                .unwrap();
+            mirror
+                .object_server()
+                .at(DEVICE_PATH, Device { state: self.device_state.clone(), active: self.device_active.clone(), disconnect_mode: self.disconnect_mode.clone(), disconnect_calls: self.device_disconnect_calls.clone() })
+                .await
+                .unwrap();
+            mirror
+                .object_server()
+                .at(ACTIVE_PATH, Active { state: self.active_state.clone() })
+                .await
+                .unwrap();
+            mirror
+                .object_server()
+                .at(REPLACEMENT_PATH, Active { state: self.replacement_active_state.clone() })
+                .await
+                .unwrap();
+            // Transfer NM_NAME to the mirror while keeping both connections live.
+            self._server.release_name(NM_NAME).await.unwrap();
+            mirror.request_name(NM_NAME).await.unwrap();
+            // Verify the bus owner now matches the mirror's unique name before
+            // any refusal is exercised against the stale original owner.
+            let owner = zbus::fdo::DBusProxy::new(&self.client)
+                .await
+                .unwrap()
+                .get_name_owner(NM_NAME.try_into().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                owner.as_str(),
+                mirror.unique_name().unwrap().as_str(),
+                "NM_NAME must be owned by the mirror before exercising the refusal"
+            );
+            mirror
         }
     }
 
@@ -2268,29 +2510,278 @@ mod nm_provider {
     }
 
     #[tokio::test]
+    async fn nm_disconnect_pins_the_original_receipt_and_never_disconnects_the_device() {
+        use niti_daemon::wifi::{nm::NetworkManager, provider::NetworkProvider};
+        let fixture = Fixture::start().await;
+        let provider = NetworkManager::new(fixture.client.clone());
+        let target = provider.psk_profile("wlan0", "Lab").await.unwrap();
+        let receipt = receipt();
+
+        fixture.set_device(100, ACTIVE_PATH);
+        fixture.set_active_state(2);
+        assert!(provider.disconnect(&target, &receipt).await.is_ok());
+        assert_eq!(
+            fixture.deactivated(),
+            vec![ACTIVE.to_owned()],
+            "DeactivateConnection must carry the exact original activation receipt"
+        );
+        assert!(
+            !fixture.deactivated().iter().any(|path| path.as_str() == REPLACEMENT_PATH),
+            "a replacement activation must never be deactivated"
+        );
+        assert_eq!(
+            fixture.device_disconnect_calls(),
+            0,
+            "the device Disconnect call must never be dispatched"
+        );
+    }
+
+    #[tokio::test]
+    async fn nm_disconnect_rejects_a_replacement_without_deactivating_it_or_touching_the_device() {
+        use niti_daemon::wifi::{nm::NetworkManager, provider::NetworkProvider};
+        let fixture = Fixture::start().await;
+        let provider = NetworkManager::new(fixture.client.clone());
+        let target = provider.psk_profile("wlan0", "Lab").await.unwrap();
+        let receipt = receipt();
+        let replacement: OwnedObjectPath = REPLACEMENT_PATH.try_into().unwrap();
+
+        fixture.set_device(100, REPLACEMENT_PATH);
+        fixture.set_active_state(2);
+        fixture.set_replacement_active_state(2);
+        assert!(
+            provider.confirm_active(&target, &replacement).await.unwrap(),
+            "the replacement activation must be live before the refused disconnect"
+        );
+        let result = provider.disconnect(&target, &receipt).await;
+        assert!(
+            matches!(result, Err(DisconnectFailure::Refused(_))),
+            "a disconnect whose receipt is not the live activation must be definitively refused"
+        );
+        assert!(
+            fixture.deactivated().is_empty(),
+            "rejection on a replacement must dispatch no DeactivateConnection attempt at all"
+        );
+        assert!(
+            !fixture.deactivated().iter().any(|path| path.as_str() == REPLACEMENT_PATH),
+            "the replacement activation must never be deactivated"
+        );
+        assert_eq!(
+            fixture.device_disconnect_calls(),
+            0,
+            "rejection must not fall back to the device Disconnect"
+        );
+        assert!(
+            provider.confirm_active(&target, &replacement).await.unwrap(),
+            "the replacement activation must remain live after the refused disconnect"
+        );
+    }
+
+    #[tokio::test]
+    async fn nm_disconnect_rejects_an_invalidated_retained_ownership_without_dispatching() {
+        use niti_daemon::wifi::{nm::NetworkManager, provider::NetworkProvider};
+        let fixture = Fixture::start().await;
+        let provider = NetworkManager::new(fixture.client.clone());
+        let target = provider.psk_profile("wlan0", "Lab").await.unwrap();
+        let receipt = receipt();
+
+        fixture.set_device(100, ACTIVE_PATH);
+        fixture.set_active_state(2);
+
+        // The retained observation is invalidated through its public watch with
+        // a controlled ready stream appended to the original psk_profile
+        // ownership (its live snapshot stays intact): the gate fires before
+        // any disconnect call.
+        let (fire, ready) = tokio::sync::oneshot::channel::<()>();
+        target.ownership.watch(
+            futures::stream::once(async move {
+                let _ = ready.await;
+            })
+            .boxed(),
+        );
+        fire.send(()).unwrap();
+
+        // The provider instance itself is unchanged; only the retained
+        // ownership evidence went stale, so the refusal must preempt dispatch.
+        let result = provider.disconnect(&target, &receipt).await;
+        assert!(
+            matches!(result, Err(DisconnectFailure::Refused(_))),
+            "a disconnect with invalidated retained ownership must be refused before dispatch"
+        );
+        assert!(
+            fixture.deactivated().is_empty(),
+            "no DeactivateConnection attempt may be dispatched on invalidated ownership"
+        );
+        assert_eq!(
+            fixture.device_disconnect_calls(),
+            0,
+            "invalidated ownership must not fall back to the device Disconnect"
+        );
+    }
+
+    #[tokio::test]
+    async fn nm_disconnect_retained_ownership_observes_live_device_activation_changes() {
+        use niti_daemon::wifi::{nm::NetworkManager, provider::NetworkProvider};
+        use std::collections::HashMap;
+        let fixture = Fixture::start().await;
+        let provider = NetworkManager::new(fixture.client.clone());
+
+        // First the successful disconnect on a valid target: the existing
+        // success path must remain intact before the replacement evidence.
+        let target = provider.psk_profile("wlan0", "Lab").await.unwrap();
+        let receipt = receipt();
+        fixture.set_device(100, ACTIVE_PATH);
+        fixture.set_active_state(2);
+        fixture.set_disconnect_mode(0);
+        assert!(
+            provider.disconnect(&target, &receipt).await.is_ok(),
+            "the original success target must be valid before any replacement"
+        );
+        assert_eq!(fixture.deactivated(), vec![ACTIVE.to_owned()]);
+        // The retained observation from psk_profile stays healthy afterward.
+        assert!(
+            target.ownership.check().is_ok(),
+            "the retained ownership must still check out after the successful disconnect"
+        );
+
+        // Swap in the replacement device ActiveConnection through the fixture
+        // server (its own state slot, not the original activation's) and prove
+        // the retained observation — the production target's own subscription,
+        // no test-installed watcher, task or oneshot here — catches the new
+        // live device state from a real private-bus PropertiesChanged emission
+        // that names the ActiveConnection key in the invalidated keys.
+        fixture.set_device(100, REPLACEMENT_PATH);
+        fixture.set_replacement_active_state(2);
+        fixture
+            ._server
+            .emit_signal(
+                None::<&str>,
+                DEVICE_PATH,
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                &(
+                    "org.freedesktop.NetworkManager.Device",
+                    HashMap::<String, zbus::OwnedVariant>::new(),
+                    vec!["ActiveConnection".to_owned()],
+                ),
+            )
+            .await
+            .unwrap();
+        wait(target.ownership.invalidated()).await;
+    }
+
+    #[tokio::test]
+    async fn nm_disconnect_acknowledged_but_live_state_stays_indeterminate() {
+        use niti_daemon::wifi::{nm::NetworkManager, provider::NetworkProvider};
+        let fixture = Fixture::start().await;
+        let provider = NetworkManager::new(fixture.client.clone());
+        let target = provider.psk_profile("wlan0", "Lab").await.unwrap();
+        let receipt = receipt();
+
+        fixture.set_device(100, ACTIVE_PATH);
+        fixture.set_active_state(2);
+        fixture.set_disconnect_mode(4);
+        let result = provider.disconnect(&target, &receipt).await;
+        assert!(
+            matches!(result, Err(DisconnectFailure::Indeterminate)),
+            "an acknowledged dispatch without terminal and device-down evidence must stay indeterminate"
+        );
+        assert_eq!(
+            fixture.deactivated(),
+            vec![ACTIVE.to_owned()],
+            "the dispatch must still carry the exact original receipt"
+        );
+        assert_eq!(
+            fixture.device_disconnect_calls(),
+            0,
+            "the acknowledged-but-live case must not fall back to the device Disconnect"
+        );
+        assert_eq!(
+            fixture.device_state.load(Ordering::SeqCst),
+            100,
+            "the live device state must survive an acknowledged dispatch"
+        );
+        assert_eq!(
+            fixture.active_state.load(Ordering::SeqCst),
+            2,
+            "the live activation state must survive an acknowledged dispatch"
+        );
+    }
+
+    #[tokio::test]
+    async fn nm_disconnect_rejects_an_owner_change_without_dispatching() {
+        use niti_daemon::wifi::{nm::NetworkManager, provider::NetworkProvider};
+        let fixture = Fixture::start().await;
+        let provider = NetworkManager::new(fixture.client.clone());
+        // The exact target stays bound to the original server's live owner.
+        let target = provider.psk_profile("wlan0", "Lab").await.unwrap();
+        let receipt = receipt();
+
+        fixture.set_device(100, ACTIVE_PATH);
+        fixture.set_active_state(2);
+        // NM_NAME moves to a second live server serving the same paths with
+        // the same shared counters; the target still names the first owner.
+        let _mirror = fixture.mirror_nm_owner().await;
+        let result = provider.disconnect(&target, &receipt).await;
+        assert!(result.is_err(), "an owner change must reject the provider dispatch");
+        assert!(fixture.deactivated().is_empty(), "no DeactivateConnection may be dispatched after an owner change");
+        assert_eq!(
+            fixture.device_disconnect_calls(),
+            0,
+            "an owner change must not fall back to the device Disconnect"
+        );
+    }
+
+    #[tokio::test]
     async fn nm_disconnect_classifies_only_definitive_nm_verdicts_as_refused() {
         use niti_daemon::wifi::{nm::NetworkManager, provider::NetworkProvider};
         let fixture = Fixture::start().await;
         let provider = NetworkManager::new(fixture.client.clone());
+        let target = provider.psk_profile("wlan0", "Lab").await.unwrap();
+        let receipt = receipt();
 
+        fixture.set_device(100, ACTIVE_PATH);
+        fixture.set_active_state(2);
         fixture.set_disconnect_mode(1);
+        let attempts_before = fixture.deactivated().len();
         assert!(matches!(
-            provider.disconnect("wlan0").await,
+            provider.disconnect(&target, &receipt).await,
             Err(DisconnectFailure::Refused(ApiError::ServiceUnavailable))
         ));
+        assert_eq!(
+            fixture.deactivated(),
+            vec![ACTIVE.to_owned()],
+            "one exact DeactivateConnection attempt per invocation, including refusals"
+        );
+        assert_eq!(fixture.deactivated().len(), attempts_before + 1, "mode 1 must add exactly one attempt");
+        assert_eq!(fixture.device_disconnect_calls(), 0);
 
         for mode in [2u32, 3] {
             fixture.set_disconnect_mode(mode);
+            let attempts_before = fixture.deactivated().len();
             assert!(
                 matches!(
-                    provider.disconnect("wlan0").await,
+                    provider.disconnect(&target, &receipt).await,
                     Err(DisconnectFailure::Indeterminate)
                 ),
                 "mode {mode} must stay indeterminate"
             );
+            assert_eq!(
+                fixture.deactivated().len(),
+                attempts_before + 1,
+                "mode {mode} must record exactly one DeactivateConnection attempt"
+            );
+            assert_eq!(fixture.device_disconnect_calls(), 0);
         }
 
         fixture.set_disconnect_mode(0);
-        assert!(provider.disconnect("wlan0").await.is_ok());
+        let attempts_before = fixture.deactivated().len();
+        assert!(provider.disconnect(&target, &receipt).await.is_ok());
+        assert_eq!(fixture.deactivated().len(), attempts_before + 1, "mode 0 must add exactly one attempt");
+        assert_eq!(fixture.device_disconnect_calls(), 0);
+        assert_eq!(
+            fixture.deactivated(),
+            vec![ACTIVE.to_owned(); 4],
+            "every invocation, refusal or success, must dispatch exactly one DeactivateConnection attempt carrying the original receipt"
+        );
     }
 }
