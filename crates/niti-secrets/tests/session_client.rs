@@ -10,17 +10,18 @@ use niti_secrets::user::{client, wifi_session};
 use niti_secrets::Failure;
 use std::{
     fs,
-    io::{BufRead, Write},
-    process::{Child, Command, Stdio},
+    io::Write,
+    process::{Command, Stdio},
 };
 use tokio::sync::mpsc;
 use zbus::connection::Builder;
-
 
 #[path = "../../niti-daemon/tests/common/login_fixture.rs"]
 mod login_fixture;
 #[path = "common/network_manager.rs"]
 mod network_manager;
+#[path = "common/startup.rs"]
+mod startup;
 
 use network_manager::{DEVICE, NAME, PATH, SECURITY, UUID};
 
@@ -30,77 +31,65 @@ fn deadline_after(ms: u64) -> tokio::time::Instant {
 
 struct Bus {
     address: String,
-    dir: tempfile::TempDir,
-    child: Child,
-    service: Child,
+    dir: std::path::PathBuf,
+    _temp: Option<tempfile::TempDir>,
+    child: Option<startup::ChildGuard>,
+    service: Option<startup::ChildGuard>,
     _guard: tokio::sync::MutexGuard<'static, ()>,
 }
 
 static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+const CHILD_STAGE: &str = "NITI_SESSION_CLIENT_CHILD";
+const ISOLATED_CASE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl Bus {
     async fn start() -> Self {
         let guard = ENV.lock().await;
-        let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
-        let address = format!("unix:path={}/bus", dir.path().display());
-        fs::write(
-            dir.path().join("bus.conf"),
-            format!(
-                "<busconfig><type>session</type><listen>{address}</listen><auth>EXTERNAL</auth>\
-                 <policy context=\"default\"><allow user=\"*\"/><allow own=\"*\"/>\
-                 <allow send_destination=\"*\"/><allow receive_sender=\"*\"/></policy></busconfig>"
-            ),
-        )
-        .unwrap();
-        for key in [
-            "HOME",
-            "TMPDIR",
-            "XDG_RUNTIME_DIR",
-            "XDG_CONFIG_HOME",
-            "XDG_CACHE_HOME",
-            "XDG_DATA_HOME",
-        ] {
-            std::env::set_var(key, dir.path());
+        if std::env::var_os(CHILD_STAGE).is_some() {
+            let address = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+                .expect("isolated session-client bus address missing");
+            let dir = std::path::PathBuf::from(
+                std::env::var_os("TMPDIR").expect("isolated session-client directory missing"),
+            );
+            assert_eq!(address, format!("unix:path={}/bus", dir.display()));
+            return Self {
+                address,
+                dir,
+                _temp: None,
+                child: None,
+                service: None,
+                _guard: guard,
+            };
         }
-        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &address);
-        std::env::set_var(
-            "DBUS_SYSTEM_BUS_ADDRESS",
-            format!("unix:path={}/absent", dir.path().display()),
-        );
-        let mut child = Command::new("dbus-daemon")
-            .args(["--config-file=bus.conf", "--nofork", "--print-address"])
-            .current_dir(dir.path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .env_clear()
-            .env("HOME", dir.path())
-            .env("TMPDIR", dir.path())
-            .spawn()
-            .unwrap();
-        let mut line = String::new();
-        std::io::BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        assert!(line.starts_with(&address), "fixture did not become ready");
+        let temp = startup::isolated_tempdir().unwrap();
+        let dir = temp.path().to_owned();
+        let address = format!("unix:path={}/bus", dir.display());
         let double = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../sfera/tests/e2e/harness/secret_service_double.py"
         );
-        let mut service = Command::new("python3")
+        let mut service_command = Command::new("python3");
+        service_command
             .args(["-B", double])
-            .current_dir(dir.path())
+            .current_dir(&dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .env_clear()
-            .env("HOME", dir.path())
-            .env("TMPDIR", dir.path())
-            .env("DBUS_SESSION_BUS_ADDRESS", &address)
-            .spawn()
-            .unwrap();
-        let mut ready = String::new();
-        std::io::BufReader::new(service.stdout.take().unwrap())
-            .read_line(&mut ready)
-            .unwrap();
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &dir)
+            .env("TMPDIR", &dir)
+            .env("DBUS_SESSION_BUS_ADDRESS", &address);
+        let (child, child_stdout) = startup::spawn_private_bus(&dir, &address)
+            .expect("private bus fixture failed to start");
+        let line = startup::read_ready_line(child_stdout.unwrap(), startup::STARTUP_READY_DEADLINE)
+            .expect("private bus fixture did not become ready");
+        assert!(line.starts_with(&address), "fixture did not become ready");
+        let (service, service_stdout) = startup::ChildGuard::spawn(&mut service_command)
+            .expect("secret service fixture failed to start");
+        let ready =
+            startup::read_ready_line(service_stdout.unwrap(), startup::STARTUP_READY_DEADLINE)
+                .expect("secret service fixture did not become ready");
         assert!(
             ready.starts_with("secret-service double owning org.freedesktop.secrets"),
             "secret service fixture did not become ready"
@@ -108,8 +97,9 @@ impl Bus {
         Self {
             address,
             dir,
-            child,
-            service,
+            _temp: Some(temp),
+            child: Some(child),
+            service: Some(service),
             _guard: guard,
         }
     }
@@ -121,15 +111,126 @@ impl Bus {
 
 impl Drop for Bus {
     fn drop(&mut self) {
-        let _ = self.service.kill();
-        let _ = self.service.wait();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(service) = self.service.as_mut() {
+            let _ = service.reap();
+        }
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.reap();
+        }
     }
 }
 
 async fn connect(address: &str) -> zbus::Connection {
     Builder::address(address).build().await.unwrap()
+}
+
+/// libsecret opens the process-global GLib default session bus, so the Save
+/// path cannot run in the shared multi-test runner: re-execute the exact test
+/// in a private child whose cleared environment pins GLib to a private bus.
+struct Isolated {
+    child: startup::ChildGuard,
+    _bus: startup::ChildGuard,
+    _service: startup::ChildGuard,
+}
+
+fn isolate_command(dir: &std::path::Path, address: &str, name: &str) -> Isolated {
+    let double = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../sfera/tests/e2e/harness/secret_service_double.py"
+    );
+    let mut service_command = Command::new("python3");
+    service_command
+        .args(["-B", double])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", dir)
+        .env("TMPDIR", dir)
+        .env("DBUS_SESSION_BUS_ADDRESS", address);
+    let (mut bus, bus_stdout) = startup::spawn_private_bus(dir, address)
+        .expect("private bus fixture failed to start");
+    let guard = |bus: &mut startup::ChildGuard, error: std::io::Error| -> ! {
+        let _ = bus.reap();
+        panic!("private bus fixture did not become ready: {error}")
+    };
+    let bus_line = match startup::read_ready_line(bus_stdout.unwrap(), startup::STARTUP_READY_DEADLINE) {
+        Ok(line) => line,
+        Err(error) => guard(&mut bus, error),
+    };
+    assert!(
+        bus_line.starts_with(address),
+        "private bus fixture did not become ready"
+    );
+    let (mut service, service_stdout) = startup::ChildGuard::spawn(&mut service_command)
+        .expect("secret service fixture failed to start");
+    let guard = |service: &mut startup::ChildGuard, bus: &mut startup::ChildGuard, error: std::io::Error| -> ! {
+        let _ = service.reap();
+        let _ = bus.reap();
+        panic!("secret service fixture did not become ready: {error}")
+    };
+    let ready = match startup::read_ready_line(service_stdout.unwrap(), startup::STARTUP_READY_DEADLINE) {
+        Ok(line) => line,
+        Err(error) => guard(&mut service, &mut bus, error),
+    };
+    assert!(
+        ready.starts_with("secret-service double owning org.freedesktop.secrets"),
+        "secret service fixture did not become ready"
+    );
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", name, "--nocapture"])
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env(CHILD_STAGE, "1")
+        .env("HOME", dir)
+        .env("TMPDIR", dir)
+        .env("XDG_RUNTIME_DIR", dir)
+        .env("XDG_CONFIG_HOME", dir)
+        .env("XDG_CACHE_HOME", dir)
+        .env("XDG_DATA_HOME", dir)
+        .env("DBUS_SESSION_BUS_ADDRESS", address)
+        .env(
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            format!("unix:path={}/absent", dir.display()),
+        );
+    if let Some(path) = std::env::var_os("LD_LIBRARY_PATH") {
+        child.env("LD_LIBRARY_PATH", path);
+    }
+    let (child, _) = startup::ChildGuard::spawn(&mut child)
+        .expect("isolated session-client case failed to spawn");
+    Isolated { child, _bus: bus, _service: service }
+}
+
+async fn isolate(expect_persisted: bool) -> bool {
+    if std::env::var_os(CHILD_STAGE).is_some() {
+        return true;
+    }
+    let dir = startup::isolated_tempdir().unwrap();
+    let address = format!("unix:path={}/bus", dir.path().display());
+    let name = std::thread::current().name().unwrap().to_owned();
+    let mut isolated = isolate_command(dir.path(), &address, &name);
+    let status = isolated
+        .child
+        .wait_timeout(ISOLATED_CASE_DEADLINE)
+        .expect("isolated session-client case failed to wait");
+    assert!(status.success(), "isolated session-client case failed");
+    let connection = connect(&address).await;
+    let control = zbus::Proxy::new(
+        &connection,
+        "org.freedesktop.secrets",
+        "/org/niti/sfera/test",
+        "org.niti.sfera.test.Store",
+    ).await.unwrap();
+    let calls: String = control.call("Calls", &()).await.unwrap();
+    assert_eq!(
+        calls.contains("create_item"),
+        expect_persisted,
+        "isolated session-client persistence did not match the double: {calls}"
+    );
+    false
 }
 
 #[derive(Clone)]
@@ -291,23 +392,17 @@ impl Provider {
                     refuse_deactivate: refuse_deactivate.clone(),
                     definitive_deactivate_error: definitive_deactivate_error.clone(),
                 },
-            )
-            .await
-            .unwrap();
+            ).await.unwrap();
         server
             .at(
                 "/org/freedesktop/NetworkManager/AgentManager",
                 network_manager::Registry(registered),
-            )
-            .await
-            .unwrap();
+            ).await.unwrap();
         server
             .at(
                 "/org/freedesktop/NetworkManager/Settings",
                 network_manager::Manager,
-            )
-            .await
-            .unwrap();
+            ).await.unwrap();
         server.at(PATH, network_manager::Saved).await.unwrap();
         server.at(DEVICE, device.clone()).await.unwrap();
         connection.request_name(NAME).await.unwrap();
@@ -377,9 +472,7 @@ async fn client_resolves_unique_owner_and_rejects_wrong_daemon_identity() {
 
     let daemon = connect(bus.address()).await;
     daemon.request_name("org.niti.v1").await.unwrap();
-    let client = client::SessionBroker::bind(&daemon, uid, uid)
-        .await
-        .unwrap();
+    let client = client::SessionBroker::bind(&daemon, uid, uid).await.unwrap();
     assert_eq!(client.owner(), broker_owner.unique_name().unwrap().as_str());
 
     // A connection that does not own org.niti.v1 cannot masquerade as the daemon.
@@ -439,28 +532,21 @@ async fn prepare_reports_busy_for_a_second_operation() {
     let (bus, broker, daemon, _login, _provider) = setup(uid).await;
     register_broker(&broker, uid, bus.address().to_owned()).await;
 
-    let client = client::SessionBroker::bind(&daemon, uid, uid)
-        .await
-        .unwrap();
+    let client = client::SessionBroker::bind(&daemon, uid, uid).await.unwrap();
     let device: zbus::OwnedObjectPath = DEVICE.try_into().unwrap();
     let initiator = broker.unique_name().unwrap().as_str().to_owned();
-    let slot = client
-        .prepare("busy-one", &initiator, UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000))
-        .await
-        .unwrap();
+    let slot = client.prepare("busy-one", &initiator, UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
 
     // One operation at a time: a second Prepare is refused as Busy.
     assert_eq!(
-        client
-            .prepare("busy-two", &initiator, UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000))
+        client.prepare("busy-two", &initiator, UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000))
             .await,
         Err(Failure::ServiceUnavailable)
     );
 
     // The client refuses malformed arguments before touching the bus.
     assert_eq!(
-        client
-            .prepare("", &initiator, UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000))
+        client.prepare("", &initiator, UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000))
             .await,
         Err(Failure::InvalidArg)
     );
@@ -479,8 +565,7 @@ async fn prepare_reports_busy_for_a_second_operation() {
         Err(Failure::InvalidArg)
     );
     assert_eq!(
-        client
-            .prepare("busy-four", &initiator, UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(0))
+        client.prepare("busy-four", &initiator, UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(0))
             .await,
         Err(Failure::ServiceUnavailable)
     );
@@ -498,45 +583,31 @@ async fn mismatched_initiator_is_denied() {
     let (bus, broker, daemon, _login, _provider) = setup(uid).await;
     register_broker(&broker, uid, bus.address().to_owned()).await;
 
-    let client = client::SessionBroker::bind(&daemon, uid, uid)
-        .await
-        .unwrap();
+    let client = client::SessionBroker::bind(&daemon, uid, uid).await.unwrap();
     let device: zbus::OwnedObjectPath = DEVICE.try_into().unwrap();
     let initiator = broker.unique_name().unwrap().as_str().to_owned();
 
     // A well-known name is not a unique initiator: rejected by shape before the
     // bus is touched, without consuming an admission.
     assert_eq!(
-        client
-            .prepare(
-                "mismatch",
-                "org.niti.SomeName",
-                UUID,
-                "Lab",
-                device.clone(),
-                _provider.owner(), PATH.try_into().unwrap(), "wlan0",
-                deadline_after(10000)
-            )
+        client.prepare("mismatch", "org.niti.SomeName", UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000))
             .await,
         Err(Failure::InvalidArg)
     );
     // A unique name that no connection owns fails the UID lookup.
     assert_eq!(
-        client
-            .prepare("mismatch", ":1.999", UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000))
+        client.prepare("mismatch", ":1.999", UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000))
             .await,
         Err(Failure::AuthRequired)
     );
 
     // A unique name owned by a same-UID connection is accepted (our own broker
     // tests the broker-side initiator check separately with the no-login fixture).
-    assert!(client
-        .prepare("ok", &initiator, UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000))
+    assert!(client.prepare("ok", &initiator, UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000))
         .await
         .is_ok());
     assert_eq!(
-        client
-            .prepare("ok-too", &initiator, UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000))
+        client.prepare("ok-too", &initiator, UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000))
             .await,
         Err(Failure::ServiceUnavailable)
     );
@@ -559,9 +630,7 @@ async fn wrong_sender_is_denied_by_the_broker_on_the_unique_owner() {
         owner.as_str(),
         client::WIFI_PATH,
         client::WIFI_INTERFACE,
-    )
-    .await
-    .unwrap();
+    ).await.unwrap();
     assert_denied(
         proxy
             .call::<_, _, u64>(
@@ -585,9 +654,7 @@ async fn wrong_sender_is_denied_by_the_broker_on_the_unique_owner() {
         owner.as_str(),
         client::WIFI_PATH,
         client::WIFI_INTERFACE,
-    )
-    .await
-    .unwrap();
+    ).await.unwrap();
     assert!(daemon_proxy
         .call::<_, _, u64>(
             "Prepare",
@@ -622,9 +689,7 @@ async fn invalid_input_fails_run_without_registration_or_activation() {
         ("not_hex", &[b'z'; 64][..]),
         ("long", &[b'a'; 65][..]),
     ] {
-        let slot = client
-            .prepare(id, initiator, UUID, "Lab", DEVICE.try_into().unwrap(), provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000))
-            .await.unwrap();
+        let slot = client.prepare(id, initiator, UUID, "Lab", DEVICE.try_into().unwrap(), provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
         let fd = client.open(slot, id).await.unwrap().fd;
         let mut writer = fs::File::from(std::os::fd::OwnedFd::from(fd));
         writer.write_all(input).unwrap();
@@ -644,6 +709,9 @@ async fn invalid_input_fails_run_without_registration_or_activation() {
 
 #[tokio::test]
 async fn prepare_run_open_happy_path_forwards_a_write_only_fd_without_reading_it() {
+    if !isolate(true).await {
+        return;
+    }
     let uid = rustix::process::getuid().as_raw();
     let bus = Bus::start().await;
     let login = connect(bus.address()).await;
@@ -655,9 +723,7 @@ async fn prepare_run_open_happy_path_forwards_a_write_only_fd_without_reading_it
     let mut provider = Provider::new(&bus).await;
     register_broker(&broker, uid, bus.address().to_owned()).await;
 
-    let client = client::SessionBroker::bind(&daemon, uid, uid)
-        .await
-        .unwrap();
+    let client = client::SessionBroker::bind(&daemon, uid, uid).await.unwrap();
     let device: zbus::OwnedObjectPath = DEVICE.try_into().unwrap();
     let initiator_name = initiator.unique_name().unwrap().as_str().to_owned();
 
@@ -672,9 +738,7 @@ async fn prepare_run_open_happy_path_forwards_a_write_only_fd_without_reading_it
             device.clone(),
             provider.owner(), PATH.try_into().unwrap(), "wlan0",
             deadline,
-        )
-        .await
-        .unwrap();
+        ).await.unwrap();
 
     // Open via the client against the resolved unique name: the returned fd is
     // the write end, and transport cannot extend the daemon's deadline.
@@ -709,44 +773,46 @@ async fn prepare_run_open_happy_path_forwards_a_write_only_fd_without_reading_it
             name.as_str(),
             "/org/freedesktop/NetworkManager/SecretAgent",
             "org.freedesktop.NetworkManager.SecretAgent",
-        )
-        .await
-        .unwrap();
+        ).await.unwrap();
         let path: zbus::OwnedObjectPath = PATH.try_into().unwrap();
         let saved = network_manager::Saved;
         let active_state = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1));
         provider.connection.object_server().at("/a10", Active {
-            case: "ok", state: active_state.clone(), observed: Default::default(),
+            case: "ok",
+            state: active_state.clone(),
+            observed: Default::default(),
         }).await.unwrap();
         *provider.device.active.lock().unwrap() = Some("/a10");
         response.send(Ok("/a10".try_into().unwrap())).unwrap();
         let receipt = zbus::OwnedObjectPath::try_from("/a10").unwrap();
-        assert_eq!(client.save(slot, "connected", &receipt).await, Err(Failure::AuthRequired));
-        let data: network_manager::Reply = agent
-            .call(
-                "GetSecrets",
-                &(
-                    saved.get_settings(),
-                    path,
-                    SECURITY,
-                    Vec::<String>::new(),
-                    1u32,
-                ),
-            )
-            .await
-            .unwrap();
+        assert_eq!(
+            client.save(slot, "connected", &receipt).await,
+            Err(Failure::AuthRequired)
+        );
+        let data: network_manager::Reply = agent.call("GetSecrets", &(saved.get_settings(), path, SECURITY, Vec::<String>::new(), 1u32)).await.unwrap();
         assert!(data[SECURITY]["psk"].downcast_ref::<&str>().unwrap() == "hands-off-write-end");
 
         active_state.store(2, std::sync::atomic::Ordering::SeqCst);
-        provider.connection.emit_signal(None::<&str>, "/a10",
-            "org.freedesktop.NetworkManager.Connection.Active", "StateChanged", &(2u32, 0u32)).await.unwrap();
+        provider.connection.emit_signal(None::<&str>, "/a10", "org.freedesktop.NetworkManager.Connection.Active", "StateChanged", &(2u32, 0u32)).await.unwrap();
         assert_eq!(run.await.unwrap(), receipt);
         let other = zbus::OwnedObjectPath::try_from("/other").unwrap();
-        assert_eq!(client.save(slot, "connected", &other).await, Err(Failure::AuthRequired));
-        assert_eq!(client.save(slot + 1, "connected", &receipt).await, Err(Failure::AuthRequired));
+        assert_eq!(
+            client.save(slot, "connected", &other).await,
+            Err(Failure::AuthRequired)
+        );
+        assert_eq!(
+            client.save(slot + 1, "connected", &receipt).await,
+            Err(Failure::AuthRequired)
+        );
         client.save(slot, "connected", &receipt).await.unwrap();
-        assert_eq!(client.save(slot, "connected", &receipt).await, Err(Failure::AuthRequired));
-        assert_eq!(client.cancel(slot, "connected").await, Err(Failure::AuthRequired));
+        assert_eq!(
+            client.save(slot, "connected", &receipt).await,
+            Err(Failure::AuthRequired)
+        );
+        assert_eq!(
+            client.cancel(slot, "connected").await,
+            Err(Failure::AuthRequired)
+        );
         assert!(provider.deactivations.try_recv().is_err());
         assert_eq!(*provider.device.active.lock().unwrap(), Some("/a10"));
     };
@@ -759,11 +825,14 @@ async fn prepare_run_open_happy_path_forwards_a_write_only_fd_without_reading_it
         client.open(slot, "connected").await,
         Err(Failure::AuthRequired)
     );
-    network_manager::no_leak(bus.dir.path(), b"hands-off-write-end");
+    network_manager::no_leak(&bus.dir, b"hands-off-write-end");
 }
 
 #[tokio::test]
 async fn cancel_after_run_receipt_before_save_rolls_back_and_concludes() {
+    if !isolate(false).await {
+        return;
+    }
     let uid = rustix::process::getuid().as_raw();
     let (bus, broker, daemon, _login, mut provider) = setup(uid).await;
     register_broker(&broker, uid, bus.address().to_owned()).await;
@@ -771,8 +840,7 @@ async fn cancel_after_run_receipt_before_save_rolls_back_and_concludes() {
     let device: zbus::OwnedObjectPath = DEVICE.try_into().unwrap();
     let initiator = broker.unique_name().unwrap().as_str().to_owned();
     let id = "cancel-before-save";
-    let slot = client.prepare(id, &initiator, UUID, "Lab", device,
-        provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
+    let slot = client.prepare("cancel-before-save", &initiator, UUID, "Lab", device, provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
     let secret = client.open(slot, id).await.unwrap();
     fs::File::from(std::os::fd::OwnedFd::from(secret.fd)).write_all(b"cancel-before-save").unwrap();
     let receipt: zbus::OwnedObjectPath = "/a10".try_into().unwrap();
@@ -798,17 +866,17 @@ async fn cancel_after_run_receipt_before_save_rolls_back_and_concludes() {
     ).await.unwrap();
     let path: zbus::OwnedObjectPath = PATH.try_into().unwrap();
     let saved = network_manager::Saved;
-    let data: network_manager::Reply = agent.call(
-        "GetSecrets",
-        &(saved.get_settings(), path, SECURITY, Vec::<String>::new(), 1u32),
-    ).await.unwrap();
+    let data: network_manager::Reply = agent.call("GetSecrets", &(saved.get_settings(), path, SECURITY, Vec::<String>::new(), 1u32)).await.unwrap();
     assert!(data[SECURITY]["psk"].downcast_ref::<&str>().unwrap() == "cancel-before-save");
     assert_eq!(run.await.unwrap(), receipt);
     let cancel = tokio::time::timeout(std::time::Duration::from_secs(2), client.cancel(slot, id)).await;
     assert_eq!(cancel.expect("cancel deadlocked before Save"), Ok(()));
     assert_eq!(client.cancel(slot, id).await, Err(Failure::AuthRequired));
-    assert_eq!(client.save(slot, id, &receipt).await, Err(Failure::AuthRequired));
-    network_manager::no_leak(bus.dir.path(), b"cancel-before-save");
+    assert_eq!(
+        client.save(slot, id, &receipt).await,
+        Err(Failure::AuthRequired)
+    );
+    network_manager::no_leak(&bus.dir, b"cancel-before-save");
 }
 
 #[tokio::test]
@@ -817,57 +885,33 @@ async fn expiry_fails_run_and_open_after_the_deadline() {
     let (bus, broker, daemon, _login, _provider) = setup(uid).await;
     register_broker(&broker, uid, bus.address().to_owned()).await;
 
-    let client = client::SessionBroker::bind(&daemon, uid, uid)
-        .await
-        .unwrap();
+    let client = client::SessionBroker::bind(&daemon, uid, uid).await.unwrap();
     let device: zbus::OwnedObjectPath = DEVICE.try_into().unwrap();
     let initiator = broker.unique_name().unwrap().as_str().to_owned();
 
     // Expiry while Run waits for Open: the broker answers Unavailable.
-    let slot = client
-        .prepare("expired", &initiator, UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(300))
-        .await
-        .unwrap();
-    assert_eq!(
-        client.run(slot, "expired").await,
-        Err(Failure::ServiceUnavailable)
-    );
-    // The admission is gone: Open and a repeated Run are denied.
-    assert_eq!(
-        client.open(slot, "expired").await,
-        Err(Failure::AuthRequired)
-    );
-    assert_eq!(
-        client.run(slot, "expired").await,
-        Err(Failure::AuthRequired)
-    );
+    let slot = client.prepare("expired", &initiator, UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(300)).await.unwrap();
+    assert_eq!(client.run(slot, "expired").await, Err(Failure::ServiceUnavailable));
+    assert_eq!(client.open(slot, "expired").await, Err(Failure::AuthRequired));
+    assert_eq!(client.run(slot, "expired").await, Err(Failure::AuthRequired));
 
     // Expiry before any Run: the admission is dropped and calls are denied.
-    let expired = client
-        .prepare("expired-2", &initiator, UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000))
-        .await
-        .unwrap();
+    let expired = client.prepare("expired-2", &initiator, UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
     tokio::time::pause();
     tokio::time::advance(std::time::Duration::from_secs(10)).await;
     tokio::time::resume();
-    assert_eq!(
-        client.run(expired, "expired-2").await,
-        Err(Failure::AuthRequired)
-    );
-    assert_eq!(
-        client.open(expired, "expired-2").await,
-        Err(Failure::AuthRequired)
-    );
+    assert_eq!(client.run(expired, "expired-2").await, Err(Failure::AuthRequired));
+    assert_eq!(client.open(expired, "expired-2").await, Err(Failure::AuthRequired));
 
     // A fresh slot is unaffected by the previous expiry.
-    let _fresh = client
-        .prepare("fresh", &initiator, UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000))
-        .await
-        .unwrap();
+    let _fresh = client.prepare("fresh", &initiator, UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
 }
 
 #[tokio::test]
 async fn cancel_after_receipt_deactivates_exact_active_and_completes() {
+    if !isolate(false).await {
+        return;
+    }
     let uid = rustix::process::getuid().as_raw();
     let (bus, broker, daemon, _login, mut provider) = setup(uid).await;
     register_broker(&broker, uid, bus.address().to_owned()).await;
@@ -875,8 +919,7 @@ async fn cancel_after_receipt_deactivates_exact_active_and_completes() {
     let device: zbus::OwnedObjectPath = DEVICE.try_into().unwrap();
     let initiator = broker.unique_name().unwrap().as_str().to_owned();
     let id = "cleanup-recovery";
-    let slot = client.prepare(id, &initiator, UUID, "Lab", device,
-        provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
+    let slot = client.prepare("cleanup-recovery", &initiator, UUID, "Lab", device, provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
     let secret = client.open(slot, id).await.unwrap();
     fs::File::from(std::os::fd::OwnedFd::from(secret.fd)).write_all(b"cleanup-recovery").unwrap();
     let receipt: zbus::OwnedObjectPath = "/a10".try_into().unwrap();
@@ -902,24 +945,31 @@ async fn cancel_after_receipt_deactivates_exact_active_and_completes() {
     ).await.unwrap();
     let path: zbus::OwnedObjectPath = PATH.try_into().unwrap();
     let saved = network_manager::Saved;
-    let data: network_manager::Reply = agent.call(
-        "GetSecrets",
-        &(saved.get_settings(), path, SECURITY, Vec::<String>::new(), 1u32),
-    ).await.unwrap();
+    let data: network_manager::Reply = agent.call("GetSecrets", &(saved.get_settings(), path, SECURITY, Vec::<String>::new(), 1u32)).await.unwrap();
     assert!(data[SECURITY]["psk"].downcast_ref::<&str>().unwrap() == "cleanup-recovery");
     assert_eq!(run.await.unwrap(), receipt);
     provider.refuse_deactivate.store(true, std::sync::atomic::Ordering::SeqCst);
-    let first = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        client.cancel(slot, id),
-    ).await.expect("first cancel deadlocked");
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), client.cancel(slot, id)).await.expect("first cancel deadlocked");
     assert_eq!(first, Err(Failure::ServiceUnavailable));
-    let refused = provider.deactivations.recv().await;
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(2), provider.deactivations.recv()).await.expect("cancelled deactivation receipt must not hang after Cancel");
     assert_eq!(refused, Some("/a10".to_owned()));
     assert_eq!(*provider.device.active.lock().unwrap(), Some("/a10"));
-    assert_eq!(client.prepare("busy", &initiator, UUID, "Lab", DEVICE.try_into().unwrap(),
-        provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await,
-        Err(Failure::ServiceUnavailable));
+    assert_eq!(
+        client
+            .prepare(
+                "busy",
+                &initiator,
+                UUID,
+                "Lab",
+                DEVICE.try_into().unwrap(),
+                provider.owner(),
+                PATH.try_into().unwrap(),
+                "wlan0",
+                deadline_after(10000)
+            )
+            .await,
+        Err(Failure::ServiceUnavailable)
+    );
     provider.refuse_deactivate.store(false, std::sync::atomic::Ordering::SeqCst);
     provider.connection.emit_signal(
         None::<&str>,
@@ -929,24 +979,24 @@ async fn cancel_after_receipt_deactivates_exact_active_and_completes() {
         &(NAME, std::collections::HashMap::<String, zbus::OwnedVariant>::new(),
           vec!["State".to_owned()]),
     ).await.unwrap();
-    let retried = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        provider.deactivations.recv(),
-    ).await.unwrap();
+    let retried = tokio::time::timeout(std::time::Duration::from_secs(2), provider.deactivations.recv()).await.unwrap();
     assert_eq!(retried, Some("/a10".to_owned()));
     assert_eq!(*provider.device.active.lock().unwrap(), None);
-    let second = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        client.cancel(slot, id),
-    ).await.expect("cleanup did not settle");
+    let second = tokio::time::timeout(std::time::Duration::from_secs(2), client.cancel(slot, id)).await.expect("cleanup did not settle");
     assert_eq!(second, Ok(()));
     assert_eq!(client.cancel(slot, id).await, Err(Failure::AuthRequired));
-    assert_eq!(client.save(slot, id, &receipt).await, Err(Failure::AuthRequired));
+    assert_eq!(
+        client.save(slot, id, &receipt).await,
+        Err(Failure::AuthRequired)
+    );
     assert!(provider.deactivations.try_recv().is_err());
 }
 
 #[tokio::test]
 async fn many_operations_keep_slot_table_bounded_and_refuse_pruned_replays() {
+    if !isolate(false).await {
+        return;
+    }
     let uid = rustix::process::getuid().as_raw();
     let (bus, broker, daemon, _login, mut provider) = setup(uid).await;
     register_broker(&broker, uid, bus.address().to_owned()).await;
@@ -957,10 +1007,7 @@ async fn many_operations_keep_slot_table_bounded_and_refuse_pruned_replays() {
     let mut last = None;
     for index in 0..80 {
         let id = format!("bounded-{index}");
-        let slot = client.prepare(
-            &id, &initiator, UUID, "Lab", device.clone(), provider.owner(),
-            PATH.try_into().unwrap(), "wlan0", deadline_after(10000),
-        ).await.unwrap();
+        let slot = client.prepare(&id, &initiator, UUID, "Lab", device.clone(), provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
         if first.is_none() {
             first = Some((slot, id.clone()));
         }
@@ -971,8 +1018,10 @@ async fn many_operations_keep_slot_table_bounded_and_refuse_pruned_replays() {
     let (first_slot, first_id) = first.unwrap();
     let (last_slot, last_id) = last.unwrap();
     let proxy = zbus::Proxy::new(
-        &daemon, broker.unique_name().unwrap().as_str(),
-        client::WIFI_PATH, client::WIFI_INTERFACE,
+        &daemon,
+        broker.unique_name().unwrap().as_str(),
+        client::WIFI_PATH,
+        client::WIFI_INTERFACE,
     ).await.unwrap();
     let receipt: zbus::OwnedObjectPath = "/a10".try_into().unwrap();
     for (slot, id) in [(last_slot, last_id), (first_slot, first_id)] {
@@ -980,10 +1029,7 @@ async fn many_operations_keep_slot_table_bounded_and_refuse_pruned_replays() {
         assert_denied(proxy.call::<_, _, ()>("Cancel", &(slot, id.as_str())).await);
         assert_denied(proxy.call::<_, _, ()>("Save", &(slot, id.as_str(), &receipt)).await);
     }
-    let next = client.prepare(
-        "after-pruning", &initiator, UUID, "Lab", device, provider.owner(),
-        PATH.try_into().unwrap(), "wlan0", deadline_after(10000),
-    ).await.unwrap();
+    let next = client.prepare("after-pruning", &initiator, UUID, "Lab", device, provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
     client.cancel(next, "after-pruning").await.unwrap();
     assert_eq!(client.cancel(next, "after-pruning").await, Err(Failure::AuthRequired));
     assert!(provider.activations.try_recv().is_err() && provider.registrations.try_recv().is_err());
@@ -991,6 +1037,9 @@ async fn many_operations_keep_slot_table_bounded_and_refuse_pruned_replays() {
 
 #[tokio::test]
 async fn retired_operations_keep_reconciliation_and_old_receipts_refused() {
+    if !isolate(false).await {
+        return;
+    }
     let uid = rustix::process::getuid().as_raw();
     let (bus, broker, daemon, _login, mut provider) = setup(uid).await;
     register_broker(&broker, uid, bus.address().to_owned()).await;
@@ -1004,10 +1053,7 @@ async fn retired_operations_keep_reconciliation_and_old_receipts_refused() {
         let id = format!("retired-{index}");
         *provider.device.active.lock().unwrap() = None;
         let _ = provider.connection.object_server().remove::<Active, _>("/a10").await;
-        let slot = client.prepare(
-            &id, &initiator, UUID, "Lab", device.clone(), provider.owner(),
-            PATH.try_into().unwrap(), "wlan0", deadline_after(10000),
-        ).await.unwrap();
+        let slot = client.prepare(&id, &initiator, UUID, "Lab", device.clone(), provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
         if first.is_none() {
             first = Some((slot, id.clone()));
         }
@@ -1028,15 +1074,13 @@ async fn retired_operations_keep_reconciliation_and_old_receipts_refused() {
         *provider.device.active.lock().unwrap() = Some("/a10");
         response.send(Ok(receipt.clone())).unwrap();
         let agent = zbus::Proxy::new(
-            &provider.connection, name.as_str(),
+            &provider.connection,
+            name.as_str(),
             "/org/freedesktop/NetworkManager/SecretAgent",
             "org.freedesktop.NetworkManager.SecretAgent",
         ).await.unwrap();
         let path: zbus::OwnedObjectPath = PATH.try_into().unwrap();
-        let data: network_manager::Reply = agent.call(
-            "GetSecrets",
-            &(network_manager::Saved.get_settings(), path, SECURITY, Vec::<String>::new(), 1u32),
-        ).await.unwrap();
+        let data: network_manager::Reply = agent.call("GetSecrets", &(network_manager::Saved.get_settings(), path, SECURITY, Vec::<String>::new(), 1u32)).await.unwrap();
         assert!(!data[SECURITY].is_empty());
         assert_eq!(run.await.unwrap(), receipt);
         tokio::time::pause();
@@ -1047,13 +1091,19 @@ async fn retired_operations_keep_reconciliation_and_old_receipts_refused() {
     let (first_slot, first_id) = first.unwrap();
     let (last_slot, last_id) = last.unwrap();
     let proxy = zbus::Proxy::new(
-        &daemon, broker.unique_name().unwrap().as_str(),
-        client::WIFI_PATH, client::WIFI_INTERFACE,
+        &daemon,
+        broker.unique_name().unwrap().as_str(),
+        client::WIFI_PATH,
+        client::WIFI_INTERFACE,
     ).await.unwrap();
     // Each new admission followed confirmed disappearance of the previous
     // receipt. Its resolved tombstone may now be pruned. No old operation
     // can deactivate the newest object, even though the path was reused.
-    assert_denied(proxy.call::<_, _, ()>("Cancel", &(first_slot, first_id.as_str())).await);
+    assert_denied(
+        proxy
+            .call::<_, _, ()>("Cancel", &(first_slot, first_id.as_str()))
+            .await,
+    );
     assert_denied(proxy.call::<_, _, ()>("Save", &(first_slot, first_id.as_str(), &receipt)).await);
     assert!(provider.deactivations.try_recv().is_err());
     assert_eq!(*provider.device.active.lock().unwrap(), Some("/a10"));
@@ -1062,10 +1112,7 @@ async fn retired_operations_keep_reconciliation_and_old_receipts_refused() {
     assert_eq!(*provider.device.active.lock().unwrap(), None);
     *provider.device.active.lock().unwrap() = None;
     let _ = provider.connection.object_server().remove::<Active, _>("/a10").await;
-    let next = client.prepare(
-        "after-retired-reconciliation", &initiator, UUID, "Lab", device, provider.owner(),
-        PATH.try_into().unwrap(), "wlan0", deadline_after(10000),
-    ).await.unwrap();
+    let next = client.prepare("after-retired-reconciliation", &initiator, UUID, "Lab", device, provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
     client.cancel(next, "after-retired-reconciliation").await.unwrap();
     assert_eq!(client.cancel(next, "after-retired-reconciliation").await, Err(Failure::AuthRequired));
     assert!(provider.activations.try_recv().is_err() && provider.registrations.try_recv().is_err());
@@ -1079,15 +1126,19 @@ async fn broker_loss_never_concludes_an_unknown_slot() {
     let sender = initiator.unique_name().unwrap().as_str();
     let (started, mut running) = mpsc::unbounded_channel();
     let address = bus.address().to_owned();
-    broker.request_name(format!("org.niti.UserSecret1.u{uid}")).await.unwrap();
+    broker
+        .request_name(format!("org.niti.UserSecret1.u{uid}"))
+        .await
+        .unwrap();
     wifi_session::register(&broker, uid, uid, move || {
         let address = address.clone();
         started.send(()).unwrap();
         async move { Ok(connect(&address).await) }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let client = client::SessionBroker::bind(&daemon, uid, uid).await.unwrap();
-    let slot = client.prepare("waiting", sender, UUID, "Lab", DEVICE.try_into().unwrap(),
-        provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
+    let slot = client.prepare("waiting", sender, UUID, "Lab", DEVICE.try_into().unwrap(), provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
     let writer = client.open(slot, "waiting").await.unwrap();
     let run = client.run(slot, "waiting");
     tokio::pin!(run);
@@ -1101,15 +1152,23 @@ async fn broker_loss_never_concludes_an_unknown_slot() {
     register_broker(&replacement, uid, bus.address().to_owned()).await;
     // A replaced broker cannot prove that a missing slot was never dispatched;
     // not even an unknown slot above its watermark may be concluded as such.
-    assert_eq!(client.cancel(slot + 1, "waiting").await, Err(Failure::AuthRequired));
-    assert_eq!(client.cancel(slot, "other").await, Err(Failure::AuthRequired));
-    assert_eq!(client.cancel(slot, "waiting").await, Err(Failure::AuthRequired));
+    assert_eq!(
+        client.cancel(slot + 1, "waiting").await,
+        Err(Failure::AuthRequired)
+    );
+    assert_eq!(
+        client.cancel(slot, "other").await,
+        Err(Failure::AuthRequired)
+    );
+    assert_eq!(
+        client.cancel(slot, "waiting").await,
+        Err(Failure::AuthRequired)
+    );
     drop(writer);
     assert!(provider.activations.try_recv().is_err() && provider.registrations.try_recv().is_err());
 
     let next = client::SessionBroker::bind(&daemon, uid, uid).await.unwrap();
-    let slot = next.prepare("dispatched", sender, UUID, "Lab", DEVICE.try_into().unwrap(),
-        provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
+    let slot = next.prepare("dispatched", sender, UUID, "Lab", DEVICE.try_into().unwrap(), provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
     let writer = next.open(slot, "dispatched").await.unwrap();
     fs::File::from(std::os::fd::OwnedFd::from(writer.fd)).write_all(&[b'x'; 16]).unwrap();
     let run = next.run(slot, "dispatched");
@@ -1121,7 +1180,9 @@ async fn broker_loss_never_concludes_an_unknown_slot() {
     replacement.close().await.unwrap();
     assert!(run.await.is_err());
     assert!(next.cancel(slot, "dispatched").await.is_err());
-    response.send(Err(zbus::fdo::Error::AccessDenied(String::new()))).unwrap();
+    response
+        .send(Err(zbus::fdo::Error::AccessDenied(String::new())))
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1133,8 +1194,7 @@ async fn uncertain_activation_reply_recovers_only_by_provider_observation() {
         let client = client::SessionBroker::bind(&daemon, uid, uid).await.unwrap();
         let initiator = broker.unique_name().unwrap().as_str().to_owned();
         let id = "uncertain-reply";
-        let slot = client.prepare(id, &initiator, UUID, "Lab", DEVICE.try_into().unwrap(),
-            provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
+        let slot = client.prepare("uncertain-reply", &initiator, UUID, "Lab", DEVICE.try_into().unwrap(), provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
         let secret = client.open(slot, id).await.unwrap();
         fs::File::from(std::os::fd::OwnedFd::from(secret.fd)).write_all(b"uncertain-reply").unwrap();
         let run = client.run(slot, id);
@@ -1144,31 +1204,35 @@ async fn uncertain_activation_reply_recovers_only_by_provider_observation() {
             call = provider.activations.recv() => call.unwrap(),
         };
         assert_eq!(name, provider.registrations.try_recv().unwrap());
-        response.send(Err(zbus::fdo::Error::NoReply(String::new()))).unwrap();
+        response
+            .send(Err(zbus::fdo::Error::NoReply(String::new())))
+            .unwrap();
         assert!(run.await.is_err());
         // The initial disconnected snapshot may predate activation. Even
         // a StateChanged on this device cannot identify the activation.
         assert_eq!(client.cancel(slot, id).await, Err(Failure::ServiceUnavailable));
         for device in ["/other", DEVICE] {
-            provider.connection.emit_signal(
-                None::<&str>, device, "org.freedesktop.NetworkManager.Device", "StateChanged",
-                &(30u32, 100u32, 0u32),
-            ).await.unwrap();
-            assert_eq!(client.cancel(slot, id).await, Err(Failure::ServiceUnavailable));
+            provider.connection.emit_signal(None::<&str>, device, "org.freedesktop.NetworkManager.Device", "StateChanged", &(30u32, 100u32, 0u32)).await.unwrap();
+            assert_eq!(
+                client.cancel(slot, id).await,
+                Err(Failure::ServiceUnavailable)
+            );
         }
         // Unrelated activations on the device resolve nothing, even if
         // they have already disappeared by the next observation.
         for case in ["profile", "uuid", "device"] {
-            provider.connection.object_server().at("/foreign", Active {
-                case,
-                state: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(2)),
-                observed: Default::default(),
-            }).await.unwrap();
+        provider.connection.object_server().at("/foreign", Active { case, state: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(2)), observed: Default::default() }).await.unwrap();
             *provider.device.active.lock().unwrap() = Some("/foreign");
-            assert_eq!(client.cancel(slot, id).await, Err(Failure::ServiceUnavailable));
+            assert_eq!(
+                client.cancel(slot, id).await,
+                Err(Failure::ServiceUnavailable)
+            );
             *provider.device.active.lock().unwrap() = None;
             provider.connection.object_server().remove::<Active, _>("/foreign").await.unwrap();
-            assert_eq!(client.cancel(slot, id).await, Err(Failure::ServiceUnavailable));
+            assert_eq!(
+                client.cancel(slot, id).await,
+                Err(Failure::ServiceUnavailable)
+            );
             assert!(provider.deactivations.try_recv().is_err());
         }
         provider.connection.object_server().at("/a10", Active {
@@ -1181,11 +1245,9 @@ async fn uncertain_activation_reply_recovers_only_by_provider_observation() {
         assert_eq!(client.cancel(slot, id).await, Err(Failure::ServiceUnavailable));
         // The reply is uncertain and the device is still active: no blind retry or
         // disconnect, and the admission stays exclusive.
-        tokio::time::timeout(std::time::Duration::from_millis(200), provider.deactivations.recv())
-            .await.expect_err("uncertain activation was disconnected by guesswork");
+        tokio::time::timeout(std::time::Duration::from_millis(200), provider.deactivations.recv()).await.expect_err("uncertain activation was disconnected by guesswork");
         assert_eq!(
-            client.prepare("busy-uncertain", &initiator, UUID, "Lab", DEVICE.try_into().unwrap(),
-                provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await,
+            client.prepare("busy-uncertain", &initiator, UUID, "Lab", DEVICE.try_into().unwrap(), provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await,
             Err(Failure::ServiceUnavailable)
         );
         assert!(provider.activations.try_recv().is_err());
@@ -1194,25 +1256,28 @@ async fn uncertain_activation_reply_recovers_only_by_provider_observation() {
         *provider.device.active.lock().unwrap() = None;
         assert_eq!(client.cancel(slot, id).await, Err(Failure::ServiceUnavailable));
         assert_eq!(
-            client.prepare("busy-live-object", &initiator, UUID, "Lab", DEVICE.try_into().unwrap(),
-                provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await,
+            client.prepare("busy-live-object", &initiator, UUID, "Lab", DEVICE.try_into().unwrap(), provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await,
             Err(Failure::ServiceUnavailable)
         );
         assert!(provider.deactivations.try_recv().is_err());
         provider.connection.object_server().remove::<Active, _>("/a10").await.unwrap();
         let next = loop {
             // Do not emit another signal. Recovery must also poll for missed updates.
-            match client.prepare("after-uncertain", &initiator, UUID, "Lab", DEVICE.try_into().unwrap(),
-                provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await {
+            match client.prepare("after-uncertain", &initiator, UUID, "Lab", DEVICE.try_into().unwrap(), provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await
+            {
                 Ok(slot) => break slot,
-                Err(Failure::ServiceUnavailable) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                Err(Failure::ServiceUnavailable) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await
+                }
                 Err(error) => panic!("unexpected recovery error: {error:?}"),
             }
         };
         client.cancel(next, "after-uncertain").await.unwrap();
         assert!(provider.deactivations.try_recv().is_err());
         assert!(provider.activations.try_recv().is_err());
-    }).await.expect("uncertain activation remained stuck despite provider recovery");
+    })
+    .await
+    .expect("uncertain activation remained stuck despite provider recovery");
 }
 
 #[tokio::test]
@@ -1221,35 +1286,18 @@ async fn cancel_refuses_late_calls_and_owner_loss_is_detected() {
     let (bus, broker, daemon, _login, _provider) = setup(uid).await;
     register_broker(&broker, uid, bus.address().to_owned()).await;
 
-    let client = client::SessionBroker::bind(&daemon, uid, uid)
-        .await
-        .unwrap();
+    let client = client::SessionBroker::bind(&daemon, uid, uid).await.unwrap();
     let device: zbus::OwnedObjectPath = DEVICE.try_into().unwrap();
     let initiator = broker.unique_name().unwrap().as_str().to_owned();
-    let slot = client
-        .prepare("cancelled", &initiator, UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000))
-        .await
-        .unwrap();
+    let slot = client.prepare("cancelled", &initiator, UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
 
     client.cancel(slot, "cancelled").await.unwrap();
 
     // After the permit is removed, calls with its number are Denied.
-    assert_eq!(
-        client.run(slot, "cancelled").await,
-        Err(Failure::AuthRequired)
-    );
-    assert_eq!(
-        client.open(slot, "cancelled").await,
-        Err(Failure::AuthRequired)
-    );
-    assert_eq!(
-        client.open(slot, "cancelled").await,
-        Err(Failure::AuthRequired)
-    );
-    assert_eq!(
-        client.cancel(slot, "cancelled").await,
-        Err(Failure::AuthRequired)
-    );
+        assert_eq!(client.run(slot, "cancelled").await, Err(Failure::AuthRequired));
+    assert_eq!(client.open(slot, "cancelled").await, Err(Failure::AuthRequired));
+    assert_eq!(client.open(slot, "cancelled").await, Err(Failure::AuthRequired));
+    assert_eq!(client.cancel(slot, "cancelled").await, Err(Failure::AuthRequired));
 
     // Reacquisition by the same connection is still a different ownership epoch.
     broker
@@ -1260,12 +1308,7 @@ async fn cancel_refuses_late_calls_and_owner_loss_is_detected() {
         .request_name(format!("org.niti.UserSecret1.u{uid}"))
         .await
         .unwrap();
-    assert_eq!(
-        client
-            .prepare("after-loss", &initiator, UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000))
-            .await,
-        Err(Failure::AuthRequired)
-    );
+    assert_eq!(client.prepare("after-loss", &initiator, UUID, "Lab", device.clone(), _provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await, Err(Failure::AuthRequired));
 }
 
 #[tokio::test]
@@ -1276,8 +1319,7 @@ async fn transient_evidence_is_never_accepted_as_receipt_disappearance() {
     let client = client::SessionBroker::bind(&daemon, uid, uid).await.unwrap();
     let initiator = broker.unique_name().unwrap().as_str().to_owned();
     let id = "transient-evidence";
-    let slot = client.prepare(id, &initiator, UUID, "Lab", DEVICE.try_into().unwrap(),
-        provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
+    let slot = client.prepare(id, &initiator, UUID, "Lab", DEVICE.try_into().unwrap(), provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
     let secret = client.open(slot, id).await.unwrap();
     fs::File::from(std::os::fd::OwnedFd::from(secret.fd)).write_all(b"transient-evidence").unwrap();
     let run = client.run(slot, id);
@@ -1296,51 +1338,55 @@ async fn transient_evidence_is_never_accepted_as_receipt_disappearance() {
     *provider.device.active.lock().unwrap() = Some("/a10");
     response.send(Ok(receipt.clone())).unwrap();
     let agent = zbus::Proxy::new(
-        &provider.connection, name.as_str(),
+        &provider.connection,
+        name.as_str(),
         "/org/freedesktop/NetworkManager/SecretAgent",
         "org.freedesktop.NetworkManager.SecretAgent",
     ).await.unwrap();
     let path: zbus::OwnedObjectPath = PATH.try_into().unwrap();
-    let data: network_manager::Reply = agent.call(
-        "GetSecrets",
-        &(network_manager::Saved.get_settings(), path, SECURITY, Vec::<String>::new(), 1u32),
-    ).await.unwrap();
+    let data: network_manager::Reply = agent.call("GetSecrets", &(network_manager::Saved.get_settings(), path, SECURITY, Vec::<String>::new(), 1u32)).await.unwrap();
     assert!(data[SECURITY]["psk"].downcast_ref::<&str>().unwrap() == "transient-evidence");
     assert_eq!(run.await.unwrap(), receipt);
     // The receipt still resolves even though the device now points elsewhere.
     // A successful reply to DeactivateConnection is not cleanup evidence.
     *provider.device.active.lock().unwrap() = Some("/replacement");
-    let pending = tokio::time::timeout(
-        std::time::Duration::from_secs(2), client.cancel(slot, id),
-    ).await.expect("pending cleanup must not hang");
+    let pending = tokio::time::timeout(std::time::Duration::from_secs(2), client.cancel(slot, id)).await.expect("pending cleanup must not hang");
     assert_eq!(pending, Err(Failure::ServiceUnavailable));
     assert_eq!(provider.deactivations.try_recv().unwrap(), "/a10");
     assert_eq!(client.cancel(slot, id).await, Err(Failure::ServiceUnavailable));
-    assert_eq!(*provider.device.active.lock().unwrap(), Some("/replacement"));
+    assert_eq!(
+        *provider.device.active.lock().unwrap(),
+        Some("/replacement")
+    );
     assert!(provider.deactivations.try_recv().is_err());
 
     // With the old receipt gone, a repeat observes success without a
     // second action or a device-wide disconnect of the replacement.
     provider.connection.object_server().remove::<Active, _>("/a10").await.unwrap();
-    let settled = tokio::time::timeout(
-        std::time::Duration::from_secs(2), client.cancel(slot, id),
-    ).await.expect("receipt disappearance must resolve cleanup");
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(2), client.cancel(slot, id))
+        .await
+        .expect("receipt disappearance must resolve cleanup");
     assert_eq!(settled, Ok(()));
-    assert_eq!(*provider.device.active.lock().unwrap(), Some("/replacement"));
+    assert_eq!(
+        *provider.device.active.lock().unwrap(),
+        Some("/replacement")
+    );
     assert!(provider.deactivations.try_recv().is_err());
     assert_eq!(client.cancel(slot, id).await, Err(Failure::AuthRequired));
 }
 
 #[tokio::test]
 async fn definitive_deactivate_verdict_never_repeats_provider_action() {
+    if !isolate(false).await {
+        return;
+    }
     let uid = rustix::process::getuid().as_raw();
     let (bus, broker, daemon, _login, mut provider) = setup(uid).await;
     register_broker(&broker, uid, bus.address().to_owned()).await;
     let client = client::SessionBroker::bind(&daemon, uid, uid).await.unwrap();
     let initiator = broker.unique_name().unwrap().as_str().to_owned();
     let id = "definitive-verdict";
-    let slot = client.prepare(id, &initiator, UUID, "Lab", DEVICE.try_into().unwrap(),
-        provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
+    let slot = client.prepare(id, &initiator, UUID, "Lab", DEVICE.try_into().unwrap(), provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
     let secret = client.open(slot, id).await.unwrap();
     fs::File::from(std::os::fd::OwnedFd::from(secret.fd)).write_all(b"definitive-verdict").unwrap();
     let run = client.run(slot, id);
@@ -1359,44 +1405,50 @@ async fn definitive_deactivate_verdict_never_repeats_provider_action() {
     *provider.device.active.lock().unwrap() = Some("/a10");
     response.send(Ok(receipt.clone())).unwrap();
     let agent = zbus::Proxy::new(
-        &provider.connection, name.as_str(),
+        &provider.connection,
+        name.as_str(),
         "/org/freedesktop/NetworkManager/SecretAgent",
         "org.freedesktop.NetworkManager.SecretAgent",
     ).await.unwrap();
     let path: zbus::OwnedObjectPath = PATH.try_into().unwrap();
-    let data: network_manager::Reply = agent.call(
-        "GetSecrets",
-        &(network_manager::Saved.get_settings(), path, SECURITY, Vec::<String>::new(), 1u32),
-    ).await.unwrap();
+    let data: network_manager::Reply = agent.call("GetSecrets", &(network_manager::Saved.get_settings(), path, SECURITY, Vec::<String>::new(), 1u32)).await.unwrap();
     assert!(data[SECURITY]["psk"].downcast_ref::<&str>().unwrap() == "definitive-verdict");
     assert_eq!(run.await.unwrap(), receipt);
     *provider.device.active.lock().unwrap() = Some("/a10");
     // A definitive provider verdict about this exact receipt (NetworkManager
     // error name) must never be re-sent: one deactivate, then evidence is tied.
     provider.definitive_deactivate_error.store(true, std::sync::atomic::Ordering::SeqCst);
-    let first = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        client.cancel(slot, id),
-    ).await.expect("definitive-verdict cancel must not hang");
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), client.cancel(slot, id)).await.expect("definitive-verdict cancel must not hang");
     assert_eq!(first, Ok(()));
     let mut deactivations = Vec::new();
-    while let Ok(deactivation) = provider.deactivations.try_recv() { deactivations.push(deactivation); }
-    assert_eq!(deactivations, vec!["/a10"], "definitive verdict must not repeat the provider action");
+    while let Ok(deactivation) = provider.deactivations.try_recv() {
+        deactivations.push(deactivation);
+    }
+    assert_eq!(
+        deactivations,
+        vec!["/a10"],
+        "definitive verdict must not repeat the provider action"
+    );
     assert_eq!(client.cancel(slot, id).await, Err(Failure::AuthRequired));
-    assert_eq!(client.save(slot, id, &receipt).await, Err(Failure::AuthRequired));
+    assert_eq!(
+        client.save(slot, id, &receipt).await,
+        Err(Failure::AuthRequired)
+    );
     let _ = receipt;
 }
 
 #[tokio::test]
 async fn newest_activation_survives_a_late_cancel_on_an_older_slot() {
+    if !isolate(false).await {
+        return;
+    }
     let uid = rustix::process::getuid().as_raw();
     let (bus, broker, daemon, _login, mut provider) = setup(uid).await;
     register_broker(&broker, uid, bus.address().to_owned()).await;
     let client = client::SessionBroker::bind(&daemon, uid, uid).await.unwrap();
     let initiator = broker.unique_name().unwrap().as_str().to_owned();
     let receipt: zbus::OwnedObjectPath = "/a10".try_into().unwrap();
-    let first_slot = client.prepare("late-cancel-first", &initiator, UUID, "Lab", DEVICE.try_into().unwrap(),
-        provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
+    let first_slot = client.prepare("late-cancel-first", &initiator, UUID, "Lab", DEVICE.try_into().unwrap(), provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
     let first_secret = client.open(first_slot, "late-cancel-first").await.unwrap();
     fs::File::from(std::os::fd::OwnedFd::from(first_secret.fd)).write_all(&[b'p'; 16]).unwrap();
     let first_receipt = {
@@ -1415,15 +1467,13 @@ async fn newest_activation_survives_a_late_cancel_on_an_older_slot() {
         *provider.device.active.lock().unwrap() = Some("/a10");
         response.send(Ok(receipt.clone())).unwrap();
         let agent = zbus::Proxy::new(
-            &provider.connection, name.as_str(),
+            &provider.connection,
+            name.as_str(),
             "/org/freedesktop/NetworkManager/SecretAgent",
             "org.freedesktop.NetworkManager.SecretAgent",
         ).await.unwrap();
         let path: zbus::OwnedObjectPath = PATH.try_into().unwrap();
-        let data: network_manager::Reply = agent.call(
-            "GetSecrets",
-            &(network_manager::Saved.get_settings(), path, SECURITY, Vec::<String>::new(), 1u32),
-        ).await.unwrap();
+        let data: network_manager::Reply = agent.call("GetSecrets", &(network_manager::Saved.get_settings(), path, SECURITY, Vec::<String>::new(), 1u32)).await.unwrap();
         assert!(!data[SECURITY].is_empty());
         run.await.unwrap()
     };
@@ -1438,8 +1488,7 @@ async fn newest_activation_survives_a_late_cancel_on_an_older_slot() {
     // the exact object and let the next request reuse the identical path.
     *provider.device.active.lock().unwrap() = None;
     provider.connection.object_server().remove::<Active, _>("/a10").await.unwrap();
-    let second_slot = client.prepare("late-cancel-second", &initiator, UUID, "Lab", DEVICE.try_into().unwrap(),
-        provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
+    let second_slot = client.prepare("late-cancel-second", &initiator, UUID, "Lab", DEVICE.try_into().unwrap(), provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
     let second_secret = client.open(second_slot, "late-cancel-second").await.unwrap();
     fs::File::from(std::os::fd::OwnedFd::from(second_secret.fd)).write_all(&[b'p'; 16]).unwrap();
     let second_receipt = {
@@ -1458,15 +1507,13 @@ async fn newest_activation_survives_a_late_cancel_on_an_older_slot() {
         *provider.device.active.lock().unwrap() = Some("/a10");
         response.send(Ok(receipt.clone())).unwrap();
         let agent = zbus::Proxy::new(
-            &provider.connection, name.as_str(),
+            &provider.connection,
+            name.as_str(),
             "/org/freedesktop/NetworkManager/SecretAgent",
             "org.freedesktop.NetworkManager.SecretAgent",
         ).await.unwrap();
         let path: zbus::OwnedObjectPath = PATH.try_into().unwrap();
-        let data: network_manager::Reply = agent.call(
-            "GetSecrets",
-            &(network_manager::Saved.get_settings(), path, SECURITY, Vec::<String>::new(), 1u32),
-        ).await.unwrap();
+        let data: network_manager::Reply = agent.call("GetSecrets", &(network_manager::Saved.get_settings(), path, SECURITY, Vec::<String>::new(), 1u32)).await.unwrap();
         assert!(!data[SECURITY].is_empty());
         run.await.unwrap()
     };
@@ -1475,12 +1522,20 @@ async fn newest_activation_survives_a_late_cancel_on_an_older_slot() {
     // The older slot retired without a Save; a late Cancel must drain without
     // deactivating the receipt the newer admission now owns.
     assert_eq!(client.cancel(first_slot, "late-cancel-first").await, Ok(()));
-    assert!(provider.deactivations.try_recv().is_err(), "older cancel must not deactivate the newer receipt");
+    assert!(
+        provider.deactivations.try_recv().is_err(),
+        "older cancel must not deactivate the newer receipt"
+    );
     assert_eq!(*provider.device.active.lock().unwrap(), Some("/a10"));
     // The newer slot's own cancel still deactivates the exact receipt once.
-    assert_eq!(client.cancel(second_slot, "late-cancel-second").await, Ok(()));
+    assert_eq!(
+        client.cancel(second_slot, "late-cancel-second").await,
+        Ok(())
+    );
     let mut deactivations = Vec::new();
-    while let Ok(deactivation) = provider.deactivations.try_recv() { deactivations.push(deactivation); }
+    while let Ok(deactivation) = provider.deactivations.try_recv() {
+        deactivations.push(deactivation);
+    }
     assert_eq!(deactivations, vec!["/a10"]);
     assert_eq!(client.save(first_slot, "late-cancel-first", &receipt).await, Err(Failure::AuthRequired));
     assert_eq!(client.cancel(first_slot, "late-cancel-first").await, Err(Failure::AuthRequired));

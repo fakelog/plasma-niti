@@ -3,27 +3,28 @@ use niti_secrets::{
     machine::{Bindings, Broker, Recipient, Store, WifiTarget, WIFI_INTERFACE, WIFI_PATH},
     Failure,
 };
+use rustix::{
+    fd::OwnedFd,
+    fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags},
+    io::Errno,
+};
 use std::{
     collections::HashMap,
     fs::{self, File, Permissions},
     mem::MaybeUninit,
-    io::{BufRead, BufReader},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         Arc, Mutex,
     },
     time::Duration,
 };
-use rustix::{
-    fd::OwnedFd,
-    fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags},
-    io::Errno,
-};
 use tokio::sync::Notify;
 use zbus::{connection::Builder, interface, Connection, OwnedObjectPath, Proxy};
+
+#[path = "common/startup.rs"]
+mod startup;
 
 const NM: &str = "org.freedesktop.NetworkManager";
 const PROFILE: &str = "/org/freedesktop/NetworkManager/Settings/4";
@@ -92,44 +93,23 @@ impl Access {
 
 struct Bus {
     _dir: tempfile::TempDir,
-    child: Child,
+    child: startup::ChildGuard,
     address: String,
 }
 
 impl Bus {
     fn start() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = startup::isolated_tempdir().unwrap();
         let address = format!("unix:path={}/bus", dir.path().display());
-        fs::write(
-            dir.path().join("bus.conf"),
-            format!(
-                "<busconfig><type>session</type><listen>{address}</listen><auth>EXTERNAL</auth>\
-                 <policy context=\"default\"><allow user=\"*\"/><allow own=\"*\"/>\
-                 <allow send_destination=\"*\"/><allow receive_sender=\"*\"/></policy></busconfig>"
-            ),
-        )
-        .unwrap();
-        let child = Command::new("dbus-daemon")
-            .args(["--config-file=bus.conf", "--nofork", "--print-address"])
-            .current_dir(dir.path())
-            .env_clear()
-            .env("HOME", dir.path())
-            .env("TMPDIR", dir.path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut bus = Self {
+        let (child, child_stdout) = startup::spawn_private_bus(dir.path(), &address).unwrap();
+        let line = startup::read_ready_line(child_stdout.unwrap(), startup::STARTUP_READY_DEADLINE)
+            .expect("private bus fixture did not become ready");
+        assert!(line.starts_with(&address), "fixture did not become ready");
+        Self {
             _dir: dir,
             child,
             address,
-        };
-        let mut line = String::new();
-        BufReader::new(bus.child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        assert!(line.starts_with(&bus.address));
-        bus
+        }
     }
 
     async fn connect(&self) -> Connection {
@@ -151,8 +131,8 @@ impl Bus {
 
 impl Drop for Bus {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        self.child.wait().unwrap();
+        // The owned guard reaps (kill + wait) the daemon, including on unwind.
+        let _ = self.child.reap();
     }
 }
 

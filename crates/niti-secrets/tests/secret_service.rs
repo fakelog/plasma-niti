@@ -8,51 +8,49 @@ use zbus::connection::Builder;
 mod login_fixture;
 #[path = "common/network_manager.rs"]
 mod network_manager;
+#[path = "common/startup.rs"]
+mod startup;
 use std::{
     fs,
-    io::{BufRead, BufReader},
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
 };
 
-struct Process(Child);
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        self.0.wait().unwrap();
-    }
-}
-
-fn start(command: &mut Command, root: &Path, ready: &str) -> Process {
-    let mut child = Process(command.current_dir(root).stdin(Stdio::null())
-        .stdout(Stdio::piped()).spawn().unwrap());
-    let mut line = String::new();
-    BufReader::new(child.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
-    assert!(line.starts_with(ready), "fixture did not become ready");
-    child
-}
-
 fn main() {
-    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let root = startup::isolated_tempdir().unwrap();
     let address = format!("unix:path={}/bus", root.path().display());
-    fs::write(root.path().join("bus.conf"), format!(
-        "<busconfig><type>session</type><listen>{address}</listen><auth>EXTERNAL</auth>\
-         <policy context=\"default\"><allow user=\"*\"/><allow own=\"*\"/>\
-         <allow send_destination=\"*\"/><allow receive_sender=\"*\"/></policy></busconfig>"
-    )).unwrap();
     // Standalone, single-threaded harness: pin GLib to the private bus before initialization.
     for key in ["HOME", "TMPDIR", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"] {
         std::env::set_var(key, root.path());
     }
     std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &address);
     std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", format!("unix:path={}/absent", root.path().display()));
-    let _bus = start(Command::new("dbus-daemon").args([
-        "--config-file=bus.conf", "--nofork", "--print-address",
-    ]), root.path(), &address);
     let double = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/pause_secret_service.py");
-    let _service = start(Command::new("python3").args(["-B", double]), root.path(),
-                         "secret-service double owning org.freedesktop.secrets");
+    let mut service_command = Command::new("python3");
+    service_command
+        .args(["-B", double])
+        .current_dir(root.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", root.path())
+        .env("TMPDIR", root.path())
+        .env("DBUS_SESSION_BUS_ADDRESS", &address);
+    let (bus, bus_stdout) =
+        startup::spawn_private_bus(root.path(), &address).expect("fixture failed to start");
+    let bus_line = startup::read_ready_line(bus_stdout.unwrap(), startup::STARTUP_READY_DEADLINE)
+        .expect("fixture did not become ready");
+    assert!(bus_line.starts_with(&address), "fixture did not become ready");
+    let (service, service_stdout) = startup::ChildGuard::spawn(&mut service_command)
+        .expect("fixture failed to start");
+    let line = startup::read_ready_line(service_stdout.unwrap(), startup::STARTUP_READY_DEADLINE)
+        .expect("fixture did not become ready");
+    assert!(
+        line.starts_with("secret-service double owning org.freedesktop.secrets"),
+        "fixture did not become ready"
+    );
+    let _children = (bus, service);
     let store = WifiPsk::new("Lab").unwrap();
     let reject = |_: &[u8]| panic!("unexpected secret dispatch");
     assert_eq!(store.apply(reject), Err(Failure::ServiceUnavailable));
@@ -436,10 +434,16 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
         if wpa {
             Supplicant("wlan0").ifname_changed(&emitter).await.unwrap();
         } else {
-            Modem("/device", "ttyUSB0", vec![("ttyUSB0", 3), ("wlan0", 2)]).ports_changed(&emitter).await.unwrap();
+            Modem("/device", "ttyUSB0", vec![("ttyUSB0", 3), ("wlan0", 2)])
+                .ports_changed(&emitter)
+                .await
+                .unwrap();
         }
         use futures::{FutureExt, StreamExt};
-        tokio::time::timeout(std::time::Duration::from_secs(10), changes.next()).await.unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), changes.next())
+            .await
+            .unwrap()
+            .unwrap();
         assert!(changes.next().now_or_never().is_some());
         service.release_name(name).await.unwrap();
     }
@@ -516,11 +520,13 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
             continue;
         }
         let mut before = Vec::new();
-        store.apply(|bytes| {
-            assert!(bytes != b"synthetic-confirmed");
-            before.extend_from_slice(bytes);
-            Ok(())
-        }).unwrap();
+        store
+            .apply(|bytes| {
+                assert!(bytes != b"synthetic-confirmed");
+                before.extend_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap();
         let expected_owner = provider.unique_name().unwrap().clone();
         let run = operation.run(dedicated, |owner, path, selected| async move {
             assert_eq!(owner, expected_owner);
@@ -554,12 +560,16 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
             assert_eq!(run.await, Err(Failure::ServiceUnavailable));
             continue;
         }
-        response.send(Err(zbus::fdo::Error::AccessDenied(String::new()))).unwrap();
+        response
+            .send(Err(zbus::fdo::Error::AccessDenied(String::new())))
+            .unwrap();
         assert_eq!(run.await, Err(Failure::ServiceUnavailable));
-        store.apply(|bytes| {
-            assert!(bytes == before);
-            Ok(())
-        }).unwrap();
+        store
+            .apply(|bytes| {
+                assert!(bytes == before);
+                Ok(())
+            })
+            .unwrap();
     }
 
     use user::wifi_session;
@@ -606,10 +616,36 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
         assert!(matches!(control.call::<_, _, u64>("Prepare", &args).await,
             Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == "org.niti.UserWifi1.Error.Denied"));
     }
-    for id in ["early", "lost", "expired", "before-cancel", "before-expiry", "before-revoke",
-               "invalid", "cancel", "replacement", "broker-lost", "provider-denied", "ownership-lost", "cleanup-pending",
-               "late-refusal", "run-first", "session-lost", "cancel-inactive", "removed", "skipped-save",
-               "discard", "expired-save", "updated", "daemon-lost", "save-failed", "deadline-search", "deadline-write", "connected", "reused"] {
+    for id in [
+        "early",
+        "lost",
+        "expired",
+        "before-cancel",
+        "before-expiry",
+        "before-revoke",
+        "invalid",
+        "cancel",
+        "replacement",
+        "broker-lost",
+        "provider-denied",
+        "ownership-lost",
+        "cleanup-pending",
+        "late-refusal",
+        "run-first",
+        "session-lost",
+        "cancel-inactive",
+        "removed",
+        "skipped-save",
+        "discard",
+        "expired-save",
+        "updated",
+        "daemon-lost",
+        "save-failed",
+        "deadline-search",
+        "deadline-write",
+        "connected",
+        "reused",
+    ] {
         *device.active.lock().unwrap() = None;
         phase.store(2, SeqCst);
         let prepare = (id, initiator, UUID, "Lab", &selected, owner, &profile, "wlan0", deadline_after(10000));
@@ -683,8 +719,11 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
                     "org.niti.UserWifi1.Error.Denied"
                 }
             };
-            assert!(matches!(run.await, Err(zbus::Error::MethodError(name, _, _))
-                if name.as_str() == expected), "{id}");
+            assert!(
+                matches!(run.await, Err(zbus::Error::MethodError(name, _, _))
+                if name.as_str() == expected),
+                "{id}"
+            );
             assert!(registrations.try_recv().is_err() && activations.try_recv().is_err());
             assert!(writer.write_all(b"x").is_err());
             continue;
@@ -692,9 +731,11 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
         if id == "invalid" {
             writer.write_all(b"\n").unwrap();
             drop(writer);
-            assert!(matches!(run.await, Err(zbus::Error::MethodError(name, detail, _))
+            assert!(
+                matches!(run.await, Err(zbus::Error::MethodError(name, detail, _))
                 if name.as_str() == "org.niti.UserWifi1.Error.InvalidArg"
-                    && detail.as_deref().unwrap_or_default().is_empty()));
+                    && detail.as_deref().unwrap_or_default().is_empty())
+            );
             assert!(registrations.try_recv().is_err() && activations.try_recv().is_err());
             connections.try_recv().unwrap();
             continue;
@@ -705,8 +746,13 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
             call = activations.recv() => call.unwrap(),
         };
         assert_eq!(name, registrations.try_recv().unwrap());
-        if id != "run-first" { connections.try_recv().unwrap(); }
-        assert!(control.call::<_, _, zbus::OwnedObjectPath>("Run", &request).await.is_err());
+        if id != "run-first" {
+            connections.try_recv().unwrap();
+        }
+        assert!(control
+            .call::<_, _, zbus::OwnedObjectPath>("Run", &request)
+            .await
+            .is_err());
         if matches!(id, "cancel" | "replacement" | "reused" | "late-refusal") {
             let cancel = control.call::<_, _, ()>("Cancel", &request);
             tokio::pin!(cancel);
@@ -715,26 +761,49 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
                 result = &mut run => assert!(matches!(result, Err(zbus::Error::MethodError(name, _, _))
                     if name.as_str() == "org.niti.UserWifi1.Error.Cancelled")),
             }
-            assert!(control.call::<_, _, u64>("Prepare", &prepare).await.is_err());
+            assert!(control
+                .call::<_, _, u64>("Prepare", &prepare)
+                .await
+                .is_err());
             if id == "late-refusal" {
-                response.send(Err(zbus::fdo::Error::AccessDenied(String::new()))).unwrap();
+                response
+                    .send(Err(zbus::fdo::Error::AccessDenied(String::new())))
+                    .unwrap();
                 cancel.await.unwrap();
                 assert!(deactivations.try_recv().is_err());
                 continue;
             }
             let dbus = zbus::fdo::DBusProxy::new(&provider).await.unwrap();
-            let mut closed = dbus.receive_name_owner_changed_with_args(&[(0, name.as_str())]).await.unwrap();
+            let mut closed = dbus
+                .receive_name_owner_changed_with_args(&[(0, name.as_str())])
+                .await
+                .unwrap();
             phase.store(1, SeqCst);
-            *device.active.lock().unwrap() = Some(if id == "replacement" { "/replacement" } else { "/a10" });
+            *device.active.lock().unwrap() = Some(if id == "replacement" {
+                "/replacement"
+            } else {
+                "/a10"
+            });
             if id == "reused" {
                 for member in ["DeviceRemoved", "DeviceAdded"] {
-                    provider.emit_signal(None::<&str>, "/org/freedesktop/NetworkManager", NAME, member,
-                        &(&selected,)).await.unwrap();
+                    provider
+                        .emit_signal(
+                            None::<&str>,
+                            "/org/freedesktop/NetworkManager",
+                            NAME,
+                            member,
+                            &(&selected,),
+                        )
+                        .await
+                        .unwrap();
                 }
             }
             response.send(Ok(active.clone())).unwrap();
             use futures::StreamExt;
-            tokio::time::timeout(std::time::Duration::from_secs(10), closed.next()).await.unwrap().unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), closed.next())
+                .await
+                .unwrap()
+                .unwrap();
             if id == "reused" {
                 assert!(matches!(cancel.await,
                     Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == "org.niti.UserWifi1.Error.Unavailable"));
@@ -751,23 +820,41 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
         }
         if id == "broker-lost" {
             let dbus = zbus::fdo::DBusProxy::new(&provider).await.unwrap();
-            let mut closed = dbus.receive_name_owner_changed_with_args(&[(0, name.as_str())]).await.unwrap();
-            broker.release_name(format!("org.niti.UserSecret1.u{uid}")).await.unwrap();
-            broker.request_name(format!("org.niti.UserSecret1.u{uid}")).await.unwrap();
-            assert!(matches!(run.await, Err(zbus::Error::MethodError(name, _, _))
-                if name.as_str() == "org.niti.UserWifi1.Error.Denied"));
+            let mut closed = dbus
+                .receive_name_owner_changed_with_args(&[(0, name.as_str())])
+                .await
+                .unwrap();
+            broker
+                .release_name(format!("org.niti.UserSecret1.u{uid}"))
+                .await
+                .unwrap();
+            broker
+                .request_name(format!("org.niti.UserSecret1.u{uid}"))
+                .await
+                .unwrap();
+            assert!(
+                matches!(run.await, Err(zbus::Error::MethodError(name, _, _))
+                if name.as_str() == "org.niti.UserWifi1.Error.Denied")
+            );
             *device.active.lock().unwrap() = Some("/a10");
             response.send(Ok(active.clone())).unwrap();
             use futures::StreamExt;
-            tokio::time::timeout(std::time::Duration::from_secs(10), closed.next()).await.unwrap().unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), closed.next())
+                .await
+                .unwrap()
+                .unwrap();
             control.call::<_, _, ()>("Cancel", &request).await.unwrap();
             assert_eq!(deactivations.try_recv().unwrap(), active);
             continue;
         }
         if id == "provider-denied" {
-            response.send(Err(zbus::fdo::Error::AccessDenied(String::new()))).unwrap();
-            assert!(matches!(run.await, Err(zbus::Error::MethodError(name, _, _))
-                if name.as_str() == "org.niti.UserWifi1.Error.Unavailable"));
+            response
+                .send(Err(zbus::fdo::Error::AccessDenied(String::new())))
+                .unwrap();
+            assert!(
+                matches!(run.await, Err(zbus::Error::MethodError(name, _, _))
+                if name.as_str() == "org.niti.UserWifi1.Error.Unavailable")
+            );
             control.call::<_, _, ()>("Cancel", &request).await.unwrap();
             assert!(deactivations.try_recv().is_err());
             continue;
@@ -775,22 +862,56 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
         storage.call_method("ClearCalls", &()).await.unwrap();
         *device.active.lock().unwrap() = Some("/a10");
         response.send(Ok(active.clone())).unwrap();
-        let agent = zbus::Proxy::new(&provider, name.as_str(), "/org/freedesktop/NetworkManager/SecretAgent",
-            "org.freedesktop.NetworkManager.SecretAgent").await.unwrap();
+        let agent = zbus::Proxy::new(
+            &provider,
+            name.as_str(),
+            "/org/freedesktop/NetworkManager/SecretAgent",
+            "org.freedesktop.NetworkManager.SecretAgent",
+        )
+        .await
+        .unwrap();
         let path: zbus::OwnedObjectPath = PATH.try_into().unwrap();
-        let data: Reply = agent.call("GetSecrets", &(Bound.get_settings(), path, SECURITY,
-            Vec::<String>::new(), 1u32)).await.unwrap();
+        let data: Reply = agent
+            .call(
+                "GetSecrets",
+                &(
+                    Bound.get_settings(),
+                    path,
+                    SECURITY,
+                    Vec::<String>::new(),
+                    1u32,
+                ),
+            )
+            .await
+            .unwrap();
         assert!(data[SECURITY]["psk"].downcast_ref::<&str>().unwrap() == "synthetic-confirmed");
         assert_eq!(run.await.unwrap(), active);
-        assert!(agent.call::<_, _, Reply>("GetSecrets", &(Bound.get_settings(), &profile, SECURITY,
-            Vec::<String>::new(), 1u32)).await.is_err());
+        assert!(agent
+            .call::<_, _, Reply>(
+                "GetSecrets",
+                &(
+                    Bound.get_settings(),
+                    &profile,
+                    SECURITY,
+                    Vec::<String>::new(),
+                    1u32
+                )
+            )
+            .await
+            .is_err());
         assert!(foreign.call::<_, _, ()>("Save", &save).await.is_err());
-        assert!(control.call::<_, _, ()>("Save", &(slot, id, &profile)).await.is_err());
+        assert!(control
+            .call::<_, _, ()>("Save", &(slot, id, &profile))
+            .await
+            .is_err());
         let calls: String = storage.call("Calls", &()).await.unwrap();
         assert!(!calls.contains("open_session") && !calls.contains("create_item"));
         if id == "discard" {
             assert!(foreign.call::<_, _, ()>("Discard", &save).await.is_err());
-            assert!(control.call::<_, _, ()>("Discard", &(slot, id, &profile)).await.is_err());
+            assert!(control
+                .call::<_, _, ()>("Discard", &(slot, id, &profile))
+                .await
+                .is_err());
             control.call::<_, _, ()>("Discard", &save).await.unwrap();
             assert!(control.call::<_, _, ()>("Discard", &save).await.is_err());
             assert!(control.call::<_, _, ()>("Save", &save).await.is_err());
@@ -800,7 +921,10 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
             assert_eq!(calls, after);
             continue;
         }
-        if matches!(id, "skipped-save" | "expired-save" | "updated" | "daemon-lost") {
+        if matches!(
+            id,
+            "skipped-save" | "expired-save" | "updated" | "daemon-lost"
+        ) {
             if id == "updated" {
                 let emitter = zbus::object_server::SignalEmitter::new(&provider, PATH).unwrap();
                 Saved::updated(&emitter).await.unwrap();
@@ -812,7 +936,17 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
                 tokio::time::advance(std::time::Duration::from_secs(10)).await;
                 tokio::time::resume();
             }
-            let next = ("next", initiator, UUID, "Lab", &selected, owner, &profile, "wlan0", deadline_after(10000));
+            let next = (
+                "next",
+                initiator,
+                UUID,
+                "Lab",
+                &selected,
+                owner,
+                &profile,
+                "wlan0",
+                deadline_after(10000),
+            );
             assert!(matches!(control.call::<_, _, u64>("Prepare", &next).await,
                 Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == "org.niti.UserWifi1.Error.Busy"));
             if id == "skipped-save" {
@@ -839,14 +973,27 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
             server.remove::<Active, _>("/a10").await.unwrap();
             let next_slot: u64 = control.call("Prepare", &next).await.unwrap();
             assert!(deactivations.try_recv().is_err());
-            server.at("/a10", Active {
-                case: "ok", state: phase.clone(), observed: Default::default(),
-            }).await.unwrap();
+            server
+                .at(
+                    "/a10",
+                    Active {
+                        case: "ok",
+                        state: phase.clone(),
+                        observed: Default::default(),
+                    },
+                )
+                .await
+                .unwrap();
             *device.active.lock().unwrap() = Some("/a10");
             assert!(foreign.call::<_, _, ()>("Cancel", &request).await.is_err());
-            assert!(control.call::<_, _, ()>("Cancel", &(slot, "other")).await.is_err());
-            assert!(matches!(control.call::<_, _, ()>("Cancel", &(next_slot, id)).await,
-                Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == "org.niti.UserWifi1.Error.Denied"));
+            assert!(control
+                .call::<_, _, ()>("Cancel", &(slot, "other"))
+                .await
+                .is_err());
+            assert!(
+                matches!(control.call::<_, _, ()>("Cancel", &(next_slot, id)).await,
+                Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == "org.niti.UserWifi1.Error.Denied")
+            );
             if id == "updated" {
                 control.call::<_, _, ()>("Cancel", &request).await.unwrap();
                 assert_eq!(*device.active.lock().unwrap(), Some("/a10"));
@@ -859,33 +1006,67 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
                 assert_eq!(*device.active.lock().unwrap(), Some("/a10"));
                 assert!(deactivations.try_recv().is_err());
             }
-            control.call::<_, _, ()>("Cancel", &(next_slot, "next")).await.unwrap();
+            control
+                .call::<_, _, ()>("Cancel", &(next_slot, "next"))
+                .await
+                .unwrap();
             let calls: String = storage.call("Calls", &()).await.unwrap();
             assert!(!calls.contains("create_item"));
             continue;
         }
-        if matches!(id, "cleanup-pending" | "run-first" | "cancel-inactive" | "removed") {
+        if matches!(
+            id,
+            "cleanup-pending" | "run-first" | "cancel-inactive" | "removed"
+        ) {
             if id == "cleanup-pending" {
                 refuse.store(true, SeqCst);
                 assert!(matches!(control.call::<_, _, ()>("Cancel", &request).await,
                     Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == "org.niti.UserWifi1.Error.Unavailable"));
                 assert_eq!(deactivations.try_recv().unwrap(), active);
-                assert!(control.call::<_, _, u64>("Prepare", &prepare).await.is_err());
+                assert!(control
+                    .call::<_, _, u64>("Prepare", &prepare)
+                    .await
+                    .is_err());
                 refuse.store(false, SeqCst);
             }
-            if id == "cancel-inactive" { session.active.store(false, SeqCst); }
-            if id == "removed" { remove.store(true, SeqCst); }
+            if id == "cancel-inactive" {
+                session.active.store(false, SeqCst);
+            }
+            if id == "removed" {
+                remove.store(true, SeqCst);
+            }
             control.call::<_, _, ()>("Cancel", &request).await.unwrap();
             session.active.store(true, SeqCst);
             assert_eq!(deactivations.try_recv().unwrap(), active);
             assert!(device.active.lock().unwrap().is_none());
             if id == "removed" {
-                let next = ("after-removal", initiator, UUID, "Lab", &selected, owner, &profile, "wlan0", deadline_after(10000));
+                let next = (
+                    "after-removal",
+                    initiator,
+                    UUID,
+                    "Lab",
+                    &selected,
+                    owner,
+                    &profile,
+                    "wlan0",
+                    deadline_after(10000),
+                );
                 let next_slot: u64 = control.call("Prepare", &next).await.unwrap();
-                control.call::<_, _, ()>("Cancel", &(next_slot, "after-removal")).await.unwrap();
-                server.at("/a10", Active {
-                    case: "ok", state: phase.clone(), observed: Default::default(),
-                }).await.unwrap();
+                control
+                    .call::<_, _, ()>("Cancel", &(next_slot, "after-removal"))
+                    .await
+                    .unwrap();
+                server
+                    .at(
+                        "/a10",
+                        Active {
+                            case: "ok",
+                            state: phase.clone(),
+                            observed: Default::default(),
+                        },
+                    )
+                    .await
+                    .unwrap();
             }
             continue;
         }
@@ -902,17 +1083,25 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
             tokio::time::pause();
             tokio::time::advance(std::time::Duration::from_secs(10)).await;
             tokio::time::resume();
-            assert!(matches!(waiting.await, Err(zbus::Error::MethodError(name, _, _))
-                if name.as_str() == "org.niti.UserWifi1.Error.Unavailable"));
-            assert!(matches!(control.call::<_, _, u64>("Prepare", &prepare).await,
-                Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == "org.niti.UserWifi1.Error.Busy"));
+            assert!(
+                matches!(waiting.await, Err(zbus::Error::MethodError(name, _, _))
+                if name.as_str() == "org.niti.UserWifi1.Error.Unavailable")
+            );
+            assert!(
+                matches!(control.call::<_, _, u64>("Prepare", &prepare).await,
+                Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == "org.niti.UserWifi1.Error.Busy")
+            );
             fs::remove_file(&barrier).unwrap();
             blocked.write_all(b"1").await.unwrap();
             let calls: String = storage.call("Calls", &()).await.unwrap();
             assert_eq!(calls.contains("create_item"), id == "deadline-write");
             match control.call::<_, _, ()>("Cancel", &request).await {
                 Ok(()) => (),
-                Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == "org.niti.UserWifi1.Error.Denied" => (),
+                Err(zbus::Error::MethodError(name, _, _))
+                    if name.as_str() == "org.niti.UserWifi1.Error.Denied" =>
+                {
+                    ()
+                }
                 _ => panic!("storage worker did not drain"),
             }
             let calls: String = storage.call("Calls", &()).await.unwrap();
@@ -922,7 +1111,10 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
         }
         if id == "save-failed" {
             storage.call_method("ClearCalls", &()).await.unwrap();
-            storage.call_method("SetMode", &("unavailable",)).await.unwrap();
+            storage
+                .call_method("SetMode", &("unavailable",))
+                .await
+                .unwrap();
         } else if id == "ownership-lost" {
             link.0.store(true, SeqCst);
         } else if id == "session-lost" {
@@ -934,8 +1126,11 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
             } else {
                 "org.niti.UserWifi1.Error.Denied"
             };
-            assert!(matches!(control.call::<_, _, ()>("Save", &save).await, Err(zbus::Error::MethodError(name, detail, _))
-                if name.as_str() == expected && detail.as_deref().unwrap_or_default().is_empty()), "{id}");
+            assert!(
+                matches!(control.call::<_, _, ()>("Save", &save).await, Err(zbus::Error::MethodError(name, detail, _))
+                if name.as_str() == expected && detail.as_deref().unwrap_or_default().is_empty()),
+                "{id}"
+            );
             if id == "save-failed" {
                 let calls: String = storage.call("Calls", &()).await.unwrap();
                 assert!(calls.contains("open_session"));
@@ -949,14 +1144,19 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
             assert!(!calls.contains("create_item"));
             assert!(deactivations.try_recv().is_err());
             assert_eq!(*device.active.lock().unwrap(), Some("/a10"));
-            store.apply(|bytes| {
-                assert!(bytes == "synthetic-замена".as_bytes());
-                Ok(())
-            }).unwrap();
+            store
+                .apply(|bytes| {
+                    assert!(bytes == "synthetic-замена".as_bytes());
+                    Ok(())
+                })
+                .unwrap();
             continue;
         }
         control.call::<_, _, ()>("Save", &save).await.unwrap();
         assert!(control.call::<_, _, ()>("Save", &save).await.is_err());
-        assert!(control.call::<_, _, zbus::OwnedObjectPath>("Run", &request).await.is_err());
+        assert!(control
+            .call::<_, _, zbus::OwnedObjectPath>("Run", &request)
+            .await
+            .is_err());
     }
 }
