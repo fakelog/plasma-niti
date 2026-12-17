@@ -293,3 +293,16 @@ fn symlink_target_conflict_rolls_back_own_files() {
     assert_eq!(fs::read(&target).unwrap(), b"symlink target");
     assert_eq!(files_under(&fx.ca), vec![target]);
 }
+
+#[test]
+fn publish_unlocks_despite_retained_duplicate_descriptors() {
+    let fx = Fixture::new();
+    fs::create_dir(&fx.root).expect("fixture root directory");
+    let lock = LockedDirectory::acquire(open_directory(&fx.root).unwrap()).unwrap();
+    let retained = lock.file().try_clone().unwrap();
+    let err = fx.chain().err().expect("conflict while publication is in progress");
+    assert_eq!(err.error, Some("conflict"));
+    drop(lock);
+    assert_eq!(fx.chain().expect("import after publication").len(), 2);
+    drop(retained);
+}

@@ -563,8 +563,8 @@ fn publish(files: &[PendingFile]) -> Result<(), Error> {
         .ok_or(Error::Failed)?;
     let (lock, new_root) = prepare_directory(root, 0o755, open_directory)?;
     // A second import must not reuse a file the first can still roll back.
-    unix::flock(&lock, FlockOperation::NonBlockingLockExclusive).map_err(|_| Error::Conflict)?;
-    check_identity(root, &lock)?;
+    let lock = LockedDirectory::acquire(lock)?;
+    check_identity(root, lock.file())?;
     let mut created = Vec::new();
     for pending in files {
         if let Err(error) = write_file(pending, &mut created) {
@@ -574,13 +574,35 @@ fn publish(files: &[PendingFile]) -> Result<(), Error> {
                     result = Error::Failed;
                 }
             }
-            if new_root && remove_created(root, &lock).is_err() {
+            if new_root && remove_created(root, lock.file()).is_err() {
                 result = Error::Failed;
             }
             return Err(result);
         }
     }
     Ok(())
+}
+
+struct LockedDirectory {
+    file: fs::File,
+}
+
+impl LockedDirectory {
+    fn acquire(file: fs::File) -> Result<Self, Error> {
+        unix::flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(|_| Error::Conflict)?;
+        Ok(Self { file })
+    }
+
+    fn file(&self) -> &fs::File {
+        &self.file
+    }
+}
+
+impl Drop for LockedDirectory {
+    fn drop(&mut self) {
+        // A forked child can retain the open file description until exec.
+        let _ = unix::flock(&self.file, FlockOperation::Unlock);
+    }
 }
 
 fn prepare_directory(
