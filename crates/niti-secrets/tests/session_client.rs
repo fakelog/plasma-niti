@@ -484,7 +484,26 @@ async fn client_resolves_unique_owner_and_rejects_wrong_daemon_identity() {
 
     // A well-known name with no owner (wrong uid) never resolves.
     assert_eq!(
-        client::SessionBroker::bind(&daemon, uid, uid.wrapping_add(1)).await,
+        client::SessionBroker::bind(&daemon, uid, uid.wrapping_add(2)).await,
+        Err(Failure::AuthRequired)
+    );
+
+    // A live connection owning another expected UID's broker name is denied by
+    // the owner UID mismatch, not by a missing name.
+    let foreign_uid = uid.wrapping_add(1);
+    let foreign_named = connect(bus.address()).await;
+    foreign_named
+        .request_name(format!("org.niti.UserSecret1.u{foreign_uid}"))
+        .await
+        .unwrap();
+    assert_eq!(
+        client::SessionBroker::bind(&daemon, uid, foreign_uid).await,
+        Err(Failure::AuthRequired)
+    );
+
+    // The daemon connection's actual UID must match the expected daemon UID.
+    assert_eq!(
+        client::SessionBroker::bind(&daemon, foreign_uid, uid).await,
         Err(Failure::AuthRequired)
     );
 
