@@ -87,6 +87,12 @@ class Trace:
         if sender not in (self.daemon, self.broker):
             return
         if "h" in msg.get_signature():
+            reply = msg.get_type() == dbus.lowlevel.MESSAGE_TYPE_METHOD_RETURN
+            open_reply = sender == self.broker and msg.get_destination() == self.daemon
+            authorize_reply = sender == self.daemon and msg.get_destination() == self.client
+            self.check(reply and ((open_reply and msg.get_signature() == "h")
+                                  or (authorize_reply and msg.get_signature() == "hst")),
+                       "unexpected fd message")
             return dbus.lowlevel.HANDLER_RESULT_HANDLED
         args = msg.get_args_list(byte_arrays=True)
         self.check(marker not in repr(args).encode(), "marker on control plane")
