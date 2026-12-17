@@ -1377,17 +1377,17 @@ async fn broker_loss_never_concludes_an_unknown_slot() {
 }
 
 #[tokio::test]
-async fn uncertain_activation_reply_recovers_only_by_provider_observation() {
+async fn uncertain_activation_no_reply_never_settles_on_foreign_a_or_delayed_b() {
     tokio::time::timeout(std::time::Duration::from_secs(8), async {
         let uid = rustix::process::getuid().as_raw();
         let (bus, broker, daemon, _login, mut provider) = setup(uid).await;
         register_broker(&broker, uid, bus.address().to_owned()).await;
         let client = client::SessionBroker::bind(&daemon, uid, uid).await.unwrap();
         let initiator = broker.unique_name().unwrap().as_str().to_owned();
-        let id = "uncertain-reply";
-        let slot = client.prepare("uncertain-reply", &initiator, UUID, "Lab", DEVICE.try_into().unwrap(), provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
+        let id = "uncertain-negative";
+        let slot = client.prepare(id, &initiator, UUID, "Lab", DEVICE.try_into().unwrap(), provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
         let secret = client.open(slot, id).await.unwrap();
-        fs::File::from(std::os::fd::OwnedFd::from(secret.fd)).write_all(b"uncertain-reply").unwrap();
+        fs::File::from(std::os::fd::OwnedFd::from(secret.fd)).write_all(b"uncertain-negative").unwrap();
         let run = client.run(slot, id);
         tokio::pin!(run);
         let (name, response) = tokio::select! {
@@ -1412,7 +1412,7 @@ async fn uncertain_activation_reply_recovers_only_by_provider_observation() {
         // Unrelated activations on the device resolve nothing, even if
         // they have already disappeared by the next observation.
         for case in ["profile", "uuid", "device"] {
-        provider.connection.object_server().at("/foreign", Active { case, state: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(2)), observed: Default::default() }).await.unwrap();
+            provider.connection.object_server().at("/foreign", Active { case, state: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(2)), observed: Default::default() }).await.unwrap();
             *provider.device.active.lock().unwrap() = Some("/foreign");
             assert_eq!(
                 client.cancel(slot, id).await,
@@ -1426,49 +1426,49 @@ async fn uncertain_activation_reply_recovers_only_by_provider_observation() {
             );
             assert!(provider.deactivations.try_recv().is_err());
         }
+        // Identical foreign A appears and disappears without an exact
+        // receipt. It cannot prove the original activation settled.
+        provider.connection.object_server().at("/foreign", Active {
+            case: "ok",
+            state: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(2)),
+            observed: Default::default(),
+        }).await.unwrap();
+        *provider.device.active.lock().unwrap() = Some("/foreign");
+        assert_eq!(client.cancel(slot, id).await, Err(Failure::ServiceUnavailable));
+        *provider.device.active.lock().unwrap() = None;
+        provider.connection.object_server().remove::<Active, _>("/foreign").await.unwrap();
+        for _ in 0..3 {
+            assert_eq!(client.cancel(slot, id).await, Err(Failure::ServiceUnavailable));
+        }
+        assert!(provider.deactivations.try_recv().is_err());
+        assert_eq!(
+            client.prepare("foreign-exclusive", &initiator, UUID, "Lab", DEVICE.try_into().unwrap(), provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await,
+            Err(Failure::ServiceUnavailable)
+        );
+        // Delayed original B appears afterwards and disappears without an
+        // exact receipt; A's earlier disappearance still proves nothing and
+        // neither appearance authorizes deactivate or cleanup confirmation.
         provider.connection.object_server().at("/a10", Active {
             case: "ok",
             state: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(2)),
             observed: Default::default(),
         }).await.unwrap();
         *provider.device.active.lock().unwrap() = Some("/a10");
-        // Force an observation while the bound device is active.
         assert_eq!(client.cancel(slot, id).await, Err(Failure::ServiceUnavailable));
-        // The reply is uncertain and the device is still active: no blind retry or
-        // disconnect, and the admission stays exclusive.
-        tokio::time::timeout(std::time::Duration::from_millis(200), provider.deactivations.recv()).await.expect_err("uncertain activation was disconnected by guesswork");
-        assert_eq!(
-            client.prepare("busy-uncertain", &initiator, UUID, "Lab", DEVICE.try_into().unwrap(), provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await,
-            Err(Failure::ServiceUnavailable)
-        );
-        assert!(provider.activations.try_recv().is_err());
-        // Device disconnection is insufficient while the exact matching
-        // candidate is still active. It is never an authority to deactivate.
         *provider.device.active.lock().unwrap() = None;
-        assert_eq!(client.cancel(slot, id).await, Err(Failure::ServiceUnavailable));
+        provider.connection.object_server().remove::<Active, _>("/a10").await.unwrap();
+        for _ in 0..3 {
+            assert_eq!(client.cancel(slot, id).await, Err(Failure::ServiceUnavailable));
+        }
+        assert!(provider.deactivations.try_recv().is_err());
         assert_eq!(
-            client.prepare("busy-live-object", &initiator, UUID, "Lab", DEVICE.try_into().unwrap(), provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await,
+            client.prepare("delayed-exclusive", &initiator, UUID, "Lab", DEVICE.try_into().unwrap(), provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await,
             Err(Failure::ServiceUnavailable)
         );
-        assert!(provider.deactivations.try_recv().is_err());
-        provider.connection.object_server().remove::<Active, _>("/a10").await.unwrap();
-        let next = loop {
-            // Do not emit another signal. Recovery must also poll for missed updates.
-            match client.prepare("after-uncertain", &initiator, UUID, "Lab", DEVICE.try_into().unwrap(), provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await
-            {
-                Ok(slot) => break slot,
-                Err(Failure::ServiceUnavailable) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await
-                }
-                Err(error) => panic!("unexpected recovery error: {error:?}"),
-            }
-        };
-        client.cancel(next, "after-uncertain").await.unwrap();
-        assert!(provider.deactivations.try_recv().is_err());
         assert!(provider.activations.try_recv().is_err());
     })
     .await
-    .expect("uncertain activation remained stuck despite provider recovery");
+    .expect("foreign activation evidence wrongly settled an uncertain reply");
 }
 
 #[tokio::test]

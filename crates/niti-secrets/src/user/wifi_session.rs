@@ -255,6 +255,21 @@ impl Worker {
         }
     }
 
+    fn retire_unresolved(&mut self, request: &mut Option<Reply>) -> bool {
+        if self.dispatch.pending() || self.dispatch.active.is_some() || !self.dispatch.needs_cleanup() {
+            return false;
+        }
+        let mut guard = self.state.lock().unwrap();
+        guard.entries.get_mut(&self.slot).unwrap().phase =
+            Phase::Retired(Box::new(std::mem::take(&mut self.dispatch)));
+        drop(guard);
+        if let Some(reply) = request.take() {
+            let _ = reply.send(Err(Failure::ServiceUnavailable));
+        }
+        self.pending();
+        true
+    }
+
     async fn rollback(&mut self, mut request: Option<Reply>) {
         self.dispatch.revoke();
         if self.dispatch.pending() {
@@ -262,6 +277,9 @@ impl Worker {
             let _ = self.dispatch.receive().await;
         }
         self.dispatch.close().await;
+        if self.retire_unresolved(&mut request) {
+            return;
+        }
         let mut events = self.dispatch.cleanup_events().await;
         loop {
             if self.dispatch.cleanup().await.is_ok() {
@@ -269,6 +287,9 @@ impl Worker {
                 if let Some(reply) = request {
                     let _ = reply.send(Ok(()));
                 }
+                return;
+            }
+            if self.retire_unresolved(&mut request) {
                 return;
             }
             if let Some(reply) = request.take() {
@@ -465,8 +486,9 @@ impl Session {
         let target = Target { provider_uid: self.provider_uid, uuid: uuid.into(), ssid: ssid.into(), device };
         let initiator: OwnedUniqueName = initiator.try_into().map_err(|_| Error::InvalidArg(String::new()))?;
         // Never let a retired worker deactivate a receipt a later activation
-        // may reuse. Resolve the previous receipt *before* admitting this device.
-        // At capacity probe the other devices too, without dropping live evidence.
+        // may reuse. Resolve the previous receipt before admitting this device.
+        // At capacity probe the other devices too, keeping bounded retention
+        // and per-device exclusion; no probe waits on impossible evidence.
         let probes = {
             let current = self.current.lock().unwrap();
             if current.entries.values().any(Entry::busy) {

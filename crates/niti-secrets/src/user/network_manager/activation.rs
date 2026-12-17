@@ -338,53 +338,6 @@ impl Activation {
         Ok(futures::stream::select(updates, changes).boxed())
     }
 
-    /// Reconcile an unknown reply without turning an observed path into a
-    /// deactivation capability. Pin the first matching activation until both
-    /// that object is terminal and this same device is disconnected.
-    pub(super) async fn settled_disconnected(
-        &self,
-        observed: &mut Option<OwnedObjectPath>,
-    ) -> Result<bool, Failure> {
-        self.epoch().await?;
-        let (fields, mut changes) = self.device_state(
-            &["Interface", "DeviceType", "Managed", "State", "ActiveConnection"],
-        ).await?;
-        if fields.get("Interface").and_then(|v| v.downcast_ref::<&str>().ok()) != Some(self.iface.as_str()) {
-            return Err(Failure::ServiceUnavailable);
-        }
-        let active = path(&fields, "ActiveConnection").ok_or(Failure::ServiceUnavailable)?;
-        let state = number(&fields, "State");
-        if let Some(candidate) = observed.as_ref() {
-            if state != Some(DISCONNECTED) || active.as_str() != "/" {
-                return Ok(false);
-            }
-            let terminal = match self.receipt_snapshot(candidate).await? {
-                None => true,
-                Some(connection) => self.original(&connection)
-                    && number(&connection, "State") == Some(CONNECTION_DEACTIVATED),
-            };
-            self.epoch().await?;
-            return Ok(terminal && changes.next().now_or_never().is_none());
-        }
-        if active.as_str() == "/"
-            || !matches!(state, Some(40 | 50 | 60 | 70 | 80 | 90 | DEVICE_ACTIVATED))
-        {
-            return Ok(false);
-        }
-        let (connection, mut updated) = self.snapshot(
-            &active, ACTIVE, &["Connection", "Uuid", "Devices", "State"],
-        ).await?;
-        self.epoch().await?;
-        if self.original(&connection)
-            && matches!(number(&connection, "State"), Some(CONNECTION_ACTIVATING | CONNECTION_ACTIVATED))
-            && changes.next().now_or_never().is_none()
-            && updated.next().now_or_never().is_none()
-        {
-            *observed = Some(active);
-        }
-        Ok(false)
-    }
-
     pub(super) async fn cleanup_events(
         &self,
         receipt: Option<OwnedObjectPath>,

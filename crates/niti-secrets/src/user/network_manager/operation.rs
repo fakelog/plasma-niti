@@ -27,9 +27,7 @@ pub(in crate::user) struct Dispatch {
     pending: Option<BoxFuture<'static, zbus::Result<zbus::Message>>>,
     uncertain: bool,
     deactivation_sent: bool,
-    /// Read-only recovery evidence. Only a Run receipt in `active` can
-    /// authorize DeactivateConnection.
-    observed: Option<OwnedObjectPath>,
+    /// Exact Run receipt. Only this path can authorize DeactivateConnection.
     pub(in crate::user) active: Option<OwnedObjectPath>,
 }
 
@@ -77,8 +75,8 @@ impl Dispatch {
                 // Only definitive pre-dispatch verdicts about this exact
                 // ActivateConnection request (explicit profile/permission
                 // refusals) count as a refusal; connection-level and
-                // ambiguous provider errors leave the reply unknown so
-                // cleanup stays exclusive and resolves by receipt proof.
+                // ambiguous provider errors leave the reply unknown and
+                // cleanup exclusive until an exact receipt proves resolution.
                 let definitive_refusal = matches!(name.as_str(),
                     "org.freedesktop.DBus.Error.AccessDenied"
                     | "org.freedesktop.DBus.Error.UnknownMethod"
@@ -98,8 +96,11 @@ impl Dispatch {
     }
 
     pub(in crate::user) async fn cleanup_events(&mut self) -> BoxStream<'static, ()> {
-        // A missed signal or a temporarily unavailable provider must not
-        // strand the worker. Timer ticks trigger a fresh read, never proof.
+        // Only an exact receipt has provider evidence to await. A missed
+        // signal or temporarily unavailable subscription must not strand it.
+        if self.active.is_none() {
+            return futures::stream::pending().boxed();
+        }
         let poll = futures::stream::unfold((), |_| async move {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             Some(((), ()))
@@ -122,16 +123,18 @@ impl Dispatch {
         Ok(())
     }
 
-    /// A disconnected snapshot may predate dispatch. Require evidence
-    /// about a matching activation and its subsequent disappearance.
+    /// A disconnected snapshot may predate dispatch. With no exact Run
+    /// receipt, nothing observed on a foreign activation can prove the
+    /// original request settled: stay exclusive and never deactivate.
     async fn resolve_uncertain(&mut self) -> Result<(), Failure> {
         if !self.uncertain { return Ok(()); }
-        let target = self.target.as_ref().ok_or(Failure::ServiceUnavailable)?;
-        let resolved = match &self.active {
-            Some(active) => target.receipt_absent(active).await?,
-            None => target.settled_disconnected(&mut self.observed).await?,
+        let Some(active) = self.active.as_ref() else {
+            return Err(Failure::ServiceUnavailable);
         };
-        if !resolved { return Err(Failure::ServiceUnavailable); }
+        let target = self.target.as_ref().ok_or(Failure::ServiceUnavailable)?;
+        if !target.receipt_absent(active).await? {
+            return Err(Failure::ServiceUnavailable);
+        }
         self.uncertain = false;
         Ok(())
     }
