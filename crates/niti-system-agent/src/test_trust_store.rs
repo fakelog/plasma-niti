@@ -520,6 +520,7 @@ async fn user_secret_policy_limits_methods_on_the_unique_session_owner() {
         fn run(&self) {}
         fn save(&self) {}
         fn cancel(&self) {}
+        fn revoke_input(&self) {}
         fn open(&self) {}
     }
 
@@ -543,13 +544,19 @@ async fn user_secret_policy_limits_methods_on_the_unique_session_owner() {
         let owner = server.unique_name().unwrap().as_str();
         let writer = Proxy::new(&client, owner, "/org/niti/UserSecret1", "org.niti.UserSecret1").await.unwrap();
         let wifi = Proxy::new(&client, owner, "/org/niti/UserWifi1", "org.niti.UserWifi1").await.unwrap();
-        for (proxy, method) in [(&writer, "Open"), (&wifi, "Prepare"), (&wifi, "Run"), (&wifi, "Save"), (&wifi, "Cancel")] {
+        for (proxy, method) in [(&writer, "Open"), (&wifi, "Prepare"), (&wifi, "Run"), (&wifi, "Save"), (&wifi, "Cancel"), (&wifi, "RevokeInput")] {
             let reply = proxy.call::<_, _, ()>(method, &()).await;
             if authorized { reply.unwrap(); } else { assert_denied(reply); }
         }
         assert_denied(writer.call::<_, _, ()>("Save", &()).await);
         assert_denied(writer.call::<_, _, ()>("Run", &()).await);
         assert_denied(wifi.call::<_, _, ()>("Open", &()).await);
+        // RevokeInput is scoped to the UserWifi1 path and interface: a proxy
+        // using the secret path or the wrong interface is denied by policy.
+        let wrong_path = Proxy::new(&client, owner, "/org/niti/UserSecret1", "org.niti.UserWifi1").await.unwrap();
+        let wrong_interface = Proxy::new(&client, owner, "/org/niti/UserWifi1", "org.niti.UserSecret1").await.unwrap();
+        assert_denied(wrong_path.call::<_, _, ()>("RevokeInput", &()).await);
+        assert_denied(wrong_interface.call::<_, _, ()>("RevokeInput", &()).await);
     }
 }
 
