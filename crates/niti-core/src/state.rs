@@ -2520,10 +2520,59 @@ impl StateManager {
         ).map_err(|_| ApiError::Failed)
     }
 
-    pub async fn reserve_wifi_disconnect(
+    fn valid_wifi_path(path: &str) -> bool {
+        !path.is_empty() && path != "/" && zbus::OwnedObjectPath::try_from(path).is_ok()
+    }
+
+    /// A receipt is only exact evidence when it is a non-root object path the
+    /// provider could have produced; empty, root and malformed values are
+    /// never evidence (MED-130).
+    fn valid_wifi_receipt(receipt: &str) -> bool {
+        Self::valid_wifi_path(receipt)
+    }
+
+    /// A persisted connect generation may authorize an exact disconnect only
+    /// when its target is a structurally unique bus identity: non-empty bus
+    /// and UUID, a unique NM owner, paths that parse as object paths and are
+    /// not root, and an interface matching the link (MED-130).
+    fn valid_wifi_target(link_name: &str, target: &WifiTargetIdentity) -> bool {
+        let WifiTargetIdentity {
+            bus_id,
+            nm_owner,
+            device,
+            interface,
+            profile,
+            uuid,
+        } = target;
+        !bus_id.is_empty()
+            && !uuid.is_empty()
+            && zbus::names::UniqueName::try_from(nm_owner.as_str()).is_ok()
+            && interface == link_name
+            && Self::valid_wifi_path(device.as_str())
+            && Self::valid_wifi_path(profile.as_str())
+    }
+
+    fn refuse_wifi_disconnect(
+        tx: &Transaction<'_>,
+        link_name: &str,
+        operation_id: &OperationId,
+    ) -> WifiResult<()> {
+        let payload = serde_json::json!({"link_name": link_name, "reason": "requested"});
+        let error = serde_json::to_string(&ApiError::ServiceUnavailable)
+            .map_err(|_| ApiError::Failed)?;
+        tx.execute(
+            "INSERT INTO operations (id, operation_kind, target_type, target_id, payload, status, error, completed_at)
+             VALUES (?, 'disconnect', 'link', ?, ?, 'failed', ?, datetime('now'))",
+            params![operation_id.as_str(), link_name, payload.to_string(), error],
+        ).map_err(|_| ApiError::Failed)?;
+        Ok(())
+    }
+
+    async fn reserve_wifi_disconnect_inner(
         &self,
         link_name: &str,
         operation_id: &OperationId,
+        exact: bool,
     ) -> WifiResult<WifiDisconnect> {
         if !valid_interface_name(link_name) {
             return Err(ApiError::InvalidArg.into());
@@ -2541,7 +2590,18 @@ impl StateManager {
             WifiDisconnect::Noop(operation_id.clone())
         } else {
             let generation = link.generation.ok_or(ApiError::Failed)?;
+            // DB and payload failures propagate; they are never cached as a
+            // refusal. Only a live generation lacking exact evidence refuses.
             let connect = Self::disconnect_target(&tx, &generation, link_name)?;
+            let target_ok =
+                connect.target.as_ref().map_or(false, |target| Self::valid_wifi_target(link_name, target));
+            let receipt_ok =
+                matches!(&connect.receipt, Some(receipt) if Self::valid_wifi_receipt(receipt));
+            if exact && (!target_ok || !receipt_ok) {
+                Self::refuse_wifi_disconnect(&tx, link_name, operation_id)?;
+                tx.commit().map_err(|_| ApiError::Failed)?;
+                return Err(WifiRequestError::Api(ApiError::ServiceUnavailable));
+            }
             let target = connect.target;
             let receipt = connect.receipt;
             let payload = serde_json::json!({"link_name": link_name, "reason": "requested"});
@@ -2561,6 +2621,32 @@ impl StateManager {
         };
         tx.commit().map_err(|_| ApiError::Failed)?;
         Ok(action)
+    }
+
+    pub async fn reserve_wifi_disconnect(
+        &self,
+        link_name: &str,
+        operation_id: &OperationId,
+    ) -> WifiResult<WifiDisconnect> {
+        self.reserve_wifi_disconnect_inner(link_name, operation_id, false).await
+    }
+
+    /// Daemon-facing exact disconnect reservation (MED-130).
+    ///
+    /// Same signature as [`Self::reserve_wifi_disconnect`], sharing its
+    /// transaction, replay and no-op logic. When the persisted connect
+    /// generation lacks a target or an exact receipt, the refusal is persisted
+    /// as a replayable `ServiceUnavailable` disconnect row: never `running`,
+    /// with no event journal entry and no link-state mutation, so a crash
+    /// before the daemon observes the refusal cannot strand the token. Legacy
+    /// recovery and the old `reserve_wifi_disconnect` API are unchanged and
+    /// imply nothing about the safety of pre-existing `running` reservations.
+    pub async fn reserve_exact_wifi_disconnect(
+        &self,
+        link_name: &str,
+        operation_id: &OperationId,
+    ) -> WifiResult<WifiDisconnect> {
+        self.reserve_wifi_disconnect_inner(link_name, operation_id, true).await
     }
 
     /// For provider reconciliation only, never permission to issue another disconnect.
@@ -5575,11 +5661,18 @@ mod tests {
 
     /// Complete a Wi-Fi connect that recorded an exact activation receipt while
     /// the operation was still running, so the persisted generation carries it.
+    /// Targeted so the persisted generation carries a target.
     async fn connected_wifi_with_receipt(manager: &StateManager, link: &str, receipt: &str) -> OperationId {
+        targeted_wifi_connect(manager, link, Some(receipt)).await
+    }
+
+    async fn targeted_wifi_connect(manager: &StateManager, link: &str, receipt: Option<&str>) -> OperationId {
         let connect = OperationId::new();
-        manager.start_wifi_connect(link, "CafeNetwork", &connect).await.unwrap();
+        manager.start_wifi_connect_targeted_until(link, "CafeNetwork", &connect, wifi_deadline(), &wifi_target()).await.unwrap();
         manager.advance_state(link, ConnectionState::PreparingCredentials, &connect).await.unwrap();
-        manager.mark_wifi_connect_receipt(&connect, receipt).await.unwrap();
+        if let Some(receipt) = receipt {
+            manager.mark_wifi_connect_receipt(&connect, receipt).await.unwrap();
+        }
         for state in [
             ConnectionState::StartingProvider,
             ConnectionState::Connecting,
@@ -6042,6 +6135,164 @@ mod tests {
         assert_eq!(reservation.receipt, None);
         assert_eq!(reservation.target, None);
         manager.finish_wifi_disconnect(&reservation, Ok(())).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exact_disconnect_reserve_refuses_missing_receipt_with_target_and_replays_after_restart() {
+        let (manager, dir) = create_test_manager().await;
+        // Target present, receipt absent: the exact reservation refuses.
+        let connect = targeted_wifi_connect(&manager, "wlan0", None).await;
+        assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::Connected);
+        let before = wifi_event_count(&manager).await;
+
+        let token = OperationId::new();
+        assert_eq!(
+            manager.reserve_exact_wifi_disconnect("wlan0", &token).await,
+            Err(WifiRequestError::Api(ApiError::ServiceUnavailable))
+        );
+        // No running reservation, no event, no link mutation: the refusal is a
+        // terminal failed row and the link never becomes busy.
+        assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::Connected);
+        assert_eq!(wifi_event_count(&manager).await, before);
+        assert!(manager.pending_wifi_disconnects().await.unwrap().is_empty());
+
+        // A fresh token on the same link observes the durable refusal through
+        // public operation behavior, not a Conflict/ busy signal.
+        let fresh = OperationId::new();
+        assert_eq!(
+            manager.reserve_exact_wifi_disconnect("wlan0", &fresh).await,
+            Err(WifiRequestError::Api(ApiError::ServiceUnavailable))
+        );
+        assert!(manager.pending_wifi_disconnects().await.unwrap().is_empty());
+        // The legacy reservation API replays the same persisted refusal.
+        assert_eq!(
+            manager.reserve_wifi_disconnect("wlan0", &token).await,
+            Err(WifiRequestError::Api(ApiError::ServiceUnavailable))
+        );
+        assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::Connected);
+
+        drop(manager);
+        let manager = StateManager::new(Some(get_temp_path(&dir))).await.unwrap();
+        let before_restart = wifi_event_count(&manager).await;
+        // The same token replays the persisted refusal after restart.
+        assert_eq!(
+            manager.reserve_exact_wifi_disconnect("wlan0", &token).await,
+            Err(WifiRequestError::Api(ApiError::ServiceUnavailable))
+        );
+        assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::Connected);
+        assert_eq!(wifi_event_count(&manager).await, before_restart);
+        assert!(manager.pending_wifi_disconnects().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn exact_disconnect_reserve_rejects_malformed_empty_and_root_receipts() {
+        // note_wifi_connect_receipt rejects empty and root at write, so the
+        // malformed legacy rows are seeded through test-only SQL keyed by the
+        // connect id, like the post-reservation receipt drift test. Each case
+        // gets a fresh manager so the link is not already Connected.
+        for receipt in ["", "/", "/1/", "not-an-object-path", "org.niti.Bad"] {
+            let (manager, _dir) = create_test_manager().await;
+            let connect = targeted_wifi_connect(&manager, "wlan0", None).await;
+            let updated = manager.conn.lock().await.execute(
+                "UPDATE operations SET payload = json_set(payload, '$.receipt', ?)
+                 WHERE id = ? AND operation_kind = 'connect'",
+                params![receipt, connect.as_str()],
+            ).unwrap();
+            assert_eq!(updated, 1, "receipt {receipt:?} did not seed a legacy row");
+            let before = wifi_event_count(&manager).await;
+            let token = OperationId::new();
+            assert_eq!(
+                manager.reserve_exact_wifi_disconnect("wlan0", &token).await,
+                Err(WifiRequestError::Api(ApiError::ServiceUnavailable)),
+                "receipt {receipt:?} was accepted as exact evidence"
+            );
+            assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::Connected);
+            assert_eq!(wifi_event_count(&manager).await, before);
+            assert!(manager.pending_wifi_disconnects().await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_disconnect_reserve_rejects_malformed_persisted_target_identity() {
+        let receipt = "/org/freedesktop/NetworkManager/ActiveConnection/1";
+        // Each case perturbs a single persisted target field through test-only
+        // SQL keyed by the connect id, like the post-reservation receipt drift
+        // test, so the target stays a JSON object (never a JSON string). Each
+        // case runs on a fresh manager so the link is not already Connected.
+        let cases: &[(&str, &str)] = &[
+            ("$.target.bus_id", ""),
+            ("$.target.uuid", ""),
+            ("$.target.nm_owner", "org.niti.v1"),
+            ("$.target.nm_owner", ":bad name"),
+            ("$.target.device", "/"),
+            ("$.target.profile", "/1/"),
+            ("$.target.interface", "wlan1"),
+        ];
+        for (case, (path, invalid)) in cases.iter().enumerate() {
+            let (path, invalid) = (*path, *invalid);
+            let (manager, _dir) = create_test_manager().await;
+            let connect = targeted_wifi_connect(&manager, "wlan0", Some(receipt)).await;
+            let updated = manager
+                .conn
+                .lock()
+                .await
+                .execute(
+                    "UPDATE operations SET payload = json_set(payload, ?, ?)
+                     WHERE id = ? AND operation_kind = 'connect'",
+                    params![path, invalid, connect.as_str()],
+                )
+                .unwrap();
+            assert_eq!(updated, 1, "case {case} did not perturb the persisted target field");
+            let before = wifi_event_count(&manager).await;
+            let token = OperationId::new();
+            assert_eq!(
+                manager.reserve_exact_wifi_disconnect("wlan0", &token).await,
+                Err(WifiRequestError::Api(ApiError::ServiceUnavailable)),
+                "case {case} ({path:?} = {invalid:?}) accepted a perturbed persisted target"
+            );
+            assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::Connected);
+            assert_eq!(wifi_event_count(&manager).await, before);
+            assert!(manager.pending_wifi_disconnects().await.unwrap().is_empty());
+        }
+
+        // A syntactically valid path such as "/1/trailing" for the device
+        // remains evidence and authorizes an exact reservation.
+        let (manager, _dir) = create_test_manager().await;
+        let connect = targeted_wifi_connect(&manager, "wlan0", Some(receipt)).await;
+        let updated = manager
+            .conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE operations SET payload = json_set(payload, '$.target.device', ?)
+                 WHERE id = ? AND operation_kind = 'connect'",
+                params!["/1/trailing", connect.as_str()],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+        let token = OperationId::new();
+        assert!(
+            manager.reserve_exact_wifi_disconnect("wlan0", &token).await.is_ok(),
+            "a syntactically valid target device path was refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_disconnect_reserve_accepts_exact_receipt() {
+        let (manager, _dir) = create_test_manager().await;
+        let receipt = "/org/freedesktop/NetworkManager/ActiveConnection/1";
+        connected_wifi_with_receipt(&manager, "wlan0", receipt).await;
+        let token = OperationId::new();
+        let before = wifi_event_count(&manager).await;
+
+        let WifiDisconnect::Reserved(reservation) =
+            manager.reserve_exact_wifi_disconnect("wlan0", &token).await.unwrap()
+        else {
+            panic!("expected an exact reservation")
+        };
+        assert_eq!(reservation.receipt.as_deref(), Some(receipt));
+        assert_eq!(manager.get_connection_state("wlan0").await.unwrap(), ConnectionState::Connected);
+        assert_eq!(wifi_event_count(&manager).await, before);
     }
 
     #[tokio::test]
