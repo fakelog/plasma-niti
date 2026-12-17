@@ -79,6 +79,22 @@ pub struct WifiDisconnectReservation {
     generation: OperationId,
 }
 
+/// An eligible completed Wi-Fi connect generation (MED-130). It carries the
+/// persisted link, SSID, connect operation (the generation), the structurally
+/// validated target identity and the exact activation receipt. Only a current
+/// `Connected` row owned by an admissible completed generation is exposed:
+/// malformed, missing or inexact evidence never authorizes a loss commit. The
+/// target and receipt are `None`-free by construction — a generation that
+/// cannot prove both is never emitted and cannot even be handed to commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectedWifiGeneration {
+    pub link_name: String,
+    pub ssid: String,
+    pub operation_id: OperationId,
+    pub target: WifiTargetIdentity,
+    pub receipt: String,
+}
+
 /// A unique NetworkManager name and object paths are scoped to one bus instance.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WifiTargetIdentity {
@@ -2747,6 +2763,197 @@ impl StateManager {
             ).map_err(|_| WifiReconciliationRequired)?;
         }
         tx.commit().map_err(|_| WifiReconciliationRequired)
+    }
+
+    /// Eligible completed Wi-Fi connect generations (MED-130). A generation is
+    /// reported only when it is the current `Connected` owner of a Wi-Fi link,
+    /// its connect operation is still `completed`, and the persisted target and
+    /// exact receipt are structurally admissible. Malformed rows are skipped,
+    /// never aborting the walk (one corrupt payload must not suppress unrelated
+    /// eligible links). Read-only: it neither consumes a token nor reserves the
+    /// link.
+    pub async fn connected_wifi_generations(&self) -> Result<Vec<ConnectedWifiGeneration>> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn.prepare(
+            "SELECT o.id, o.target_id, c.ssid, o.payload
+             FROM operations o
+             JOIN links l ON l.name = o.target_id
+             JOIN connection_states c ON c.link_name = l.name AND c.operation_id = o.id
+             WHERE o.operation_kind = 'connect' AND o.target_type = 'link'
+               AND o.status = 'completed'
+               AND l.link_type = 'wifi'
+               AND c.state = 'Connected'",
+        ).map_err(|_| ApiError::Failed)?;
+        let rows = stmt
+            .query_map([], |row| {
+                let operation_id: String = row.get(0)?;
+                let link_name: String = row.get(1)?;
+                let ssid: String = row.get(2)?;
+                let payload: String = row.get(3)?;
+                Ok((operation_id, link_name, ssid, payload))
+            })
+            .map_err(|_| ApiError::Failed)?;
+        let mut generations = Vec::new();
+        for row in rows {
+            let (operation_id, link_name, ssid, payload) = match row {
+                Ok(row) => row,
+                Err(_) => continue, // one corrupt row never aborts unrelated links
+            };
+            let Some((target, receipt)) = Self::wifi_generation_evidence(&link_name, &ssid, &payload) else {
+                continue; // malformed or cross-checking inadmissible evidence: this row only
+            };
+            generations.push(ConnectedWifiGeneration {
+                link_name,
+                ssid,
+                operation_id: OperationId::from_string(operation_id),
+                target,
+                receipt,
+            });
+        }
+        Ok(generations)
+    }
+
+    /// Decode and validate the persisted evidence for one connect generation
+    /// (MED-130). This is the single validated decoder shared by the listing
+    /// and the loss commit: the parsed `WifiConnectPayload.link_name` and
+    /// `ssid` must equal the joined link name and SSID, and the persisted
+    /// target and exact receipt must be present and structurally admissible.
+    /// A malformed payload or any mismatch is `None` (inadmissible evidence),
+    /// never a hard error.
+    fn wifi_generation_evidence(
+        link_name: &str,
+        ssid: &str,
+        payload: &str,
+    ) -> Option<(WifiTargetIdentity, String)> {
+        let parsed = wifi_connect_payload(payload).ok()?;
+        if parsed.link_name != link_name || parsed.ssid != ssid {
+            return None; // payload disagrees with the joined link/SSID
+        }
+        let target = parsed.target?;
+        if !Self::valid_wifi_target(link_name, &target) {
+            return None;
+        }
+        let receipt = parsed.receipt?;
+        if !Self::valid_wifi_receipt(&receipt) {
+            return None;
+        }
+        Some((target, receipt))
+    }
+
+    /// Read the persisted current generation snapshot for a connect operation id
+    /// (MED-130). Returns the joined link name, SSID and the decoded, validated
+    /// target and receipt, or `None` when the id is unknown, pruned, no longer
+    /// the `Connected` Wi-Fi owner, or its persisted evidence is inadmissible
+    /// (including a `link_name`/`ssid` payload mismatch). Never aborts the
+    /// caller on malformed evidence.
+    fn current_wifi_generation(
+        conn: &Connection,
+        generation: &OperationId,
+    ) -> Result<Option<(String, String, WifiTargetIdentity, String)>> {
+        let row: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT o.target_id, c.ssid, o.payload
+                 FROM operations o
+                 JOIN links l ON l.name = o.target_id
+                 JOIN connection_states c ON c.link_name = l.name AND c.operation_id = o.id
+                 WHERE o.id = ? AND o.operation_kind = 'connect' AND o.target_type = 'link'
+                   AND o.status = 'completed'
+                   AND l.link_type = 'wifi' AND c.state = 'Connected'",
+                params![generation.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+        let Some((link_name, ssid, payload)) = row else {
+            return Ok(None);
+        };
+        match Self::wifi_generation_evidence(&link_name, &ssid, &payload) {
+            Some((target, receipt)) => Ok(Some((link_name, ssid, target, receipt))),
+            None => Ok(None),
+        }
+    }
+
+    /// Commit a proven spontaneous Wi-Fi loss for a completed connect
+    /// generation (MED-130). The daemon calls this only after provider proof;
+    /// this is never permission to dispatch another disconnect.
+    ///
+    /// The `ConnectedWifiGeneration` argument carries non-optional validated
+    /// target and receipt. One immediate transaction re-reads the entire
+    /// current persisted snapshot for that generation through the shared
+    /// decoder — the completed connect row owning a `Connected` Wi-Fi row, the
+    /// payload `link_name`/`ssid` matching the joined link/SSID, and a
+    /// structurally admissible target and exact receipt — compares it in full
+    /// (SSID and exact target/receipt included) against the argument, confirms
+    /// there is no running link operation, then transitions the link to
+    /// `Disconnected` with no `operation_id` and no `error`, journals exactly
+    /// one tokenless `lost` event (EVENTS.md §§3, 4.2, 5.0) and leaves the
+    /// historical connect row untouched. A structurally valid but different
+    /// target, receipt or SSID under the same token is stale evidence and
+    /// changes nothing. Duplicate, reserved, stale or malformed evidence cannot
+    /// change state or write an event. `Ok(true)` means the transition was
+    /// committed; `Ok(false)` means the evidence was inadmissible and nothing
+    /// changed; `Err` rolls the transaction back atomically.
+    pub async fn commit_wifi_loss(&self, generation: &ConnectedWifiGeneration) -> Result<bool> {
+        let mut conn = self.conn.lock().await;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ApiError::Failed)?;
+
+        let Some((link_name, ssid, target, receipt)) =
+            Self::current_wifi_generation(&tx, &generation.operation_id)?
+        else {
+            // Unknown, pruned, already lost or superseded/inadmissible
+            // generation: no change.
+            tx.commit().map_err(|_| ApiError::Failed)?;
+            return Ok(false);
+        };
+        if link_name != generation.link_name
+            || ssid != generation.ssid
+            || target != generation.target
+            || receipt != generation.receipt
+        {
+            // Structurally valid but different link/SSID/target/receipt: stale
+            // evidence that must not displace a (possibly different) current
+            // generation.
+            tx.commit().map_err(|_| ApiError::Failed)?;
+            return Ok(false);
+        }
+
+        // A running disconnect reservation (or any link operation) keeps
+        // ownership of the link; loss evidence must not clobber it.
+        if Self::running_link_operation(&tx, &link_name)?.is_some() {
+            tx.commit().map_err(|_| ApiError::Failed)?;
+            return Ok(false);
+        }
+
+        let changed = tx
+            .execute(
+                "UPDATE connection_states SET state = 'Disconnected', operation_id = NULL,
+                 reason = 'lost', error = NULL, updated_at = datetime('now')
+                 WHERE link_name = ? AND state = 'Connected' AND operation_id = ?",
+                params![link_name, generation.operation_id.as_str()],
+            )
+            .map_err(|_| ApiError::Failed)?;
+        if changed != 1 {
+            tx.commit().map_err(|_| ApiError::Failed)?;
+            return Ok(false);
+        }
+
+        self.record_event(
+            &tx,
+            "ConnectionStateChanged",
+            &StateChange {
+                link_name: link_name.clone(),
+                profile_id: None,
+                state: ConnectionState::Disconnected,
+                operation_id: None,
+                reason: Some(DisconnectReason::Lost),
+                error: None,
+            },
+        )?;
+
+        tx.commit().map_err(|_| ApiError::Failed)?;
+        Ok(true)
     }
 
     fn valid_connect_rollback(error: ApiError, allow_conflict: bool) -> bool {
@@ -5644,6 +5851,15 @@ mod tests {
         }
     }
 
+    /// A target whose interface matches the passed link, so `valid_wifi_target`
+    /// accepts it when connecting that link.
+    fn wifi_target_for(link: &str) -> WifiTargetIdentity {
+        WifiTargetIdentity {
+            interface: link.to_string(),
+            ..wifi_target()
+        }
+    }
+
     async fn connected_wifi(manager: &StateManager, link: &str) -> OperationId {
         let connect = OperationId::new();
         manager.start_wifi_connect(link, "CafeNetwork", &connect).await.unwrap();
@@ -5668,7 +5884,7 @@ mod tests {
 
     async fn targeted_wifi_connect(manager: &StateManager, link: &str, receipt: Option<&str>) -> OperationId {
         let connect = OperationId::new();
-        manager.start_wifi_connect_targeted_until(link, "CafeNetwork", &connect, wifi_deadline(), &wifi_target()).await.unwrap();
+        manager.start_wifi_connect_targeted_until(link, "CafeNetwork", &connect, wifi_deadline(), &wifi_target_for(link)).await.unwrap();
         manager.advance_state(link, ConnectionState::PreparingCredentials, &connect).await.unwrap();
         if let Some(receipt) = receipt {
             manager.mark_wifi_connect_receipt(&connect, receipt).await.unwrap();
@@ -7460,5 +7676,420 @@ mod tests {
         let events = connection_state_events_since(&manager, before_id).await;
         assert_eq!(events.len(), 1, "disconnect rollback must record one event");
         assert_eq!(events[0].payload["error"].as_str().unwrap(), "Failed");
+    }
+
+    async fn wifi_loss_link_row(
+        manager: &StateManager,
+        link_name: &str,
+    ) -> (String, Option<String>, Option<String>, Option<String>) {
+        let conn = manager.conn.lock().await;
+        conn.query_row(
+            "SELECT state, operation_id, reason, error FROM connection_states WHERE link_name = ?",
+            params![link_name],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap()
+    }
+
+    async fn corrupt_wifi_receipt(manager: &StateManager, operation_id: &OperationId, receipt: &str) {
+        let conn = manager.conn.lock().await;
+        let stored: String = conn
+            .query_row(
+                "SELECT payload FROM operations WHERE id = ?",
+                params![operation_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        value["receipt"] = serde_json::json!(receipt);
+        conn.execute(
+            "UPDATE operations SET payload = ? WHERE id = ?",
+            params![value.to_string(), operation_id.as_str()],
+        )
+        .unwrap();
+    }
+
+    async fn force_wifi_loss_journal_failure(manager: &StateManager) {
+        // Test-only trigger on this fixture's own connection: an actual
+        // event_journal INSERT fails with ABORT, so the loss transaction rolls
+        // back for real (no global mutable flag, no parallel-test race, no
+        // journal bypass).
+        let conn = manager.conn.lock().await;
+        conn.execute(
+            "CREATE TRIGGER wifi_loss_journal_abort BEFORE INSERT ON event_journal
+             BEGIN SELECT RAISE(ABORT, 'forced wifi-loss journal failure'); END",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn connected_wifi_generations_lists_only_admissible_current_generations() {
+        let (manager, dir) = create_test_manager().await;
+        let receipt = "/org/freedesktop/NetworkManager/ActiveConnection/5";
+        let connect = targeted_wifi_connect(&manager, "wlan0", Some(receipt)).await;
+
+        // A completed connect that still owns a Connected Wi-Fi row with a
+        // structurally valid target and an exact receipt is eligible.
+        let listed = manager.connected_wifi_generations().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        let generation = &listed[0];
+        assert_eq!(generation.link_name, "wlan0");
+        assert_eq!(generation.ssid, "CafeNetwork");
+        assert_eq!(generation.operation_id, connect);
+        assert_eq!(generation.target.interface, "wlan0");
+        assert!(StateManager::valid_wifi_target("wlan0", &generation.target));
+        assert_eq!(generation.receipt, receipt);
+
+        // A completed connect that carries a structural target but recorded no
+        // receipt is not admissible evidence.
+        targeted_wifi_connect(&manager, "wlan1", None).await;
+        let listed = manager.connected_wifi_generations().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(!listed.iter().any(|g| g.link_name == "wlan1"));
+
+        // A non-Wi-Fi completed connect owning a Connected row is excluded.
+        let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
+        save_test_profile(&manager, &profile_id).await;
+        let vpn_connect = OperationId::new();
+        manager.start_connect("wlan2", &profile_id, &vpn_connect).await.unwrap();
+        for state in [
+            ConnectionState::PreparingCredentials,
+            ConnectionState::StartingProvider,
+            ConnectionState::Connecting,
+            ConnectionState::ApplyingNetworkPolicy,
+            ConnectionState::Connected,
+        ] {
+            manager.advance_state("wlan2", state, &vpn_connect).await.unwrap();
+        }
+        let listed = manager.connected_wifi_generations().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(!listed.iter().any(|g| g.link_name == "wlan2"));
+
+        // A corrupt payload on one link must not suppress an unrelated
+        // eligible link.
+        let connect3 = targeted_wifi_connect(&manager, "wlan3", Some(receipt)).await;
+        corrupt_wifi_receipt(&manager, &connect3, "/").await;
+        let listed = manager.connected_wifi_generations().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].link_name, "wlan0");
+        assert!(!listed.iter().any(|g| g.link_name == "wlan3"));
+
+        // After a committed loss the generation is no longer current.
+        let generation = listed[0].clone();
+        assert_eq!(manager.commit_wifi_loss(&generation).await.unwrap(), true);
+        assert!(manager.connected_wifi_generations().await.unwrap().is_empty());
+
+        drop(manager);
+        let _ = dir;
+    }
+
+    #[tokio::test]
+    async fn commit_wifi_loss_transitions_tokenless_and_unblocks_fresh_connect() {
+        let (manager, dir) = create_test_manager().await;
+        let receipt = "/org/freedesktop/NetworkManager/ActiveConnection/5";
+        let connect = targeted_wifi_connect(&manager, "wlan0", Some(receipt)).await;
+        let generation = manager
+            .connected_wifi_generations()
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let before = wifi_event_count(&manager).await;
+
+        // While the completed Connected row persists, a fresh connect is a no-op.
+        let blocked = OperationId::new();
+        assert!(
+            !manager
+                .start_wifi_connect("wlan0", "CafeNetwork", &blocked)
+                .await
+                .unwrap()
+                .changed
+        );
+
+        let result = manager.commit_wifi_loss(&generation).await.unwrap();
+        assert_eq!(result, true);
+
+        assert_eq!(
+            manager.get_connection_state("wlan0").await.unwrap(),
+            ConnectionState::Disconnected
+        );
+        let row = wifi_loss_link_row(&manager, "wlan0").await;
+        assert_eq!(row.0, "Disconnected");
+        assert_eq!(row.1, None, "loss must leave no operation_id on the link row");
+        assert_eq!(row.2, Some("lost".to_string()));
+        assert_eq!(row.3, None, "loss must leave no error on the link row");
+
+        // Exactly one tokenless lost event (EVENTS.md §§3, 4.2, 5.0).
+        let events = wifi_connection_events(&manager, before).await;
+        let event_count = wifi_event_count(&manager).await;
+        assert_eq!(event_count, before + 1);
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.event_type, "ConnectionStateChanged");
+        assert_eq!(event.operation_id, None, "the lost event must be tokenless");
+        let payload = wifi_event_payload(event);
+        assert_eq!(payload["link_name"], "wlan0");
+        assert_eq!(payload["state"], "Disconnected");
+        assert_eq!(payload["reason"], "lost");
+        assert_eq!(payload["operation_id"], serde_json::Value::Null);
+        assert_eq!(payload["error"], serde_json::Value::Null);
+        assert!(!payload.contains_key("profile_id"));
+
+        // The historical connect row is untouched.
+        assert_eq!(
+            manager.operation_record(&connect).await.unwrap(),
+            Some(("connect".to_string(), "wlan0".to_string()))
+        );
+        let connect_payload: serde_json::Value = {
+            let conn = manager.conn.lock().await;
+            let stored: String = conn
+                .query_row(
+                    "SELECT payload FROM operations WHERE id = ?",
+                    params![connect.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            serde_json::from_str(&stored).unwrap()
+        };
+        assert_eq!(connect_payload["receipt"].as_str(), Some(receipt));
+        assert!(connect_payload["target"].is_object());
+
+        // The link now admits a fresh connect (the persisted Connected row no
+        // longer blocks activation at :1723).
+        let fresh = OperationId::new();
+        let fresh_result = manager.start_wifi_connect("wlan0", "CafeNetwork", &fresh).await.unwrap();
+        assert!(fresh_result.changed);
+        assert_eq!(fresh_result.state, ConnectionState::Validating);
+
+        drop(manager);
+        let _ = dir;
+    }
+
+    #[tokio::test]
+    async fn commit_wifi_loss_duplicate_stale_and_malformed_evidence_changes_nothing() {
+        let (manager, dir) = create_test_manager().await;
+        let receipt = "/org/freedesktop/NetworkManager/ActiveConnection/5";
+        let other_receipt = "/org/freedesktop/NetworkManager/ActiveConnection/9";
+        // wlan5 stays connected and admissible: an unrelated eligible link
+        // must survive later malformed evidence on another link.
+        let _keep_connected = targeted_wifi_connect(&manager, "wlan5", Some(receipt)).await;
+        let connect = targeted_wifi_connect(&manager, "wlan0", Some(receipt)).await;
+        let generation = manager
+            .connected_wifi_generations()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|g| g.operation_id == connect)
+            .unwrap();
+        let before = wifi_event_count(&manager).await;
+
+        assert_eq!(manager.commit_wifi_loss(&generation).await.unwrap(), true);
+        assert_eq!(wifi_event_count(&manager).await, before + 1);
+
+        // Duplicate commit of the same (now stale) generation changes nothing.
+        assert_eq!(manager.commit_wifi_loss(&generation).await.unwrap(), false);
+        assert_eq!(wifi_event_count(&manager).await, before + 1);
+        assert_eq!(
+            manager.get_connection_state("wlan0").await.unwrap(),
+            ConnectionState::Disconnected
+        );
+
+        // An unknown generation changes nothing.
+        let unknown = ConnectedWifiGeneration {
+            link_name: "wlan0".to_string(),
+            ssid: "CafeNetwork".to_string(),
+            operation_id: OperationId::new(),
+            target: wifi_target(),
+            receipt: receipt.to_string(),
+        };
+        assert_eq!(manager.commit_wifi_loss(&unknown).await.unwrap(), false);
+        assert_eq!(wifi_event_count(&manager).await, before + 1);
+
+        // A structurally valid but changed receipt is stale evidence.
+        let connect2 = targeted_wifi_connect(&manager, "wlan1", Some(receipt)).await;
+        let mut generation2 = manager
+            .connected_wifi_generations()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|g| g.link_name == "wlan1")
+            .unwrap();
+        assert!(StateManager::valid_wifi_receipt(&generation2.receipt));
+        generation2.receipt = other_receipt.to_string();
+        assert!(StateManager::valid_wifi_receipt(&generation2.receipt));
+        let before2 = wifi_event_count(&manager).await;
+        assert_eq!(manager.commit_wifi_loss(&generation2).await.unwrap(), false);
+        assert_eq!(
+            manager.get_connection_state("wlan1").await.unwrap(),
+            ConnectionState::Connected
+        );
+        assert_eq!(wifi_event_count(&manager).await, before2);
+
+        // A structurally valid but changed target is stale evidence.
+        let connect3 = targeted_wifi_connect(&manager, "wlan2", Some(receipt)).await;
+        let mut generation3 = manager
+            .connected_wifi_generations()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|g| g.link_name == "wlan2")
+            .unwrap();
+        let different_target = WifiTargetIdentity {
+            device: "/org/freedesktop/NetworkManager/Devices/9".to_string(),
+            ..wifi_target_for("wlan2")
+        };
+        assert!(StateManager::valid_wifi_target("wlan2", &different_target));
+        assert_ne!(generation3.target, different_target);
+        generation3.target = different_target;
+        let before3 = wifi_event_count(&manager).await;
+        assert_eq!(manager.commit_wifi_loss(&generation3).await.unwrap(), false);
+        assert_eq!(
+            manager.get_connection_state("wlan2").await.unwrap(),
+            ConnectionState::Connected
+        );
+        assert_eq!(wifi_event_count(&manager).await, before3);
+
+        // A changed SSID under the same token is stale evidence.
+        let connect4 = targeted_wifi_connect(&manager, "wlan3", Some(receipt)).await;
+        let mut generation4 = manager
+            .connected_wifi_generations()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|g| g.link_name == "wlan3")
+            .unwrap();
+        generation4.ssid = "OtherNetwork".to_string();
+        let before4 = wifi_event_count(&manager).await;
+        assert_eq!(manager.commit_wifi_loss(&generation4).await.unwrap(), false);
+        assert_eq!(
+            manager.get_connection_state("wlan3").await.unwrap(),
+            ConnectionState::Connected
+        );
+        assert_eq!(wifi_event_count(&manager).await, before4);
+
+        // Malformed persisted evidence (a root receipt) for one link must not
+        // suppress an unrelated eligible link, and must change nothing.
+        let connect5 = targeted_wifi_connect(&manager, "wlan4", Some(receipt)).await;
+        let generation5 = manager
+            .connected_wifi_generations()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|g| g.link_name == "wlan4")
+            .unwrap();
+        corrupt_wifi_receipt(&manager, &connect5, "/").await;
+        assert!(manager
+            .connected_wifi_generations()
+            .await
+            .unwrap()
+            .iter()
+            .any(|g| g.link_name == "wlan5"));
+        assert!(!manager
+            .connected_wifi_generations()
+            .await
+            .unwrap()
+            .iter()
+            .any(|g| g.link_name == "wlan4"));
+        let before5 = wifi_event_count(&manager).await;
+        assert_eq!(manager.commit_wifi_loss(&generation5).await.unwrap(), false);
+        assert_eq!(
+            manager.get_connection_state("wlan4").await.unwrap(),
+            ConnectionState::Connected
+        );
+        assert_eq!(wifi_event_count(&manager).await, before5);
+
+        drop(manager);
+        let _ = dir;
+    }
+
+    #[tokio::test]
+    async fn commit_wifi_loss_respects_running_disconnect_reservation() {
+        let (manager, dir) = create_test_manager().await;
+        let receipt = "/org/freedesktop/NetworkManager/ActiveConnection/5";
+        let connect = targeted_wifi_connect(&manager, "wlan0", Some(receipt)).await;
+        let generation = manager
+            .connected_wifi_generations()
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let token = OperationId::new();
+        let reservation = reserve(&manager, &token).await;
+        let before = wifi_event_count(&manager).await;
+
+        // A reserved (running) disconnect keeps ownership; loss evidence is
+        // inadmissible while it exists.
+        assert_eq!(manager.commit_wifi_loss(&generation).await.unwrap(), false);
+        assert_eq!(
+            manager.get_connection_state("wlan0").await.unwrap(),
+            ConnectionState::Connected
+        );
+        assert_eq!(wifi_event_count(&manager).await, before);
+
+        let pending = manager.pending_wifi_disconnects().await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].operation_id, token);
+        assert_eq!(pending[0].generation, connect);
+
+        // The intact reservation still settles normally.
+        manager.finish_wifi_disconnect(&reservation, Ok(())).await.unwrap();
+        assert_eq!(
+            manager.get_connection_state("wlan0").await.unwrap(),
+            ConnectionState::Disconnected
+        );
+
+        drop(manager);
+        let _ = dir;
+    }
+
+    #[tokio::test]
+    async fn commit_wifi_loss_journal_failure_rolls_back_atomically() {
+        let (manager, dir) = create_test_manager().await;
+        let receipt = "/org/freedesktop/NetworkManager/ActiveConnection/5";
+        let connect = targeted_wifi_connect(&manager, "wlan0", Some(receipt)).await;
+        let generation = manager
+            .connected_wifi_generations()
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let before = wifi_event_count(&manager).await;
+
+        // Install a trigger on this fixture's own connection so the actual
+        // event_journal INSERT inside the loss transaction fails (ABORT),
+        // exercising the real journal path rather than a bypassed flag.
+        force_wifi_loss_journal_failure(&manager).await;
+        let result = manager.commit_wifi_loss(&generation).await;
+        assert!(result.is_err(), "journal failure must surface, not silently no-op");
+
+        // Reopen to prove the state update and any partial event rolled back.
+        drop(manager);
+        let manager = StateManager::new(Some(get_temp_path(&dir))).await.unwrap();
+        assert_eq!(
+            manager.get_connection_state("wlan0").await.unwrap(),
+            ConnectionState::Connected,
+            "failed journal write must not tear the link state"
+        );
+        assert_eq!(
+            manager.latest_event_id().await.unwrap(),
+            before,
+            "no partial event may survive a rolled-back loss commit"
+        );
+        assert_eq!(
+            manager.connected_wifi_generations().await.unwrap().len(),
+            1,
+            "the admissible generation must survive the rolled-back commit"
+        );
+        let row = wifi_loss_link_row(&manager, "wlan0").await;
+        assert_eq!(
+            row.1,
+            Some(connect.as_str().to_string()),
+            "operation_id must survive the rollback"
+        );
+        assert_eq!(row.2, None);
     }
 }
