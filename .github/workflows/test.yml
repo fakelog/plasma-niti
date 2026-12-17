@@ -50,6 +50,9 @@ jobs:
       - name: Run secret-service feature tests
         run: cargo test --locked -p niti-secrets --features secret-service
 
+      - name: Run daemon secret-service feature tests
+        run: cargo test --locked -p niti-daemon --features secret-service
+
   sfera:
     runs-on: ubuntu-latest
     container: archlinux:base-devel
