@@ -6,6 +6,7 @@
 //! owns `org.niti.v1`; the session process connection owns
 //! `org.niti.UserSecret1.u<uid>`.
 
+use futures::stream::{FuturesUnordered, StreamExt};
 use niti_secrets::user::{client, wifi_session};
 use niti_secrets::Failure;
 use std::{
@@ -290,6 +291,13 @@ struct NetworkManager {
     deactivations: mpsc::UnboundedSender<String>,
     refuse_deactivate: std::sync::Arc<std::sync::atomic::AtomicBool>,
     definitive_deactivate_error: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Real event gate: when armed, the first deactivate_connection call signals
+    /// `gate_entered` and then blocks on `gate_proceed` so a test can hold the
+    /// provider cleanup outstanding after it has demonstrably started.
+    gate_entered: mpsc::UnboundedSender<()>,
+    gate_proceed: std::sync::Arc<tokio::sync::Notify>,
+    gate_armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    gate_used: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[zbus::interface(name = "org.freedesktop.NetworkManager")]
@@ -322,6 +330,13 @@ impl NetworkManager {
     ) -> zbus::fdo::Result<()> {
         assert_eq!(header.destination().unwrap().as_str(), bus.unique_name().unwrap().as_str());
         self.deactivations.send(active.to_string()).unwrap();
+        if self.gate_armed.load(std::sync::atomic::Ordering::SeqCst)
+            && !self.gate_used.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            // Signal that this cleanup has entered, then hold it outstanding.
+            let _ = self.gate_entered.send(());
+            self.gate_proceed.notified().await;
+        }
         if self.refuse_deactivate.swap(false, std::sync::atomic::Ordering::SeqCst) {
             // A transient/permission verdict: the call may not have reached the
             // provider; leave the receipt live so the retry is allowed to act.
@@ -366,6 +381,9 @@ struct Provider {
     deactivations: mpsc::UnboundedReceiver<String>,
     refuse_deactivate: std::sync::Arc<std::sync::atomic::AtomicBool>,
     definitive_deactivate_error: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    gate_entered: mpsc::UnboundedReceiver<()>,
+    gate_proceed: std::sync::Arc<tokio::sync::Notify>,
+    gate_armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Provider {
@@ -381,6 +399,9 @@ impl Provider {
         let (deactivated, deactivations) = mpsc::unbounded_channel();
         let refuse_deactivate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let definitive_deactivate_error = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (gate_entered_tx, gate_entered_rx) = mpsc::unbounded_channel();
+        let gate_proceed = std::sync::Arc::new(tokio::sync::Notify::new());
+        let gate_armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let server = connection.object_server();
         server
             .at(
@@ -391,6 +412,10 @@ impl Provider {
                     deactivations: deactivated,
                     refuse_deactivate: refuse_deactivate.clone(),
                     definitive_deactivate_error: definitive_deactivate_error.clone(),
+                    gate_entered: gate_entered_tx,
+                    gate_proceed: gate_proceed.clone(),
+                    gate_armed: gate_armed.clone(),
+                    gate_used: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 },
             ).await.unwrap();
         server
@@ -414,6 +439,9 @@ impl Provider {
             deactivations,
             refuse_deactivate,
             definitive_deactivate_error,
+            gate_entered: gate_entered_rx,
+            gate_proceed,
+            gate_armed,
         }
     }
 }
@@ -1009,6 +1037,149 @@ async fn cancel_after_receipt_deactivates_exact_active_and_completes() {
         Err(Failure::AuthRequired)
     );
     assert!(provider.deactivations.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn concurrent_cancels_during_stalled_cleanup_bound_waiters_and_release_once() {
+    if !isolate(false).await {
+        return;
+    }
+    let uid = rustix::process::getuid().as_raw();
+    let (bus, broker, daemon, _login, mut provider) = setup(uid).await;
+    register_broker(&broker, uid, bus.address().to_owned()).await;
+    let client = client::SessionBroker::bind(&daemon, uid, uid).await.unwrap();
+    let device: zbus::OwnedObjectPath = DEVICE.try_into().unwrap();
+    let initiator = broker.unique_name().unwrap().as_str().to_owned();
+    let id = "med130-concurrent-cancel";
+    let slot = client.prepare(id, &initiator, UUID, "Lab", device, provider.owner(), PATH.try_into().unwrap(), "wlan0", deadline_after(10000)).await.unwrap();
+    let secret = client.open(slot, id).await.unwrap();
+    fs::File::from(std::os::fd::OwnedFd::from(secret.fd)).write_all(b"med130-concurrent-cancel").unwrap();
+    let receipt: zbus::OwnedObjectPath = "/a10".try_into().unwrap();
+    let run = client.run(slot, id);
+    tokio::pin!(run);
+    let (name, response) = tokio::select! {
+        outcome = &mut run => panic!("activation missing: {outcome:?}"),
+        call = provider.activations.recv() => call.unwrap(),
+    };
+    assert_eq!(name, provider.registrations.try_recv().unwrap());
+    provider.connection.object_server().at("/a10", Active {
+        case: "ok",
+        state: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(2)),
+        observed: Default::default(),
+    }).await.unwrap();
+    *provider.device.active.lock().unwrap() = Some("/a10");
+    response.send(Ok(receipt.clone())).unwrap();
+    let agent = zbus::Proxy::new(
+        &provider.connection,
+        name.as_str(),
+        "/org/freedesktop/NetworkManager/SecretAgent",
+        "org.freedesktop.NetworkManager.SecretAgent",
+    ).await.unwrap();
+    let path: zbus::OwnedObjectPath = PATH.try_into().unwrap();
+    let saved = network_manager::Saved;
+    let data: network_manager::Reply = agent.call("GetSecrets", &(saved.get_settings(), path, SECURITY, Vec::<String>::new(), 1u32)).await.unwrap();
+    assert!(data[SECURITY]["psk"].downcast_ref::<&str>().unwrap() == "med130-concurrent-cancel");
+    assert_eq!(run.await.unwrap(), receipt);
+    // Hold the provider cleanup outstanding with a real event gate: the first
+    // deactivate_connection signals `gate_entered` and then blocks on
+    // `gate_proceed`. The receipt stays live and the slot stays excluded while
+    // the gate is held, and the in-flight Cancel stays outstanding.
+    provider.gate_armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    // Drive the single in-flight authenticated Cancel until its cleanup has
+    // demonstrably entered the provider (gate_entered) and is held there. The
+    // in-flight Cancel itself stays outstanding and must not complete early.
+    let in_flight = client.cancel(slot, id);
+    tokio::pin!(in_flight);
+    let entered = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::select! {
+            biased;
+            resolved = &mut in_flight => panic!("in-flight Cancel settled before the provider gate: {resolved:?}"),
+            event = provider.gate_entered.recv() => event,
+        }
+    }).await.expect("in-flight Cancel cleanup must reach the provider");
+    assert_eq!(entered, Some(()));
+    // The provider recorded exactly one deactivation when the in-flight
+    // cleanup entered the gate.
+    let mut deactivations = Vec::new();
+    while let Ok(deactivation) = provider.deactivations.try_recv() {
+        deactivations.push(deactivation);
+    }
+    assert_eq!(deactivations, vec!["/a10".to_owned()]);
+    // Retain all four extra Cancel futures in one FuturesUnordered while the
+    // provider is held. The bounded per-slot drain admits exactly one waiter;
+    // the other three must answer ServiceUnavailable promptly. A failure-only
+    // outer watchdog bounds only the whole held phase (it never replaces
+    // polling any individual future) and is biased toward premature
+    // completions of the pinned active Cancel and the retained extras.
+    let mut extras: FuturesUnordered<_> =
+        (0u8..4).map(|_| client.cancel(slot, id)).collect();
+    let mut refused = 0usize;
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while refused < 3 {
+            tokio::select! {
+                biased;
+                resolved = &mut in_flight => panic!("in-flight Cancel completed early while provider held: {resolved:?}"),
+                outcome = extras.next() => match outcome.expect("retained Cancel future unexpectedly exhausted") {
+                    Err(Failure::ServiceUnavailable) => refused += 1,
+                    other => panic!("unexpected outcome for retained Cancel while provider held: {other:?}"),
+                },
+            }
+        }
+    }).await.expect("held provider did not refuse three excess Cancel calls");
+    // The remaining call is the one queued waiter and must stay outstanding;
+    // no deactivation may happen again while the provider is still held.
+    assert!(provider.deactivations.try_recv().is_err(), "held cleanup must not deactivate the receipt again");
+    assert_eq!(*provider.device.active.lock().unwrap(), Some("/a10"));
+    // The unresolved exclusion holds: the slot is still busy and the receipt
+    // is still live, so a fresh Prepare is refused. Keep selecting against both
+    // remaining calls (the pinned active Cancel and the queued waiter) during
+    // that await, biased toward catching either completing early.
+    let prepared = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let prepare = client.prepare(
+            "busy",
+            &initiator,
+            UUID,
+            "Lab",
+            DEVICE.try_into().unwrap(),
+            provider.owner(),
+            PATH.try_into().unwrap(),
+            "wlan0",
+            deadline_after(10000),
+        );
+        tokio::pin!(prepare);
+        tokio::select! {
+            biased;
+            resolved = &mut in_flight => panic!("in-flight Cancel completed early during busy Prepare: {resolved:?}"),
+            waiter = extras.next() => panic!("queued Cancel completed early during busy Prepare: {waiter:?}"),
+            outcome = &mut prepare => outcome,
+        }
+    }).await.expect("busy Prepare must not hang while the provider is held");
+    assert_eq!(prepared, Err(Failure::ServiceUnavailable));
+    // Release the gate deterministically. Graph both remaining calls under a
+    // failure-only watchdog: the in-flight Cancel and the single queued waiter
+    // must BOTH resolve Ok only after release, with no assumed order.
+    provider.gate_proceed.notify_one();
+    let (active_outcome, queued_outcome) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut active_outcome = None;
+        let mut queued_outcome = None;
+        while active_outcome.is_none() || queued_outcome.is_none() {
+            tokio::select! {
+                biased;
+                resolved = &mut in_flight, if active_outcome.is_none() => active_outcome = Some(resolved),
+                waiter = extras.next(), if queued_outcome.is_none() => queued_outcome = Some(waiter),
+            }
+        }
+        (active_outcome, queued_outcome)
+    }).await.expect("both remaining Cancels must settle after release");
+    assert_eq!(active_outcome.unwrap(), Ok(()));
+    assert_eq!(queued_outcome.unwrap().expect("queued Cancel future missing"), Ok(()));
+    // Settlement must not deactivate again, and the slot is gone: replay is
+    // denied and adds no provider action.
+    assert!(provider.deactivations.try_recv().is_err(), "release must not deactivate the receipt again");
+    assert_eq!(*provider.device.active.lock().unwrap(), None);
+    assert_eq!(client.cancel(slot, id).await, Err(Failure::AuthRequired));
+    assert_eq!(client.save(slot, id, &receipt).await, Err(Failure::AuthRequired));
+    assert!(provider.deactivations.try_recv().is_err(), "replay must not deactivate the receipt");
 }
 
 #[tokio::test]

@@ -16,6 +16,11 @@ type SessionId = (OwnedUniqueName, OwnedObjectPath);
 
 const RETAINED_RESOLVED: usize = 64;
 const MAX_RETIRED: usize = 64;
+// Finite per-slot capacity for pending `Cancel` replies. A slot accepts at
+// most this many unprocessed cancellation replies; any further concurrent
+// `Cancel` is rejected immediately with the existing retryable
+// `ServiceUnavailable` instead of queuing it. One slot, one waiter in flight.
+const MAX_PENDING_CANCELLATIONS: usize = 1;
 
 struct Entry {
     id: String,
@@ -83,7 +88,7 @@ impl CurrentState {
 enum Phase {
     Live(Box<Admission>),
     Retired(Box<Dispatch>),
-    Cleaning(mpsc::UnboundedSender<Reply>),
+    Cleaning(mpsc::Sender<Reply>),
     Resolved,
 }
 
@@ -98,7 +103,7 @@ struct Admission {
     start: Option<oneshot::Sender<()>>,
     outcome: Option<oneshot::Receiver<Receipt>>,
     save: Option<(OwnedObjectPath, oneshot::Sender<Decision>)>,
-    drain: mpsc::UnboundedSender<Reply>,
+    drain: mpsc::Sender<Reply>,
     grant: Option<Authorization>,
     reader: crate::Reader,
     committed: bool,
@@ -133,6 +138,27 @@ fn error(failure: Failure) -> Error {
         Failure::Cancelled => Error::Cancelled(String::new()),
         Failure::ServiceUnavailable => Error::Unavailable(String::new()),
     }
+}
+
+// Enqueue one per-slot cancellation reply without waiting. The drain is
+// bounded (`MAX_PENDING_CANCELLATIONS`); a full drain means a waiter is
+// already pending and this `Cancel` is rejected promptly with the existing
+// retryable `ServiceUnavailable`. Never reports success the slot did not
+// produce, and never consumes the reply on rejection (no waiting to enqueue).
+fn try_send_cancellation(drain: &mut mpsc::Sender<Reply>, reply: Reply) -> Result<(), Error> {
+    drain.try_send(reply).map_err(|_| error(Failure::ServiceUnavailable))
+}
+
+// Accept one `Cancel` on a live admission. Rejection leaves every piece of
+// unresolved evidence (the reader, grant and start) intact; acceptance closes
+// the reader and consumes the grant and start exactly as before.
+fn cancel_live(live: &mut Admission, reply: Reply) -> Result<(), Error> {
+    if live.committed { return Err(denied()); }
+    try_send_cancellation(&mut live.drain, reply)?;
+    live.reader.close();
+    live.grant.take();
+    live.start.take();
+    Ok(())
 }
 
 pub async fn register<F, Fut>(
@@ -203,7 +229,7 @@ async fn execute(
 
 struct Worker {
     state: Current,
-    cancellations: mpsc::UnboundedReceiver<Reply>,
+    cancellations: mpsc::Receiver<Reply>,
     dispatch: Dispatch,
     slot: u64,
 }
@@ -497,7 +523,7 @@ impl Session {
         let mut current = self.current.lock().unwrap();
         if current.daemon_epoch()? != birth { return Err(denied()); }
         if !current.available(&device) { return Err(Error::Busy(String::new())); }
-        let (drain, cancellations) = mpsc::unbounded_channel();
+        let (drain, cancellations) = mpsc::channel(MAX_PENDING_CANCELLATIONS);
         current.entries.insert(slot, Entry {
             id: operation_id.into(), owner: sender.to_owned().into(), birth, device,
             phase: Phase::Live(Box::new(Admission {
@@ -582,17 +608,19 @@ impl Session {
                     return Ok(());
                 }
                 Phase::Live(live) => {
-                    if live.committed { return Err(denied()); }
-                    live.reader.close();
-                    live.drain.send(reply).map_err(|_| error(Failure::ServiceUnavailable))?;
-                    live.grant.take();
-                    live.start.take();
+                    // A slot accepts only a finite number of pending cancellation
+                    // replies. Excess concurrent `Cancel` is rejected here, before
+                    // any evidence is consumed: the reader, grant and start survive
+                    // so the unresolved admission stays revocable by a serial retry.
+                    cancel_live(live, reply)?;
                 }
                 Phase::Cleaning(drain) => {
-                    drain.send(reply).map_err(|_| error(Failure::ServiceUnavailable))?;
+                    try_send_cancellation(drain, reply)?;
                 }
                 Phase::Retired(_) => {
-                    let (drain, cancellations) = mpsc::unbounded_channel();
+                    // One cleanup per Retired slot: the phase is already Cleaning for
+                    // every later `Cancel`, which serialises retries on the bounded drain.
+                    let (drain, cancellations) = mpsc::channel(MAX_PENDING_CANCELLATIONS);
                     let Phase::Retired(dispatch) = std::mem::replace(&mut entry.phase, Phase::Cleaning(drain))
                         else { unreachable!() };
                     let mut worker = Worker { state: self.current.clone(), slot, dispatch: *dispatch, cancellations };
@@ -736,5 +764,66 @@ mod tests {
         }
         assert!(!state.entries.contains_key(&((MAX_RETIRED - 1) as u64)));
         assert_eq!(state.resolved.len(), RETAINED_RESOLVED);
+    }
+
+    #[test]
+    fn bounded_cancellation_drain_accepts_one_and_rejects_excess() {
+        // The per-slot drain holds at most `MAX_PENDING_CANCELLATIONS` pending
+        // replies. The one accepted waiter fits; the next concurrent `Cancel`
+        // is rejected promptly (the synchronous `try_send` never waits to
+        // enqueue) with the existing retryable `ServiceUnavailable`, never `Ok`.
+        let (mut drain, _held) = mpsc::channel::<Reply>(MAX_PENDING_CANCELLATIONS);
+        let (accepted, _accepted_outcome) = oneshot::channel::<Result<(), Failure>>();
+        assert!(try_send_cancellation(&mut drain, accepted).is_ok());
+
+        let (excess, _excess_outcome) = oneshot::channel::<Result<(), Failure>>();
+        assert!(
+            matches!(try_send_cancellation(&mut drain, excess), Err(Error::Unavailable(_))),
+            "excess concurrent Cancel cannot be enqueued or reported as success"
+        );
+    }
+
+    #[test]
+    fn cancellation_never_reported_successful_when_the_drain_is_closed() {
+        // A finished worker dropped the receiver: `Cancel` still must not return
+        // false success — the retryable `ServiceUnavailable` is the only outcome.
+        let (mut drain, closed) = mpsc::channel::<Reply>(MAX_PENDING_CANCELLATIONS);
+        drop(closed);
+        let (reply, _reply_outcome) = oneshot::channel::<Result<(), Failure>>();
+        assert!(matches!(try_send_cancellation(&mut drain, reply), Err(Error::Unavailable(_))));
+    }
+
+    #[tokio::test]
+    async fn rejected_live_cancellation_preserves_unresolved_evidence() {
+        // The single waiter slot is occupied, so a concurrent live `Cancel` is
+        // rejected with `ServiceUnavailable` and consumes nothing: the reader,
+        // grant and start survive, leaving the admission revocable by a serial
+        // retry instead of silently dropping its evidence.
+        let (mut drain, _held) = mpsc::channel::<Reply>(MAX_PENDING_CANCELLATIONS);
+        let (waiter, _waiter_outcome) = oneshot::channel::<Result<(), Failure>>();
+        drain.try_send(waiter).unwrap();
+
+        let (writer, receiver) = pipe::pipe().unwrap();
+        let _writer = std::fs::File::from(writer.into_blocking_fd().unwrap());
+        let grant = crate::Authorization::granted();
+        let (start, _started) = oneshot::channel::<()>();
+        let mut live = Admission {
+            initiator: ":1.1".try_into().unwrap(),
+            session: (":1.1".try_into().unwrap(), "/session".try_into().unwrap()),
+            start: Some(start),
+            outcome: None,
+            save: None,
+            drain,
+            grant: Some(grant),
+            reader: crate::Reader::new(receiver),
+            committed: false,
+        };
+
+        let (reply, _reply_outcome) = oneshot::channel::<Result<(), Failure>>();
+        let result = cancel_live(&mut live, reply);
+        assert!(matches!(result, Err(Error::Unavailable(_))));
+        assert!(!live.reader.is_closed(), "rejected Cancel must not close the reader");
+        assert!(live.grant.is_some(), "rejected Cancel must not consume the grant");
+        assert!(live.start.is_some(), "rejected Cancel must not consume the start");
     }
 }
