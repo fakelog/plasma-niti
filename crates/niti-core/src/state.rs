@@ -70,6 +70,12 @@ pub struct WifiDisconnectReservation {
     pub operation_id: OperationId,
     pub link_name: String,
     pub target: Option<WifiTargetIdentity>,
+    /// Exact activation receipt persisted for the original connect generation
+    /// (MED-130). `None` when no exact receipt was recorded; a missing receipt
+    /// is never evidence that may authorize provider dispatch. Carried
+    /// verbatim through pending recovery and checked transactionally at
+    /// completion against the original generation.
+    pub receipt: Option<String>,
     generation: OperationId,
 }
 
@@ -2505,12 +2511,12 @@ impl StateManager {
         conn: &Connection,
         generation: &str,
         link_name: &str,
-    ) -> Result<Option<WifiTargetIdentity>> {
+    ) -> Result<WifiConnectPayload> {
         conn.query_row(
             "SELECT payload FROM operations WHERE id = ? AND operation_kind = 'connect'
              AND target_type = 'link' AND target_id = ? AND status = 'completed'",
             params![generation, link_name],
-            |row| Ok(wifi_connect_payload(&row.get::<_, String>(0)?)?.target),
+            |row| Ok(wifi_connect_payload(&row.get::<_, String>(0)?)?),
         ).map_err(|_| ApiError::Failed)
     }
 
@@ -2535,7 +2541,9 @@ impl StateManager {
             WifiDisconnect::Noop(operation_id.clone())
         } else {
             let generation = link.generation.ok_or(ApiError::Failed)?;
-            let target = Self::disconnect_target(&tx, &generation, link_name)?;
+            let connect = Self::disconnect_target(&tx, &generation, link_name)?;
+            let target = connect.target;
+            let receipt = connect.receipt;
             let payload = serde_json::json!({"link_name": link_name, "reason": "requested"});
             // While running, result pins the unique connect token that owns Connected.
             tx.execute(
@@ -2547,6 +2555,7 @@ impl StateManager {
                 operation_id: operation_id.clone(),
                 link_name: link_name.to_owned(),
                 target,
+                receipt,
                 generation: OperationId::from_string(generation),
             })
         };
@@ -2563,12 +2572,16 @@ impl StateManager {
                AND c.target_type = 'link' AND c.target_id = d.target_id AND c.status = 'completed'
              WHERE d.target_type = 'link' AND d.operation_kind = 'disconnect' AND d.status = 'running'",
         ).map_err(|_| ApiError::Failed)?;
-        let rows = stmt.query_map([], |row| Ok(WifiDisconnectReservation {
-            operation_id: OperationId::from_string(row.get(0)?),
-            link_name: row.get(1)?,
-            generation: OperationId::from_string(row.get(2)?),
-            target: wifi_connect_payload(&row.get::<_, String>(3)?)?.target,
-        })).map_err(|_| ApiError::Failed)?;
+        let rows = stmt.query_map([], |row| {
+            let connect = wifi_connect_payload(&row.get::<_, String>(3)?).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            Ok(WifiDisconnectReservation {
+                operation_id: OperationId::from_string(row.get(0)?),
+                link_name: row.get(1)?,
+                generation: OperationId::from_string(row.get(2)?),
+                target: connect.target,
+                receipt: connect.receipt,
+            })
+        }).map_err(|_| ApiError::Failed)?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(|_| ApiError::Failed)
     }
 
@@ -2600,10 +2613,10 @@ impl StateManager {
         let mut conn = self.conn.lock().await;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| WifiReconciliationRequired)?;
-        let WifiDisconnectReservation { operation_id, link_name, generation, target } = reservation;
+        let WifiDisconnectReservation { operation_id, link_name, generation, target, receipt } = reservation;
         let stored = Self::disconnect_target(&tx, generation.as_str(), link_name)
             .map_err(|_| WifiReconciliationRequired)?;
-        if stored.as_ref() != target.as_ref() {
+        if stored.target.as_ref() != target.as_ref() || stored.receipt.as_deref() != receipt.as_deref() {
             return Err(WifiReconciliationRequired);
         }
         let (status, error) = match outcome {
@@ -5560,6 +5573,24 @@ mod tests {
         connect
     }
 
+    /// Complete a Wi-Fi connect that recorded an exact activation receipt while
+    /// the operation was still running, so the persisted generation carries it.
+    async fn connected_wifi_with_receipt(manager: &StateManager, link: &str, receipt: &str) -> OperationId {
+        let connect = OperationId::new();
+        manager.start_wifi_connect(link, "CafeNetwork", &connect).await.unwrap();
+        manager.advance_state(link, ConnectionState::PreparingCredentials, &connect).await.unwrap();
+        manager.mark_wifi_connect_receipt(&connect, receipt).await.unwrap();
+        for state in [
+            ConnectionState::StartingProvider,
+            ConnectionState::Connecting,
+            ConnectionState::ApplyingNetworkPolicy,
+            ConnectionState::Connected,
+        ] {
+            manager.advance_state(link, state, &connect).await.unwrap();
+        }
+        connect
+    }
+
     async fn reserve(manager: &StateManager, token: &OperationId) -> WifiDisconnectReservation {
         let WifiDisconnect::Reserved(reservation) =
             manager.reserve_wifi_disconnect("wlan0", token).await.unwrap()
@@ -5872,6 +5903,145 @@ mod tests {
             manager.mark_wifi_disconnect_indeterminate(&reservation).await,
             Err(ApiError::Conflict)
         );
+    }
+
+    #[tokio::test]
+    async fn disconnect_reservation_binds_exact_connect_receipt_and_recovery_preserves_it() {
+        let (manager, dir) = create_test_manager().await;
+        let receipt = "/org/freedesktop/NetworkManager/ActiveConnection/1";
+        connected_wifi_with_receipt(&manager, "wlan0", receipt).await;
+        let token = OperationId::new();
+        let reservation = reserve(&manager, &token).await;
+        assert_eq!(reservation.receipt.as_deref(), Some(receipt));
+
+        drop(manager);
+        let manager = StateManager::new(Some(get_temp_path(&dir))).await.unwrap();
+        let before = wifi_event_count(&manager).await;
+
+        let recovered = manager.pending_wifi_disconnects().await.unwrap().pop().unwrap();
+        assert_eq!(recovered.receipt.as_deref(), Some(receipt));
+        assert_eq!(recovered, reservation);
+
+        // A completion claiming different evidence than the original generation
+        // is stale and must never settle the disconnect.
+        let mut wrong_receipt = manager.pending_wifi_disconnects().await.unwrap().pop().unwrap();
+        wrong_receipt.receipt = Some("/org/freedesktop/NetworkManager/ActiveConnection/9".to_owned());
+        assert_eq!(
+            manager.finish_wifi_disconnect(&wrong_receipt, Ok(())).await,
+            Err(WifiReconciliationRequired)
+        );
+        assert_eq!(wifi_event_count(&manager).await, before);
+
+        // Dropping the evidence against an exact original is stale too: missing
+        // evidence never authorizes the provider-facing completion.
+        let mut missing_receipt = manager.pending_wifi_disconnects().await.unwrap().pop().unwrap();
+        missing_receipt.receipt = None;
+        assert_eq!(
+            manager.finish_wifi_disconnect(&missing_receipt, Ok(())).await,
+            Err(WifiReconciliationRequired)
+        );
+        assert_eq!(wifi_event_count(&manager).await, before);
+
+        // The exact original evidence still completes exactly once.
+        manager.finish_wifi_disconnect(&reservation, Ok(())).await.unwrap();
+        assert_eq!(wifi_event_count(&manager).await, before + 1);
+        assert_eq!(
+            manager.finish_wifi_disconnect(&reservation, Ok(())).await,
+            Err(WifiReconciliationRequired)
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_completion_rejects_receipt_recorded_after_reservation() {
+        let (manager, _dir) = create_test_manager().await;
+        let receipt = "/org/freedesktop/NetworkManager/ActiveConnection/1";
+        connected_wifi_with_receipt(&manager, "wlan0", receipt).await;
+        let reservation = reserve(&manager, &OperationId::new()).await;
+        assert_eq!(reservation.receipt.as_deref(), Some(receipt));
+
+        // The persisted generation's evidence changes after the reservation
+        // was cut (a different activation object was recorded).
+        let conn = manager.conn.lock().await;
+        let generation = conn
+            .query_row(
+                "SELECT result FROM operations WHERE operation_kind = 'disconnect' AND target_id = 'wlan0'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap();
+        conn.execute(
+            "UPDATE operations SET payload = json_set(payload, '$.receipt', ?)
+             WHERE id = ? AND operation_kind = 'connect'",
+            params!["/org/freedesktop/NetworkManager/ActiveConnection/2", generation],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert_eq!(
+            manager.finish_wifi_disconnect(&reservation, Ok(())).await,
+            Err(WifiReconciliationRequired)
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_connect_reservation_carries_no_receipt_and_still_completes() {
+        let (manager, dir) = create_test_manager().await;
+        let connect = connected_wifi(&manager, "wlan0").await;
+        let token = OperationId::new();
+        // A modern connect persists dispatch and receipt:null; strip both so
+        // the reservation binds a genuinely historical generation.
+        let removed = manager.conn.lock().await.execute(
+            "UPDATE operations SET payload = json_remove(payload, '$.receipt', '$.dispatch')
+             WHERE id = ? AND operation_kind = 'connect'",
+            params![connect.as_str()],
+        ).unwrap();
+        assert_eq!(removed, 1);
+        let reservation = reserve(&manager, &token).await;
+        assert_eq!(reservation.receipt, None);
+
+        drop(manager);
+        let manager = StateManager::new(Some(get_temp_path(&dir))).await.unwrap();
+        let before = wifi_event_count(&manager).await;
+
+        let recovered = manager.pending_wifi_disconnects().await.unwrap().pop().unwrap();
+        assert_eq!(recovered.receipt, None);
+        assert_eq!(recovered, reservation);
+
+        // A forged receipt against a legacy generation is stale completion.
+        let mut forged = manager.pending_wifi_disconnects().await.unwrap().pop().unwrap();
+        forged.receipt = Some("/org/freedesktop/NetworkManager/ActiveConnection/1".to_owned());
+        assert_eq!(
+            manager.finish_wifi_disconnect(&forged, Ok(())).await,
+            Err(WifiReconciliationRequired)
+        );
+        assert_eq!(wifi_event_count(&manager).await, before);
+
+        // The exact legacy evidence (none) still completes.
+        manager.finish_wifi_disconnect(&recovered, Ok(())).await.unwrap();
+        assert_eq!(wifi_event_count(&manager).await, before + 1);
+        assert!(manager.pending_wifi_disconnects().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dispatched_connect_without_receipt_yields_reservation_without_evidence() {
+        let (manager, _dir) = create_test_manager().await;
+        let connect = OperationId::new();
+        manager.start_wifi_connect("wlan0", "CafeNetwork", &connect).await.unwrap();
+        manager.advance_state("wlan0", ConnectionState::PreparingCredentials, &connect).await.unwrap();
+        manager.mark_wifi_connect_dispatched(&connect).await.unwrap();
+        for state in [
+            ConnectionState::StartingProvider,
+            ConnectionState::Connecting,
+            ConnectionState::ApplyingNetworkPolicy,
+            ConnectionState::Connected,
+        ] {
+            manager.advance_state("wlan0", state, &connect).await.unwrap();
+        }
+
+        let reservation = reserve(&manager, &OperationId::new()).await;
+        assert_eq!(reservation.receipt, None);
+        assert_eq!(reservation.target, None);
+        manager.finish_wifi_disconnect(&reservation, Ok(())).await.unwrap();
     }
 
     #[tokio::test]
