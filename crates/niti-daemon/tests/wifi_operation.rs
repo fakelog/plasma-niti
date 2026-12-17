@@ -7,7 +7,7 @@
 
 use std::{
     collections::HashMap,
-    io::{BufRead, Read},
+    io::Read,
     os::fd::OwnedFd,
     sync::{Arc, Mutex},
     time::Duration,
@@ -33,6 +33,11 @@ mod login_fixture;
 
 #[path = "common/leaks.rs"]
 mod leaks;
+
+#[path = "common/private_bus.rs"]
+mod private_bus;
+
+use private_bus::PrivateBus;
 
 const UUID: &str = "ba90ad7e-3c6d-472d-b4cb-8d6bb0218c64";
 const DEVICE: &str = "/org/freedesktop/NetworkManager/Devices/2";
@@ -456,8 +461,7 @@ async fn connect(address: &str) -> Connection {
 }
 
 struct Harness {
-    _dir: tempfile::TempDir,
-    _child: std::process::Child,
+    bus: PrivateBus,
     _login: Connection,
     _broker: Connection,
     daemon: Connection,
@@ -465,13 +469,6 @@ struct Harness {
     state: Arc<SessionState>,
     provider: Arc<Provider>,
     api: Arc<DaemonApi>,
-}
-
-impl Drop for Harness {
-    fn drop(&mut self) {
-        let _ = self._child.kill();
-        let _ = self._child.wait();
-    }
 }
 
 impl Harness {
@@ -485,31 +482,8 @@ impl Harness {
 }
 
 async fn setup() -> Harness {
-    let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
-    let address = format!("unix:path={}/bus", dir.path().display());
-    std::fs::write(
-        dir.path().join("bus.conf"),
-        format!(
-            "<busconfig><type>session</type><listen>{address}</listen><auth>EXTERNAL</auth>\
-             <policy context=\"default\"><allow user=\"*\"/><allow own=\"*\"/>\
-             <allow send_destination=\"*\"/><allow receive_sender=\"*\"/></policy></busconfig>"
-        ),
-    )
-    .unwrap();
-    let mut child = std::process::Command::new("dbus-daemon")
-        .args(["--config-file=bus.conf", "--nofork", "--print-address"])
-        .current_dir(dir.path())
-        .stdout(std::process::Stdio::piped())
-        .env_clear()
-        .env("HOME", dir.path())
-        .env("TMPDIR", dir.path())
-        .spawn()
-        .unwrap();
-    let mut line = String::new();
-    std::io::BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    assert!(line.starts_with(&address), "fixture did not become ready");
+    let bus = PrivateBus::start();
+    let address = bus.address();
 
     let uid = rustix::process::getuid().as_raw();
     let login = connect(&address).await;
@@ -541,11 +515,10 @@ async fn setup() -> Harness {
         .await
         .unwrap();
     let provider = Provider::new(&broker);
-    let (daemon, api) = start_daemon(&dir, &provider).await;
+    let (daemon, api) = start_daemon(&bus, &provider).await;
     let client = connect(&address).await;
     Harness {
-        _dir: dir,
-        _child: child,
+        bus,
         _login: login,
         _broker: broker,
         daemon,
@@ -556,14 +529,14 @@ async fn setup() -> Harness {
     }
 }
 
-async fn start_daemon(dir: &tempfile::TempDir, provider: &Arc<Provider>) -> (Connection, Arc<DaemonApi>) {
-    let daemon = connect(&format!("unix:path={}/bus", dir.path().display())).await;
+async fn start_daemon(bus: &PrivateBus, provider: &Arc<Provider>) -> (Connection, Arc<DaemonApi>) {
+    let daemon = connect(&bus.address()).await;
     daemon.request_name("org.niti.v1").await.unwrap();
     let sessions = Arc::new(SessionBrokers::new());
     let user: Arc<dyn Broker> = sessions.clone();
     let operations = Operations::new(user, Arc::new(UnavailableMachine));
     let api = Arc::new(DaemonApi::new(Arc::new(
-        StateManager::new(Some(dir.path().to_str().unwrap().to_owned()))
+        StateManager::new(Some(bus.dir().path().to_str().unwrap().to_owned()))
             .await
             .unwrap(),
     )));
@@ -587,7 +560,7 @@ async fn start_daemon(dir: &tempfile::TempDir, provider: &Arc<Provider>) -> (Con
 
 async fn restart(h: &mut Harness) {
     h.daemon.clone().close().await.unwrap();
-    (h.daemon, h.api) = start_daemon(&h._dir, &h.provider).await;
+    (h.daemon, h.api) = start_daemon(&h.bus, &h.provider).await;
 }
 
 async fn call_dict(
@@ -661,6 +634,35 @@ fn gate(place: &Mutex<Option<Gate>>) -> (tokio::sync::oneshot::Receiver<()>, tok
     let (resume, waiting) = tokio::sync::oneshot::channel();
     *place.lock().unwrap() = Some((entered, waiting));
     (ready, resume)
+}
+
+#[test]
+fn private_bus_rejects_unsafe_socket_paths_before_spawn() {
+    let root = std::env::temp_dir();
+    for suffix in [
+        "a&b", "a%20b", "a,b", "a;b", "a:b", "a=b", "a<b", "a>b", "a\"b", "a'b", "a b",
+    ] {
+        let path = root.join(format!("niti-{suffix}")).join("bus");
+        assert!(
+            private_bus::validate_socket_path(&path).is_err(),
+            "unsafe socket path was accepted: {}",
+            path.display()
+        );
+    }
+    let safe = root.join("niti-safe").join("bus");
+    assert!(private_bus::validate_socket_path(&safe).is_ok());
+    let good = format!("unix:path={}", safe.display());
+    private_bus::assert_private_bus_address(&good);
+    for bad in [
+        format!("{good},guid={}", "0".repeat(32)),
+        format!("{good},guid=zz"),
+        format!("{good},extra"),
+    ] {
+        assert!(
+            std::panic::catch_unwind(|| private_bus::assert_private_bus_address(&bad)).is_err(),
+            "trailing or invalid address data was accepted: {bad}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -804,7 +806,7 @@ async fn disconnect_rollback_transaction_failure_retains_exclusion_without_repea
             .await
             .unwrap(),
     );
-    let db = rusqlite::Connection::open(h._dir.path().join("state.sqlite3")).unwrap();
+    let db = rusqlite::Connection::open(h.bus.dir().path().join("state.sqlite3")).unwrap();
     db.execute(
         "CREATE TRIGGER abort_disconnect_finish BEFORE UPDATE ON operations
          WHEN NEW.operation_kind = 'disconnect' AND NEW.status = 'completed' AND NEW.id = 'winner'
@@ -845,7 +847,7 @@ async fn receipt_journal_failure_retries_after_exact_cleanup_without_repeating_c
     let h = setup().await;
     let connection = connection(&h).await;
     let mut events = Box::pin(connection.receive_signal("ConnectionStateChanged").await.unwrap());
-    let db = rusqlite::Connection::open(h._dir.path().join("state.sqlite3")).unwrap();
+    let db = rusqlite::Connection::open(h.bus.dir().path().join("state.sqlite3")).unwrap();
     db.execute(
         "CREATE TRIGGER abort_receipt BEFORE UPDATE OF payload ON operations
          WHEN NEW.id = 'receipt-failure' AND json_extract(NEW.payload, '$.dispatch') = 'exact'
@@ -882,7 +884,7 @@ async fn connect_rollback_transaction_failure_retries_without_repeating_provider
             .unwrap(),
     );
     *h.provider.confirm_error.lock().unwrap() = Some(ApiError::Conflict);
-    let db = rusqlite::Connection::open(h._dir.path().join("state.sqlite3")).unwrap();
+    let db = rusqlite::Connection::open(h.bus.dir().path().join("state.sqlite3")).unwrap();
     db.execute(
         "CREATE TRIGGER abort_connect_rollback BEFORE UPDATE ON operations
          WHEN NEW.operation_kind = 'connect' AND NEW.status = 'completed' AND NEW.error = 'failed' AND NEW.id = 'rollback-trigger'
@@ -1665,7 +1667,7 @@ async fn cancel_after_activation_rolls_back_the_provider_connection() {
 #[tokio::test]
 async fn storage_failure_after_activation_rolls_back_and_reports_failed() {
     let harness = setup().await;
-    let db = rusqlite::Connection::open(harness._dir.path().join("state.sqlite3")).unwrap();
+    let db = rusqlite::Connection::open(harness.bus.dir().path().join("state.sqlite3")).unwrap();
     db.execute(
         "CREATE TRIGGER fail_wifi_advance BEFORE UPDATE ON connection_states
          WHEN NEW.state = 'StartingProvider'
@@ -1860,10 +1862,10 @@ async fn wifi_secret_never_appears_in_events_journal_sqlite_or_argv() {
     marker.check("journal", format!("{journal:?}").as_bytes());
     marker.check(
         "SQLite",
-        &std::fs::read(harness._dir.path().join("state.sqlite3")).unwrap(),
+        &std::fs::read(harness.bus.dir().path().join("state.sqlite3")).unwrap(),
     );
     marker.process();
-    marker.tree(harness._dir.path());
+    marker.tree(harness.bus.dir().path());
     marker.complete();
 }
 
@@ -1938,58 +1940,6 @@ mod nm_provider {
     const PROFILE_PATH: &str = "/org/freedesktop/NetworkManager/Settings/4";
     const ACTIVE_PATH: &str = "/org/freedesktop/NetworkManager/ActiveConnection/9";
     const REPLACEMENT_PATH: &str = "/org/freedesktop/NetworkManager/ActiveConnection/17";
-
-    struct Bus {
-        _dir: tempfile::TempDir,
-        child: std::process::Child,
-        address: String,
-    }
-
-    impl Drop for Bus {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-
-    impl Bus {
-        async fn start() -> Self {
-            let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
-            let address = format!("unix:path={}/bus", dir.path().display());
-            std::fs::write(
-                dir.path().join("bus.conf"),
-                format!(
-                    "<busconfig><type>session</type><listen>{address}</listen><auth>EXTERNAL</auth>\
-                     <policy context=\"default\"><allow user=\"*\"/><allow own=\"*\"/>\
-                     <allow send_destination=\"*\"/><allow receive_sender=\"*\"/></policy></busconfig>"
-                ),
-            )
-            .unwrap();
-            let mut child = std::process::Command::new("dbus-daemon")
-                .args(["--config-file=bus.conf", "--nofork", "--print-address"])
-                .current_dir(dir.path())
-                .stdout(std::process::Stdio::piped())
-                .env_clear()
-                .env("HOME", dir.path())
-                .env("TMPDIR", dir.path())
-                .spawn()
-                .unwrap();
-            let mut line = String::new();
-            std::io::BufReader::new(child.stdout.take().unwrap())
-                .read_line(&mut line)
-                .unwrap();
-            assert!(line.starts_with(&address), "fixture did not become ready");
-            Self {
-                _dir: dir,
-                child,
-                address,
-            }
-        }
-
-        async fn connect(&self) -> Connection {
-            Builder::address(self.address.as_str()).build().await.unwrap()
-        }
-    }
 
     struct Manager;
 
@@ -2131,7 +2081,7 @@ mod nm_provider {
     }
 
     struct Fixture {
-        _bus: Bus,
+        _bus: PrivateBus,
         _server: Connection,
         client: Connection,
         owner: OwnedUniqueName,
@@ -2143,9 +2093,9 @@ mod nm_provider {
 
     impl Fixture {
         async fn start() -> Self {
-            let bus = Bus::start().await;
-            let server = bus.connect().await;
-            let client = bus.connect().await;
+            let bus = PrivateBus::start();
+            let server = connect(&bus.address()).await;
+            let client = connect(&bus.address()).await;
             let device_state = Arc::new(AtomicU32::new(30));
             let device_active: Arc<Mutex<OwnedObjectPath>> =
                 Arc::new(Mutex::new("/".try_into().unwrap()));

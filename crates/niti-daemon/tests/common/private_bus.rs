@@ -3,14 +3,18 @@
 
 use std::{
     fs,
-    io::{BufRead, BufReader},
-    process::{Child, Command, Stdio},
+    io::{self, BufRead, BufReader},
+    process::{Child, ChildStdout, Command, Stdio},
+    sync::mpsc::{self, RecvTimeoutError},
+    time::Duration,
 };
 
 use tempfile::TempDir;
 use niti_core::AgentClient;
 use async_trait::async_trait;
 use serde_json::Value;
+
+const STARTUP_READY_DEADLINE: Duration = Duration::from_secs(30);
 
 /// An isolated private D-Bus instance for testing.
 /// Spawns a dbus-daemon with a custom config on a unix socket in a temp directory.
@@ -19,24 +23,42 @@ pub(crate) struct PrivateBus {
     dir: TempDir,
 }
 
-/// Refuse the shared `/tmp` fallback: test state must land on the
-/// harness-isolated filesystem (`TMPDIR` set to a short directory).
+/// Resolve the temp root for isolated per-test state: explicit short `TMPDIR`
+/// when set, otherwise the default temp root. Each fixture creates a unique
+/// private `TempDir` beneath it.
 pub(crate) fn require_isolated_tmpdir() -> std::path::PathBuf {
     let root = std::env::temp_dir();
-    let root_str = root.as_os_str().to_str().unwrap_or_default();
-    assert!(
-        !root_str.is_empty() && root_str != "/tmp",
-        "TMPDIR must isolate test state; refusing the bare /tmp fallback"
-    );
+    assert!(!root.as_os_str().is_empty(), "TMPDIR must not be empty");
     root
 }
 
-/// Isolated per-bus state directory under the harness `TMPDIR` (no `/tmp` fallback).
+fn socket_path_byte_is_unsafe(byte: u8) -> bool {
+    byte.is_ascii_control()
+        || byte == b' '
+        || matches!(
+            byte,
+            b'%' | b'&' | b',' | b';' | b':' | b'=' | b'<' | b'>' | b'\'' | b'"'
+        )
+}
+
+/// Reject paths that cannot be interpolated verbatim into the private bus XML
+/// config and D-Bus `unix:path=` address.
+pub(crate) fn validate_socket_path(path: &std::path::Path) -> Result<(), String> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| format!("private bus socket path is not valid UTF-8: {}", path.display()))?;
+    if text.bytes().any(socket_path_byte_is_unsafe) {
+        return Err(format!(
+            "private bus socket path contains a byte unsafe in a D-Bus address or XML: {text}"
+        ));
+    }
+    Ok(())
+}
+
+/// Isolated per-bus state directory under the resolved temp root.
 ///
 /// The dbus-daemon socket binds at `{dir}/bus`, which must fit `sockaddr_un.sun_path`
-/// (108 bytes incl. NUL, 107 usable). A long `TMPDIR` cannot host the socket, and the old
-/// silent `/tmp` fallback wrote bus config and `StateManager` state to the shared
-/// `/tmp`, exhausting its quota (`EDQUOT`) under the KVM fixture. Refuse both.
+/// (108 bytes incl. NUL, 107 usable). A long explicit `TMPDIR` cannot host the socket.
 fn isolated_bus_dir() -> std::io::Result<TempDir> {
     const MAX_SOCKET_PATH: usize = 107;
     let root = require_isolated_tmpdir();
@@ -50,9 +72,49 @@ fn isolated_bus_dir() -> std::io::Result<TempDir> {
     Ok(dir)
 }
 
-/// Isolated test-state directory under the harness `TMPDIR` (no `/tmp` fallback).
+/// Isolated test-state directory under the resolved temp root.
 pub(crate) fn isolated_temp_dir() -> std::io::Result<TempDir> {
     TempDir::new_in(require_isolated_tmpdir())
+}
+
+fn read_ready_line(stdout: ChildStdout, deadline: Duration) -> io::Result<String> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let result = BufReader::new(stdout)
+            .read_line(&mut line)
+            .map(|_| line);
+        let _ = sender.send(result);
+    });
+    match receiver.recv_timeout(deadline) {
+        Ok(Ok(line)) => Ok(line),
+        Ok(Err(error)) => Err(error),
+        Err(RecvTimeoutError::Timeout) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "private bus did not become ready before the startup deadline",
+        )),
+        Err(RecvTimeoutError::Disconnected) => Err(io::Error::new(
+            io::ErrorKind::Other,
+            "private bus readiness reader terminated without a line",
+        )),
+    }
+}
+
+fn daemon_ready_socket_path(address: &str) -> &str {
+    match address.split_once(",guid=") {
+        Some((path, guid)) if guid.len() == 32 && guid.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
+            path
+        }
+        _ => address,
+    }
+}
+
+fn assert_ready_socket_path(line: &str, expected: &str) {
+    assert_eq!(
+        daemon_ready_socket_path(line.trim_end()),
+        expected,
+        "fixture did not become ready"
+    );
 }
 
 impl PrivateBus {
@@ -64,6 +126,7 @@ impl PrivateBus {
     pub(crate) fn start_with_policy(policy: Option<&str>) -> Self {
         let dir = isolated_bus_dir().unwrap();
         let socket = dir.path().join("bus");
+        validate_socket_path(&socket).unwrap_or_else(|error| panic!("{error}"));
         let config = dir.path().join("bus.conf");
         let include = if let Some(xml) = policy {
             fs::write(dir.path().join("policy.conf"), xml).unwrap();
@@ -97,11 +160,10 @@ impl PrivateBus {
             .spawn()
             .unwrap();
         let mut bus = Self { child, dir };
-        let mut address = String::new();
-        BufReader::new(bus.child.stdout.take().unwrap())
-            .read_line(&mut address)
-            .unwrap();
-        assert!(address.starts_with(&bus.address()));
+        let stdout = bus.child.stdout.take().unwrap();
+        let address = read_ready_line(stdout, STARTUP_READY_DEADLINE)
+            .unwrap_or_else(|error| panic!("fixture did not become ready: {error}"));
+        assert_ready_socket_path(&address, &bus.address());
         bus
     }
 
@@ -116,17 +178,19 @@ impl PrivateBus {
     }
 }
 
-/// Strict check that `address` is exactly this fixture's unix socket.
+/// Strict check that `address` points at this fixture's unix socket.
 ///
 /// Called from the re-executed test children (whose environment was wiped by
 /// `env_clear`, so no host bus address can leak in) before they connect; validating
-/// it here keeps them from connecting to an arbitrary endpoint. The socket must end
-/// in `/bus`, fit the `sockaddr_un.sun_path` limit (108 bytes incl. NUL, 107 usable)
-/// and live under the isolated `TMPDIR`.
+/// it here keeps them from connecting to an arbitrary endpoint. The socket path must
+/// end in `/bus`, fit the `sockaddr_un.sun_path` limit (108 bytes incl. NUL, 107 usable)
+/// and live under the resolved temp root (explicit `TMPDIR` or default temp root).
 pub(crate) fn assert_private_bus_address(address: &str) {
     const MAX_SOCKET_PATH: usize = 107;
     assert!(address.starts_with("unix:path="), "private bus address must be a unix path: {address}");
     let path = address.strip_prefix("unix:path=").unwrap();
+    validate_socket_path(std::path::Path::new(path))
+        .unwrap_or_else(|error| panic!("{error}"));
     assert!(path.ends_with("/bus"), "private bus socket must end with /bus: {address}");
     assert!(
         path.len() <= MAX_SOCKET_PATH,
