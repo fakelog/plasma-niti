@@ -252,6 +252,9 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
 
 Статус: **библиотека реализована; разделение ролей принято в
 [ADR 0014](../adr/0014-machine-wifi-executor.md), интеграция исполнителя не принята**.
+[ADR 0015](../adr/0015-standalone-machine-wifi.md) ограничивает контур
+самостоятельными профилями. Одноразовые UID не приняты: безопасность их
+повторного использования после сбоя не подтверждена.
 `Broker::register_wifi` регистрирует обработчики `org.niti.MachineWifi1`
 (`Prepare`/`Cancel`) и `org.niti.MachineSecret1.Apply` в библиотеке
 `niti-secrets`. Их проверили на приватной шине с заглушками, не с установленными

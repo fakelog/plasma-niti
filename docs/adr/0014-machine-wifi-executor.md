@@ -35,6 +35,9 @@ UID демона и брокера различны. Передавать бро
 
 ### Привязка выдачи
 
+Для Niti 1.0 [ADR 0015](0015-standalone-machine-wifi.md) исключает
+зависимые активации. Это необходимое, но не достаточное условие выдачи.
+
 [GetSecrets](https://github.com/NetworkManager/NetworkManager/blob/1.58.1/introspection/org.freedesktop.NetworkManager.SecretAgent.xml#L21-L47)
 не передаёт путь активации, устройство или идентификатор операции. При
 [регистрации агента](https://github.com/NetworkManager/NetworkManager/blob/1.58.1/src/core/settings/nm-agent-manager.c#L394-L405)

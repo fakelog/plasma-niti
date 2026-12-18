@@ -211,7 +211,16 @@ NetworkManager); выбор по операции отсутствует. Это
 фикстуры, `machine_wifi.rs` — обработчики на разрешающей приватной шине с
 заглушками ([TESTING.md §2.10](../development/TESTING.md#med126-acceptance)).
 Это не проверка политики поставки или совместимости с установленными службами.
-`PKGBUILD` `_package_niti` + `package()` §7 собирают и ставят `niti-machine-secret`, `systemd/niti-secret.service`, `systemd/niti-secret.conf`, `dbus/org.niti.MachineSecret1.conf` и `dbus/org.niti.MachineSecret1.service`; `tests/test_machine_package.py` — [TESTING.md §2.10](../development/TESTING.md#med126-acceptance) (фикстурный масштаб). Production handoff NetworkManager (Phase 2) не реализован; получатель в точке входа — фиксированная заглушка, отказывающая в передаче значения; чтение credentials внутри `Apply` не блокируется заглушкой (fail-closed = непередача NM/в журнал). Идентичность, ENOENT, NUL, preflight таблиц и источник каталога credentials — [TESTING.md §2.10](../development/TESTING.md#med126-acceptance). Пакет не поставляет записей `/etc/niti/machine-wifi.conf` и credentials. Решение MED-126 не меняет публичный API (`org.niti.v1.*`) и не вводит новый ADR.
+`PKGBUILD` `_package_niti` + `package()` §7 собирают и ставят `niti-machine-secret`, `systemd/niti-secret.service`, `systemd/niti-secret.conf`, `dbus/org.niti.MachineSecret1.conf` и `dbus/org.niti.MachineSecret1.service`; `tests/test_machine_package.py` — [TESTING.md §2.10](../development/TESTING.md#med126-acceptance) (фикстурный масштаб). Production handoff NetworkManager (Phase 2) не реализован; получатель в точке входа — фиксированная заглушка, отказывающая в передаче значения; чтение credentials внутри `Apply` не блокируется заглушкой (fail-closed = непередача NM/в журнал). Идентичность, ENOENT, NUL, preflight таблиц и источник каталога credentials — [TESTING.md §2.10](../development/TESTING.md#med126-acceptance). Пакет не поставляет записей `/etc/niti/machine-wifi.conf` и credentials. Решение MED-126 не меняет публичный API (`org.niti.v1.*`).
+
+По [ADR 0015](../adr/0015-standalone-machine-wifi.md) в 1.0 принимается только
+самостоятельный профиль. Если проверка выявляет неподдерживаемую топологию,
+`Prepare` возвращает `org.niti.MachineWifi1.Error.UnsupportedProfile` без слота,
+а `Apply` — `org.niti.MachineSecret1.Error.UnsupportedProfile` с расходованием
+слота. Отзыв по сигналу изменения профиля по-прежнему даёт `Denied`.
+Профиль не переписывается. Ошибка после передачи не отменяет уже выполненное
+действие и не разрешает повтор.
+
 #### 5.1.1. Интерфейсы и объекты (на уникальном имени брокера)
 
 - `/org/niti/MachineWifi1`, интерфейс `org.niti.MachineWifi1`:

@@ -41,6 +41,8 @@
 | [0012](0012-association-dhcpv4-evidence.md) | Происхождение аренды DHCPv4 подтверждают владельцы ассоциации и IP | Accepted |
 | [0013](0013-one-shot-trust-writer.md) | Разовое повышение прав для записи системного доверия | Accepted |
 | [0014](0014-machine-wifi-executor.md) | Выделенный исполнитель машинного Wi-Fi для NetworkManager | Accepted |
+| [0015](0015-standalone-machine-wifi.md) | Только самостоятельные профили машинного Wi-Fi в Niti 1.0 | Accepted |
+| [0016](0016-vpn-native-key-provider.md) | Штатный доступ VPN-движка к внешнему провайдеру ключа | Proposed |
 
 0011 заменяет только пункт 1 ADR 0007 в части владения метаданными
 сертификатов и ключей, обслуживаемых Sfera, и вытекающую из него
