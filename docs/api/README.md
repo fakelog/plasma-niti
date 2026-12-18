@@ -19,9 +19,10 @@
   `Connection.{GetVersion,ListLinks,GetLink,GetCapabilities,ConnectLink,DisconnectLink,CancelOperation,GetConnectionState}`,
   `Profile.{ListProfiles,GetProfile,SaveProfile,DeleteProfile,ConnectProfile,DisconnectProfile}`,
   `Credential.ListCredentials` + `NotInstalled` для import/delete/trust, `Secret`,
-  `Policy`, `Diagnostics` → `org.niti.error.NotInstalled`), события
+  `Policy` → `org.niti.error.NotInstalled` (`Diagnostics.GetEntries` поставляется,
+  авторизуется `org.niti.v1.diagnostics.read`), события
   (`EventPublisher` + журнал `CommittedEvent` в `crates/niti-core/src/state.rs`,
-  сигналы `org.niti.v1.Connection`), polkit по операции (12 действий
+  сигналы `org.niti.v1.Connection`), polkit по операции (13 действий `org.niti.v1.*`)
   `polkit/org.niti.v1.policy`).
 - **[PUBLIC_API.md](PUBLIC_API.md)**, **[EVENTS.md](EVENTS.md)**,
   **[ERRORS.md](ERRORS.md)** — целевые контракты публичного D-Bus API; в объёме
@@ -61,7 +62,7 @@ helper), не повторяя схемы `Profile`/`Sa`/`Cert`.
 
 | Файл | Что это | Статус |
 |:--|:--|:--|
-| [CURRENT.md](CURRENT.md) | M0-границы (CLI `backend.py`, helper-протокол, текущие коды ошибок, правила секретов) + M1-границы (`org.niti.v1` на `/org/niti/v1` в объёме M1: методы/события/polkit 12 действий, SQLite-состояние, `niti-system-agent`) — факт кода в `../architecture/CURRENT.md` §2.1 | Текущее (M0 + M1, принятое по локальным проверкам) |
+| [CURRENT.md](CURRENT.md) | M0-границы (CLI `backend.py`, helper-протокол, текущие коды ошибок, правила секретов) + M1-границы (`org.niti.v1` на `/org/niti/v1` в объёме M1: методы/события/polkit 13 действий, SQLite-состояние, `niti-system-agent`) — факт кода в `../architecture/CURRENT.md` §2.1 | Текущее (M0 + M1, принятое по локальным проверкам) |
 | [PUBLIC_API.md](PUBLIC_API.md) | Объекты, операции, discovery, авторизация и идемпотентность | Опубликованный контракт M1; реализация по операциям |
 | [EVENTS.md](EVENTS.md) | Сигналы и восстановление снимка при переподключении | Текущие события M1 и целевые расширения, без гарантии доставки через разрыв |
 | [ERRORS.md](ERRORS.md) | Имена ошибок, маппинг helper, запрет чувствительных деталей | Текущие ошибки M1 и целевые расширения |

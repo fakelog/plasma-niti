@@ -77,8 +77,9 @@ flowchart TD
 
 ### 1.2 Действующая polkit-политика API
 
-В `polkit/org.niti.v1.policy` 12 действий M1: у одиннадцати
-`allow_active=auth_admin_keep`, у `org.niti.v1.credential.trust` —
+В `polkit/org.niti.v1.policy` 13 поставляемых действий: 12 действий M1 и
+`org.niti.v1.diagnostics.read`. У одиннадцати `allow_active=auth_admin_keep`,
+у `org.niti.v1.credential.trust` и `org.niti.v1.diagnostics.read` —
 `auth_admin` (подтверждение администратора на каждый вызов, не сохраняется
 между вызовами); `allow_any=no`, `allow_inactive=no`.
 Клиент M2 вызывает действия `profile.save`, `profile.delete`,
@@ -92,7 +93,7 @@ flowchart TD
 
 Для [Profile.ObserveVpn](../api/PUBLIC_API.md#vpn-observation) в рабочем дереве
 демон отдельно проверяет `org.niti.v1.profile.observe` для отправителя и
-фиксирует итог в аудите. Это действие не входит в 12 действий поставляемой
+фиксирует итог в аудите. Это действие не входит в 13 действий поставляемой
 политики. Без отдельной политики администратора, разрешающей демону запрашивать
 это решение, операция закрыта. Права на подключение и переходные группы
 helper не используются. Независимо от решения polkit агент требует UID демона
@@ -270,8 +271,9 @@ trust-arch`) разовую передачу доверия демона чер�
 
 ## 5. Проверяемые ожидания (что подтверждается из репозитория)
 
-- `polkit/org.niti.v1.policy` содержит 12 действий с уровнями из §1.2.
-  У них нет `exec.path` или `exec.argv1`.
+- `polkit/org.niti.v1.policy` содержит 13 действий `org.niti.v1.*` с уровнями
+  из §1.2 (12 из M1 и `org.niti.v1.diagnostics.read`; состав — в §1.2). У них
+  нет `exec.path` или `exec.argv1`.
 - `polkit/org.kde.niti.helper.policy`: ровно шесть действий; у двух write
   (`vpn`, `cert`) — `auth_admin_keep`, у `trust` — `auth_admin`; у трёх read —
   `allow_active yes`; `allow_any`/`allow_inactive` = `no` везде; каждое действие
@@ -293,7 +295,7 @@ trust-arch`) разовую передачу доверия демона чер�
   `ListTrustAnchors` через агентский `cert-read list`/`trust-read list`;
   `Credential.SetTrust` при наличии исполнителя (только `trust-arch`) передаёт
   разовый запрос писателю `trust-dispatch`, иначе `NotInstalled`.
-- `crates/niti-daemon/tests/polkit_live.rs` перечисляет 12 действий
+- `crates/niti-daemon/tests/polkit_live.rs` перечисляет 13 действий
   `org.niti.v1.*` и fail-closed для неизвестного; без `bwrap`/`dbus-daemon`
   /`busctl`/`polkitd` он делает capability-skip — такой прогон **не** является
   живым подтверждением политики. Несетевых действий M2 в нём нет: M2 вызывает

@@ -4,8 +4,9 @@
 > `crates/niti-daemon` обслуживает `org.niti.v1` на `/org/niti/v1` с событиями
 > и polkit по операции. Клиенты [M2](CURRENT.md) используют этот контракт.
 > История и границы проверки — в [TESTING.md](../development/TESTING.md).
-> Запись сертификатов, политика и диагностика через API демона возвращают
-> `org.niti.error.NotInstalled`; `Secret.AuthorizeSecret` — `NotInstalled` только
+> Запись сертификатов и политика через API демона возвращают
+> `org.niti.error.NotInstalled` (`Diagnostics.GetEntries` поставляется и
+> авторизуется `org.niti.v1.diagnostics.read`); `Secret.AuthorizeSecret` — `NotInstalled` только
 > без таблицы допусков (при живой таблице без допуска для операции — `InvalidArg`,
 > §4.2/§9.2). Отдельная разметка `[stable]` в этом документе не применяется.
 
@@ -126,9 +127,9 @@ ADR 0008). Дополнительные объекты не вводятся б�
 `DisconnectProfile` (идемпотентность §7, конфликт §7.3, disconnect no-op на
 `Disconnected`), `Credential.ListCredentials` (метаданные через агента
 `cert-read`; без секретов). **Вне объёма M1 — объявлены, возвращают
-`org.niti.error.NotInstalled`** (M3+/secret/policy/diagnostics не реализованы):
+`org.niti.error.NotInstalled`** (M3+/secret/policy не реализованы):
 `Credential.ImportCredential`/`DeleteCredential`/`SetTrust` (M3+), `Policy.GetPolicy`/
-`SetPolicy` (M7), `Diagnostics.GetEntries` (минимальный VPN-объём M5).
+`SetPolicy` (M7).
 `Secret.AuthorizeSecret` (polkit-действие есть) в рабочем дереве MED-130
 диспетчеризует зарегистрированные допуски (Wi-Fi-контур через пользовательский
 сессионный брокер): без зарегистрированного допуска — `NotInstalled` (без
@@ -166,10 +167,11 @@ ADR 0008). Дополнительные объекты не вводятся б�
 | `Wifi` (целевое, не объявлено) | `DisconnectWifi(link_name, operation_id?)` | запись | disconnect | `{operation_id}` — no-op на `Disconnected` (§9.6) |
 | `Policy` | `GetPolicy(scope)` | чтение | нет | декларативное желаемое состояние |
 | `Policy` | `SetPolicy(scope, policy, operation_id?)` | запись | policy | `{operation_id}` |
-| `Diagnostics` | `GetEntries(operation_id, lines)` (`su`) | чтение с авторизацией | чтение журнала операции (цель M5) | `aa{sv}`: `[{ts, level, message}]` без секретов |
+| `Diagnostics` | `GetEntries(operation_id, lines)` (`su`) | чтение с авторизацией | чтение журнала операции (поставляется; polkit `org.niti.v1.diagnostics.read` для исходного отправителя и точной операции) | `aa{sv}`: `[{ts, level, message}]` без секретов |
 
-**Диагностика VPN (целевая в M5).** `GetEntries` с прежней сигнатурой
-заменяет переходный `vpn_diagnostics` в клиентах Plasma. Авторизация
+**Диагностика VPN.** Для управляемых профилей клиенты Plasma используют
+`GetEntries`. Переходный `vpn_diagnostics` доступен только для явно
+выбранных legacy-профилей, не как запасной путь при ошибке. Авторизация
 проверяется для исходного вызывающего и запрошенной операции; чтение профиля
 не даёт права на журнал. Клиент связывает запрос с операцией выбранного
 профиля, сервер проверяет эту связь и не выдаёт общий журнал или секреты.
@@ -188,7 +190,9 @@ Unix, `level` и `message` — только разрешённые значен�
 типизированной причине, без исходного текста провайдера.
 Замена проверяется без расширения полномочий **до** снятия старого маршрута
 и его polkit-действия в [M5](../README.md#linear).
-Квалификация релиза — M10. Сейчас метод возвращает `NotInstalled`.
+Квалификация релиза — M10. Привязка к UID и уникальному имени отправителя
+не восстанавливается после перезапуска демона. При смене владельца службы
+клиент отбрасывает подтверждённые идентификаторы операций.
 
 4.3. **Состав полей объектов не дублирует схемы helper.** Полные схемы
 `Profile`/`Sa`/`Cert`/`Service` — только в
@@ -492,8 +496,10 @@ CA лишает строки, небезопасное имя лишает сн�
 
 4.4. **Легенда объёма M1.** Методы без пометки в §4.2 реализованы демоном
 (`crates/niti-daemon/src/{connection,profile,other}.rs`). Строки `Credential`
-import/delete/trust, `Policy.*`, `Diagnostics.GetEntries` объявлены на шине и
-возвращают `org.niti.error.NotInstalled`: эти операции остаются целевыми.
+import/delete/trust и `Policy.*` объявлены на шине и возвращают
+`org.niti.error.NotInstalled`: эти операции остаются целевыми.
+`Diagnostics.GetEntries` поставляется (13-е polkit-действие
+`org.niti.v1.diagnostics.read`) и `NotInstalled` больше не возвращает.
 `Secret.AuthorizeSecret` объявлен на шине и в рабочем дереве MED-130
 диспетчеризует зарегистрированные допуски (Wi-Fi-контур через пользовательский
 сессионный брокер); `NotInstalled` он возвращает без зарегистрированного

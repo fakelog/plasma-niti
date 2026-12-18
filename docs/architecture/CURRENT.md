@@ -114,7 +114,9 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
   пользовательский сессионный брокер): без таблицы допусков — `NotInstalled`,
   при таблице без допуска для операции — `InvalidArg`; не-Wi-Fi контуры — M4),
   `org.niti.v1.Policy` (`GetPolicy`/`SetPolicy` — `NotInstalled`, M7),
-  `org.niti.v1.Diagnostics` (`GetEntries` — `NotInstalled`; минимум для VPN — M5).
+  `org.niti.v1.Diagnostics` (`GetEntries` — поставляется; polkit
+  `org.niti.v1.diagnostics.read` для исходного отправителя и точной операции;
+  13-е поставляемое действие).
 - Секреты на границе агента: `niti-system-agent` отклоняет payload с
   секретными полями (`eap_secret` и т.п.) **до** обработчика
   (`service.rs: secret_field`); демон не передаёт секрет агенту —
@@ -140,19 +142,21 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
   StartingProvider → Connecting → ApplyingNetworkPolicy → Connected`,
   cancel/error/rollback из промежуточных состояний).
 
-### 2.1.4. polkit по операции (12 действий `org.niti.v1.*`)
+### 2.1.4. polkit по операции (13 действий `org.niti.v1.*`)
 
-- `polkit/org.niti.v1.policy`: **12 действий**, по одному на чувствительную
-  операцию API (не по группе argv1): `connection.connect`,
-  `connection.disconnect`, `connection.cancel`, `profile.save`,
-  `profile.delete`, `profile.connect`, `profile.disconnect`,
+- `polkit/org.niti.v1.policy`: **13 действий** (12 действий M1 и
+  `diagnostics.read`), по одному на чувствительную операцию API (не по группе
+  argv1): `connection.connect`, `connection.disconnect`, `connection.cancel`,
+  `profile.save`, `profile.delete`, `profile.connect`, `profile.disconnect`,
   `credential.import`, `credential.delete`, `credential.trust`,
-  `secret.authorize`, `policy.set`. Все write-действия —
-  `allow_active=auth_admin_keep`, кроме `credential.trust` —
-  `auth_admin` (подтверждение администратора не сохраняется между
-  вызовами); методы чтения (`ListLinks`, `GetLink`,
+  `secret.authorize`, `policy.set`, `diagnostics.read`. Все write-действия —
+  `allow_active=auth_admin_keep`, кроме `credential.trust` и
+  `diagnostics.read` — `auth_admin` (подтверждение администратора не
+  сохраняется между вызовами); методы чтения (`ListLinks`, `GetLink`,
   `GetCapabilities`, `GetConnectionState`, `ListProfiles`, `GetProfile`,
-  `GetPolicy`, `GetEntries`) polkit **не** авторизуются.
+  `GetPolicy`) polkit **не** авторизуются; `GetEntries` авторизуется
+  действием `org.niti.v1.diagnostics.read` (исходный отправитель и точная
+  операция).
   `<annotate key="org.freedesktop.policykit.owner">unix-user:niti</annotate>`
   позволяет демону (пользователь `niti`) спрашивать polkit о вызывающих.
   В `crates/niti-daemon/src/authorization.rs` `Authorizer` —
@@ -160,8 +164,9 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
   (`org.niti.v1.profile.save` и т.д.); `MockAuthorization` для тестов.
   Live-проверка: `crates/niti-daemon/tests/polkit_live.rs`
   (1 тест; требует `bwrap`/`dbus-daemon`/`busctl`/`polkitd`,
-  вне чистого снапшота пропускается) регистрирует ровно 12 действий
-  `org.niti.v1.*` и fail-closed для неизвестного действия.
+  вне чистого снапшота пропускается) регистрирует ровно 13 действий
+  `org.niti.v1.*` и
+  fail-closed для неизвестного действия.
   Для каждого из этих действий демон пишет в stderr одну JSON-строку
   с итогом вызова или отказом в авторизации. Чтения без polkit не создают
   записей. `crates/niti-daemon/src/audit.rs` не записывает токен операции и
@@ -419,7 +424,7 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
 Полный список — в [`helper/PROTOCOL.md`](../../helper/PROTOCOL.md) и
 [модели авторизации](../security/AUTHORIZATION.md). Это текущая, а не целевая
 модель авторизации **оставшегося переходного M0-пути**. Текущая (M1) граница
-для D-Bus API демона — polkit **по операции**, 12 действий `org.niti.v1.*`
+для D-Bus API демона — polkit **по операции**, 13 действий `org.niti.v1.*`
 (§2.1.4); привилегированный уровень M1 — отдельный `niti-system-agent`,
 авторизуемый UID демона, а не pkexec-группой (§2.1.5). `helper/PROTOCOL.md`
 остаётся внутренним контрактом переходной реализации и базой агента, не
@@ -431,15 +436,19 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
 
 Действуют две политики (см. [условия перехода](#transition)):
 
-- **M1 (текущая граница D-Bus API)**: `polkit/org.niti.v1.policy` — 12 действий
-  `org.niti.v1.{connection.{connect,disconnect,cancel},profile.{save,delete,connect,disconnect},credential.{import,delete,trust},secret.authorize,policy.set}`,
+- **M1 (текущая граница D-Bus API)**: `polkit/org.niti.v1.policy` — 13 действий
+
+  `org.niti.v1.{connection.{connect,disconnect,cancel},profile.{save,delete,connect,disconnect},credential.{import,delete,trust},secret.authorize,policy.set,diagnostics.read}`,
   по одному на чувствительную операцию демона (не по группе);
-  `credential.trust` — `auth_admin` (подтверждение администратора не
-  сохраняется между вызовами), остальные write — `auth_admin_keep`, чтения
-  не авторизуются; `owner`-аннотация `unix-user:niti`.
+  `credential.trust` и `diagnostics.read` — `auth_admin` (подтверждение
+  администратора не сохраняется между вызовами), остальные write —
+  `auth_admin_keep`; прочие чтения (`ListLinks`/`GetLink`/`GetCapabilities`/`GetConnectionState`/`ListProfiles`/`GetProfile`/`GetPolicy`) polkit не авторизует; `GetEntries`
+  авторизуется `org.niti.v1.diagnostics.read` (исходный отправитель и точная
+  операция); `ObserveVpn` отдельно требует поставляемое администратором
+  `org.niti.v1.profile.observe` (не в 13); `owner`-аннотация `unix-user:niti`.
   Демон — непривилегированный пользователь `niti` (systemd-юнит), проверка —
   `zbus_polkit` в `crates/niti-daemon/src/authorization.rs`. Live-проверка:
-  `crates/niti-daemon/tests/polkit_live.rs` (12 действий, fail-closed).
+  `crates/niti-daemon/tests/polkit_live.rs` (13 действий, fail-closed).
 - **M0 (переходная граница helper-пути)**: одна политика `polkit/org.kde.niti.helper.policy` →
   `/usr/share/polkit-1/actions/org.kde.niti.helper.policy` (3 действия по argv1-группе):
   `org.kde.niti.vpn` `auth_admin_keep`, `org.kde.niti.vpn.read` `allow_active yes`,
@@ -470,9 +479,9 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
   адаптером §4.
   У клиента M2 нет канала для сохранения пароля VPN.
 - **Нет внешней регистрации и запуска движков**: [внутренний реестр](PROVIDER_CONTRACTS.md#7-версионирование-и-реестр)
-  в поставке пуст. `Policy.*` и
-  `Diagnostics.GetEntries` возвращают `NotInstalled`; декларативная политика
-  и постраничная диагностика — целевые.
+  в поставке пуст. `Policy.*` возвращают `NotInstalled` (декларативная
+  политика — целевая); `Diagnostics.GetEntries` поставляется и авторизуется
+  `org.niti.v1.diagnostics.read` (13-е поставляемое действие).
 - **Границы Secret Framework**: `backend.py` отклоняет присутствие `NITI_SECRET_B64`
   для сохранений Wi-Fi и VPN — до записи, пустое значение тоже; пароль Wi-Fi
   приходит через stdin (`wifi_connect --stdin`) или Secret Service

@@ -56,7 +56,7 @@ M1-слой (текущий; принятый по локальным прове
 Rust workspace — корневой `Cargo.toml` (`helper` lib `niti_helper` + bin,
 `crates/niti-core` с SQLite-состоянием, `crates/niti-daemon`, `crates/niti-system-agent`);
 `niti-daemon` обслуживает версионированный D-Bus API `org.niti.v1` на `/org/niti/v1`
-(события, polkit по операции — 12 действий `org.niti.v1.*`, чтения без polkit);
+(события, polkit по операции — 13 действий `org.niti.v1.*`, прочие чтения `ListLinks`/`GetLink`/`GetCapabilities`/`GetConnectionState`/`ListProfiles`/`GetProfile`/`GetPolicy` polkit не авторизует; `GetEntries` авторизуется `org.niti.v1.diagnostics.read`, `ObserveVpn` отдельно требует поставляемое администратором `org.niti.v1.profile.observe` (не входит в 13 поставляемых));
 `niti-system-agent` (`org.niti.SystemAgent1`, UID-авторизация, группы
 `vpn`/`vpn-read`/`cert-read`/`trust-read`; запись `cert`/`trust` и секретные
 поля отклоняются); systemd-юниты, D-Bus conf/services, `polkit/org.niti.v1.policy`
@@ -185,7 +185,7 @@ SHA-1 цели из имени патча. Изменения между дер�
   установки или удаления; манифест `~/.local/state/plasma-niti/overlay-v1.json`).
 - Пакет `plasma-niti` через `makepkg`: polkit-файлы `polkit/*.policy`
   (M0 `org.kde.niti.helper.policy` 6 действий argv1 + M1 `org.niti.v1.policy`
-  12 действий по операции) и systemd/dbus-юниты (`systemd/`, `dbus/`).
+  13 действий по операции) и systemd/dbus-юниты (`systemd/`, `dbus/`).
   `makepkg` получает коммит из `source`, а не локальные изменения. Для сборки
   выпуска используйте `plasma-niti-v${VERSION}.tar.gz` из вложений релиза
   или стабильный AUR-пакет, а не checkout тега ([проверка ревизии](PACKAGING.md) §1.4).
@@ -228,9 +228,12 @@ SHA-1 цели из имени патча. Изменения между дер�
   (`crates/niti-system-agent/src/service.rs`) переиспользует обработчики как
   библиотеку `niti_helper` и допускает только `vpn`/`vpn-read`/`cert-read`/
   `trust-read` (запись `cert`/`trust` и секретные поля отвергаются до
-  обработчика); граница API M1 — `polkit/org.niti.v1.policy` (12 действий по
-  операции, чтения без polkit, live-проверка `polkit_live.rs`). Изменение
-  интерфейса агента/двенадцати действий требует синхронного обновления
+  обработчика); граница API M1 — `polkit/org.niti.v1.policy` (13 действий по
+  операции (13 действий: ); прочие
+  чтения (`ListLinks`/`GetLink`/`GetCapabilities`/`GetConnectionState`/`ListProfiles`/`GetProfile`/`GetPolicy`) без polkit, `GetEntries` — `org.niti.v1.diagnostics.read`,
+  `ObserveVpn` — поставляемое администратором `org.niti.v1.profile.observe` не из 13;
+  live-проверка `polkit_live.rs` на 13 действий). Изменение интерфейса
+  агента/тринадцати действий требует синхронного обновления
   `crates/niti-{daemon,system-agent}/src`, `polkit/org.niti.v1.policy`,
   `dbus/org.niti.v1.conf`, `systemd/niti-daemon.service` и тестов.
 - **Секреты.** Запрещено писать секреты в stdout/stderr/argv/журналы; путь не
@@ -241,13 +244,16 @@ SHA-1 цели из имени патча. Изменения между дер�
 - **Права polkit.** M0-контур (переходный): группы `vpn-read`, `cert-read`,
   `trust-read` — `allow_active=yes`; `trust` — `auth_admin`, `vpn` и `cert` —
   `auth_admin_keep`; список — `helper/PROTOCOL.md` и
-  `polkit/org.kde.niti.helper.policy`. M1 (текущий слой для API): 12 действий
-  `polkit/org.niti.v1.policy` по операции (`org.niti.v1.{connection.{connect,
-  disconnect,cancel},profile.{save,delete,connect,disconnect},credential.{import,
-  delete,trust},secret.authorize,policy.set}`), `credential.trust` — `auth_admin`,
-  остальные записи — `auth_admin_keep`, чтения
-  без polkit, `owner`-аннотация `unix-user:niti`; проверка
-  `crates/niti-daemon/src/authorization.rs` + live `polkit_live.rs` (12 действий,
+  `polkit/org.kde.niti.helper.policy`. M1 (текущий слой для API): 13 действий
+ `polkit/org.niti.v1.policy` по
+  операции (`org.niti.v1.{connection.{connect,disconnect,cancel},profile.{save,
+  delete,connect,disconnect},credential.{import,delete,trust},secret.authorize,
+  policy.set,diagnostics.read}`), `credential.trust` и `diagnostics.read` —
+  `auth_admin`, `diagnostics.read` — `auth_admin`, остальные записи —
+  `auth_admin_keep`; прочие чтения (`ListLinks`/`GetLink`/`GetCapabilities`/`GetConnectionState`/`ListProfiles`/`GetProfile`/`GetPolicy`) без polkit, `GetEntries` —
+  `org.niti.v1.diagnostics.read`, `ObserveVpn` — поставляемое администратором
+  `org.niti.v1.profile.observe` не из 13; `owner`-аннотация `unix-user:niti`; проверка
+  `crates/niti-daemon/src/authorization.rs` + live `polkit_live.rs` (13 действий,
   fail-closed). Отдельное JS-правило `10-plasma-niti.rules` для read-действий не
   требуется (их `allow_active` уже задан политиками); JS-правило охватывает
   только отдельные сетевые действия systemd и NetworkManager. Управление

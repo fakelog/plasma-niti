@@ -83,7 +83,7 @@ Rust-каталог, KCM и проверку `DESTDIR` ([MED-63](https://linear.
 | `crates/niti-daemon/tests/integration_tests.rs` | 16: демон на session/temporary bus — version/capabilities, CRUD профиля, lifecycle, cancel, disconnect no-op, конфликт, компенсация save/delete |
 | `crates/niti-daemon/tests/dbus_integration_tests.rs` | 9: D-Bus-контракт `org.niti.v1` на `/org/niti/v1` (интерфейсы/сигналы/коды, polkit-отказ) |
 | `crates/niti-daemon/tests/connect_regression.rs` | 5: отмена из промежуточных состояний → один `ConnectionStateChanged(state=Disconnected, reason=cancelled)`, повторная отмена идемпотентна, неизвестный/завершённый токен `{accepted:false}` без события |
-| `crates/niti-daemon/tests/polkit_live.rs` | 1 live (пропуск без песочницы): ровно 12 действий `polkit/org.niti.v1.policy` зарегистрированы и fail-closed для неизвестного действия |
+| `crates/niti-daemon/tests/polkit_live.rs` | 1 live (пропуск без песочницы): ровно 13 действий `polkit/org.niti.v1.policy` зарегистрированы и fail-closed для неизвестного действия |
 | `crates/niti-system-agent/src/lib.rs` | 14: UID-авторизация (свой/чужой UID отказ, read-группы), `run()` маршрутизация (unknown group, read-only группа + write action), отклонение секретных полей до обработчика, коды ошибок helper round-trip |
 | `crates/niti-system-agent/tests/bus.rs` | 16: живой agent на приватной session bus — только UID демона, отказ `cert`/`trust` записи даже для UID демона (M3), `vpn save` неполного профиля → `invalid_arg`, `cert-read`/`trust-read` доходят до helper |
 | `helper` lib + bin | 39 + 39: M0-базис, обработчики переиспользуются агентом |
@@ -154,7 +154,7 @@ Rust-каталог, KCM и проверку `DESTDIR` ([MED-63](https://linear.
    поля до обработчика и события не несут секретов (единичные assert'ы:
    `niti-system-agent` `every_documented_secret_field_is_refused_before_the_handler`, helper
    `PROTOCOL.md`); систематическое сканирование argv/stdout/журнала — §2.6 цель.
-7. **polkit-авторизация — M1 частично**: live-тест регистрирует 12 действий и
+7. **polkit-авторизация — M1 частично**: live-тест регистрирует 13 действий и
    fail-closed (§1.1, §2.5), но помечен `#[ignore]` и в обычном прогоне не
    выполняется. Проверки политик и приватной шины — §1.5, §2.5.
 8. **Персистентность: SQLite M1 есть** (`StateManager`, `state.sqlite3`,
@@ -478,7 +478,7 @@ M1 **существуют** (ревью M1 закрыто — финальный
 - `connect_regression.rs` (5): отмена из промежуточных состояний — ровно один
   сигнал на переход, без ошибки метода, неизвестный/завершённый токен
   `{accepted:false}` без события (EVENTS §4, ERRORS §5);
-- `polkit_live.rs` (1 live): 12 действий `org.niti.v1.policy` зарегистрированы,
+- `polkit_live.rs` (1 live): 13 действий `org.niti.v1.policy` зарегистрированы,
   неизвестное действие fail-closed; тест помечен `#[ignore]`, в обычном прогоне
   не выполняется и работает только при наличии `bwrap`/`dbus-daemon`/`busctl`/
   `polkitd`. Настоящий `polkitd` в штатных проверках не участвует.
@@ -529,7 +529,7 @@ Connecting → ApplyingNetworkPolicy → Connected`, cancel/rollback на шаг
 В отличие от `Authorizer::mock`, в отказных сценариях
 `crates/niti-daemon/tests/managed_trust_bus/audit.rs` используется
 `Authorizer::system` с заглушкой `org.freedesktop.PolicyKit1` на приватной
-шине. Для каждого из 12 действий проверяются единственный запрос от демона,
+шине. Для каждого из 13 действий проверяются единственный запрос от демона,
 имя исходного клиента в `system-bus-name` и одна запись аудита на попытку.
 Отказ и сбой службы дают публичный `org.niti.error.AuthRequired`, но в аудите
 различаются как `Denied` и `AuthorizationFailed`. Тест `polkit_live.rs`

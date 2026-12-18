@@ -62,8 +62,14 @@ flowchart TD
    Для операций §5 остаётся запуск `backend.py`.
 2. **Авторизация по операции**, не по группе argv1 (целевой принцип, ADR 0004).
    **M1 — текущее**: демон авторизует `org.niti.v1.*` действие на каждый метод
-   (`zbus_polkit` в `crates/niti-daemon/src/authorization.rs`); 12 действий в
-   `polkit/org.niti.v1.policy`, чтения без polkit. Групповая гранулярность
+   (`zbus_polkit` в `crates/niti-daemon/src/authorization.rs`); 13 действий
+ в `polkit/org.niti.v1.policy`,
+   прочие методы чтения (`ListLinks`/`GetLink`/`GetCapabilities`/
+   `GetConnectionState`/`ListProfiles`/`GetProfile`/`GetPolicy`) polkit не
+   авторизует; `GetEntries` авторизуется `org.niti.v1.diagnostics.read`
+   (исходный отправитель и точная операция); `ObserveVpn` отдельно требует
+   поставляемое администратором `org.niti.v1.profile.observe` (не входит в 13
+   поставляемых действий). Групповая гранулярность
    pkexec остаётся переходной для M0 helper-пути (CURRENT.md#transition звено 6).
 3. **Секрет не проходит через daemon**. Брокер возвращает результат
    операции (ADR 0005). В сценарии §2 по ADR 0016 подпись получает сам
@@ -262,7 +268,7 @@ flowchart TD
 **Текущее в объёме M1** (факт кода — `CURRENT.md` §2.1):
 - D-Bus-поток раздела 1 реализован в объёме M1 для профильных/connection-операций:
   клиент → `org.niti.v1` на `/org/niti/v1` → polkit по операции
-  (`org.niti.v1.*`, 12 действий) → `StateManager` (SQLite: профиль, состояние
+  (`org.niti.v1.*`, 13 действий: ) → `StateManager` (SQLite: профиль, состояние
   линка, журнал `CommittedEvent`) → `niti-system-agent` (`vpn` connect/disconnect).
   Апплет и Network & VPN KCM подписаны на реализованные события (M2).
 - SQLite-состояние: `/var/lib/niti/state/state.sqlite3` (WAL, `schema_migrations`
