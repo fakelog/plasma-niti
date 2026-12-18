@@ -65,7 +65,7 @@
 
 <a id="vpn-external-key"></a>
 
-2.3. **Машинный IKEv2 с внешним ключом (цель [M5](PUBLIC_API.md#vpn-external-key)).**
+2.3. **Машинный IKEv2 с внешним ключом ([после 1.0](PUBLIC_API.md#vpn-external-key)).**
 Отказ polkit даёт `AuthRequired`, отсутствие выбранного сертификата в доступном
 каталоге — `NotFound`, недоступность каталога или провайдера — `ServiceUnavailable`.
 Отсутствие реализации требуемого способа доступа даёт `NotInstalled`.

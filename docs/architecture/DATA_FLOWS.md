@@ -112,8 +112,8 @@ flowchart TD
 provider, Connecting, Applying network policy) возможны cancel, error и
 rollback. Провайдер сообщает capabilities; Niti формирует UI (TARGET.md §5.1).
 
-**Машинный IKEv2 с внешним ключом** ([ADR 0016](../adr/0016-vpn-native-key-provider.md),
-[M5](https://linear.app/medusium/issue/MED-4)). В `Preparing credentials`
+**Машинный IKEv2 с индивидуальным разрешением после 1.0** ([ADR 0016](../adr/0016-vpn-native-key-provider.md),
+[MED-54](https://linear.app/medusium/issue/MED-54)). В `Preparing credentials`
 Niti проверяет доступность и актуальность выбранного сертификата через
 каталог Sfera. Отказ завершает подготовку до запуска движка. В `Connecting`
 штатный модуль движка вызывает разрешённую операцию у внешнего провайдера

@@ -36,7 +36,8 @@
 [Целевую интеграцию Niti с Sfera](SFERA.md#целевая-интеграция-с-niti)
 определяет [ADR 0010](../adr/0010-sfera-credential-service.md).
 Для машинного IKEv2 с внешним ключом действует
-[уточнение ADR 0016](../adr/0016-vpn-native-key-provider.md).
+[ADR 0016](../adr/0016-vpn-native-key-provider.md) после 1.0.
+Для управления готовым движком действует [ADR 0018](../adr/0018-vpn-engine-control.md).
 
 Полная статусная модель — в [docs/README.md](../README.md). Обязательное
 правило для всех файлов раздела:
