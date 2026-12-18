@@ -191,18 +191,7 @@ impl WifiTarget {
         {
             return Err(Failure::ServiceUnavailable);
         }
-        let settings = Proxy::new(
-            bus,
-            owner.as_str(),
-            "/org/freedesktop/NetworkManager/Settings",
-            "org.freedesktop.NetworkManager.Settings",
-        )
-        .await
-        .map_err(unavailable)?;
-        let profile: OwnedObjectPath = settings
-            .call("GetConnectionByUuid", &(uuid,))
-            .await
-            .map_err(unavailable)?;
+        let profile: OwnedObjectPath = Self::connection_by_uuid(bus, &owner, uuid).await?;
         let interface = Self::interface(bus, &owner, &device)
             .await
             .map_err(unavailable)?;
@@ -238,8 +227,40 @@ impl WifiTarget {
         Ok(value.downcast_ref::<&str>()?.to_owned())
     }
 
+    /// Resolve `uuid` through the pinned NM owner's Settings object. The
+    /// returned path is the profile the UUID is currently bound to; callers
+    /// compare it against the path captured at Prepare and never retarget.
+    async fn connection_by_uuid(
+        bus: &Connection,
+        owner: &OwnedUniqueName,
+        uuid: &str,
+    ) -> Result<OwnedObjectPath, Failure> {
+        let unavailable = |_| Failure::ServiceUnavailable;
+        let settings = Proxy::new(
+            bus,
+            owner.as_str(),
+            "/org/freedesktop/NetworkManager/Settings",
+            "org.freedesktop.NetworkManager.Settings",
+        )
+        .await
+        .map_err(unavailable)?;
+        settings
+            .call("GetConnectionByUuid", &(uuid,))
+            .await
+            .map_err(unavailable)
+    }
+
     pub(super) async fn verify(&self) -> Result<(), Failure> {
         let unavailable = |_| Failure::ServiceUnavailable;
+        // The immutable UUID binding (ADR 0014): the UUID must still resolve,
+        // through the pinned NM owner, to the exact profile path captured at
+        // Prepare. A failed lookup or a rebinding to another path refuses the
+        // disclosure as Unavailable; the resolved path is never retargeted.
+        let bound: OwnedObjectPath =
+            Self::connection_by_uuid(&self.bus, &self.owner, self.uuid.as_str()).await?;
+        if bound != self.profile {
+            return Err(Failure::ServiceUnavailable);
+        }
         let profile = Proxy::new(
             &self.bus,
             self.owner.as_str(),

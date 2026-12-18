@@ -298,16 +298,22 @@ struct Gate {
     flags: Mutex<Flags>,
     settings: AtomicUsize,
     lookups: AtomicUsize,
+    remap: AtomicBool,
+    lookup_fail: AtomicBool,
 }
 
 struct Manager(Arc<Gate>);
 
 #[interface(name = "org.freedesktop.NetworkManager.Settings")]
 impl Manager {
-    fn get_connection_by_uuid(&self, uuid: &str) -> OwnedObjectPath {
+    async fn get_connection_by_uuid(&self, uuid: &str) -> Result<OwnedObjectPath, zbus::fdo::Error> {
         assert_eq!(uuid, UUID);
         self.0.lookups.fetch_add(1, SeqCst);
-        PROFILE.try_into().unwrap()
+        if self.0.lookup_fail.load(SeqCst) {
+            return Err(zbus::fdo::Error::Failed(String::new()));
+        }
+        let path = if self.0.remap.load(SeqCst) { PROFILE_OTHER } else { PROFILE };
+        Ok(path.try_into().unwrap())
     }
 }
 
@@ -518,6 +524,10 @@ async fn setup_with_async(
         .at(PROFILE, Profile(gate.clone()))
         .await
         .unwrap();
+    nm.object_server()
+        .at(PROFILE_OTHER, Profile(gate.clone()))
+        .await
+        .unwrap();
     nm.object_server().at(DEVICE, Device).await.unwrap();
     let provider_uid = rustix::process::geteuid().as_raw();
     let dir = tempfile::Builder::new()
@@ -572,6 +582,10 @@ async fn setup_with(
         .unwrap();
     nm.object_server()
         .at(PROFILE, Profile(gate.clone()))
+        .await
+        .unwrap();
+    nm.object_server()
+        .at(PROFILE_OTHER, Profile(gate.clone()))
         .await
         .unwrap();
     nm.object_server().at(DEVICE, Device).await.unwrap();
@@ -699,6 +713,97 @@ async fn psk_flags_change_after_prepare_blocks_disclosure() {
     owner.apply(slot, "connect").await.unwrap();
     assert!(f.access.read());
     assert_eq!(f.count.load(SeqCst), 1);
+}
+
+/// After Prepare the UUID must remain bound to the exact profile path
+/// captured at resolve: remapping the UUID to another path on the pinned NM
+/// owner refuses Apply as Unavailable. The original profile stays readable
+/// with its settings content unchanged, so the refusal comes from the
+/// immutable binding check, before the settings are read again. No
+/// credential is read, no recipient runs, the slot is consumed so the replay
+/// is Denied, and restoring the mapping permits a fresh operation.
+#[tokio::test]
+async fn uuid_rebound_to_another_path_after_prepare_refuses_disclosure_without_retarget() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let (recipient, _entered, block, dropped) = blocked_recipient(count.clone());
+    let f = setup_with_async(count, recipient).await;
+    let owner = Client::new(&f.daemon, &f.broker).await;
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    assert_eq!(f.gate.lookups.load(SeqCst), 2);
+    assert_eq!(f.gate.settings.load(SeqCst), 1);
+    f.access.reset();
+    // The original profile stays readable and its settings content unchanged:
+    // only the UUID -> path binding is remapped to another path.
+    f.gate.remap.store(true, SeqCst);
+    let reply =
+        tokio::time::timeout(Duration::from_secs(5), owner.apply(slot, "connect")).await.unwrap();
+    expect_error(reply, UNAVAILABLE);
+    assert_eq!(
+        f.gate.lookups.load(SeqCst),
+        3,
+        "verify did not re-resolve the UUID through the pinned owner"
+    );
+    assert_eq!(
+        f.gate.settings.load(SeqCst),
+        1,
+        "the remap refusal did not happen before the settings read"
+    );
+    assert!(!f.access.read(), "rebinding the UUID read the credential");
+    assert_eq!(f.count.load(SeqCst), 0, "the recipient was called");
+    assert_eq!(dropped.load(SeqCst), 0, "a disclosure future was created");
+    // The rebound path is never retargeted: the slot is consumed, replay is Denied.
+    expect_error(owner.apply(slot, "connect").await, DENIED);
+    block.notify_one();
+    assert_eq!(f.count.load(SeqCst), 0, "a late disclosure followed the refusal");
+    // Restoring the mapping permits a fresh operation.
+    f.gate.remap.store(false, SeqCst);
+    f.access.reset();
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    owner.apply(slot, "connect").await.unwrap();
+    assert_eq!(f.count.load(SeqCst), 1, "the restored binding did not disclose the credential");
+    assert!(f.access.read(), "the restored binding did not read the credential");
+    expect_error(owner.apply(slot, "connect").await, DENIED);
+}
+
+/// After Prepare the UUID lookup itself failing on the pinned NM owner refuses
+/// Apply as Unavailable: the immutable binding cannot be re-verified. No
+/// credential is read, no recipient runs, the slot is consumed so the replay
+/// is Denied, and a restored lookup permits a fresh operation.
+#[tokio::test]
+async fn uuid_lookup_failure_after_prepare_refuses_disclosure_without_retarget() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let (recipient, _entered, block, dropped) = blocked_recipient(count.clone());
+    let f = setup_with_async(count, recipient).await;
+    let owner = Client::new(&f.daemon, &f.broker).await;
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    assert_eq!(f.gate.lookups.load(SeqCst), 2);
+    f.access.reset();
+    // The UUID lookup itself fails on the pinned owner: the binding cannot be
+    // re-verified after Prepare.
+    f.gate.lookup_fail.store(true, SeqCst);
+    let reply =
+        tokio::time::timeout(Duration::from_secs(5), owner.apply(slot, "connect")).await.unwrap();
+    expect_error(reply, UNAVAILABLE);
+    assert_eq!(
+        f.gate.lookups.load(SeqCst),
+        3,
+        "verify did not attempt the UUID lookup through the pinned owner"
+    );
+    assert!(!f.access.read(), "the failed lookup read the credential");
+    assert_eq!(f.count.load(SeqCst), 0, "the recipient was called");
+    assert_eq!(dropped.load(SeqCst), 0, "a disclosure future was created");
+    // The failed lookup consumes the slot: replay is Denied, not Unavailable.
+    expect_error(owner.apply(slot, "connect").await, DENIED);
+    block.notify_one();
+    assert_eq!(f.count.load(SeqCst), 0, "a late disclosure followed the refusal");
+    // A restored lookup permits a fresh operation.
+    f.gate.lookup_fail.store(false, SeqCst);
+    f.access.reset();
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    owner.apply(slot, "connect").await.unwrap();
+    assert_eq!(f.count.load(SeqCst), 1, "the restored lookup did not disclose the credential");
+    assert!(f.access.read(), "the restored lookup did not read the credential");
+    expect_error(owner.apply(slot, "connect").await, DENIED);
 }
 
 #[tokio::test]
@@ -1425,6 +1530,10 @@ async fn setup_with_credential(
         .unwrap();
     nm.object_server()
         .at(PROFILE, Profile(gate.clone()))
+        .await
+        .unwrap();
+    nm.object_server()
+        .at(PROFILE_OTHER, Profile(gate.clone()))
         .await
         .unwrap();
     nm.object_server().at(DEVICE, Device).await.unwrap();
