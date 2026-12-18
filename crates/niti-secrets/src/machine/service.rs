@@ -87,6 +87,33 @@ struct Service(Weak<Table>, Weak<wifi::Current>);
 enum Error {
     Denied(String),
     Unavailable(String),
+    UnsupportedProfile(String),
+}
+
+fn denied() -> Error {
+    Error::Denied(String::new())
+}
+
+fn unavailable() -> Error {
+    Error::Unavailable(String::new())
+}
+
+impl From<wifi::ProfileError> for Error {
+    fn from(error: wifi::ProfileError) -> Self {
+        match error {
+            wifi::ProfileError::UnsupportedProfile => Self::UnsupportedProfile(String::new()),
+            wifi::ProfileError::Unavailable => unavailable(),
+        }
+    }
+}
+
+impl From<Failure> for Error {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::AuthRequired | Failure::Cancelled => denied(),
+            _ => unavailable(),
+        }
+    }
 }
 
 #[interface(name = "org.niti.MachineSecret1")]
@@ -97,7 +124,6 @@ impl Service {
         operation_id: &str,
         #[zbus(header)] header: Header<'_>,
     ) -> Result<(), Error> {
-        let denied = || Error::Denied(String::new());
         let sender = header.sender().ok_or_else(denied)?;
         let ((mut operation, (mut permit, store, provider)), wifi) = {
             let current = self.1.upgrade().ok_or_else(denied)?;
@@ -107,30 +133,30 @@ impl Service {
             let wifi = active.admissions.get(&slot).map(|a| a.pending.clone());
             (entry, wifi)
         };
-        let result = if let Some(pending) = wifi {
+        if let Some(pending) = wifi {
             permit.deadline = Some(pending.deadline);
             let mut revoked = permit.revoked.clone();
             let end = pending.end.clone();
             let recipient = pending.recipient.clone();
             let revoked_probe = permit.revoked.clone();
-            let result = tokio::select! {
+            let outcome = tokio::select! {
                 biased;
-                _ = revoked.changed() => Err(Failure::AuthRequired),
-                _ = end => Err(Failure::AuthRequired),
+                _ = revoked.changed() => Err(denied()),
+                _ = end => Err(denied()),
                 result = async move {
                     // NM ownership before the credential read.
                     pending.target.verify().await?;
                     // Validity probe immediately after the NM ownership verify,
                     // before the blocking credential read is queued.
                     if pending.expired() || revoked_probe.has_changed().unwrap_or(true) {
-                        return Err(Failure::AuthRequired);
+                        return Err(denied());
                     }
                     let prepared = operation.prepare_read(store, permit).await?;
                     // Daemon ownership recheck after the credential read.
                     operation.verify().await?;
                     // Validity probe after the daemon recheck.
                     if pending.expired() || revoked_probe.has_changed().unwrap_or(true) {
-                        return Err(Failure::AuthRequired);
+                        return Err(denied());
                     }
                     prepared.check()?;
                     // Ownership (initiator + NM) unchanged immediately before
@@ -138,34 +164,30 @@ impl Service {
                     // between this recheck, the probes and the disclosure.
                     pending.target.verify().await?;
                     if pending.expired() || revoked_probe.has_changed().unwrap_or(true) {
-                        return Err(Failure::AuthRequired);
+                        return Err(denied());
                     }
                     prepared.check()?;
                     let result = recipient.disclose(&pending.target, prepared.value()).await;
                     // Recipient failure normalizes to Unavailable — sync and
                     // async recipients alike, including a Cancelled provider
                     // result; the handoff finding never becomes Denied.
-                    let result = result.map_err(|_| Failure::ServiceUnavailable);
+                    let result = result.map_err(|_| unavailable());
                     // Post-handoff ownership rechecks.
                     pending.target.verify().await?;
                     operation.verify().await?;
                     // Validity probe after all final verification awaits,
                     // ahead of the final permit check and the success return.
                     if pending.expired() || revoked_probe.has_changed().unwrap_or(true) {
-                        return Err(Failure::AuthRequired);
+                        return Err(denied());
                     }
                     prepared.check()?;
                     result
                 } => result,
             };
             wifi::finish(&self.1, slot);
-            result
+            outcome
         } else {
-            operation.apply(store, permit, provider).await
-        };
-        result.map_err(|failure| match failure {
-            Failure::AuthRequired | Failure::Cancelled => denied(),
-            _ => Error::Unavailable(String::new()),
-        })
+            operation.apply(store, permit, provider).await.map_err(Error::from)
+        }
     }
 }

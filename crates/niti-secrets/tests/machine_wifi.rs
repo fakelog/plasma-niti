@@ -154,8 +154,10 @@ const DEVICE: &str = "/org/freedesktop/NetworkManager/Devices/2";
 const DAEMON: &str = "org.niti.v1";
 const DENIED: &str = "org.niti.MachineSecret1.Error.Denied";
 const UNAVAILABLE: &str = "org.niti.MachineSecret1.Error.Unavailable";
+const UNSUPPORTED_PROFILE: &str = "org.niti.MachineSecret1.Error.UnsupportedProfile";
 const WIFI_DENIED: &str = "org.niti.MachineWifi1.Error.Denied";
 const WIFI_UNAVAILABLE: &str = "org.niti.MachineWifi1.Error.Unavailable";
+const WIFI_UNSUPPORTED_PROFILE: &str = "org.niti.MachineWifi1.Error.UnsupportedProfile";
 const BUSY: &str = "org.niti.MachineWifi1.Error.Busy";
 const TTL: u64 = 60_000;
 const MARKER: [u8; 16] = [7; 16];
@@ -300,6 +302,8 @@ struct Gate {
     lookups: AtomicUsize,
     remap: AtomicBool,
     lookup_fail: AtomicBool,
+    connection: Mutex<HashMap<String, zbus::OwnedVariant>>,
+    section_from_snapshot: Mutex<Option<(&'static str, usize)>>,
 }
 
 struct Manager(Arc<Gate>);
@@ -322,7 +326,7 @@ struct Profile(Arc<Gate>);
 #[interface(name = "org.freedesktop.NetworkManager.Settings.Connection")]
 impl Profile {
     async fn get_settings(&self) -> HashMap<String, HashMap<String, zbus::OwnedVariant>> {
-        self.0.settings.fetch_add(1, SeqCst);
+        let snapshot = self.0.settings.fetch_add(1, SeqCst) + 1;
         if self.0.hold.swap(false, SeqCst) {
             self.0.entered.notify_one();
             self.0.resume.notified().await;
@@ -373,20 +377,23 @@ impl Profile {
                 );
             }
         }
-        HashMap::from([
-            (
-                "connection".into(),
-                HashMap::from([
-                    ("uuid".into(), text(uuid)),
-                    ("type".into(), text(kind)),
-                ]),
-            ),
+        let mut connection: HashMap<String, zbus::OwnedVariant> =
+            HashMap::from([("uuid".into(), text(uuid)), ("type".into(), text(kind))]);
+        connection.extend(self.0.connection.lock().unwrap().clone());
+        let mut settings = HashMap::from([
+            ("connection".into(), connection),
             (
                 "802-11-wireless".into(),
                 HashMap::from([("ssid".into(), zbus::OwnedVariant::try_from(ssid).unwrap())]),
             ),
             ("802-11-wireless-security".into(), security),
-        ])
+        ]);
+        if let Some((section, first)) = *self.0.section_from_snapshot.lock().unwrap() {
+            if snapshot >= first {
+                settings.insert(section.into(), HashMap::new());
+            }
+        }
+        settings
     }
 }
 
@@ -667,6 +674,110 @@ async fn invalid_identities_and_profiles_do_not_read_credentials() {
     f.gate.changed.store(true, SeqCst);
     expect_error(owner.apply(slot, "connect").await, UNAVAILABLE);
     expect_error(owner.apply(slot, "connect").await, DENIED);
+    assert!(!f.access.read());
+    assert_eq!(f.count.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn prepare_rejects_dependent_or_ambiguous_wifi_profiles_without_a_slot() {
+    let f = setup().await;
+    let owner = Client::new(&f.daemon, &f.broker).await;
+    let empty = zbus::OwnedVariant::from(zbus::Str::from(""));
+    let mut secondaries = zbus::Array::new(&zbus::Signature::from_bytes(b"s").unwrap());
+    secondaries.append(zbus::Variant::from(zbus::Str::from(UUID))).unwrap();
+    for (key, value) in [
+        ("controller", empty.clone()),
+        ("master", empty.clone()),
+        ("port-type", empty.clone()),
+        ("slave-type", empty.clone()),
+        ("secondaries", empty),
+        ("secondaries", zbus::OwnedVariant::try_from(secondaries).unwrap()),
+        ("secondaries", empty_array(b"o")),
+        ("secondaries", empty_array(b"y")),
+        ("autoconnect-ports", 1i32.into()),
+        ("autoconnect-slaves", 1i32.into()),
+        ("autoconnect-ports", (-2i32).into()),
+        ("autoconnect-slaves", 0u32.into()),
+        ("autoconnect-ports", false.into()),
+    ] {
+        *f.gate.connection.lock().unwrap() = HashMap::from([(key.into(), value)]);
+        expect_error(owner.prepare(b"Lab").await, WIFI_UNSUPPORTED_PROFILE);
+    }
+    *f.gate.connection.lock().unwrap() = HashMap::from([
+        ("autoconnect-ports".into(), (-1i32).into()),
+        ("autoconnect-slaves".into(), 0i32.into()),
+    ]);
+    expect_error(owner.prepare(b"Lab").await, WIFI_UNSUPPORTED_PROFILE);
+    f.gate.connection.lock().unwrap().clear();
+    for section in [
+        "bridge", "bond", "team", "vrf", "ovs-bridge", "bridge-port",
+        "bond-port", "team-port", "ovs-port", "ovs-interface",
+    ] {
+        *f.gate.section_from_snapshot.lock().unwrap() = Some((section, 1));
+        expect_error(owner.prepare(b"Lab").await, WIFI_UNSUPPORTED_PROFILE);
+    }
+    *f.gate.section_from_snapshot.lock().unwrap() = None;
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    owner.cancel(slot, "connect").await.unwrap();
+    assert!(!f.access.read());
+    assert_eq!(f.count.load(SeqCst), 0);
+}
+
+fn empty_array(element: &[u8]) -> zbus::OwnedVariant {
+    let array = zbus::Array::new(&zbus::Signature::from_bytes(element).unwrap());
+    zbus::OwnedVariant::try_from(array).unwrap()
+}
+
+#[tokio::test]
+async fn standalone_wifi_allows_empty_secondaries_and_consistent_port_defaults() {
+    let f = setup().await;
+    let owner = Client::new(&f.daemon, &f.broker).await;
+    for mode in [-1i32, 0] {
+        *f.gate.connection.lock().unwrap() = HashMap::from([
+            ("autoconnect".into(), true.into()),
+            ("secondaries".into(), empty_array(b"s")),
+            ("autoconnect-ports".into(), mode.into()),
+            ("autoconnect-slaves".into(), mode.into()),
+        ]);
+        let slot = owner.prepare(b"Lab").await.unwrap();
+        owner.cancel(slot, "connect").await.unwrap();
+    }
+    f.gate.connection.lock().unwrap().remove("autoconnect-ports");
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    assert!(!f.access.read());
+    owner.apply(slot, "connect").await.unwrap();
+    expect_error(owner.apply(slot, "connect").await, DENIED);
+    assert!(f.access.read());
+    assert_eq!(f.count.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn apply_rejects_topology_drift_at_each_snapshot_and_consumes_the_slot() {
+    // GetSettings: Prepare, then Apply before read, before disclosure and after handoff.
+    for (snapshot, read, calls) in [(2, false, 0), (3, true, 0), (4, true, 1)] {
+        let f = setup().await;
+        let owner = Client::new(&f.daemon, &f.broker).await;
+        *f.gate.section_from_snapshot.lock().unwrap() = Some(("bridge-port", snapshot));
+        let slot = owner.prepare(b"Lab").await.unwrap();
+        expect_error(owner.apply(slot, "connect").await, UNSUPPORTED_PROFILE);
+        *f.gate.section_from_snapshot.lock().unwrap() = None;
+        expect_error(owner.apply(slot, "connect").await, DENIED);
+        assert_eq!(f.access.read(), read);
+        assert_eq!(f.count.load(SeqCst), calls);
+    }
+}
+
+#[tokio::test]
+async fn interface_mismatch_is_unavailable_not_unsupported_topology() {
+    let f = setup().await;
+    let owner = Client::new(&f.daemon, &f.broker).await;
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    f.gate.connection.lock().unwrap().insert(
+        "interface-name".into(),
+        zbus::OwnedVariant::from(zbus::Str::from("wlan1")),
+    );
+    expect_error(owner.apply(slot, "connect").await, UNAVAILABLE);
+    expect_error(owner.prepare(b"Lab").await, WIFI_UNAVAILABLE);
     assert!(!f.access.read());
     assert_eq!(f.count.load(SeqCst), 0);
 }

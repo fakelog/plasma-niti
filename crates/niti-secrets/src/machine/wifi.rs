@@ -28,6 +28,50 @@ const WIFI: &str = "802-11-wireless";
 const SECURITY: &str = "802-11-wireless-security";
 const NOT_SAVED: u32 = 2;
 
+type Settings = HashMap<String, HashMap<String, OwnedVariant>>;
+
+pub(super) enum ProfileError {
+    UnsupportedProfile,
+    Unavailable,
+}
+
+fn standalone(data: &Settings) -> bool {
+    let field = |key: &str| data.get("connection")?.get(key);
+    if ["controller", "master", "port-type", "slave-type"]
+        .iter()
+        .any(|key| field(key).is_some())
+        || [
+            "bridge", "bond", "team", "vrf", "ovs-bridge", "bridge-port",
+            "bond-port", "team-port", "ovs-port", "ovs-interface",
+        ]
+        .iter()
+        .any(|&group| data.contains_key(group))
+    {
+        return false;
+    }
+    if let Some(value) = field("secondaries") {
+        // Empty arrays have no elements from which to infer the wire type.
+        if value.value_signature().to_string() != "as"
+            || !Vec::<String>::try_from(value.clone()).is_ok_and(|items| items.is_empty())
+        {
+            return false;
+        }
+    }
+    let mut policy = None;
+    for key in ["autoconnect-ports", "autoconnect-slaves"] {
+        if let Some(value) = field(key) {
+            let Ok(mode @ (-1 | 0)) = value.downcast_ref::<i32>() else {
+                return false;
+            };
+            if value.value_signature().to_string() != "i" || policy.is_some_and(|old| old != mode) {
+                return false;
+            }
+            policy = Some(mode);
+        }
+    }
+    true
+}
+
 /// A machine Wi-Fi recipient. The handoff future is lifetime-bound to the
 /// prepared value and the target reference it observes, so neither borrow
 /// outlives the disclosure future that runs inside Apply's biased select.
@@ -191,7 +235,9 @@ impl WifiTarget {
         {
             return Err(Failure::ServiceUnavailable);
         }
-        let profile: OwnedObjectPath = Self::connection_by_uuid(bus, &owner, uuid).await?;
+        let profile = Self::connection_by_uuid(bus, &owner, uuid)
+            .await
+            .map_err(unavailable)?;
         let interface = Self::interface(bus, &owner, &device)
             .await
             .map_err(unavailable)?;
@@ -234,32 +280,24 @@ impl WifiTarget {
         bus: &Connection,
         owner: &OwnedUniqueName,
         uuid: &str,
-    ) -> Result<OwnedObjectPath, Failure> {
-        let unavailable = |_| Failure::ServiceUnavailable;
+    ) -> zbus::Result<OwnedObjectPath> {
         let settings = Proxy::new(
             bus,
             owner.as_str(),
             "/org/freedesktop/NetworkManager/Settings",
             "org.freedesktop.NetworkManager.Settings",
         )
-        .await
-        .map_err(unavailable)?;
-        settings
-            .call("GetConnectionByUuid", &(uuid,))
-            .await
-            .map_err(unavailable)
+        .await?;
+        settings.call("GetConnectionByUuid", &(uuid,)).await
     }
 
-    pub(super) async fn verify(&self) -> Result<(), Failure> {
-        let unavailable = |_| Failure::ServiceUnavailable;
-        // The immutable UUID binding (ADR 0014): the UUID must still resolve,
-        // through the pinned NM owner, to the exact profile path captured at
-        // Prepare. A failed lookup or a rebinding to another path refuses the
-        // disclosure as Unavailable; the resolved path is never retargeted.
-        let bound: OwnedObjectPath =
-            Self::connection_by_uuid(&self.bus, &self.owner, self.uuid.as_str()).await?;
+    pub(super) async fn verify(&self) -> Result<(), ProfileError> {
+        let unavailable = |_| ProfileError::Unavailable;
+        let bound = Self::connection_by_uuid(&self.bus, &self.owner, &self.uuid)
+            .await
+            .map_err(unavailable)?;
         if bound != self.profile {
-            return Err(Failure::ServiceUnavailable);
+            return Err(ProfileError::Unavailable);
         }
         let profile = Proxy::new(
             &self.bus,
@@ -269,17 +307,17 @@ impl WifiTarget {
         )
         .await
         .map_err(unavailable)?;
-        let data: HashMap<String, HashMap<String, OwnedVariant>> = profile
-            .call("GetSettings", &())
-            .await
-            .map_err(unavailable)?;
+        let data: Settings = profile.call("GetSettings", &()).await.map_err(unavailable)?;
+        if !standalone(&data) {
+            return Err(ProfileError::UnsupportedProfile);
+        }
         let field = |group: &str, key: &str| data.get(group)?.get(key);
         let text = |group: &str, key: &str| field(group, key)?.downcast_ref::<&str>().ok();
         if let Some(value) = field("connection", "interface-name") {
             match value.downcast_ref::<&str>() {
                 Ok("") => {}
                 Ok(name) if name == self.interface => {}
-                _ => return Err(Failure::ServiceUnavailable),
+                _ => return Err(ProfileError::Unavailable),
             }
         }
         let dbus = DBusProxy::new(&self.bus).await.map_err(unavailable)?;
@@ -303,7 +341,7 @@ impl WifiTarget {
                 .as_ref()
                 != Some(&self.owner)
         {
-            return Err(Failure::ServiceUnavailable);
+            return Err(ProfileError::Unavailable);
         }
         Ok(())
     }
@@ -354,6 +392,7 @@ enum Error {
     Denied(String),
     Busy(String),
     Unavailable(String),
+    UnsupportedProfile(String),
 }
 
 fn denied() -> Error {
@@ -362,6 +401,15 @@ fn denied() -> Error {
 
 fn unavailable() -> Error {
     Error::Unavailable(String::new())
+}
+
+impl From<ProfileError> for Error {
+    fn from(error: ProfileError) -> Self {
+        match error {
+            ProfileError::UnsupportedProfile => Self::UnsupportedProfile(String::new()),
+            ProfileError::Unavailable => unavailable(),
+        }
+    }
 }
 
 impl Broker {
@@ -561,7 +609,7 @@ impl Wifi {
             .shared();
             let end_race = end.clone();
             let validate = async {
-                target.verify().await.map_err(|_| unavailable())?;
+                target.verify().await?;
                 let (_, operation) = self.authorize(&header, operation_id).await?;
                 tokio::task::spawn_blocking(move || {
                     store
