@@ -544,6 +544,35 @@ lifecycle, которые провайдер реально реализует (
 игнорируются. Перед выполнением демон заново проверяет владельца,
 доступность и разрешение (§8); снимок не резервирует провайдера.
 
+<a id="vpn-external-key"></a>
+
+5.6. **Машинный IKEv2 с внешним ключом (целевое, [M5](https://linear.app/medusium/issue/MED-54)).**
+По [ADR 0016](../adr/0016-vpn-native-key-provider.md) возможность относится
+к проверенной связке VPN-движка, его штатного модуля и провайдера ключа.
+Она не выводится из наличия VICI, каталога или поддержки `MachineKeys1`.
+Без подтверждённых изоляции, отзыва и аудита связка недоступна. До реализации
+нужно описать, как клиент узнаёт о поддержке этой возможности с учётом
+версионирования (§2) и совместимости (§§5.1–5.4). Снимок сетевых провайдеров
+из §5.5 сам по себе не подтверждает доступ к ключу. Существующий
+профиль не переводится на новый способ доступа по совпадению `cert_id`.
+
+Для профиля с явно выбранным способом доступа клиент указывает ссылки
+`cert_id` и, если требуется, `ca_id`. Модуль, путь, URI токена и PIN
+клиент не задаёт. Перед запуском движка Niti проверяет полномочия инициатора,
+машинный контур, [актуальность сертификата в Sfera](SFERA.md#целевая-интеграция-с-niti)
+и совместимость связки. Провайдер отдельно проверяет право изолированного
+движка использовать ровно один назначенный неэкспортируемый ключ для этой
+операции. Подпись выполняется без GUI и пользовательского сеанса.
+`Secret.AuthorizeSecret` для этой подписи не используется.
+
+При отзыве Niti блокирует новые допуски и инициирует завершение активного
+туннеля с откатом только его изменений. Отзыв подтверждается лишь при
+исключённом повторном использовании прав, включая повторную аутентификацию
+и перезапуск ([M7](https://linear.app/medusium/issue/MED-28)). При неизвестном
+исходе новый допуск запрещён до сверки. [Отказ](ERRORS.md#vpn-external-key)
+не разрешает повтор через брокер, файл, другой ключ или личный контур.
+Применяется [общий порядок событий](EVENTS.md#vpn-external-key).
+
 ## 6. Запрос состояния vs событие; отмена
 
 6.1. **Событие — факт изменения; авторитетное состояние — запрос к State
@@ -840,7 +869,7 @@ stateDiagram-v2
     Disconnected --> Validating : ConnectProfile/ConnectLink/ConnectWifi (operation_id)
     Validating --> PreparingCredentials : профиль и политики приняты
     Validating --> Disconnected : reason=cancelled|failed (одно событие ConnectionStateChanged, EVENTS §3)
-    PreparingCredentials --> StartingProvider : разрешённые ключи/секреты через Secret.AuthorizeSecret
+    PreparingCredentials --> StartingProvider : проверен допуск по выбранному способу аутентификации
     PreparingCredentials --> Disconnected : reason=cancelled|failed (rollback; одно событие §3)
     StartingProvider --> Connecting : автозапуск движка по capabilities
     StartingProvider --> Disconnected : reason=cancelled|failed (rollback; одно событие §3)
@@ -848,7 +877,7 @@ stateDiagram-v2
     Connecting --> Disconnected : reason=cancelled|failed (rollback; одно событие §3)
     ApplyingNetworkPolicy --> Connected : маршруты, DNS, проверка
     ApplyingNetworkPolicy --> Disconnected : reason=cancelled|failed (rollback; одно событие §3)
-    Connected --> Disconnected : "DisconnectProfile/DisconnectLink/DisconnectWifi (reason=requested|lost; одно событие §3)"
+    Connected --> Disconnected : "Отключение, потеря связи или отзыв допуска IKEv2 (requested, lost или failed)"
     Disconnected --> Disconnected : "CancelOperation на завершённой операции — accepted=false, события нет"
     note right of Disconnected : Каждый переход → ровно один ConnectionStateChanged (EVENTS §3). Disconnected/Cancelled/Failed — значения state/reason, не сигналы.
 

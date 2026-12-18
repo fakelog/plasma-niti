@@ -431,8 +431,9 @@ Polkit, tracing/journald, Qt6/QML/Kirigami для Plasma.
   `systemctl --user restart plasma-plasmashell.service` (M0 UI).
 - Требование цели (остаётся): демон — не один root-процесс — выполнено в M1
   формой (непривилегированный `niti-daemon` + привилегированный
-  `niti-system-agent` с UID-авторизацией, без pkexec); Credential Broker —
-  целевая часть (M3/M5). Целевые юниты за пределами M1 (`niti-daemon` как unit
+  `niti-system-agent` с UID-авторизацией, без pkexec). Брокеры Sfera
+  остаются в поставке независимо от целевого пути VPN по
+  [ADR 0016](../adr/0016-vpn-native-key-provider.md). Целевые юниты за пределами M1 (`niti-daemon` как unit
   уже есть; прочие — `/run/niti/providers`, пользовательские юниты M2+) — по
   воротам этапов. Предлагаемый машинный контур (MED-126) не входит в M1/M3 как принятая
   поставка: `niti-secret.service` + `sysusers.d/niti-secret.conf` — строка
@@ -690,6 +691,10 @@ python3 -B -m unittest discover -s tests -p test_package_removal.py
   демона, а не исполнителя, и проверкой исполнителя не является
   ([приёмка M3](../README.md#linear),
   [ADR 0009](../adr/0009-system-trust-store-provider.md)).
+- **M5 — внешний ключ машинного IKEv2.** В подготовленном дереве проверить
+  состав и версии штатных модулей для заявленной возможности. Пакет не
+  выдаёт движку доступ к каталогам Sfera или ко всему токену. Наличие модуля
+  не подтверждает ограничение прав, отзыв и аудит по [ADR 0016](../adr/0016-vpn-native-key-provider.md).
 - **M3/M5 — снятие старых grants.** В дереве пакета не остаётся polkit-действий
   и точек входа для уже выведенных групп: сертификатов и доверия после M3,
   VPN после M5. Проверка состава пакета дополняет проверку операций на

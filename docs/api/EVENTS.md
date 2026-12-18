@@ -69,7 +69,7 @@ Connecting → ApplyingNetworkPolicy → Connected
 |:--|:--|:--|
 | `Disconnected` | нет соединения; исходное и конечное | `Validating` (connect); повторная отмена не создаёт переход |
 | `Validating` | профиль и политики приняты к проверке | `PreparingCredentials` / `Disconnected` (отказ, rollback) |
-| `PreparingCredentials` | разрешённые ключи и секреты через брокер (ADR 0004/0005) | `StartingProvider` / `Disconnected` (отказ, rollback) |
+| `PreparingCredentials` | проверка допуска по выбранному способу аутентификации (ADR 0004/0005/0016) | `StartingProvider` / `Disconnected` (отказ, rollback) |
 | `StartingProvider` | автозапуск движка по capabilities | `Connecting` / `Disconnected` (отказ, rollback) |
 | `Connecting` | туннель/линк поднимается | `ApplyingNetworkPolicy` / `Disconnected` (отказ, rollback) |
 | `ApplyingNetworkPolicy` | маршруты, DNS, проверка | `Connected` / `Disconnected` (отказ, rollback) |
@@ -89,6 +89,16 @@ error=<имя из ERRORS.md §2>)` без секретов (§6). Никако�
 2.4. **`Connected` не является промежуточным.** Отмена из `Connected` не
 определена; применяется `DisconnectProfile`/`DisconnectLink` (PUBLIC_API.md §6.2),
 результат — `Disconnected` (идемпотентно, §7.1).
+
+<a id="vpn-external-key"></a>
+
+2.5. **Отзыв допуска машинного IKEv2 с внешним ключом (цель [M5](PUBLIC_API.md#vpn-external-key)).**
+До `Connected` отказ обрабатывается по §2.3. После `Connected` отзыв
+инициирует отключение. Когда завершение туннеля и откат его изменений
+подтверждены, публикуется единственный переход в `Disconnected` с
+`reason=failed` и [ошибкой операции](ERRORS.md#vpn-external-key).
+Отзыв не является клиентской отменой. Повторная сверка не создаёт
+второго перехода. Сигнал не подтверждает сам по себе отзыв прав у провайдера.
 
 ## 3. Сигналы
 
@@ -290,10 +300,10 @@ ERRORS §2>)`. Отдельного события или имени «ошиб�
 stateDiagram-v2
     direction LR
     [*] --> Disconnected
-    Disconnected --> Validating : ConnectProfile/ConnectLink (operation_id)
+    Disconnected --> Validating : ConnectProfile/ConnectLink/ConnectWifi (operation_id)
     Validating --> PreparingCredentials : профиль и политики приняты
     Validating --> Disconnected : reason=cancelled или failed (одно событие §3)
-    PreparingCredentials --> StartingProvider : ключи через Secret.AuthorizeSecret
+    PreparingCredentials --> StartingProvider : проверен допуск по выбранному способу аутентификации
     PreparingCredentials --> Disconnected : reason=cancelled или failed (rollback; одно событие)
     StartingProvider --> Connecting : движок по capabilities
     StartingProvider --> Disconnected : reason=cancelled или failed (rollback; одно событие)
@@ -301,7 +311,7 @@ stateDiagram-v2
     Connecting --> Disconnected : reason=cancelled или failed (rollback; одно событие)
     ApplyingNetworkPolicy --> Connected : маршруты, DNS, проверка
     ApplyingNetworkPolicy --> Disconnected : reason=cancelled или failed (rollback; одно событие)
-    Connected --> Disconnected : DisconnectProfile/DisconnectLink (reason=requested или lost; одно событие)
+    Connected --> Disconnected : "Отключение, потеря связи или отзыв допуска IKEv2 (requested, lost или failed)"
     Disconnected --> Disconnected : "CancelOperation на завершённой операции — accepted=false, события нет"
 
     note right of Disconnected : Каждый переход → ровно один ConnectionStateChanged (§3). Disconnected / Cancelled / Failed — значения `state`/`reason`, не сигналы.

@@ -126,6 +126,12 @@ ID сеанса указываются как `null`, если их нельзя
 [ADR 0005](../adr/0005-credential-and-secret-separation.md) ·
 [ADR 0010](../adr/0010-sfera-credential-service.md).
 
+Привязка и разрешения этого раздела действуют только для операций
+`MachineKeys1`. Ни чтение сертификата, ни успешный `GetBinding` или `Sign`
+не дают VPN-движку доступа к внешнему ключу. Для [целевого сценария M5](SFERA.md#целевая-интеграция-с-niti)
+по [ADR 0016](../adr/0016-vpn-native-key-provider.md) провайдер проверяет
+отдельное разрешение. Внутренние файлы привязок Sfera движку недоступны.
+
 На системной шине тот же сервис `ru.medusa.sfera.MachineCertificates1`
 публикует отдельный объект `/ru/medusa/sfera/MachineKeys1` с интерфейсом
 `ru.medusa.sfera.MachineKeys1`. Четыре метода каталога не меняются.

@@ -30,9 +30,11 @@ flowchart TD
   PM["Profile Manager<br/>профиль → ссылка на credential id"]
   PE["Policy Engine<br/>желаемое vs фактическое"]
   PR["Provider Registry / Lifecycle Manager<br/>capabilities, автозапуск, изоляция"]
+  CAT["Каталог Sfera<br/>открытый сертификат по cert_id"]
   CB["Credential Broker Sfera<br/>авторизация операций с ключами"]
   KP["Провайдер сертификатов и ключей Sfera"]
   PF["Провайдер Niti (Network / VPN / Routing / DNS)"]
+  EXT["Внешний провайдер ключа<br/>проверка допуска и подпись"]
   SYS["Linux System Layer<br/>ядро, XFRM, TUN/TAP, Netlink, systemd, systemd-resolved, Polkit"]
 
   C -->|"запрос (D-Bus, версия контракта)"| API
@@ -42,9 +44,11 @@ flowchart TD
   D --> PM
   D --> PE
   D --> PR
-  D -->|"сертификат и операция с ключом через API Sfera"| CB
+  D -->|"проверка сертификата при подключении"| CAT
+  D -->|"операция брокера (ADR 0010)"| CB
   CB -->|"операция у провайдера"| KP
   D -->|"контракт провайдера (ADR 0003)"| PF
+  PF -->|"только машинный IKEv2 через штатный модуль (ADR 0016)"| EXT
   PF -->|"нативный API (VICI / Netlink / systemd / ...)"| SYS
   SYS -->|"фактическое состояние/события"| PF
   PF -->|"событие контракта (не poll)"| D
@@ -61,8 +65,9 @@ flowchart TD
    (`zbus_polkit` в `crates/niti-daemon/src/authorization.rs`); 12 действий в
    `polkit/org.niti.v1.policy`, чтения без polkit. Групповая гранулярность
    pkexec остаётся переходной для M0 helper-пути (CURRENT.md#transition звено 6).
-3. **Секрет не проходит через daemon**: Credential Broker выдаёт
-   криптографическую операцию над ключом, не сам ключ (ADR 0005). Секрет контура
+3. **Секрет не проходит через daemon**. Брокер возвращает результат
+   операции (ADR 0005). В сценарии §2 по ADR 0016 подпись получает сам
+   VPN-движок от внешнего провайдера. Секрет контура
    (User/System) остаётся в Secret-провайдере. M1: агент принимает только
    команды без секретных полей (отклон до обработчика), события не несут
    секретов; полный брокер — целевой (M3/M4).
@@ -76,7 +81,7 @@ flowchart TD
 flowchart TD
   Start(("Начало: Disconnected"))
   V["Validating<br/>профиль и политики (Policy Engine)"]
-  PC["Preparing credentials<br/>разрешённые ключи и секреты (Credential Broker)"]
+  PC["Preparing credentials<br/>проверка ссылок и допуска к операции"]
   SP["Starting provider<br/>автозапуск движка (Lifecycle Manager)"]
   CN["Connecting"]
   AP["Applying network policy<br/>маршруты, DNS, проверка (Routing/DNS Framework)"]
@@ -99,15 +104,26 @@ flowchart TD
   SP -->|"error"| E
   CN -->|"error"| E
   AP -->|"error"| E
+  X -->|"rollback изменений"| Start
   E -->|"rollback изменений"| Start
 ```
 
 Из промежуточных состояний (Validating, Preparing credentials, Starting
 provider, Connecting, Applying network policy) возможны cancel, error и
 rollback. Провайдер сообщает capabilities; Niti формирует UI (TARGET.md §5.1).
-Это целевой конечный автомат; в текущем устройстве реализована только часть
-(`vpn connect/disconnect` через `swanctl --initiate/--terminate`, без общего
-автомата и rollback) — переходный слой ([CURRENT.md#transition](CURRENT.md#transition)).
+
+**Машинный IKEv2 с внешним ключом** ([ADR 0016](../adr/0016-vpn-native-key-provider.md),
+[M5](https://linear.app/medusium/issue/MED-4)). В `Preparing credentials`
+Niti проверяет доступность и актуальность выбранного сертификата через
+каталог Sfera. Отказ завершает подготовку до запуска движка. В `Connecting`
+штатный модуль движка вызывает разрешённую операцию у внешнего провайдера
+без обращения к брокеру Sfera за подписью. Эти два пути использования
+ключей на схеме §1 не служат запасными вариантами друг для друга.
+При отзыве Niti блокирует новый допуск и инициирует завершение уже
+открытого туннеля с проверкой отката только его сетевых изменений.
+
+Общий автомат для профилей в объёме M1 описан в [TARGET.md](TARGET.md) §5.1.
+Управление через `swanctl` остаётся [переходным](CURRENT.md#transition).
 
 ## 3. Целевой поток: импорт сертификата (Credential Framework)
 
