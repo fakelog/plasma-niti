@@ -178,9 +178,7 @@ Item {
                 modeText = i18n("Full tunnel");
             }
 
-            const diagnostics = (root.plasmoidItem
-                                 && root.plasmoidItem.vpnDiagnosticsProfileId === profile.id)
-                ? (root.plasmoidItem.vpnDiagnosticsEntries || []) : [];
+            const selected = root.plasmoidItem && root.plasmoidItem.vpnDiagnosticsProfileId === profile.id;
 
             targetList.push({
                 key: "vpn_" + profile.id,
@@ -204,9 +202,8 @@ Item {
                 vpnId: profile.id,
                 vpnBusy: isBusy,
                 vpnCanToggle: profileJob.stateKnown(profile, vpnStatesKnown) && !root.plasmoidItem.vpnBusy,
-                vpnDiagnostics: diagnostics,
-                vpnDiagnosticsLoading: Boolean(root.plasmoidItem && root.plasmoidItem.vpnDiagnosticsLoading
-                                               && root.plasmoidItem.vpnDiagnosticsProfileId === profile.id),
+                vpnDiagnostics: selected ? root.plasmoidItem.vpnDiagnosticsEntries : [],
+                vpnDiagnosticsStatus: selected ? root.plasmoidItem.vpnDiagnosticsStatus : "",
                 statusText: profileJob.stateText(vpnSas, profile, vpnStatesKnown,
                     i18n("Connected"), i18n("Not connected"), i18n("State unknown"))
             });
@@ -267,7 +264,7 @@ Item {
         function onVpnDiagnosticsEntriesChanged() {
             root.updateConnectionsModel()
         }
-        function onVpnDiagnosticsLoadingChanged() {
+        function onVpnDiagnosticsStatusChanged() {
             root.updateConnectionsModel()
         }
         function onVpnDiagnosticsProfileIdChanged() {
@@ -423,7 +420,7 @@ Item {
                         vpnBusy: model.vpnBusy,
                         vpnCanToggle: model.vpnCanToggle,
                         vpnDiagnostics: model.vpnDiagnostics,
-                        vpnDiagnosticsLoading: model.vpnDiagnosticsLoading
+                        vpnDiagnosticsStatus: model.vpnDiagnosticsStatus
                     })
 
                     onConnectRequested: (type, name, password) => {

@@ -421,7 +421,7 @@ PlasmaExtras.ExpandableListItem {
 
                 PlasmaComponents3.BusyIndicator {
                     Layout.alignment: Qt.AlignHCenter
-                    running: Boolean(root.itemData.vpnDiagnosticsLoading)
+                    running: root.itemData.vpnDiagnosticsStatus === "loading"
                     visible: running
                     implicitHeight: Kirigami.Units.iconSizes.small
                     implicitWidth: Kirigami.Units.iconSizes.small
@@ -429,9 +429,17 @@ PlasmaExtras.ExpandableListItem {
 
                 PlasmaComponents3.Label {
                     Layout.fillWidth: true
-                    visible: !root.itemData.vpnDiagnosticsLoading
-                             && (!root.itemData.vpnDiagnostics || root.itemData.vpnDiagnostics.length === 0)
-                    text: i18n("No log entries for this profile.")
+                    visible: root.itemData.vpnDiagnosticsStatus !== "loading" && root.itemData.vpnDiagnosticsStatus !== "ready"
+                    text: {
+                             switch (root.itemData.vpnDiagnosticsStatus) {
+                             case "empty": return i18n("No log entries for this profile.")
+                             case "noOperation": return i18n("No VPN operation was confirmed in this session.")
+                             case "absent": return i18n("The VPN operation or profile was not found.")
+                             case "denied": return i18n("Access to VPN diagnostics was denied.")
+                             case "unavailable": return i18n("VPN diagnostics are unavailable.")
+                             default: return i18n("Events have not been loaded.")
+                             }
+                    }
                     color: Kirigami.Theme.disabledTextColor
                     font.pointSize: Kirigami.Theme.smallFont.pointSize
                     wrapMode: Text.WordWrap
@@ -445,7 +453,7 @@ PlasmaExtras.ExpandableListItem {
                         spacing: Kirigami.Units.smallSpacing
 
                         PlasmaComponents3.Label {
-                            text: modelData.ts || ""
+                            text: Number(modelData.ts) > 0 ? new Date(Number(modelData.ts) / 1000).toLocaleTimeString() : ""
                             font.family: "monospace"
                             font.pointSize: Kirigami.Theme.smallFont.pointSize * 0.9
                             color: Kirigami.Theme.disabledTextColor

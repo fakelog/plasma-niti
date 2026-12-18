@@ -28,6 +28,7 @@ class NitiClient : public QObject
     Q_PROPERTY(QString pendingProfile READ pendingProfile NOTIFY vpnBusyChanged)
     Q_PROPERTY(QVariantList vpnDiagnostics READ vpnDiagnostics NOTIFY diagnosticsChanged)
     Q_PROPERTY(bool vpnDiagnosticsLoading READ vpnDiagnosticsLoading NOTIFY diagnosticsChanged)
+    Q_PROPERTY(QString vpnDiagnosticsStatus READ vpnDiagnosticsStatus NOTIFY diagnosticsChanged)
     Q_PROPERTY(QString diagnosticsProfile READ diagnosticsProfile NOTIFY diagnosticsChanged)
 
 public:
@@ -52,7 +53,8 @@ public:
     bool vpnBusy() const { return !m_pending.isEmpty(); }
     QString pendingProfile() const { return m_pending; }
     QVariantList vpnDiagnostics() const { return m_diagnostics; }
-    bool vpnDiagnosticsLoading() const { return m_diagnosticsLoading; }
+    bool vpnDiagnosticsLoading() const { return m_diagnosticsStatus == "loading"; }
+    QString vpnDiagnosticsStatus() const { return m_diagnosticsStatus; }
     QString diagnosticsProfile() const { return m_diagnosticsProfile; }
 
     Q_INVOKABLE void start();
@@ -102,6 +104,7 @@ private:
     void reloadLegacy();
     void reloadCertificates();
     void mergeVpn();
+    bool isLegacyProfile(const QString &id) const;
     void forgetProfile(const QString &id);
     void finishProfileWrite(const QString &error);
     void writeProfile(const QString &method, const QString &id, const QVariantMap &profile = {},
@@ -127,7 +130,8 @@ private:
     bool m_wifiReady = false, m_actionPending = false, m_radioChanging = false;
     bool m_ownerAvailable = true, m_discovered = false, m_discovering = false, m_profilesPending = false;
     bool m_profilesLoaded = false, m_linksLoaded = false, m_certsLoaded = false;
-    bool m_diagnosticsLoading = false;
+    QHash<QString, QString> m_operations;
+    QString m_diagnosticsStatus;
     quint64 m_profileRev = 0, m_linkRev = 0, m_certRev = 0, m_diagRev = 0;
     quint64 m_ownerRev = 0, m_legacyRev = 0, m_writeRev = 0;
     quint64 m_statusRev = 0, m_scanRev = 0, m_actionRev = 0, m_radioRev = 0;

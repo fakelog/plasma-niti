@@ -93,7 +93,7 @@ PlasmoidItem {
     readonly property var vpnCertificates: ({personal: client.personalCerts, ca: client.caCerts})
     readonly property var vpnDiagnosticsEntries: client.vpnDiagnostics
     readonly property string vpnDiagnosticsProfileId: String(client.diagnosticsProfile)
-    readonly property bool vpnDiagnosticsLoading: client.vpnDiagnosticsLoading
+    readonly property string vpnDiagnosticsStatus: client.vpnDiagnosticsStatus
     readonly property string vpnStatusError: String(client.vpnError)
     readonly property string vpnPendingProfileId: String(client.pendingProfile)
     readonly property int vpnEstablishedCount: profileJob.establishedCount(vpnProfiles, vpnSas, vpnStatesKnown)

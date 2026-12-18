@@ -732,10 +732,10 @@ Kirigami.Page {
         readonly property var authorities: client.caCerts
         readonly property bool diagnosticsRequested: selectedId.length > 0 && client.diagnosticsProfile === selectedId
         readonly property var diagnostics: diagnosticsRequested ? client.vpnDiagnostics : []
+        readonly property string diagnosticsStatus: diagnosticsRequested ? client.vpnDiagnosticsStatus : ""
         readonly property bool statesKnown: client.vpnStatesKnown
         readonly property bool serviceKnown: service.active !== undefined
         readonly property bool serviceActive: service.active === true
-        readonly property bool diagnosticsLoading: diagnosticsRequested && client.vpnDiagnosticsLoading
         readonly property string errorDetail: client.vpnError || service.error || ""
         readonly property bool errorVisible: errorDetail.length > 0
         readonly property bool statusLoaded: client.vpnStatusLoaded
@@ -799,15 +799,16 @@ Kirigami.Page {
             case "1":
             case "2":
             case "3":
+            case "error":
                 return Kirigami.Theme.negativeTextColor;
             case "4":
+            case "warning":
                 return Kirigami.Theme.neutralTextColor;
             default:
                 return Kirigami.Theme.textColor;
             }
         }
 
-        // journalctl reports __REALTIME_TIMESTAMP in microseconds since the epoch.
         function formatEntryTime(ts) {
             const micros = Number(ts || 0);
             if (!isFinite(micros) || micros <= 0) {
@@ -1217,14 +1218,20 @@ Kirigami.Page {
 
                         QQC2.Label {
                             Layout.fillWidth: true
-                            visible: vpnPane.diagnostics.length === 0 || vpnPane.diagnosticsLoading
+                            visible: vpnPane.diagnosticsStatus !== "ready"
                             wrapMode: Text.WordWrap
                             color: Kirigami.Theme.disabledTextColor
-                            text: vpnPane.diagnosticsLoading
-                                ? i18n("Loading events…")
-                                : vpnPane.diagnosticsRequested
-                                    ? i18n("No events were reported for this profile.")
-                                    : i18n("Events have not been loaded.")
+                            text: {
+                                switch (vpnPane.diagnosticsStatus) {
+                                case "loading": return i18n("Loading events…")
+                                case "empty": return i18n("No events were reported for this profile.")
+                                case "noOperation": return i18n("No VPN operation was confirmed in this session.")
+                                case "absent": return i18n("The VPN operation or profile was not found.")
+                                case "denied": return i18n("Access to VPN diagnostics was denied.")
+                                case "unavailable": return i18n("VPN diagnostics are unavailable.")
+                                default: return i18n("Events have not been loaded.")
+                                }
+                            }
                         }
 
                         Repeater {

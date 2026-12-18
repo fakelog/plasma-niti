@@ -28,6 +28,10 @@ public:
     QString profileId = "office";
     QString credentialPrefix = "id-";
     QVariantMap lastWrite;
+    QString operation, initiator, diagnosticsError;
+    bool mismatch = false;
+    int diagnostics = 0;
+    QList<QVariantMap> entries;
     QString introspect(const QString &) const override { return {}; }
     bool handleMessage(const QDBusMessage &msg, const QDBusConnection &bus) override
     {
@@ -59,8 +63,19 @@ public:
                 lastWrite = qdbus_cast<QVariantMap>(msg.arguments().first());
             if (deny)
                 return bus.send(msg.createErrorReply("org.niti.error.AuthRequired", "refused"));
+            initiator = msg.service();
+            operation = msg.arguments().last().toString();
             return bus.send(msg.createReply(QVariant::fromValue(
-                QVariantMap{{"operation_id", msg.arguments().last()}})));
+                QVariantMap{{"operation_id", mismatch ? QString("other") : operation}})));
+        } else if (msg.interface() == service + ".Diagnostics" && msg.member() == "GetEntries") {
+            ++diagnostics;
+            if (msg.signature() != "su" || !msg.arguments().last().toUInt()
+                    || initiator.isEmpty() || msg.service() != initiator || operation.isEmpty()
+                    || msg.arguments().first().toString() != operation)
+                return bus.send(msg.createErrorReply("org.niti.error.InvalidArg", "wrong request"));
+            if (!diagnosticsError.isEmpty())
+                return bus.send(msg.createErrorReply(diagnosticsError, "provider detail"));
+            rows = entries;
         } else {
             return false;
         }
@@ -76,6 +91,8 @@ public:
     bool delayDiscovery = false;
     Discovery completeDiscovery;
     Rows completeRead, completeLinks, completePersonal, completeCa;
+    Rows completeDiagnostics;
+    QString requestedOperation;
     Result completeWrite;
     QVariantMap saved;
 
@@ -125,7 +142,12 @@ public:
         if (delayWrites)
             completeWrite = done;
         else
-            done(method == "DeleteProfile" ? "org.niti.error.AuthRequired" : QString{});
+            done(QString::number(writes), method == "DeleteProfile" ? "org.niti.error.AuthRequired" : QString{});
+    }
+    void getEntries(const QString &operation, Rows done) override
+    {
+        requestedOperation = operation;
+        completeDiagnostics = std::move(done);
     }
 };
 
@@ -266,10 +288,10 @@ private Q_SLOTS:
         QVERIFY(client.vpnBusy());
         const auto staleWrite = api->completeWrite;
         QVERIFY(staleWrite);
+        client.loadVpnDiagnostics("legacy");
         api->delayProfiles = api->delayReads = true;
         client.refreshVpn();
         client.refreshCertificates();
-        client.loadVpnDiagnostics("legacy");
         QCOMPARE(replies["vpn_status"].size(), 1);
         QCOMPARE(replies["vpn_diagnostics"].size(), 1);
         const auto staleLegacy = replies["vpn_status"].takeFirst();
@@ -309,7 +331,7 @@ private Q_SLOTS:
         QCOMPARE(adapterCalls, requestsBeforeOrphanEdit);
         const auto savedBeforeStale = saved.count();
         client.saveVpnProfile({{"id", ""}, {"name", "Current"}}, {});
-        staleWrite({});
+        staleWrite("old", {});
         pendingRead({QVariantMap{{"id", "stale"}}}, {});
         api->completeLinks({}, "org.niti.error.Failed");
         api->completePersonal({}, "org.niti.error.Failed");
@@ -325,7 +347,7 @@ private Q_SLOTS:
         QVERIFY(client.vpnSas().isEmpty());
         QVERIFY(client.vpnStatesKnown() && client.certificatesLoaded());
         QVERIFY(api->completeWrite);
-        api->completeWrite({});
+        api->completeWrite("new", {});
         QVERIFY(saved.last().first().toBool());
 
         client.scanWifi();
@@ -470,7 +492,7 @@ private Q_SLOTS:
         client.deleteVpnProfile("office");
         QVERIFY(api->completeWrite);
         api->hasProfile = false;
-        api->completeWrite({});
+        api->completeWrite("deleted", {});
         QVERIFY(!client.vpnBusy());
         QVERIFY(client.vpnSas().isEmpty());
 
@@ -522,6 +544,142 @@ private Q_SLOTS:
         QCOMPARE(daemon.versions, 1);
         QCOMPARE(daemon.capabilities, 1);
         QCOMPARE(daemon.writes, 0);
+    }
+
+    void staleDiagnostics()
+    {
+        auto *api = new Stub;
+        NitiClient client(api, {});
+        client.m_adapter = [](const QStringList &args, NitiClient::Reply done, const QByteArray &) {
+            if (args.first() == "network_status")
+                done(networkSnapshot, {});
+            else if (args.first() == "vpn_status")
+                done(vpnSnapshot, {});
+            else
+                QFAIL("Unexpected transitional adapter request");
+        };
+        client.start();
+        api->delayWrites = true;
+        client.connectVpn("office");
+        QVERIFY(api->completeWrite);
+        client.loadVpnDiagnostics("office");
+        QCOMPARE(client.vpnDiagnosticsStatus(), "noOperation");
+        QSignalSpy changes(&client, &NitiClient::diagnosticsChanged);
+        std::exchange(api->completeWrite, {})("1", {});
+        QVERIFY(client.vpnDiagnosticsStatus().isEmpty());
+        QCOMPARE(changes.count(), 1);
+        QVERIFY(!api->completeDiagnostics);
+        client.loadVpnDiagnostics("office");
+        QCOMPARE(api->requestedOperation, "1");
+        auto first = std::exchange(api->completeDiagnostics, {});
+        QVERIFY(first);
+        client.disconnectVpn("office");
+        QVERIFY(api->completeWrite);
+        client.loadVpnDiagnostics("unknown");
+        std::exchange(api->completeWrite, {})("2", {});
+        QCOMPARE(client.diagnosticsProfile(), "unknown");
+        QCOMPARE(client.vpnDiagnosticsStatus(), "absent");
+        client.loadVpnDiagnostics("office");
+        QCOMPARE(api->requestedOperation, "2");
+        first({}, "org.niti.error.AuthRequired");
+        QVERIFY(client.vpnDiagnosticsLoading());
+        QVERIFY(api->completeDiagnostics);
+        client.loadVpnDiagnostics("unknown");
+        api->completeDiagnostics({QVariantMap{{"message", "Connected"}}}, {});
+        QVERIFY(client.vpnDiagnostics().isEmpty());
+        QCOMPARE(client.diagnosticsProfile(), "unknown");
+        QCOMPARE(client.vpnDiagnosticsStatus(), "absent");
+
+        client.loadVpnDiagnostics("office");
+        auto old = std::exchange(api->completeDiagnostics, {});
+        QVERIFY(old);
+        api->hasProfile = false;
+        Q_EMIT api->profilesChanged();
+        api->hasProfile = true;
+        Q_EMIT api->profilesChanged();
+        old({QVariantMap{{"message", "Connected"}}}, {});
+        QVERIFY(client.vpnDiagnostics().isEmpty());
+        client.loadVpnDiagnostics("office");
+        QCOMPARE(client.vpnDiagnosticsStatus(), "noOperation");
+        QVERIFY(!api->completeDiagnostics);
+    }
+
+    void vpnDiagnostics()
+    {
+        const auto address = privateBusAddress();
+        QVERIFY(!address.isEmpty());
+        auto bus = QDBusConnection::connectToBus(QString::fromUtf8(address), "diagnostics-client");
+        auto server = QDBusConnection::connectToBus(QString::fromUtf8(address), "diagnostics-daemon");
+        Daemon daemon;
+        QVERIFY(server.registerVirtualObject(path, &daemon));
+        QVERIFY(server.registerService(service));
+        NitiClient client(new NitiDbus(bus), {});
+        client.m_adapter = [](const QStringList &args, NitiClient::Reply done, const QByteArray &) {
+            if (args.first() == "network_status")
+                done(networkSnapshot, {});
+            else if (args.first() == "vpn_status")
+                done(vpnSnapshot, {});
+            else
+                QFAIL("Managed diagnostics reached the transitional adapter");
+        };
+        client.start();
+        QTRY_VERIFY(client.vpnStatusLoaded());
+        auto signal = QDBusMessage::createSignal(path, service + ".Connection", "ConnectionStateChanged");
+        signal << QVariantMap{{"profile_id", "office"}, {"state", "Connected"}, {"operation_id", "other"}};
+        daemon.connected = true;
+        QVERIFY(server.send(signal));
+        QTRY_COMPARE(client.vpnSas().value(0).toMap()["state"].toString(), "ESTABLISHED");
+        const auto status = [&] { return client.vpnDiagnosticsStatus(); };
+        client.loadVpnDiagnostics("office");
+        QCOMPARE(status(), "noOperation");
+        QCOMPARE(daemon.diagnostics, 0);
+
+        client.connectVpn("office");
+        QTRY_VERIFY(!client.vpnBusy());
+        const QVariantMap entry{{"ts", 1000000ULL}, {"level", "info"}, {"message", "Connected"}};
+        daemon.entries = {entry};
+        client.loadVpnDiagnostics("office");
+        QTRY_COMPARE(status(), "ready");
+        QCOMPARE(client.vpnDiagnostics(), QVariantList{entry});
+        QCOMPARE(daemon.diagnostics, 1);
+
+        daemon.entries.clear();
+        client.loadVpnDiagnostics("office");
+        QTRY_COMPARE(status(), "empty");
+        QVERIFY(client.vpnDiagnostics().isEmpty());
+        for (const auto &[error, expected] : QList<QPair<QString, QString>>{
+                 {"AuthRequired", "denied"}, {"NotFound", "absent"}, {"ServiceUnavailable", "unavailable"}}) {
+            daemon.diagnosticsError = "org.niti.error." + error;
+            client.loadVpnDiagnostics("office");
+            QTRY_COMPARE(status(), expected);
+            QVERIFY(client.vpnDiagnostics().isEmpty());
+        }
+        daemon.diagnosticsError.clear();
+        daemon.entries = {entry, QVariantMap{{"ts", 2000000ULL}, {"level", "info"}, {"message", "provider detail"}}};
+        client.loadVpnDiagnostics("office");
+        QTRY_VERIFY(!client.vpnDiagnosticsLoading());
+        QCOMPARE(status(), "unavailable");
+        QVERIFY(client.vpnDiagnostics().isEmpty());
+        QCOMPARE(daemon.diagnostics, 6);
+
+        daemon.mismatch = true;
+        client.disconnectVpn("office");
+        QTRY_VERIFY(!client.vpnBusy());
+        client.loadVpnDiagnostics("office");
+        QCOMPARE(status(), "noOperation");
+        daemon.mismatch = false;
+        client.disconnectVpn("office");
+        QTRY_VERIFY(!client.vpnBusy());
+        daemon.entries.clear();
+        client.loadVpnDiagnostics("office");
+        QTRY_COMPARE(status(), "empty");
+        QCOMPARE(daemon.diagnostics, 7);
+        QVERIFY(server.unregisterService(service));
+        QTRY_VERIFY(!client.vpnStatusLoaded());
+        QVERIFY(server.registerService(service));
+        QTRY_VERIFY(client.vpnStatusLoaded());
+        client.loadVpnDiagnostics("office");
+        QCOMPARE(status(), "noOperation");
     }
 
     void subscriptions()

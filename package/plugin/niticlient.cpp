@@ -52,8 +52,11 @@ NitiClient::NitiClient(NitiApi *api, const QString &script, QObject *parent)
         if (!id.isEmpty()) {
             if (deleted)
                 forgetProfile(id);
-            else
+            else {
                 m_nonLegacyIds.insert(id);
+                if (m_diagnosticsProfile == id && !m_managedIds.contains(id))
+                    loadVpnDiagnostics({});
+            }
         }
         reloadProfiles();
         reloadLinks();
@@ -83,9 +86,10 @@ NitiClient::NitiClient(NitiApi *api, const QString &script, QObject *parent)
         m_service.clear();
         m_legacyProfiles.clear();
         m_legacySas.clear();
+        m_operations.clear();
+        loadVpnDiagnostics({});
         mergeVpn();
         Q_EMIT certificatesChanged();
-        loadVpnDiagnostics({});
         if (vpnBusy())
             finishProfileWrite(unavailable);
         else if (!available)
@@ -458,6 +462,8 @@ void NitiClient::reloadLegacy()
 
 void NitiClient::mergeVpn()
 {
+    const bool wasManaged = m_managedIds.contains(m_diagnosticsProfile);
+    const bool pendingManaged = m_managedIds.contains(m_pending);
     m_managedIds.clear();
     m_profiles = m_managed;
     m_sas.clear();
@@ -465,6 +471,12 @@ void NitiClient::mergeVpn()
         m_managedIds.insert(profile.toMap().value("id").toString());
     // The helper may still report these IDs after deletion or owner replacement.
     m_nonLegacyIds.unite(m_managedIds);
+    m_operations.removeIf([this](const auto &item) { return !m_managedIds.contains(item.key()); });
+    if (!m_diagnosticsProfile.isEmpty()
+            && (wasManaged ? !m_managedIds.contains(m_diagnosticsProfile) : !isLegacyProfile(m_diagnosticsProfile)))
+        loadVpnDiagnostics({});
+    if (pendingManaged && !m_managedIds.contains(m_pending) && m_pendingMethod != "DeleteProfile")
+        finishProfileWrite(m_profilesLoaded ? notFound : unavailable);
     for (const auto &item : m_links) {
         const auto link = item.toMap();
         const auto id = link.value("profile_id").toString();
@@ -492,6 +504,7 @@ void NitiClient::mergeVpn()
 void NitiClient::forgetProfile(const QString &id)
 {
     m_nonLegacyIds.insert(id);
+    m_operations.remove(id);
     m_managed.removeIf([&id](const QVariant &row) { return row.toMap().value("id") == id; });
     m_links.removeIf([&id](const QVariant &row) { return row.toMap().value("profile_id").toString() == id; });
     if (m_diagnosticsProfile == id)
@@ -585,6 +598,13 @@ void NitiClient::finishProfileWrite(const QString &error)
         Q_EMIT vpnSaveFinished(error.isEmpty(), id);
 }
 
+bool NitiClient::isLegacyProfile(const QString &id) const
+{
+    return m_profilesLoaded && m_legacyLoaded && !m_nonLegacyIds.contains(id)
+        && std::any_of(m_legacyProfiles.cbegin(), m_legacyProfiles.cend(),
+                       [&id](const QVariant &row) { return row.toMap().value("id") == id; });
+}
+
 void NitiClient::writeProfile(const QString &method, const QString &id, const QVariantMap &profile, bool creating)
 {
     const bool save = method == "SaveProfile";
@@ -597,8 +617,7 @@ void NitiClient::writeProfile(const QString &method, const QString &id, const QV
             Q_EMIT vpnSaveFinished(false, id);
         return;
     }
-    const bool legacy = !m_nonLegacyIds.contains(id) && std::any_of(m_legacyProfiles.cbegin(),
-        m_legacyProfiles.cend(), [&id](const QVariant &row) { return row.toMap().value("id") == id; });
+    const bool legacy = isLegacyProfile(id);
     if (!creating && !managed && !legacy) {
         vpnFailure(notFound);
         if (save)
@@ -616,13 +635,21 @@ void NitiClient::writeProfile(const QString &method, const QString &id, const QV
     m_pending = id;
     m_pendingMethod = method;
     const auto rev = ++m_writeRev;
+    m_operations.remove(id);
+    if (m_diagnosticsProfile == id)
+        loadVpnDiagnostics({});
     Q_EMIT vpnBusyChanged();
     if (rev != m_writeRev)
         return;
-    auto done = [this, id, method, legacy, rev](const QString &error) {
+    auto done = [this, id, method, legacy, toggle, rev](const QString &operation, const QString &error) {
         if (rev != m_writeRev)
             return;
         if (error.isEmpty()) {
+            if (toggle && !legacy && m_managedIds.contains(id) && !operation.isEmpty()) {
+                m_operations.insert(id, operation);
+                if (m_diagnosticsProfile == id && m_diagnosticsStatus == "noOperation")
+                    loadVpnDiagnostics({});
+            }
             if (method == "DeleteProfile" && (legacy || m_managedIds.contains(id))) {
                 forgetProfile(id);
                 if (!legacy) {
@@ -644,7 +671,7 @@ void NitiClient::writeProfile(const QString &method, const QString &id, const QV
         body.remove("profile_id");
         body["id"] = id;
         run(save ? QStringList{"vpn_" + verb} : QStringList{"vpn_" + verb, id},
-            [done](QVariantMap, QString error) { done(error); },
+            [done](QVariantMap, QString error) { done({}, error); },
             save ? QJsonDocument::fromVariant(body).toJson(QJsonDocument::Compact) : QByteArray{});
         return;
     }
@@ -663,17 +690,41 @@ void NitiClient::loadVpnDiagnostics(const QString &id)
     const auto rev = ++m_diagRev;
     m_diagnostics.clear();
     m_diagnosticsProfile = id;
-    m_diagnosticsLoading = m_discovered && !id.isEmpty();
+    const auto operation = m_operations.value(id);
+    const bool managed = m_managedIds.contains(id);
+    if (id.isEmpty())
+        m_diagnosticsStatus.clear();
+    else if (!m_profilesLoaded || m_profilesPending)
+        m_diagnosticsStatus = "unavailable";
+    else if (managed && operation.isEmpty())
+        m_diagnosticsStatus = "noOperation";
+    else if (!managed && !isLegacyProfile(id))
+        m_diagnosticsStatus = m_legacyLoaded ? "absent" : "unavailable";
+    else
+        m_diagnosticsStatus = "loading";
     Q_EMIT diagnosticsChanged();
-    if (!m_diagnosticsLoading)
+    if (rev != m_diagRev || !vpnDiagnosticsLoading())
         return;
-    run({"vpn_diagnostics", id}, [this, rev](QVariantMap result, QString error) {
+    auto done = [this, rev](QVariantList entries, QString error) {
         if (rev != m_diagRev)
             return;
-        m_diagnosticsLoading = false;
-        if (!error.isEmpty())
-            vpnFailure(error);
-        m_diagnostics = result.value("entries").toList();
+        if (error.isEmpty()) {
+            m_diagnostics = std::move(entries);
+            m_diagnosticsStatus = m_diagnostics.isEmpty() ? "empty" : "ready";
+        } else if (error == "org.niti.error.AuthRequired" || error == "org.freedesktop.DBus.Error.AccessDenied"
+                   || error == "auth_required")
+            m_diagnosticsStatus = "denied";
+        else if (error == notFound || error == "not_found")
+            m_diagnosticsStatus = "absent";
+        else
+            m_diagnosticsStatus = "unavailable";
         Q_EMIT diagnosticsChanged();
+    };
+    if (managed) {
+        m_api->getEntries(operation, done);
+        return;
+    }
+    run({"vpn_diagnostics", id}, [done](QVariantMap result, QString error) {
+        done(result.value("entries").toList(), error);
     });
 }

@@ -19,6 +19,20 @@ const QString busDriver = QStringLiteral("org.freedesktop.DBus");
 const QString noOwner = QStringLiteral("org.freedesktop.DBus.Error.NameHasNoOwner");
 const QString unknownService = QStringLiteral("org.freedesktop.DBus.Error.ServiceUnknown");
 
+bool validDiagnostic(const QVariantMap &row)
+{
+    static const QMap<QString, QString> levels{
+        {"Validating", "info"}, {"PreparingCredentials", "info"}, {"StartingProvider", "info"},
+        {"Connecting", "info"}, {"ApplyingNetworkPolicy", "info"}, {"Connected", "info"},
+        {"Disconnected", "info"}, {"Cancelled", "info"}, {"Failed", "error"}, {"Lost", "warning"}
+    };
+    const auto message = row.value("message");
+    const auto level = row.value("level");
+    return row.size() == 3 && row.value("ts").typeId() == QMetaType::ULongLong
+        && message.typeId() == QMetaType::QString && level.typeId() == QMetaType::QString
+        && !level.toString().isEmpty() && levels.value(message.toString()) == level.toString();
+}
+
 QVariantMap dictionary(const QDBusMessage &message)
 {
     return message.signature() == "a{sv}"
@@ -220,11 +234,13 @@ void NitiDbus::list(const QString &interface, const QString &method, const QVari
         const auto rows = qdbus_cast<QList<QVariantMap>>(reply.arguments().first());
         QVariantList result;
         for (auto row : rows) {
-            if (row.value(key).typeId() != QMetaType::QString || row.value(key).toString().isEmpty()) {
+            if (key.isEmpty() ? !validDiagnostic(row)
+                              : row.value(key).typeId() != QMetaType::QString || row.value(key).toString().isEmpty()) {
                 done({}, invalid);
                 return;
             }
-            row["id"] = row.value(key);
+            if (!key.isEmpty())
+                row["id"] = row.value(key);
             result.append(row);
         }
         done(result, {});
@@ -246,13 +262,20 @@ void NitiDbus::listCredentials(const QString &kind, Rows done)
     list(service + ".Credential", "ListCredentials", {kind}, "credential_id", done);
 }
 
+void NitiDbus::getEntries(const QString &operation, Rows done)
+{
+    list(service + ".Diagnostics", "GetEntries", {operation, 200u}, {}, done);
+}
+
 void NitiDbus::writeProfile(const QString &method, const QVariant &payload, Result done)
 {
     const auto token = QUuid::createUuid().toString(QUuid::WithoutBraces);
     call(m_owner, service + ".Profile", method, {payload, token}, [done, token](const QDBusMessage &reply, QString error) {
-        if (error.isEmpty() && (reply.signature() != "a{sv}" ||
-            qdbus_cast<QVariantMap>(reply.arguments().first()).value("operation_id").toString() != token))
-            error = invalid;
-        done(error);
+        if (error.isEmpty()) {
+            const auto operation = dictionary(reply).value("operation_id");
+            if (operation.typeId() != QMetaType::QString || operation.toString() != token)
+                error = invalid;
+        }
+        done(error.isEmpty() ? token : QString{}, error);
     });
 }

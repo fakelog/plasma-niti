@@ -13,13 +13,14 @@ class NitiApi : public QObject
 public:
     using QObject::QObject;
     using Rows = std::function<void(QVariantList, QString)>;
-    using Result = std::function<void(QString)>;
+    using Result = std::function<void(QString operation, QString error)>;
     using Discovery = std::function<void(QStringList, QString)>;
 
     virtual void discover(Discovery done) = 0;
     virtual void listProfiles(Rows done) = 0;
     virtual void listLinks(Rows done) = 0;
     virtual void listCredentials(const QString &kind, Rows done) = 0;
+    virtual void getEntries(const QString &operation, Rows done) = 0;
     virtual void writeProfile(const QString &method, const QVariant &payload, Result done) = 0;
 
 Q_SIGNALS:
@@ -40,6 +41,7 @@ public:
     void listProfiles(Rows done) override;
     void listLinks(Rows done) override;
     void listCredentials(const QString &kind, Rows done) override;
+    void getEntries(const QString &operation, Rows done) override;
     void writeProfile(const QString &method, const QVariant &payload, Result done) override;
 
 private Q_SLOTS:
