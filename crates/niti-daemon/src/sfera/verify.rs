@@ -36,24 +36,29 @@ fn with_key(der: &[u8], check: impl FnOnce(NonNull<c_void>) -> bool) -> bool {
     }
 }
 
+fn digest_matches(der: &[u8], id: &str) -> bool {
+    let mut digest = [0u8; 32];
+    // SHA256 writes exactly 32 bytes into caller-owned storage.
+    unsafe {
+        if SHA256(der.as_ptr(), der.len(), digest.as_mut_ptr()).is_null() {
+            return false;
+        }
+    }
+    let hex = digest.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    id.strip_prefix("sha256:") == Some(&hex)
+}
+
+pub(super) fn certificate(der: &[u8], id: &str) -> bool {
+    with_key(der, |_| digest_matches(der, id))
+}
+
 pub(super) fn matches(der: &[u8], id: &str, scheme: Scheme) -> bool {
     let algorithm = match scheme {
         Scheme::RsaPkcs1Sha256 => c"RSA",
         Scheme::EcdsaSha256 => c"EC",
     };
-    with_key(der, |key| {
-        let mut digest = [0u8; 32];
-        // SHA256 writes exactly 32 bytes into caller-owned storage.
-        unsafe {
-            if EVP_PKEY_is_a(key.as_ptr(), algorithm.as_ptr()) != 1
-                || SHA256(der.as_ptr(), der.len(), digest.as_mut_ptr()).is_null()
-            {
-                return false;
-            }
-        }
-        let hex = digest.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        id.strip_prefix("sha256:") == Some(&hex)
-    })
+    with_key(der, |key| unsafe { EVP_PKEY_is_a(key.as_ptr(), algorithm.as_ptr()) == 1 }
+        && digest_matches(der, id))
 }
 
 pub(super) fn signature(der: &[u8], message: &[u8], signature: &[u8]) -> bool {

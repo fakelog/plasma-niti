@@ -77,6 +77,68 @@ impl From<zbus::Error> for Error {
     }
 }
 
+struct PinnedOwner {
+    name: WellKnownName<'static>,
+    owner: zbus::names::OwnedUniqueName,
+    changes: zbus::fdo::NameOwnerChangedStream,
+}
+
+impl PinnedOwner {
+    async fn stable(&mut self, connection: &Connection) -> bool {
+        let bus = match DBusProxy::new(connection).await {
+            Ok(bus) => bus,
+            Err(_) => return false,
+        };
+        bus.get_name_owner(self.name.clone().into()).await.ok().as_ref() == Some(&self.owner)
+            && self.changes.next().now_or_never().is_none()
+    }
+}
+
+fn valid_der(der: &[u8], id: &str, scheme: Option<Scheme>) -> bool {
+    match scheme {
+        Some(scheme) => verify::matches(der, id, scheme),
+        None => verify::certificate(der, id),
+    }
+}
+
+async fn get_certificate(
+    connection: &Connection,
+    id: &str,
+    scheme: Option<Scheme>,
+) -> Result<(Vec<u8>, PinnedOwner), Error> {
+    let bus = DBusProxy::new(connection).await?;
+    let name = WellKnownName::try_from(SERVICE).map_err(|_| Error::Failed)?;
+    let unavailable = |_| Error::ServiceUnavailable;
+    if !bus.name_has_owner(name.clone().into()).await.map_err(unavailable)? {
+        bus.start_service_by_name(name.clone(), 0).await.map_err(unavailable)?;
+    }
+    let changes = bus.receive_name_owner_changed_with_args(&[(0, SERVICE)]).await?;
+    let owner = bus.get_name_owner(name.clone().into()).await.map_err(unavailable)?;
+    let mut pinned = PinnedOwner { name: name.into_owned(), owner: owner.clone(), changes };
+    let reply: Result<Vec<u8>, zbus::Error> = {
+        let catalog = Proxy::new(connection, owner.as_str(), CATALOG, SERVICE).await?;
+        catalog.call("GetCertificate", &(id,)).await
+    };
+    if !pinned.stable(connection).await {
+        return Err(Error::ServiceUnavailable);
+    }
+    let der = reply.map_err(|error| Error::call(error, Error::ServiceUnavailable))?;
+    if !valid_der(&der, id, scheme) {
+        return Err(Error::Failed);
+    }
+    Ok((der, pinned))
+}
+
+/// Read the current open DER certificate through the pinned catalog owner without key use.
+pub async fn lookup(connection: &Connection, cert_id: &CredentialId) -> Result<Vec<u8>, Error> {
+    let id = cert_id.as_str();
+    if !crate::other::is_canonical_credential_id(id) {
+        return Err(Error::InvalidInput);
+    }
+    let (der, _) = get_certificate(connection, id, None).await?;
+    Ok(der)
+}
+
 /// Use the daemon's existing org.niti.v1 connection, never a new system bus peer.
 pub async fn sign(
     connection: &Connection,
@@ -88,20 +150,9 @@ pub async fn sign(
     if !crate::other::is_canonical_credential_id(id) || !(1..=16 * 1024 * 1024).contains(&data.len()) {
         return Err(Error::InvalidInput);
     }
-    let bus = DBusProxy::new(connection).await?;
-    let name = WellKnownName::try_from(SERVICE).map_err(|_| Error::Failed)?;
-    let unavailable = |_| Error::ServiceUnavailable;
-    if !bus.name_has_owner(name.clone().into()).await.map_err(unavailable)? {
-        bus.start_service_by_name(name.clone(), 0).await.map_err(unavailable)?;
-    }
-    let mut changes = bus.receive_name_owner_changed_with_args(&[(0, SERVICE)]).await?;
-    let owner = bus.get_name_owner(name.clone().into()).await.map_err(unavailable)?;
-    let catalog = Proxy::new(connection, owner.as_str(), CATALOG, SERVICE).await?;
+    let (der, mut pinned) = get_certificate(connection, id, Some(scheme)).await?;
+    let owner = pinned.owner.clone();
     let keys = Proxy::new(connection, owner.as_str(), KEYS, INTERFACE).await?;
-    let der: Vec<u8> = catalog.call("GetCertificate", &(id,)).await?;
-    if !verify::matches(&der, id, scheme) {
-        return Err(Error::Failed);
-    }
     let schemes: Vec<String> = keys.call("GetBinding", &(id,)).await?;
     if !schemes.iter().any(|item| item == scheme.name()) {
         return Err(Error::UnsupportedScheme);
@@ -109,15 +160,11 @@ pub async fn sign(
     if schemes.iter().collect::<std::collections::HashSet<_>>().len() != schemes.len() {
         return Err(Error::Failed);
     }
-    if bus.get_name_owner(name.clone().into()).await.map_err(unavailable)? != owner
-        || changes.next().now_or_never().is_some()
-    {
+    if !pinned.stable(connection).await {
         return Err(Error::ServiceUnavailable);
     }
     let reply = keys.call::<_, _, Vec<u8>>("Sign", &(id, scheme.name(), data)).await;
-    if bus.get_name_owner(name.into()).await.ok().as_ref() != Some(&owner)
-        || changes.next().now_or_never().is_some()
-    {
+    if !pinned.stable(connection).await {
         return Err(Error::UnknownOutcome);
     }
     let signature = reply.map_err(|error| Error::call(error, Error::UnknownOutcome))?;
