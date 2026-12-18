@@ -217,4 +217,152 @@ impl StateManager {
         }
         tx.commit().map_err(|_| ApiError::Failed)
     }
+
+    /// Terminate the exact claimed running VPN connect after a proven
+    /// pre-initiation refusal from the `vpn connect` helper: NotFound,
+    /// NotInstalled, or the legacy-sidecar Conflict returned before swanctl
+    /// starts. Other errors remain ambiguous and are refused.
+    pub async fn fail_vpn_connect_uninitiated(
+        &self,
+        link_name: &str,
+        operation_id: &OperationId,
+        failure: ApiError,
+    ) -> Result<ConnectResult> {
+        if !matches!(
+            failure,
+            ApiError::NotFound | ApiError::NotInstalled | ApiError::Conflict
+        ) {
+            return Err(ApiError::InvalidArg);
+        }
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ApiError::Failed)?;
+
+        let link_exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM links WHERE name = ?",
+                params![link_name],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?
+            .is_some();
+        if !link_exists {
+            return Err(ApiError::NotFound);
+        }
+
+        let current: (ConnectionState, Option<String>, Option<String>) = tx
+            .query_row(
+                "SELECT state, operation_id, profile_id FROM connection_states WHERE link_name = ?",
+                params![link_name],
+                |row| {
+                    let state: String = row.get(0)?;
+                    Ok((
+                        state.parse().map_err(|_| rusqlite::Error::InvalidQuery)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?
+            .unwrap_or((ConnectionState::Disconnected, None, None));
+        let (current_state, current_operation_id, profile) = current;
+        let event_profile_id = profile.map(ProfileId::new).transpose().map_err(|_| ApiError::Failed)?;
+
+        let existing: Option<(String, String, String, String, String, Option<String>)> = tx
+            .query_row(
+                "SELECT status, operation_kind, target_type, target_id, payload, error FROM operations WHERE id = ?",
+                params![operation_id.as_str()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+        let Some((status, kind, target_type, target_id, payload, operation_error)) = existing else {
+            return Err(ApiError::NotFound);
+        };
+        if kind != "connect" || target_type != "link" || target_id != link_name {
+            return Err(ApiError::Conflict);
+        }
+        if status == "pruned" {
+            return Err(ApiError::Conflict);
+        }
+        let Some(request) = connect_payload(&payload)? else {
+            return Err(ApiError::Conflict);
+        };
+        if request.get("link_name").and_then(serde_json::Value::as_str) != Some(link_name) {
+            return Err(ApiError::Conflict);
+        }
+        let exact_current = current_operation_id.as_deref() == Some(operation_id.as_str());
+        if status == "cancelled"
+            && exact_current
+            && current_state == ConnectionState::Disconnected
+        {
+            tx.commit().map_err(|_| ApiError::Failed)?;
+            return Ok(ConnectResult {
+                operation_id: operation_id.clone(),
+                state: current_state,
+                changed: false,
+            });
+        }
+        let active = status == "running"
+            && exact_current
+            && current_state == ConnectionState::StartingProvider;
+        if !active {
+            tx.commit().map_err(|_| ApiError::Failed)?;
+            return Ok(ConnectResult {
+                operation_id: operation_id.clone(),
+                state: current_state,
+                changed: false,
+            });
+        }
+        if request.get("dispatch").and_then(serde_json::Value::as_str)
+            != Some("possibly_dispatched")
+        {
+            return Err(ApiError::Conflict);
+        }
+        let cancellation_requested = request
+            .get("cancellation")
+            .and_then(serde_json::Value::as_str)
+            == Some("requested");
+        if cancellation_requested {
+            if operation_error.as_deref() != Some("cleanup_pending") {
+                return Err(ApiError::Conflict);
+            }
+            self.retire_interrupted_connect(
+                &tx,
+                operation_id.as_str(),
+                link_name,
+                event_profile_id,
+                Some(ApiError::Cancelled),
+            )?;
+            tx.commit().map_err(|_| ApiError::Failed)?;
+            return Ok(ConnectResult {
+                operation_id: operation_id.clone(),
+                state: ConnectionState::Disconnected,
+                changed: true,
+            });
+        }
+        if operation_error.is_some() {
+            return Err(ApiError::Conflict);
+        }
+        let result = self.rollback_connect_failed(
+            &tx,
+            link_name,
+            operation_id,
+            failure,
+            event_profile_id,
+        )?;
+        tx.commit().map_err(|_| ApiError::Failed)?;
+        Ok(result)
+    }
 }

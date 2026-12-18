@@ -316,3 +316,266 @@ async fn concurrent_same_profile_preclaim_is_excluded_after_dispatch_cancel() {
         Err(ApiError::Conflict)
     ));
 }
+
+#[tokio::test]
+async fn proven_pre_initiation_failure_retires_exact_claimed_vpn() {
+    for (failure, expected) in [
+        (ApiError::NotFound, "NotFound"),
+        (ApiError::NotInstalled, "NotInstalled"),
+        (ApiError::Conflict, "Conflict"),
+    ] {
+        let (manager, _dir) = create_test_manager().await;
+        let profile = ProfileId::new("corp-preinit".to_owned()).unwrap();
+        let operation = OperationId::from_string(format!("preinit-{expected}"));
+        save_test_profile(&manager, &profile).await;
+        start_provider(&manager, "wlan0", &profile, &operation).await;
+        manager.mark_vpn_connect_dispatched(&operation).await.unwrap();
+        let before = manager.latest_event_id().await.unwrap();
+
+        let result = manager
+            .fail_vpn_connect_uninitiated("wlan0", &operation, failure)
+            .await
+            .unwrap();
+        assert!(result.changed);
+        assert_eq!(result.operation_id.as_str(), operation.as_str());
+        assert_eq!(result.state, ConnectionState::Disconnected);
+        let (status, error, payload) = operation_row(&manager, &operation).await;
+        assert_eq!(status, "completed");
+        assert_eq!(error.as_deref(), Some("failed"));
+        assert_eq!(payload["profile_id"], "corp-preinit");
+        let (state, reason, error_code) = link_state(&manager, "wlan0").await;
+        assert_eq!(state, "Disconnected");
+        assert_eq!(reason, "failed");
+        assert_eq!(error_code, failure.code());
+        let events = connection_state_events_since(&manager, before).await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].operation_id.as_deref(), Some(operation.as_str()));
+        assert_eq!(events[0].payload["state"], "Disconnected");
+        assert_eq!(events[0].payload["reason"], "failed");
+        assert_eq!(events[0].payload["error"].as_str(), Some(expected));
+
+        let replay = manager
+            .fail_vpn_connect_uninitiated("wlan0", &operation, failure)
+            .await
+            .unwrap();
+        assert!(!replay.changed);
+        assert_eq!(replay.state, ConnectionState::Disconnected);
+        assert_eq!(manager.latest_event_id().await.unwrap(), events[0].id);
+        let next = OperationId::from_string(format!("preinit-next-{expected}"));
+        assert!(
+            manager
+                .start_connect("wlan0", &profile, &next)
+                .await
+                .unwrap()
+                .changed
+        );
+    }
+}
+
+#[tokio::test]
+async fn uninitiated_failure_rejects_ambiguous_errors_and_wrong_identity() {
+    let (manager, _dir) = create_test_manager().await;
+    let profile = ProfileId::new("corp-identity".to_owned()).unwrap();
+    let other_profile = ProfileId::new("other-identity".to_owned()).unwrap();
+    let operation = OperationId::from_string("identity-op".to_owned());
+    let other_operation = OperationId::from_string("identity-other-op".to_owned());
+    let save_operation = OperationId::from_string("identity-save-op".to_owned());
+    save_test_profile(&manager, &profile).await;
+    save_test_profile_with_op(&manager, &other_profile, &save_operation).await;
+    start_provider(&manager, "wlan0", &profile, &operation).await;
+    manager.mark_vpn_connect_dispatched(&operation).await.unwrap();
+    start_provider(&manager, "wlan1", &other_profile, &other_operation).await;
+    manager.mark_vpn_connect_dispatched(&other_operation).await.unwrap();
+    let before = manager.latest_event_id().await.unwrap();
+
+    for failure in [
+        ApiError::InvalidArg,
+        ApiError::ServiceUnavailable,
+        ApiError::AuthRequired,
+        ApiError::Failed,
+        ApiError::Cancelled,
+    ] {
+        assert!(
+            matches!(
+                manager
+                    .fail_vpn_connect_uninitiated("wlan0", &operation, failure)
+                    .await,
+                Err(ApiError::InvalidArg)
+            ),
+            "{failure:?}"
+        );
+    }
+    let missing = OperationId::from_string("identity-missing".to_owned());
+    assert!(matches!(
+        manager
+            .fail_vpn_connect_uninitiated("wlan0", &missing, ApiError::NotFound)
+            .await,
+        Err(ApiError::NotFound)
+    ));
+    assert!(matches!(
+        manager
+            .fail_vpn_connect_uninitiated("wlan0", &other_operation, ApiError::NotFound)
+            .await,
+        Err(ApiError::Conflict)
+    ));
+    assert!(matches!(
+        manager
+            .fail_vpn_connect_uninitiated("wlan0", &save_operation, ApiError::NotFound)
+            .await,
+        Err(ApiError::Conflict)
+    ));
+    manager
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE operations SET payload = json_set(payload, '$.link_name', 'wlan1') WHERE id = ?",
+            params![operation.as_str()],
+        )
+        .unwrap();
+    assert!(matches!(
+        manager
+            .fail_vpn_connect_uninitiated("wlan0", &operation, ApiError::NotFound)
+            .await,
+        Err(ApiError::Conflict)
+    ));
+
+    assert_eq!(manager.latest_event_id().await.unwrap(), before);
+    assert_eq!(
+        manager.get_connection_state("wlan0").await.unwrap(),
+        ConnectionState::StartingProvider
+    );
+    assert_eq!(
+        manager.get_connection_state("wlan1").await.unwrap(),
+        ConnectionState::StartingProvider
+    );
+    for id in [&operation, &other_operation] {
+        let (status, error, payload) = operation_row(&manager, id).await;
+        assert_eq!(status, "running");
+        assert_eq!(error, None);
+        assert!(payload.get("cancellation").is_none());
+    }
+}
+
+#[tokio::test]
+async fn uninitiated_failure_preserves_accepted_cancellation() {
+    for (failure, expected) in [
+        (ApiError::NotFound, "NotFound"),
+        (ApiError::NotInstalled, "NotInstalled"),
+        (ApiError::Conflict, "Conflict"),
+    ] {
+        let (manager, _dir) = create_test_manager().await;
+        let profile = ProfileId::new("corp-cancel".to_owned()).unwrap();
+        let operation = OperationId::from_string(format!("cancel-{expected}"));
+        save_test_profile(&manager, &profile).await;
+        start_provider(&manager, "wlan0", &profile, &operation).await;
+        manager.mark_vpn_connect_dispatched(&operation).await.unwrap();
+        assert!(manager.cancel_operation(&operation).await.unwrap());
+        let before = manager.latest_event_id().await.unwrap();
+
+        let result = manager
+            .fail_vpn_connect_uninitiated("wlan0", &operation, failure)
+            .await
+            .unwrap();
+        assert!(result.changed);
+        assert_eq!(result.state, ConnectionState::Disconnected);
+        let (status, error, payload) = operation_row(&manager, &operation).await;
+        assert_eq!(status, "cancelled");
+        assert_eq!(error.as_deref(), Some("cancelled"));
+        assert_eq!(payload["cancellation"], "requested");
+        let (state, reason, error_code) = link_state(&manager, "wlan0").await;
+        assert_eq!(state, "Disconnected");
+        assert_eq!(reason, "cancelled");
+        assert_eq!(error_code, "");
+        let events = connection_state_events_since(&manager, before).await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].operation_id.as_deref(), Some(operation.as_str()));
+        assert_eq!(events[0].payload["reason"], "cancelled");
+        assert_eq!(events[0].payload["error"], serde_json::Value::Null);
+        assert!(!manager.cancel_operation(&operation).await.unwrap());
+        let replay = manager
+            .fail_vpn_connect_uninitiated("wlan0", &operation, failure)
+            .await
+            .unwrap();
+        assert!(!replay.changed);
+        assert_eq!(manager.latest_event_id().await.unwrap(), events[0].id);
+    }
+}
+
+#[tokio::test]
+async fn stale_generation_cannot_retire_newer_claimed_vpn() {
+    let (manager, _dir) = create_test_manager().await;
+    let profile = ProfileId::new("corp-stale".to_owned()).unwrap();
+    let old = OperationId::from_string("stale-old".to_owned());
+    let new = OperationId::from_string("stale-new".to_owned());
+    save_test_profile(&manager, &profile).await;
+    start_provider(&manager, "wlan0", &profile, &old).await;
+    manager.mark_vpn_connect_dispatched(&old).await.unwrap();
+    manager
+        .fail_vpn_connect_uninitiated("wlan0", &old, ApiError::NotFound)
+        .await
+        .unwrap();
+    start_provider(&manager, "wlan0", &profile, &new).await;
+    manager.mark_vpn_connect_dispatched(&new).await.unwrap();
+    let before = manager.latest_event_id().await.unwrap();
+
+    let stale = manager
+        .fail_vpn_connect_uninitiated("wlan0", &old, ApiError::NotFound)
+        .await
+        .unwrap();
+    assert!(!stale.changed);
+    assert_eq!(stale.state, ConnectionState::StartingProvider);
+    assert_eq!(manager.latest_event_id().await.unwrap(), before);
+    assert_eq!(
+        manager.get_connection_state("wlan0").await.unwrap(),
+        ConnectionState::StartingProvider
+    );
+    let (status, error, _) = operation_row(&manager, &new).await;
+    assert_eq!(status, "running");
+    assert_eq!(error, None);
+    let retired = manager
+        .fail_vpn_connect_uninitiated("wlan0", &new, ApiError::NotInstalled)
+        .await
+        .unwrap();
+    assert!(retired.changed);
+}
+
+#[tokio::test]
+async fn uninitiated_failure_refuses_unclaimed_and_pending_cleanup_operations() {
+    let (manager, _dir) = create_test_manager().await;
+    let profile = ProfileId::new("corp-unclaimed".to_owned()).unwrap();
+    let operation = OperationId::from_string("unclaimed-op".to_owned());
+    save_test_profile(&manager, &profile).await;
+    start_provider(&manager, "wlan0", &profile, &operation).await;
+    let before = manager.latest_event_id().await.unwrap();
+    assert!(matches!(
+        manager
+            .fail_vpn_connect_uninitiated("wlan0", &operation, ApiError::NotFound)
+            .await,
+        Err(ApiError::Conflict)
+    ));
+    assert_eq!(manager.latest_event_id().await.unwrap(), before);
+
+    manager.mark_vpn_connect_dispatched(&operation).await.unwrap();
+    assert!(matches!(
+        manager
+            .disconnect("wlan0", DisconnectReason::Failed, &operation)
+            .await,
+        Err(ApiError::ServiceUnavailable)
+    ));
+    assert!(matches!(
+        manager
+            .fail_vpn_connect_uninitiated("wlan0", &operation, ApiError::NotInstalled)
+            .await,
+        Err(ApiError::Conflict)
+    ));
+    assert_eq!(manager.latest_event_id().await.unwrap(), before);
+    assert_eq!(
+        manager.get_connection_state("wlan0").await.unwrap(),
+        ConnectionState::StartingProvider
+    );
+    let (status, error, payload) = operation_row(&manager, &operation).await;
+    assert_eq!(status, "running");
+    assert_eq!(error.as_deref(), Some("cleanup_pending"));
+    assert!(payload.get("cancellation").is_none());
+}
