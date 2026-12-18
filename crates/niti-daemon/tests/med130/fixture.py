@@ -96,6 +96,14 @@ class Trace:
             return dbus.lowlevel.HANDLER_RESULT_HANDLED
         args = msg.get_args_list(byte_arrays=True)
         self.check(marker not in repr(args).encode(), "marker on control plane")
+        if self.mode.startswith("psk-") and msg.get_type() == dbus.lowlevel.MESSAGE_TYPE_METHOD_CALL:
+            if msg.get_destination() == self.broker or msg.get_interface() in (USER, "org.niti.UserSecret1"):
+                self.record("user-broker")
+            if msg.get_interface() in ("org.niti.MachineWifi1", "org.niti.MachineSecret1"):
+                self.check(False, "user Wi-Fi called machine broker")
+            if msg.get_destination() in (NM, nm.get_unique_name()):
+                self.check(member in ("Get", "GetAll", "GetDevices", "ListConnections",
+                                      "GetSettings", "GetConnectionByUuid"), "non-read NM call")
         if msg.get_interface() == USER:
             self.check(msg.get_destination() == self.broker, "broker not addressed by unique name")
             self.pending[msg.get_serial()] = member
@@ -163,10 +171,16 @@ class Wifi:
 
     def settings(self):
         interface = "eth0" if trace.mode == "other-interface" else self.name
+        ssid, flags = self.ssid, 1
+        if self is first and trace.mode in ("psk-0", "psk-2"):
+            flags = 0 if trace.mode == "psk-0" else 2
+        if self is second and trace.mode in ("psk-1-2", "psk-1-1"):
+            interface, ssid = first.name, first.ssid
+            flags = 2 if trace.mode == "psk-1-2" else 1
         return {"connection": {"uuid": self.uuid, "type": "802-11-wireless",
                                "interface-name": interface},
-                "802-11-wireless": {"ssid": dbus.ByteArray(self.ssid.encode())},
-                SECURITY: {"key-mgmt": "wpa-psk", "psk-flags": dbus.UInt32(1)}}
+                "802-11-wireless": {"ssid": dbus.ByteArray(ssid.encode())},
+                SECURITY: {"key-mgmt": "wpa-psk", "psk-flags": dbus.UInt32(flags)}}
 
 
 links = [first, second] = [Wifi(0), Wifi(1)]
@@ -200,9 +214,31 @@ class Policy(Object):
             done(decision)
 
 
+class Login(Object):
+    session = path("/org/freedesktop/login1/session/fixture")
+
+    @method("org.freedesktop.login1.Manager", in_signature="u", out_signature="o")
+    def GetSessionByPID(self, pid):
+        driver = dbus.Interface(self.connection.get_object(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus", introspect=False),
+            "org.freedesktop.DBus")
+        if pid not in [driver.GetConnectionUnixProcessID(name) for name in (trace.client, trace.broker)]:
+            raise dbus.DBusException("unknown session process")
+        return self.session
+
+    @method(PROPS, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, interface):
+        assert self.location == self.session and interface == "org.freedesktop.login1.Session"
+        return {"User": (dbus.UInt32(self.connection.get_unix_user(trace.client)),
+                         path("/org/freedesktop/login1/user/fixture")),
+                "Active": True, "Remote": False}
+
+
 class Settings(Object):
     @method(NM + ".Settings", out_signature="ao")
     def ListConnections(self):
+        if trace.mode == "psk-1-2":
+            return [second.profile, first.profile]
         return [l.profile for l in links]
 
     @method(NM + ".Settings", in_signature="s", out_signature="o")
@@ -213,6 +249,8 @@ class Settings(Object):
 class Saved(Object):
     @method(PROFILE, out_signature="a{sa{sv}}")
     def GetSettings(self):
+        if trace.mode.startswith("psk-"):
+            trace.record("settings:" + self.link.uuid)
         return self.link.settings()
 
     @dbus.service.signal(PROFILE)
@@ -275,6 +313,8 @@ class Manager(Object):
             message_keyword="message", async_callbacks=("done", "failed"))
     def ActivateConnection(self, profile, device, specific, done, failed, sender=None, message=None):
         link = next(l for l in links if l.profile == profile)
+        if trace.mode == "psk-1-2":
+            trace.check(link is first, "ineligible PSK profile activated")
         trace.check((device, specific, sender, message.get_destination()) ==
                     (link.device, "/", trace.agent, self.connection.get_unique_name()), "activation target")
         trace.record("activate")
@@ -342,10 +382,13 @@ class Device(Object):
         link = self.link
         activating = link.current == link.active and link.phase == 1
         state = 30 if link.current == "/" else (60 if activating else 100)
+        available = [link.profile]
+        if link is first and trace.mode in ("psk-1-2", "psk-1-1"):
+            available.append(second.profile)
         return {"Interface": link.name, "DeviceType": dbus.UInt32(2), "Managed": True,
                 "State": dbus.UInt32(state),
                 "ActiveConnection": link.current,
-                "AvailableConnections": dbus.Array([link.profile], signature="o")}
+                "AvailableConnections": dbus.Array(available, signature="o")}
 
     @method(PROPS, in_signature="ss", out_signature="v")
     def Get(self, interface, name):
@@ -605,6 +648,12 @@ def export_nm(conn):
 control = bus(address)
 objects.append(Control(control, "/fixture"))
 control.request_name(CONTROL)
+if sys.argv[2:] == ["--processes"]:
+    login = bus(address)
+    objects.extend([Login(login, "/org/freedesktop/login1"), Login(login, Login.session)])
+    login.request_name("org.freedesktop.login1")
+    for name in ("org.niti.v1", "org.niti.UserSecret1.u2"):
+        control.watch_name_owner(name, lambda owner, name=name: owner and trace.record(name))
 policy = bus(address)
 objects.append(Policy(policy, "/org/freedesktop/PolicyKit1/Authority"))
 policy.request_name("org.freedesktop.PolicyKit1")

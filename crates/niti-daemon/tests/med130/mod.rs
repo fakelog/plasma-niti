@@ -285,6 +285,7 @@ impl Rig {
         match &result {
             Ok(reply) => self.clean(reply.data().bytes()),
             Err(zbus::Error::MethodError(name, detail, reply)) => {
+                assert!(reply.data().fds().is_empty(), "error carried a descriptor");
                 self.clean(name.as_str().as_bytes());
                 self.clean(detail.as_deref().unwrap_or_default().as_bytes());
                 self.clean(reply.data().bytes());

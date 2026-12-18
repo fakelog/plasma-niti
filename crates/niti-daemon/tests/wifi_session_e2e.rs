@@ -632,6 +632,42 @@ scenario!(broker_loss_after_activation_never_fabricates_connected_or_writes, rig
     assert_eq!(result.current, REPLACEMENT);
 });
 
+scenario!(connect_wifi_rejects_ineligible_or_ambiguous_psk_before_admission, rig, {
+    for (mode, error) in [
+        ("psk-0", "org.niti.error.NotFound"),
+        ("psk-2", "org.niti.error.NotFound"),
+        ("psk-1-1", CONFLICT),
+    ] {
+        rig.mode(mode).await;
+        rejected(rig.connect("Lab", "wlan0", mode).await, error, None);
+        rejected(rig.authorize(mode, false).await, INVALID, None);
+    }
+    rejected(rig.authorize("invented", false).await, INVALID, None);
+    let result = rig.snapshot().await;
+    assert!(result.events.is_empty());
+    assert_eq!(result.slot, 0);
+    assert_eq!(result.current, "/");
+    for label in ["user-broker", "registered", "activate", "supplied"] {
+        assert_eq!(result.count(label), 0, "{label}");
+    }
+    result.no_write();
+});
+
+scenario!(connect_wifi_uses_only_agent_owned_uuid_for_same_ssid, rig, {
+    rig.mode("psk-1-2").await;
+    rig.connected("wlan0", "connect", 1).await;
+    let result = rig.snapshot().await;
+    for settings in [
+        "settings:ba90ad7e-3c6d-472d-b4cb-8d6bb0218c61",
+        "settings:ba90ad7e-3c6d-472d-b4cb-8d6bb0218c60",
+    ] {
+        result.ordered(&[settings, "Prepare"]);
+    }
+    for label in ["Prepare", "activate", "supplied"] {
+        assert_eq!(result.count(label), 1, "{label}");
+    }
+});
+
 scenario!(ownership_and_profile_mismatch_reject_before_prepare, rig, {
     for mode in ["networkd", "multiple", "missing-link", "iwd", "wpa", "modem",
                  "modem-primary", "modem-port"] {

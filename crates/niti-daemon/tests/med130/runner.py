@@ -207,9 +207,9 @@ class _Child:
                 self.close()
 
 
-def start(stack, command, expected, data=b""):
+def start(stack, command, expected, data=b"", **options):
     child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE)
+                             stderr=subprocess.PIPE, **options)
     try:
         owner = _Child(child)
     except BaseException as exc:
@@ -231,6 +231,8 @@ def start(stack, command, expected, data=b""):
         child.stdin.close()
     finally:
         child.stdin = None
+    if expected is None:
+        return owner
     try:
         line = owner.line()
     except BaseException:
@@ -284,7 +286,7 @@ def _safe_path_address(path):
     return "unix:path=" + str(path)
 
 
-with ExitStack() as stack:
+def start_fixture(stack, *options):
     os.environ["PATH"] = os.defpath
     path_keys = ("HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
                  "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "TMPDIR", "NITI_STATE_DIR")
@@ -304,7 +306,11 @@ with ExitStack() as stack:
               address.encode())
     os.environ["NITI_STATE_DIR"] = str(root)
     start(stack, ["python3", "-B", tests / "fixture.py",
-                  tests.parents[3] / "sfera/tests/e2e/harness"], b"ready", marker)
+                  tests.parents[3] / "sfera/tests/e2e/harness", *options], b"ready", marker)
+
+
+def run(stack):
+    start_fixture(stack)
     os.environ["NITI_PRIVATE_WIFI_CASE"] = sys.argv[2]
     run_components()
     if sys.argv[2] == "restart_cannot_fabricate_disconnected_while_cleanup_is_pending":
@@ -317,3 +323,8 @@ with ExitStack() as stack:
         fixture.Change("settled", dbus_interface="org.niti.test.Wifi")
         os.environ["NITI_PRIVATE_WIFI_RESTART"] = "1"
         run_components()
+
+
+if __name__ == "__main__":
+    with ExitStack() as stack:
+        run(stack)
