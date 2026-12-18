@@ -16,6 +16,7 @@ mod diagnostics;
 pub use diagnostics::{DiagnosticEntry, VpnInitiator};
 mod trust;
 pub use trust::{TrustAdmission, TrustOutcome, TrustRequest};
+mod vpn;
 
 /// Helper to validate control characters in swanctl fields
 fn has_control_chars(s: &str) -> bool {
@@ -230,22 +231,21 @@ impl StateManager {
         Ok(manager)
     }
 
-    /// Get recovery events after reconciliation for daemon to process
-    /// Returns list of (link_name, profile_id) pairs that were interrupted
-    /// One-shot: clears cs.profile_id and cs.operation_id for processed lost records
-    /// so subsequent calls return empty and GetLink doesn't show stale profile_id
+    /// Return interrupted operations with a supported provider cleanup route.
+    /// VPN runtime identifiers are cleared without synthesizing name-only cleanup.
     pub async fn take_recovery_events(&self) -> Result<Vec<(String, Option<ProfileId>)>> {
         let mut conn = self.conn.lock().await;
         let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
 
-        // First, select all interrupted links
         let mut interrupted = Vec::new();
+        let mut clear = Vec::new();
         {
             let mut stmt = tx
                 .prepare(
-                    "SELECT cs.link_name, cs.profile_id
+                    "SELECT cs.link_name, cs.profile_id, COALESCE(l.link_type, ''), o.payload
                      FROM connection_states cs
                      LEFT JOIN links l ON cs.link_name = l.name
+                     LEFT JOIN operations o ON o.id = cs.operation_id
                      WHERE cs.state = 'Disconnected' AND cs.reason = 'lost'
                      AND cs.profile_id IS NOT NULL
                      AND (l.profile_id IS NULL OR l.profile_id = '')",
@@ -254,31 +254,40 @@ impl StateManager {
 
             let rows = stmt
                 .query_map([], |row| {
-                    let link_name: String = row.get(0)?;
-                    let profile_id_str: Option<String> = row.get(1)?;
                     Ok((
-                        link_name,
-                        profile_id_str.and_then(|p| ProfileId::new(p).ok()),
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
                     ))
                 })
                 .map_err(|_| ApiError::Failed)?;
 
             for row in rows {
-                interrupted.push(row.map_err(|_| ApiError::Failed)?);
+                let (link_name, profile_id, link_type, payload) = row.map_err(|_| ApiError::Failed)?;
+                clear.push(link_name.clone());
+                let vpn_payload = match payload {
+                    Some(payload) => vpn::connect_payload(&payload)?.is_some(),
+                    None => false,
+                };
+                if link_type != "vpn-profile" && !vpn_payload {
+                    interrupted.push((
+                        link_name,
+                        profile_id.and_then(|p| ProfileId::new(p).ok()),
+                    ));
+                }
             }
         }
 
-        // One-shot: clear cs.profile_id and cs.operation_id for processed lost records
-        // This makes subsequent calls return empty and GetLink won't show stale profile_id
-        if !interrupted.is_empty() {
-            let link_names: Vec<String> =
-                interrupted.iter().map(|(name, _)| name.clone()).collect();
-            let placeholders = link_names.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        // Clear stale VPN runtime identifiers too, but never turn them into a
+        // name-only provider cleanup request without ownership evidence.
+        if !clear.is_empty() {
+            let placeholders = clear.iter().map(|_| "?").collect::<Vec<_>>().join(",");
             let sql = format!(
                 "UPDATE connection_states SET profile_id = NULL, operation_id = NULL WHERE link_name IN ({}) AND state = 'Disconnected' AND reason = 'lost'",
                 placeholders
             );
-            let params: Vec<&dyn rusqlite::ToSql> = link_names
+            let params: Vec<&dyn rusqlite::ToSql> = clear
                 .iter()
                 .map(|s| s as &dyn rusqlite::ToSql)
                 .collect();
@@ -309,9 +318,10 @@ impl StateManager {
         {
             let mut stmt = tx
                 .prepare(
-                    "SELECT o.id, o.target_id, o.payload, l.link_type
+                    "SELECT o.id, o.target_id, o.payload, l.link_type, o.error, cs.state
                      FROM operations o
                      LEFT JOIN links l ON l.name = o.target_id
+                     LEFT JOIN connection_states cs ON cs.link_name = o.target_id
                      WHERE o.status = 'running' AND o.operation_kind = 'connect'",
                 )
                 .map_err(|_| ApiError::Failed)?;
@@ -323,6 +333,8 @@ impl StateManager {
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
                     ))
                 })
                 .map_err(|_| ApiError::Failed)?;
@@ -334,7 +346,7 @@ impl StateManager {
 
         let mut recovered = Vec::new();
 
-        for (op_id, target_id, payload, kind) in running_ops {
+        for (op_id, target_id, payload, kind, error, state) in running_ops {
             if kind.as_deref() == Some("wifi") {
                 let request: serde_json::Value =
                     serde_json::from_str(&payload).map_err(|_| ApiError::Failed)?;
@@ -349,6 +361,17 @@ impl StateManager {
                          WHERE id = ? AND error IS NOT 'cleanup_pending'",
                         params![op_id],
                     ).map_err(|_| ApiError::Failed)?;
+                    continue;
+                }
+            }
+            if let Some(request) = vpn::connect_payload(&payload)? {
+                if vpn::retain_after_restart(
+                    &tx,
+                    &op_id,
+                    &request,
+                    state.as_deref(),
+                    error.as_deref(),
+                )? {
                     continue;
                 }
             }
@@ -1535,6 +1558,9 @@ impl StateManager {
         if concurrent.is_some() {
             return Err(ApiError::Conflict);
         }
+        if vpn::profile_has_running_connect(&tx, profile_id.as_str(), operation_id.as_str())? {
+            return Err(ApiError::Conflict);
+        }
 
         let profile_exists: bool = tx
             .query_row(
@@ -1622,6 +1648,7 @@ impl StateManager {
         let payload = serde_json::json!({
             "link_name": link_name,
             "profile_id": profile_id.as_str(),
+            "dispatch": "not_dispatched",
         });
         tx.execute(
             "INSERT INTO operations (id, operation_kind, target_type, target_id, payload, status)
@@ -2241,6 +2268,10 @@ impl StateManager {
                     return Err(ApiError::Conflict);
                 }
                 if Self::defer_wifi_cleanup(&tx, operation_id)? {
+                    tx.commit().map_err(|_| ApiError::Failed)?;
+                    return Err(ApiError::ServiceUnavailable);
+                }
+                if vpn::defer_cleanup(&tx, operation_id)? {
                     tx.commit().map_err(|_| ApiError::Failed)?;
                     return Err(ApiError::ServiceUnavailable);
                 }
@@ -3098,43 +3129,49 @@ impl StateManager {
             tx.commit().map_err(|_| ApiError::Failed)?;
             return Err(ApiError::ServiceUnavailable);
         }
+        if vpn::defer_cleanup(&tx, operation_id)? {
+            tx.commit().map_err(|_| ApiError::Failed)?;
+            return Err(ApiError::ServiceUnavailable);
+        }
         let result =
             self.rollback_connect_failed(&tx, link_name, operation_id, error, event_profile_id)?;
         tx.commit().map_err(|_| ApiError::Failed)?;
         Ok(result)
     }
 
-    /// Cancel a running connect operation
-    /// Returns true if operation was cancelled, false if already completed/unknown
+    /// Cancel a live connect, retaining unresolved VPN dispatch for reconciliation.
     pub async fn cancel_operation(&self, operation_id: &OperationId) -> Result<bool> {
         let mut conn = self.conn.lock().await;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| ApiError::Failed)?;
 
-        // Get operation details
-        let op: Option<(String, String, String, String)> = tx
+        let op: Option<(String, String, String, String, Option<String>)> = tx
             .query_row(
-                "SELECT id, status, operation_kind, target_id FROM operations
-                 WHERE id = ? AND error IS NOT 'cleanup_pending'",
+                "SELECT id, status, operation_kind, target_id, error FROM operations
+                 WHERE id = ?",
                 params![operation_id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )
             .optional()
             .map_err(|_| ApiError::Failed)?;
 
-        let (_op_id, op_status, op_kind, target_id) = match op {
+        let (_op_id, op_status, op_kind, target_id, operation_error) = match op {
             Some(v) => v,
             None => {
-                // Unknown operation - accepted=false, no event
                 tx.commit().map_err(|_| ApiError::Failed)?;
                 return Ok(false);
             }
         };
 
         if op_status != "running" || op_kind != "connect" {
-            // Already completed/cancelled/other kind - accepted=false, no event
             tx.commit().map_err(|_| ApiError::Failed)?;
             return Ok(false);
+        }
+
+        if operation_error.as_deref() == Some("cleanup_pending") {
+            let accepted = vpn::record_cancellation(&tx, operation_id)?.is_some();
+            tx.commit().map_err(|_| ApiError::Failed)?;
+            return Ok(accepted);
         }
 
         if Self::defer_wifi_cleanup(&tx, operation_id)? {
@@ -3142,7 +3179,11 @@ impl StateManager {
             return Ok(false);
         }
 
-        // Get current profile_id before update (H4)
+        if vpn::record_cancellation(&tx, operation_id)? == Some(true) {
+            tx.commit().map_err(|_| ApiError::Failed)?;
+            return Ok(true);
+        }
+
         let current_profile_id: Option<String> = tx
             .query_row(
                 "SELECT COALESCE(profile_id, '') FROM connection_states WHERE link_name = ?",
@@ -3153,21 +3194,18 @@ impl StateManager {
             .map_err(|_| ApiError::Failed)?
             .filter(|s| !s.is_empty());
 
-        // Mark operation as cancelled
         tx.execute(
             "UPDATE operations SET status = 'cancelled', completed_at = datetime('now'), error = 'cancelled' WHERE id = ?",
             params![operation_id.as_str()],
         )
         .map_err(|_| ApiError::Failed)?;
 
-        // Update connection state to Disconnected with cancelled reason
         tx.execute(
             "UPDATE connection_states SET state = 'Disconnected', reason = 'cancelled', error = NULL, updated_at = datetime('now') WHERE link_name = ?",
             params![target_id],
         )
         .map_err(|_| ApiError::Failed)?;
 
-        // Record exactly one cancelled event with profile_id (H4)
         self.record_event(
             &tx,
             "ConnectionStateChanged",
@@ -3493,6 +3531,7 @@ mod tests {
     use tempfile::tempdir;
 
     mod trust_journal;
+    mod vpn_cancellation;
     mod vpn_diagnostics;
 
     async fn create_test_manager() -> (StateManager, tempfile::TempDir) {
@@ -5086,11 +5125,9 @@ mod tests {
         let state = manager2.get_connection_state("wlan0").await.unwrap();
         assert_eq!(state, ConnectionState::Disconnected);
 
-        // take_recovery_events should return the interrupted link with profile_id
+        // VPN recovery must not become a name-only provider disconnect.
         let recovery = manager2.take_recovery_events().await.unwrap();
-        assert_eq!(recovery.len(), 1);
-        assert_eq!(recovery[0].0, "wlan0");
-        assert_eq!(recovery[0].1, Some(profile_id.clone()));
+        assert!(recovery.is_empty());
 
         // After one-shot, cs.profile_id and cs.operation_id should be cleared
         // GetLink should NOT show the stale profile_id
@@ -7662,15 +7699,17 @@ mod tests {
         let profile_id = ProfileId::new("test-vpn".to_string()).unwrap();
         save_test_profile(&manager, &profile_id).await;
 
-        // Connect operation owned by wlan0; wlan1 exists via a different-link connect.
+        // Connect operation owned by wlan0; wlan1 exists via a different-profile connect.
         let wlan0_op = OperationId::new();
         let wlan1_op = OperationId::new();
+        let wlan1_profile = ProfileId::new("wlan1-vpn".to_string()).unwrap();
+        save_test_profile(&manager, &wlan1_profile).await;
         manager
             .start_connect("wlan0", &profile_id, &wlan0_op)
             .await
             .unwrap();
         manager
-            .start_connect("wlan1", &profile_id, &wlan1_op)
+            .start_connect("wlan1", &wlan1_profile, &wlan1_op)
             .await
             .unwrap();
 
