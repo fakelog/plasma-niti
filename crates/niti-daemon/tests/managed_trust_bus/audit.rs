@@ -11,7 +11,7 @@ use niti_daemon::{
     events::EventPublisher,
     other::{
         trust::{TrustCoordinator, TrustExecutor},
-        CredentialApi, PolicyApi, SecretApi,
+        CredentialApi, DiagnosticsApi, PolicyApi, SecretApi,
     },
     profile::ProfileApi,
     OBJECT_PATH,
@@ -220,6 +220,11 @@ impl AuditFixture {
             .unwrap();
         daemon
             .object_server()
+            .at(OBJECT_PATH, DiagnosticsApi { api: api.clone(), authorizer: authorizer.clone() })
+            .await
+            .unwrap();
+        daemon
+            .object_server()
             .at(OBJECT_PATH, PolicyApi { authorizer })
             .await
             .unwrap();
@@ -405,6 +410,14 @@ async fn denied_protected_methods_answer_auth_required_and_audit_one_denial_each
 
     denied(&secret, "AuthorizeSecret", &(OPERATION, PURPOSE)).await;
     fixture.expect_one(&identity, "org.niti.v1.secret.authorize", None, None, "Denied");
+    let diagnostics = fixture.proxy("org.niti.v1.Diagnostics").await;
+    let token = format!("{OPERATION} \n");
+    denied(&diagnostics, "GetEntries", &(token.as_str(), 1_u32)).await;
+    fixture.expect_one(&identity, "org.niti.v1.diagnostics.read", None, None, "Denied");
+    assert_eq!(
+        authority.details.lock().unwrap().last(),
+        Some(&HashMap::from([("operation_id".to_owned(), token)]))
+    );
     denied(&policy, "SetPolicy", &(SCOPE, POLICY, OPERATION.to_string())).await;
     fixture.expect_one(&identity, "org.niti.v1.policy.set", None, None, "Denied");
     fixture.expect_none();

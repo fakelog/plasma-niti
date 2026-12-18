@@ -1177,6 +1177,112 @@ async fn test_full_lifecycle_each_transition_exactly_once() {
 }
 
 #[tokio::test]
+async fn diagnostics_follow_only_the_original_vpn_caller_and_operation() {
+    use niti_daemon::{api::Dictionary, OBJECT_PATH};
+
+    async fn proxy<'a>(client: &'a zbus::Connection, interface: &'static str) -> zbus::Proxy<'a> {
+        zbus::Proxy::new(client, "org.niti.v1", OBJECT_PATH, interface).await.unwrap()
+    }
+
+    async fn expect_error(proxy: &zbus::Proxy<'_>, token: &str, lines: u32, expected: &str) {
+        match proxy.call_method("GetEntries", &(token, lines)).await {
+            Err(zbus::Error::MethodError(name, _, _)) => assert_eq!(name.as_str(), expected),
+            _ => panic!("expected {expected}"),
+        }
+    }
+
+    const ID: &str = "diagnostic-profile";
+    const NOT_FOUND: &str = "org.niti.error.NotFound";
+    let (daemon, bus) = start_private_bus().await;
+    let client = Builder::address(bus.address().as_str()).build().await.unwrap();
+    let peer = Builder::address(bus.address().as_str()).build().await.unwrap();
+    let dir = private_bus::isolated_temp_dir().unwrap();
+    let state = StateManager::new(Some(dir.path().to_str().unwrap().into())).await.unwrap();
+    state.save_profile(&make_test_profile(ID, "Selected"), &OperationId::from_string("save".into()))
+        .await.unwrap();
+    let agent = niti_core::SystemAgentClient::new(
+        AgentClientConfig::default(),
+        Arc::new(MockAgentProxy::new()),
+    );
+    niti_daemon::register_interfaces(
+        daemon.clone(),
+        Arc::new(DaemonApi::new(Arc::new(state))),
+        Arc::new(agent),
+        Authorizer::mock(true),
+        "M1".into(),
+        None,
+    ).await.unwrap();
+    daemon.request_name("org.niti.v1").await.unwrap();
+
+    let profile = proxy(&client, "org.niti.v1.Profile").await;
+    let connection = proxy(&client, "org.niti.v1.Connection").await;
+    let diagnostics = proxy(&client, "org.niti.v1.Diagnostics").await;
+    let other_profile = proxy(&peer, "org.niti.v1.Profile").await;
+    let other_diagnostics = proxy(&peer, "org.niti.v1.Diagnostics").await;
+    let mut signals = connection.receive_signal("ConnectionStateChanged").await.unwrap();
+    for (token, lines) in [("", 1), ("start", 0)] {
+        expect_error(&diagnostics, token, lines, "org.niti.error.InvalidArg").await;
+    }
+    for token in ["save", "missing"] {
+        expect_error(&diagnostics, token, 1, NOT_FOUND).await;
+    }
+
+    for (route, start, stop, token, end) in [
+        (&profile, "ConnectProfile", "DisconnectProfile", "start", "stop"),
+        (&connection, "ConnectLink", "DisconnectLink", "link-start", "link-stop"),
+        (&profile, "ConnectProfile", "DisconnectProfile", "opaque \n", "   "),
+    ] {
+        let reply: Dictionary = route.call(start, &(ID, token)).await.unwrap();
+        let confirmed = reply["operation_id"].downcast_ref::<&str>().unwrap();
+        assert_eq!(confirmed, token);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let signal = signals.next().await.unwrap();
+                let item: Dictionary = signal.body().deserialize().unwrap();
+                if item["state"].downcast_ref::<&str>().unwrap() == "Connected" {
+                    assert_eq!(item["operation_id"].downcast_ref::<&str>().unwrap(), token);
+                    break;
+                }
+            }
+        }).await.expect("missing Connected event");
+
+        let _: Dictionary = other_profile.call("ConnectProfile", &(ID, token)).await.unwrap();
+        expect_error(&other_diagnostics, token, 1, NOT_FOUND).await;
+        let _: Dictionary = route.call(start, &(ID, "noop-start")).await.unwrap();
+        expect_error(&diagnostics, "noop-start", 1, NOT_FOUND).await;
+        let reply: Dictionary = route.call(stop, &(ID, end)).await.unwrap();
+        let confirmed_end = reply["operation_id"].downcast_ref::<&str>().unwrap();
+        assert_eq!(confirmed_end, end);
+        let _: Dictionary = other_profile.call("DisconnectProfile", &(ID, end)).await.unwrap();
+        expect_error(&other_diagnostics, end, 1, NOT_FOUND).await;
+        let _: Dictionary = route.call(stop, &(ID, "noop-stop")).await.unwrap();
+        expect_error(&diagnostics, "noop-stop", 1, NOT_FOUND).await;
+
+        let tail: Vec<Dictionary> = diagnostics.call("GetEntries", &(confirmed, 2_u32)).await.unwrap();
+        assert_eq!(tail.len(), 2);
+        for (entry, state) in tail.iter().zip(["ApplyingNetworkPolicy", "Connected"]) {
+            assert_eq!(entry.len(), 3);
+            assert!(entry["ts"].downcast_ref::<u64>().unwrap() > 0);
+            assert_eq!(entry["level"].downcast_ref::<&str>().unwrap(), "info");
+            assert_eq!(entry["message"].downcast_ref::<&str>().unwrap(), state);
+        }
+        let stopped: Vec<Dictionary> = diagnostics.call("GetEntries", &(confirmed_end, 5_u32)).await.unwrap();
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0]["message"].downcast_ref::<&str>().unwrap(), "Disconnected");
+    }
+
+    expect_error(&diagnostics, "opaque", 1, NOT_FOUND).await;
+    expect_error(&diagnostics, "invalid\noperation", 1, NOT_FOUND).await;
+    let db = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+    db.execute("DELETE FROM event_journal WHERE operation_id = 'start'", []).unwrap();
+    let empty: Vec<Dictionary> = diagnostics.call("GetEntries", &("start", 1_u32)).await.unwrap();
+    assert!(empty.is_empty());
+    db.execute("ALTER TABLE event_journal RENAME TO offline_journal", []).unwrap();
+    expect_error(&diagnostics, "start", 1, "org.niti.error.ServiceUnavailable").await;
+    expect_error(&other_diagnostics, "start", 1, NOT_FOUND).await;
+}
+
+#[tokio::test]
 async fn test_authorization_denied_org_niti_error_authrequired() {
     let (connection, _guard) = start_private_bus().await;
     let state_dir = tempfile::tempdir().unwrap();

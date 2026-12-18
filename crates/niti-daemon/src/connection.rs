@@ -68,10 +68,12 @@ impl Registry {
         profile: &niti_core::Profile,
         operation: &OperationId,
         header: &Header<'_>,
-        uid: Option<u32>,
+        attempt: &crate::audit::Attempt,
     ) -> Result<Option<Preparation>> {
         let mut targets = self.targets.lock().await;
-        let started = api.start_connect(link, &profile.id, Some(operation.clone())).await.map_err(error)?;
+        let started = api.state()
+            .start_vpn_connect(link, &profile.id, operation, attempt.vpn_initiator())
+            .await.map_err(error)?;
         let (cancel, cancelled) = tokio::sync::oneshot::channel();
         let mut target = Target {
             link: link.to_owned(),
@@ -92,7 +94,7 @@ impl Registry {
             let Some(ops) = &self.secrets else { return Ok(None) };
             let Some(policy) = &ops.policy else { return Ok(None) };
             let sender = header.sender().ok_or(ApiError::AuthRequired)?;
-            let uid = uid.ok_or(ApiError::AuthRequired)?;
+            let uid = attempt.uid().ok_or(ApiError::AuthRequired)?;
             let Some(grant) = policy.prepare(profile, operation, sender, uid)? else {
                 return Ok(None);
             };
@@ -611,7 +613,7 @@ impl ConnectionApi {
 
         // Start connect using the profile - all state ops by link_name
         let started = self.cancellation_registry
-            .start(&self.api, link_name, &profile, &op_id, header, attempt.uid()).await?;
+            .start(&self.api, link_name, &profile, &op_id, header, attempt).await?;
 
         // Publish initial Validating state (already recorded by StateManager)
         let _ = self.publisher.publish_new().await;
@@ -710,7 +712,8 @@ impl ConnectionApi {
         // Agent succeeded - now transition state via disconnect
         let result = self
             .api
-            .disconnect(link_name, DisconnectReason::Requested, Some(op_id.clone()))
+            .state()
+            .disconnect_vpn(link_name, &profile_id, &op_id, attempt.vpn_initiator())
             .await;
 
         if let Err(e) = result {

@@ -12,6 +12,8 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
+mod diagnostics;
+pub use diagnostics::{DiagnosticEntry, VpnInitiator};
 mod trust;
 pub use trust::{TrustAdmission, TrustOutcome, TrustRequest};
 
@@ -214,6 +216,7 @@ impl StateManager {
         let _ = conn.execute("PRAGMA journal_mode = WAL", []);
         conn.execute("PRAGMA foreign_keys = ON", [])
             .map_err(|_| ApiError::Failed)?;
+        diagnostics::initialize(&conn)?;
 
         let manager = Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -938,6 +941,7 @@ impl StateManager {
                 params![before_completed_at],
             )
             .map_err(|_| ApiError::Failed)?;
+        diagnostics::prune(&tx)?;
         tx.commit().map_err(|_| ApiError::Failed)?;
         Ok(pruned as u64)
     }
@@ -1436,6 +1440,16 @@ impl StateManager {
         profile_id: &ProfileId,
         operation_id: &OperationId,
     ) -> Result<ConnectResult> {
+        self.start_vpn_connect(link_name, profile_id, operation_id, None).await
+    }
+
+    pub async fn start_vpn_connect(
+        &self,
+        link_name: &str,
+        profile_id: &ProfileId,
+        operation_id: &OperationId,
+        initiator: Option<VpnInitiator<'_>>,
+    ) -> Result<ConnectResult> {
         let mut conn = self.conn.lock().await;
         let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
 
@@ -1650,6 +1664,9 @@ impl StateManager {
             },
         )?;
 
+        if let Some(initiator) = initiator {
+            diagnostics::bind(&tx, operation_id, link_name, profile_id, initiator)?;
+        }
         tx.commit().map_err(|_| ApiError::Failed)?;
         Ok(ConnectResult {
             operation_id: operation_id.clone(),
@@ -2127,6 +2144,31 @@ impl StateManager {
         reason: DisconnectReason,
         operation_id: &OperationId,
     ) -> Result<ConnectResult> {
+        self.disconnect_inner(link_name, reason, operation_id, None).await
+    }
+
+    pub async fn disconnect_vpn(
+        &self,
+        link_name: &str,
+        profile_id: &ProfileId,
+        operation_id: &OperationId,
+        initiator: Option<VpnInitiator<'_>>,
+    ) -> Result<ConnectResult> {
+        self.disconnect_inner(
+            link_name,
+            DisconnectReason::Requested,
+            operation_id,
+            initiator.map(|caller| (profile_id, caller)),
+        ).await
+    }
+
+    async fn disconnect_inner(
+        &self,
+        link_name: &str,
+        reason: DisconnectReason,
+        operation_id: &OperationId,
+        diagnostics: Option<(&ProfileId, VpnInitiator<'_>)>,
+    ) -> Result<ConnectResult> {
         let mut conn = self.conn.lock().await;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| ApiError::Failed)?;
@@ -2311,6 +2353,9 @@ impl StateManager {
                 error: None,
             },
         )?;
+        if let Some((profile_id, initiator)) = diagnostics {
+            diagnostics::bind(&tx, operation_id, link_name, profile_id, initiator)?;
+        }
         tx.commit().map_err(|_| ApiError::Failed)?;
         Ok(ConnectResult {
             operation_id: operation_id.clone(),
@@ -3448,6 +3493,7 @@ mod tests {
     use tempfile::tempdir;
 
     mod trust_journal;
+    mod vpn_diagnostics;
 
     async fn create_test_manager() -> (StateManager, tempfile::TempDir) {
         let dir = tempdir().unwrap();

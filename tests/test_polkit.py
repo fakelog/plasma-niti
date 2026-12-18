@@ -58,6 +58,8 @@ class Contract(unittest.TestCase):
         actions = _items(V1_XML)
         self.assertEqual(sorted(a.get("id") for a in actions), sorted(ACTIONS["v1"]))
         for action in actions:
-            active = "auth_admin" if action.get("id") == "org.niti.v1.credential.trust" else "auth_admin_keep"
+            active = "auth_admin" if action.get("id") in {
+                "org.niti.v1.credential.trust", "org.niti.v1.diagnostics.read"
+            } else "auth_admin_keep"
             self.assertEqual(_defaults(action), sorted(BASE_DEFAULTS + [("allow_active", active)]))
             self.assertEqual(_annotates(action), [("org.freedesktop.policykit.owner", "unix-user:niti")])

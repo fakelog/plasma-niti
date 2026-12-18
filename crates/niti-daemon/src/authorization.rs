@@ -46,10 +46,7 @@ impl Authorizer {
         action: &'static str,
         trust: Option<(&str, bool)>,
     ) -> NitiResult<crate::audit::Attempt> {
-        let sender = header.sender().map(|s| s.to_string());
-        let uid = Self::verified_uid(connection, header).await;
         let trusted = trust.map(|(_, trusted)| trusted);
-        let attempt = crate::audit::Attempt::new(sender, uid, action, trusted, self.sink.clone());
         let mut details = HashMap::new();
         let fingerprint;
         if let Some((id, trusted)) = trust.filter(|(id, _)| niti_core::CredentialId::is_valid(id)) {
@@ -57,7 +54,36 @@ impl Authorizer {
             details.insert("credential_id", fingerprint.as_str());
             details.insert("trusted", if trusted { "true" } else { "false" });
         }
-        match self.inner.authorize(header, action, &details).await {
+        self.begin_with_details(connection, header, action, trusted, &details).await
+    }
+
+    pub(crate) async fn begin_diagnostics(
+        &self,
+        connection: &Connection,
+        header: &Header<'_>,
+        operation_id: &str,
+    ) -> NitiResult<crate::audit::Attempt> {
+        self.begin_with_details(
+            connection,
+            header,
+            "org.niti.v1.diagnostics.read",
+            None,
+            &HashMap::from([("operation_id", operation_id)]),
+        ).await
+    }
+
+    async fn begin_with_details(
+        &self,
+        connection: &Connection,
+        header: &Header<'_>,
+        action: &'static str,
+        trusted: Option<bool>,
+        details: &HashMap<&str, &str>,
+    ) -> NitiResult<crate::audit::Attempt> {
+        let sender = header.sender().map(|s| s.to_string());
+        let uid = Self::verified_uid(connection, header).await;
+        let attempt = crate::audit::Attempt::new(sender, uid, action, trusted, self.sink.clone());
+        match self.inner.authorize(header, action, details).await {
             Ok(()) => Ok(attempt),
             Err(failure) => {
                 let result = if matches!(failure, ApiError::AuthRequired) {

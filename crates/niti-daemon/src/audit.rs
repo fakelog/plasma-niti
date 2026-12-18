@@ -40,6 +40,13 @@ impl Attempt {
         self.uid
     }
 
+    pub(crate) fn vpn_initiator(&self) -> Option<niti_core::VpnInitiator<'_>> {
+        Some(niti_core::VpnInitiator {
+            sender: self.sender.as_deref()?,
+            uid: self.uid?,
+        })
+    }
+
     pub fn profile(&mut self, id: &niti_core::ProfileId) {
         self.object_id = Some(id.as_str().to_string());
     }

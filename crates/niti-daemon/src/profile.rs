@@ -335,7 +335,7 @@ impl ProfileApi {
         let operation = parse_operation_id(operation_id).unwrap_or_default();
         let link_name = id.as_str();
         let started = self.cancellation_registry
-            .start(&self.api, link_name, &profile, &operation, header, attempt.uid()).await?;
+            .start(&self.api, link_name, &profile, &operation, header, attempt).await?;
 
         // Initial Validating state is already recorded by StateManager via record_event
         // Publish it immediately for D-Bus
@@ -425,11 +425,8 @@ impl ProfileApi {
         // Agent succeeded - now transition state via disconnect
         let result = self
             .api
-            .disconnect(
-                link_name,
-                DisconnectReason::Requested,
-                Some(operation.clone()),
-            )
+            .state()
+            .disconnect_vpn(link_name, &id, &operation, attempt.vpn_initiator())
             .await;
 
         if let Err(e) = result {

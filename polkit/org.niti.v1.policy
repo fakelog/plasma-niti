@@ -7,8 +7,7 @@
   <vendor>Plasma Niti</vendor>
   <vendor_url>https://github.com/fakelog/plasma-niti</vendor_url>
 
-  <!-- One action per write operation exposed on org.niti.v1. Read methods are
-       not authorized through polkit. The owner annotation lets the unprivileged
+  <!-- The owner annotation lets the unprivileged
        niti-daemon ask polkit about its callers; without it only root could
        query another user's authorization. -->
 
@@ -162,6 +161,20 @@
       <allow_any>no</allow_any>
       <allow_inactive>no</allow_inactive>
       <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:niti</annotate>
+  </action>
+
+  <action id="org.niti.v1.diagnostics.read">
+    <description>Read diagnostics for a VPN operation</description>
+    <description xml:lang="ru">Чтение диагностики операции VPN</description>
+    <message>Authentication is required to read diagnostics for this VPN operation</message>
+    <message xml:lang="ru">Требуется авторизация для чтения диагностики этой операции VPN</message>
+    <icon_name>security-high</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.owner">unix-user:niti</annotate>
   </action>

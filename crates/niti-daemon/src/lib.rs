@@ -198,11 +198,11 @@ pub async fn register_interfaces_with_wifi(
     }
     connection
         .object_server()
-        .at(OBJECT_PATH, PolicyApi { authorizer })
+        .at(OBJECT_PATH, PolicyApi { authorizer: authorizer.clone() })
         .await?;
     connection
         .object_server()
-        .at(OBJECT_PATH, DiagnosticsApi)
+        .at(OBJECT_PATH, DiagnosticsApi { api, authorizer })
         .await?;
 
     // Start only after every interface admission succeeded: a failed startup

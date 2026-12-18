@@ -12,6 +12,7 @@ const ACTIONS: &[&str] = &[
     "org.niti.v1.credential.delete",
     "org.niti.v1.credential.trust",
     "org.niti.v1.secret.authorize",
+    "org.niti.v1.diagnostics.read",
     "org.niti.v1.policy.set",
 ];
 

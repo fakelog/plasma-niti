@@ -365,13 +365,37 @@ impl PolicyApi {
 }
 
 #[derive(Clone)]
-pub struct DiagnosticsApi;
+pub struct DiagnosticsApi {
+    pub api: Arc<niti_core::DaemonApi>,
+    pub authorizer: Authorizer,
+}
 
 #[interface(name = "org.niti.v1.Diagnostics")]
 impl DiagnosticsApi {
-    async fn get_entries(&self, operation_id: &str, lines: u32) -> Result<Vec<Dictionary>> {
-        let _ = (operation_id, lines);
-        Err(error(ApiError::NotInstalled))
+    async fn get_entries(
+        &self,
+        operation_id: &str,
+        lines: u32,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> Result<Vec<Dictionary>> {
+        if lines == 0 || operation_id.is_empty() {
+            return Err(error(ApiError::InvalidArg));
+        }
+        let attempt = self.authorizer.begin_diagnostics(connection, &header, operation_id).await?;
+        let result = async {
+            let caller = attempt.vpn_initiator().ok_or_else(|| error(ApiError::AuthRequired))?;
+            let entries = self.api.state().vpn_diagnostics(operation_id, caller, lines)
+                .await.map_err(error)?;
+            Ok(entries.into_iter().map(|entry| {
+                dictionary([
+                    ("ts", OwnedVariant::from(entry.ts)),
+                    ("level", text(entry.level)),
+                    ("message", text(entry.message)),
+                ])
+            }).collect())
+        }.await;
+        attempt.finish(result, "Success")
     }
 }
 
