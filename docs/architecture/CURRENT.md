@@ -200,6 +200,14 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
   stdout/stderr/argv, `0600`+`O_EXCL`+rename) остаётся действующим через
   `helper/PROTOCOL.md` — это внутренний контракт переходной реализации и
   база агента, не стабильный публичный API Niti (ADR 0002, 0006).
+- В рабочем дереве [MED-37](https://linear.app/medusium/issue/MED-37) добавляет
+  [Profile.ObserveVpn](../api/PUBLIC_API.md#vpn-observation). После авторизации
+  демон передаёт ссылку и проверенный UID через `SystemAgent1.ObserveVpn`,
+  не через `Execute`. Адаптер [VICI](PROVIDER_CONTRACTS.md#31-управление-готовой-конфигурацией-vpn)
+  в `crates/niti-system-agent/src/vici.rs` только читает. Без отдельного
+  [административного допуска](../security/AUTHORIZATION.md#12-действующая-polkit-политика-api)
+  операция недоступна. Реестр, запуск движков и существующий lifecycle
+  профилей не меняются.
 
 ### 2.1.6. Профили: CRUD, connect/disconnect, lifecycle, cancel, восстановление
 

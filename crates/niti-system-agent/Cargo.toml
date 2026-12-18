@@ -29,8 +29,9 @@ async-trait = "0.1"
 niti-core = { path = "../niti-core" }
 niti-helper = { path = "../../helper", features = ["trust-backend"] }
 nix = { version = "0.27", features = ["user"] }
+serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["signal"] }
+tokio = { workspace = true, features = ["net", "signal"] }
 zbus.workspace = true
 
 [dev-dependencies]

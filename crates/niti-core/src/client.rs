@@ -1,5 +1,5 @@
 use crate::error::{ApiError, Result};
-use crate::types::AgentClient;
+use crate::types::{AgentClient, ProfileId, VpnObservation};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::sync::Arc;
@@ -11,10 +11,14 @@ pub const SYSTEM_AGENT_INTERFACE: &str = "org.niti.SystemAgent1";
 
 pub use niti_helper::{secret_field, SECRET_FIELDS};
 
-/// Client-side view of the agent's `Execute` method. Implemented in production
+/// Client-side view of the agent. Implemented in production
 /// by the generated zbus proxy below; tests implement it with a stub.
 #[async_trait]
 pub trait SystemAgentProxy: Send + Sync + 'static {
+    async fn observe_vpn(&self, _profile_id: &str, _observer_uid: u32) -> Result<String> {
+        Err(ApiError::NotInstalled)
+    }
+
     async fn execute(&self, group: &str, action: &str, payload: &str) -> Result<String>;
 }
 
@@ -24,11 +28,18 @@ pub trait SystemAgentProxy: Send + Sync + 'static {
     default_path = "/org/niti/SystemAgent"
 )]
 pub trait SystemAgentBus {
+    fn observe_vpn(&self, profile_id: &str, observer_uid: u32) -> zbus::Result<String>;
     fn execute(&self, group: &str, action: &str, payload: &str) -> zbus::Result<String>;
 }
 
 #[async_trait]
 impl SystemAgentProxy for SystemAgentBusProxy<'static> {
+    async fn observe_vpn(&self, profile_id: &str, observer_uid: u32) -> Result<String> {
+        SystemAgentBusProxy::observe_vpn(self, profile_id, observer_uid)
+            .await
+            .map_err(|_| ApiError::ServiceUnavailable)
+    }
+
     async fn execute(&self, group: &str, action: &str, payload: &str) -> Result<String> {
         SystemAgentBusProxy::execute(self, group, action, payload)
             .await
@@ -42,7 +53,6 @@ impl SystemAgentProxy for SystemAgentBusProxy<'static> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AgentClientConfig {}
 
-/// Agent client: one `Execute` call per request, helper `Reply` on the wire.
 pub struct SystemAgentClient<P: SystemAgentProxy> {
     proxy: Arc<P>,
 }
@@ -55,6 +65,18 @@ impl<P: SystemAgentProxy> SystemAgentClient<P> {
 
 #[async_trait]
 impl<P: SystemAgentProxy> AgentClient for SystemAgentClient<P> {
+    async fn observe_vpn(&self, profile_id: &ProfileId, observer_uid: u32) -> Result<VpnObservation> {
+        let reply = self.proxy.observe_vpn(profile_id.as_str(), observer_uid).await?;
+        match reply.as_str() {
+            "Absent" => Ok(VpnObservation::Absent),
+            "Installed" => Ok(VpnObservation::Installed),
+            code if code == ApiError::AuthRequired.code() => Err(ApiError::AuthRequired),
+            code if code == ApiError::InvalidArg.code() => Err(ApiError::InvalidArg),
+            code if code == ApiError::ServiceUnavailable.code() => Err(ApiError::ServiceUnavailable),
+            _ => Err(ApiError::Failed),
+        }
+    }
+
     async fn execute(&self, group: &str, action: &str, payload: Value) -> Result<Value> {
         if secret_field(&payload).is_some() {
             return Err(ApiError::InvalidArg);
@@ -113,21 +135,30 @@ mod tests {
         fn calls(&self) -> Vec<(String, String, String)> {
             self.calls.lock().unwrap().clone()
         }
+
+        fn take_reply(&self) -> Result<String> {
+            self.reply
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(Err(ApiError::ServiceUnavailable))
+        }
     }
 
     #[async_trait]
     impl SystemAgentProxy for StubProxy {
+        async fn observe_vpn(&self, profile_id: &str, observer_uid: u32) -> Result<String> {
+            assert_eq!((profile_id, observer_uid), ("profile-7", 1234));
+            self.take_reply()
+        }
+
         async fn execute(&self, group: &str, action: &str, payload: &str) -> Result<String> {
             self.calls.lock().unwrap().push((
                 group.to_string(),
                 action.to_string(),
                 payload.to_string(),
             ));
-            self.reply
-                .lock()
-                .unwrap()
-                .take()
-                .unwrap_or(Err(ApiError::ServiceUnavailable))
+            self.take_reply()
         }
     }
 
@@ -137,6 +168,22 @@ mod tests {
             SystemAgentClient::new(AgentClientConfig {}, proxy.clone()),
             proxy,
         )
+    }
+
+    #[tokio::test]
+    async fn observe_vpn_rejects_unknown_and_legacy_replies_without_execute() {
+        let id = ProfileId::new("profile-7".to_owned()).unwrap();
+        for (reply, expected) in [
+            ("Absent", Ok(VpnObservation::Absent)),
+            ("Connected", Err(ApiError::Failed)),
+            ("Installed\nextra", Err(ApiError::Failed)),
+            (r#"{"ok":true,"data":"Installed"}"#, Err(ApiError::Failed)),
+            ("org.niti.error.ServiceUnavailable", Err(ApiError::ServiceUnavailable)),
+        ] {
+            let (agent, proxy) = client(reply);
+            assert_eq!(agent.observe_vpn(&id, 1234).await, expected);
+            assert!(proxy.calls().is_empty());
+        }
     }
 
     #[tokio::test]

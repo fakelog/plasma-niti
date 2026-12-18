@@ -41,6 +41,27 @@ impl ProfileApi {
         Ok(profile_to_dict(profile))
     }
 
+    async fn observe_vpn(
+        &self,
+        profile_id: &str,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> Result<String> {
+        let mut attempt = self
+            .authorizer
+            .begin(connection, &header, "org.niti.v1.profile.observe", None)
+            .await?;
+        let result = async {
+            let uid = attempt.uid().ok_or_else(|| error(ApiError::AuthRequired))?;
+            let id = parse_profile_id(profile_id).map_err(error)?;
+            attempt.profile(&id);
+            let state = self.agent.observe_vpn(&id, uid).await.map_err(error)?;
+            Ok(state.as_str().to_owned())
+        }
+        .await;
+        attempt.finish(result, "Observed")
+    }
+
     async fn save_profile(
         &self,
         profile: Dictionary,

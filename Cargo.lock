@@ -508,6 +508,7 @@ dependencies = [
  "niti-daemon",
  "niti-helper",
  "nix",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

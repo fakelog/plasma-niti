@@ -1,8 +1,8 @@
 //! Privileged half of the M1 privilege boundary (ADR 0004).
 //!
 //! The agent performs the network/system operations the unprivileged daemon
-//! cannot, through the existing `niti-helper` handlers. It has exactly one
-//! entry point, `org.niti.SystemAgent1.Execute`, and one authorization rule:
+//! cannot. Both `org.niti.SystemAgent1.Execute` (helper handlers) and
+//! `ObserveVpn` (admin-mapped VPN observation) require the daemon:
 //! the caller's UID, read from the bus with
 //! `org.freedesktop.DBus.GetConnectionUnixUser`, must equal the configured
 //! daemon UID. Everything else is denied by default.
@@ -21,6 +21,11 @@ pub use service::{
 };
 
 pub mod service;
+mod vici;
+
+#[cfg(test)]
+#[path = "../../niti-daemon/tests/common/private_bus.rs"]
+mod test_bus;
 
 /// Startup configuration. The agent has no default identity: an unset or
 /// unresolvable daemon identity is a startup failure, never "whoever runs me".

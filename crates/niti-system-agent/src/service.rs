@@ -11,16 +11,18 @@ pub use niti_core::{
 /// D-Bus service implementing `org.niti.SystemAgent1`.
 ///
 /// The agent is the privileged half of the M1 boundary: the unprivileged daemon
-/// asks, this process performs. Authorization is one fixed question — is the
-/// caller the configured daemon UID — answered from the bus, never from the
-/// request.
+/// asks, this process performs. The daemon UID is verified on the bus.
 pub struct SystemAgentService {
     daemon_uid: u32,
+    pub(crate) observer: crate::vici::Observer,
 }
 
 impl SystemAgentService {
     pub fn new(daemon_uid: u32) -> Self {
-        Self { daemon_uid }
+        Self {
+            daemon_uid,
+            observer: crate::vici::Observer::system(),
+        }
     }
 
     pub fn daemon_uid(&self) -> u32 {
@@ -90,6 +92,22 @@ pub fn run(group: &str, action: &str, payload: &str) -> niti_helper::errors::Rep
 
 #[interface(name = "org.niti.SystemAgent1")]
 impl SystemAgentService {
+    async fn observe_vpn(
+        &self,
+        profile_id: &str,
+        observer_uid: u32,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> String {
+        if !self.is_authorized(connection, &header).await {
+            return niti_core::ApiError::AuthRequired.to_string();
+        }
+        match self.observer.observe(profile_id, observer_uid).await {
+            Ok(state) => state.as_str().to_owned(),
+            Err(error) => error.to_string(),
+        }
+    }
+
     /// Execute a structured, secret-free command from the daemon.
     async fn execute(
         &self,

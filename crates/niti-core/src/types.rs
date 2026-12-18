@@ -458,9 +458,32 @@ pub struct CredentialMetadata {
     pub is_ca: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VpnObservation {
+    Absent,
+    Installed,
+}
+
+impl VpnObservation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Absent => "Absent",
+            Self::Installed => "Installed",
+        }
+    }
+}
+
 /// AgentClient trait for daemon-to-agent async calls
 #[async_trait::async_trait]
 pub trait AgentClient: Send + Sync + 'static {
+    async fn observe_vpn(
+        &self,
+        _profile_id: &ProfileId,
+        _observer_uid: u32,
+    ) -> crate::error::Result<VpnObservation> {
+        Err(ApiError::NotInstalled)
+    }
+
     /// Execute a structured command without secrets
     /// Returns the helper Reply (ok/data or error)
     async fn execute(
