@@ -26,6 +26,7 @@ pub const WIFI_INTERFACE: &str = "org.niti.MachineWifi1";
 const NM: &str = "org.freedesktop.NetworkManager";
 const WIFI: &str = "802-11-wireless";
 const SECURITY: &str = "802-11-wireless-security";
+const NOT_SAVED: u32 = 2;
 
 /// A machine Wi-Fi recipient. The handoff future is lifetime-bound to the
 /// prepared value and the target reference it observes, so neither borrow
@@ -269,6 +270,7 @@ impl WifiTarget {
                 .as_deref()
                 != Some(self.ssid.as_slice())
             || text(SECURITY, "key-mgmt") != Some("wpa-psk")
+            || field(SECURITY, "psk-flags").and_then(|v| v.downcast_ref::<u32>().ok()) != Some(NOT_SAVED)
             || Self::interface(&self.bus, &self.owner, &self.device)
                 .await
                 .map_err(unavailable)?

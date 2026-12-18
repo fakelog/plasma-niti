@@ -277,6 +277,16 @@ impl Drop for Bus {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum Flags {
+    #[default]
+    NotSaved,
+    Missing,
+    WrongType,
+    Unknown,
+    Value(u32),
+}
+
 #[derive(Default)]
 struct Gate {
     hold: AtomicBool,
@@ -285,6 +295,7 @@ struct Gate {
     eap: AtomicBool,
     vpn: AtomicBool,
     changed: AtomicBool,
+    flags: Mutex<Flags>,
     settings: AtomicUsize,
     lookups: AtomicUsize,
 }
@@ -330,6 +341,32 @@ impl Profile {
         for byte in b"Lab" {
             ssid.append(zbus::Variant::from(*byte)).unwrap();
         }
+        let mut security: HashMap<String, zbus::OwnedVariant> =
+            HashMap::from([("key-mgmt".into(), text(key))]);
+        match *self.0.flags.lock().unwrap() {
+            Flags::NotSaved => {
+                security.insert("psk-flags".into(), zbus::OwnedVariant::from(2u32));
+            }
+            Flags::Missing => {}
+            Flags::WrongType => {
+                security.insert(
+                    "psk-flags".into(),
+                    zbus::OwnedVariant::from(zbus::Str::from("2")),
+                );
+            }
+            Flags::Value(value) => {
+                security.insert("psk-flags".into(), zbus::OwnedVariant::from(value));
+            }
+            Flags::Unknown => {
+                let mut array =
+                    zbus::Array::new(&zbus::Signature::from_bytes(b"u").unwrap());
+                array.append(zbus::Variant::from(2u32)).unwrap();
+                security.insert(
+                    "psk-flags".into(),
+                    zbus::OwnedVariant::try_from(array).unwrap(),
+                );
+            }
+        }
         HashMap::from([
             (
                 "connection".into(),
@@ -342,10 +379,7 @@ impl Profile {
                 "802-11-wireless".into(),
                 HashMap::from([("ssid".into(), zbus::OwnedVariant::try_from(ssid).unwrap())]),
             ),
-            (
-                "802-11-wireless-security".into(),
-                HashMap::from([("key-mgmt".into(), text(key))]),
-            ),
+            ("802-11-wireless-security".into(), security),
         ])
     }
 }
@@ -621,6 +655,50 @@ async fn invalid_identities_and_profiles_do_not_read_credentials() {
     expect_error(owner.apply(slot, "connect").await, DENIED);
     assert!(!f.access.read());
     assert_eq!(f.count.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn strict_not_saved_psk_flags_are_required_for_prepare() {
+    let f = setup().await;
+    let owner = Client::new(&f.daemon, &f.broker).await;
+    for flags in [
+        Flags::Missing,
+        Flags::WrongType,
+        Flags::Unknown,
+        Flags::Value(0),
+        Flags::Value(1),
+        Flags::Value(3),
+        Flags::Value(4),
+        Flags::Value(5),
+        Flags::Value(6),
+        Flags::Value(u32::MAX),
+    ] {
+        *f.gate.flags.lock().unwrap() = flags;
+        expect_error(owner.prepare(b"Lab").await, WIFI_UNAVAILABLE);
+        assert!(!f.access.read());
+    }
+    assert_eq!(f.count.load(SeqCst), 0);
+    *f.gate.flags.lock().unwrap() = Flags::NotSaved;
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    owner.cancel(slot, "connect").await.unwrap();
+}
+
+#[tokio::test]
+async fn psk_flags_change_after_prepare_blocks_disclosure() {
+    let f = setup().await;
+    let owner = Client::new(&f.daemon, &f.broker).await;
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    f.access.reset();
+    *f.gate.flags.lock().unwrap() = Flags::Value(1);
+    expect_error(owner.apply(slot, "connect").await, UNAVAILABLE);
+    assert!(!f.access.read());
+    assert_eq!(f.count.load(SeqCst), 0);
+    expect_error(owner.apply(slot, "connect").await, DENIED);
+    *f.gate.flags.lock().unwrap() = Flags::NotSaved;
+    let slot = owner.prepare(b"Lab").await.unwrap();
+    owner.apply(slot, "connect").await.unwrap();
+    assert!(f.access.read());
+    assert_eq!(f.count.load(SeqCst), 1);
 }
 
 #[tokio::test]
