@@ -5,7 +5,7 @@
 //! same bus. The client resolves that name to its unique owner, verifies the
 //! owner's UID and the daemon's own sender identity, targets the resolved
 //! unique name only (never the spoofable well-known name) and watches for
-//! owner loss. It exposes the `org.niti.UserWifi1` `Prepare`/`Run`/`Save`,
+//! owner loss. It exposes the `org.niti.UserWifi1` `Prepare`/`AwaitInput`/`Run`/`Save`,
 //! `Discard`/`RevokeInput`/`Cancel` methods and the `org.niti.UserSecret1.Open` call, returning the write end
 //! of the channel together with the operation deadline for the daemon's
 //! `Secret.AuthorizeSecret` path. The daemon never reads the returned
@@ -268,7 +268,7 @@ impl SessionBroker {
     /// `org.niti.UserWifi1.Prepare`: publish the daemon's policy decision for
     /// an existing profile. The returned slot and the client-side deadline
     /// (the caller's own `deadline`, never extended) feed the later
-    /// `open`/`run` calls. Only one operation is admitted at a time; a second
+    /// `await_input`/`open`/`run` calls. Only one operation is admitted at a time; a second
     /// concurrent `prepare` reports [`Failure::ServiceUnavailable`].
     ///
     /// `deadline` is the daemon-sided monotonic deadline. The wire carries
@@ -340,22 +340,50 @@ impl SessionBroker {
         Ok(slot)
     }
 
+    /// `org.niti.UserWifi1.AwaitInput`: MED-130 two-phase barrier.
+    ///
+    /// The authenticated daemon starts the broker's input wait without allowing
+    /// activation and blocks until the broker confirms the post-EOF validation
+    /// and one-shot agent registration (no value transfer). Early validation
+    /// errors are propagated accurately. Revocation, the original deadline and
+    /// the owner checks apply to the barrier; the worker's own selects enforce
+    /// them. `run` after `await_input` only releases the prepared activation —
+    /// no premature or repeated run. A repeated `await_input` (or one after
+    /// `run`) is refused.
+    pub async fn await_input(&self, slot: u64, operation_id: &str) -> Result<(), Failure> {
+        self.check_owner().await?;
+        let wifi = self.wifi().await.map_err(map_error)?;
+        wifi.call("AwaitInput", &(slot, operation_id)).await.map_err(map_error)
+    }
+
     /// `org.niti.UserWifi1.Run`: start waiting for `Open` and apply the
-    /// operation once. Ordering of `open` and `run` is free; the broker's
-    /// deadline covers both. The returned receipt is the broker's `Run`
+    /// operation once. Ordering of `open` and `run` is free in the one-phase
+    /// path (the broker's deadline covers both); after `await_input` this only
+    /// releases the resume barrier. The returned receipt is the broker's `Run`
     /// reply: an active-connection object path on success, or a `Failure`
     /// mapped through `map_error`.
     pub async fn run(&self, slot: u64, operation_id: &str) -> Result<zbus::OwnedObjectPath, Failure> {
+        self.prepare_run(slot, operation_id).await?.await
+    }
+
+    /// Complete local preflight; polling the returned future may send `Run`.
+    pub async fn prepare_run<'a>(
+        &'a self,
+        slot: u64,
+        operation_id: &'a str,
+    ) -> Result<impl std::future::Future<Output = Result<zbus::OwnedObjectPath, Failure>> + 'a, Failure> {
         self.check_owner().await?;
         let wifi = self.wifi().await.map_err(map_error)?;
-        let receipt: zbus::OwnedObjectPath = wifi
-            .call("Run", &(slot, operation_id))
-            .await
-            .map_err(map_error)?;
-        if receipt.as_str() == "/" {
-            return Err(Failure::ServiceUnavailable);
-        }
-        Ok(receipt)
+        Ok(async move {
+            let receipt: zbus::OwnedObjectPath = wifi
+                .call("Run", &(slot, operation_id))
+                .await
+                .map_err(map_error)?;
+            if receipt.as_str() == "/" {
+                return Err(Failure::ServiceUnavailable);
+            }
+            Ok(receipt)
+        })
     }
 
     /// `org.niti.UserWifi1.Cancel`: revoke an unfinished admission. A later

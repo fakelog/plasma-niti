@@ -314,6 +314,22 @@ impl Rig {
         self.wait_n(entry, 1).await;
     }
 
+    pub async fn wait_unresolved_activation(&self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let rows = self.api.state().pending_wifi_cleanups(deadline).await.unwrap();
+            if !rows.is_empty() {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].operation_id.as_str(), "connect");
+                assert_eq!(rows[0].link_name, "wlan0");
+                assert_eq!(rows[0].dispatch.as_deref(), Some("possibly_dispatched"));
+                assert_eq!(rows[0].receipt, None);
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
     pub async fn mode(&self, mode: &str) {
         self.fixture.call::<_, _, ()>("Mode", &(mode,)).await.unwrap();
     }

@@ -6,11 +6,11 @@ use niti_core::{
     AgentClient, ApiError, ConnectionState, DaemonApi, DisconnectReason, Link, OperationId,
     ProfileId,
 };
+use niti_secrets::{user::client::SessionBroker, Failure};
 use zbus::{
     interface, message::Header, object_server::SignalEmitter, Array, OwnedVariant, Signature, Str,
     Variant,
 };
-
 use crate::{
     api::{dictionary, parse_operation_id, text, Dictionary},
     authorization::{error, Authorizer, NitiResult as Result},
@@ -24,11 +24,19 @@ pub struct Registry {
     secrets: Option<Operations>,
 }
 
+struct WifiCancel {
+    client: Arc<SessionBroker>,
+    slot: u64,
+    deadline: tokio::time::Instant,
+}
+
 struct Target {
     link: String,
     profile: Option<ProfileId>,
     registration: Option<Registration>,
     cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    wifi: Option<WifiCancel>,
+    wifi_settle: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 pub(crate) struct Preparation {
@@ -70,6 +78,8 @@ impl Registry {
             profile: Some(profile.id.clone()),
             registration: None,
             cancel: Some(cancel),
+            wifi: None,
+            wifi_settle: None,
         };
         if !started.changed {
             // A replay may recover a cancellation target, never a credential grant.
@@ -105,6 +115,8 @@ impl Registry {
         target: &crate::wifi::provider::WifiTarget,
         operation: &OperationId,
         deadline: tokio::time::Instant,
+        client: Arc<SessionBroker>,
+        slot: u64,
     ) -> niti_core::WifiResult<Option<tokio::sync::oneshot::Receiver<()>>> {
         let mut targets = self.targets.lock().await;
         target.ownership.check()?;
@@ -120,8 +132,53 @@ impl Registry {
             profile: None,
             registration: None,
             cancel: Some(cancel),
+            wifi: Some(WifiCancel { client, slot, deadline }),
+            wifi_settle: None,
         });
         Ok(Some(cancelled))
+    }
+
+    pub(crate) async fn admit_wifi(
+        &self,
+        operations: &Operations,
+        request: &Request,
+        deadline: tokio::time::Instant,
+    ) -> niti_core::Result<()> {
+        let mut targets = self.targets.lock().await;
+        let target = targets.get_mut(request.operation.as_str()).ok_or(ApiError::Cancelled)?;
+        if target.profile.is_some() || target.cancel.is_none() || target.wifi.is_none() {
+            return Err(ApiError::Cancelled);
+        }
+        target.registration = Some(operations.register_until(request.clone(), Some(deadline))?);
+        Ok(())
+    }
+
+    pub(crate) async fn claim_wifi_dispatch(
+        &self,
+        api: &DaemonApi,
+        operation: &OperationId,
+    ) -> niti_core::Result<()> {
+        let targets = self.targets.lock().await;
+        let entry = targets.get(operation.as_str()).ok_or(ApiError::Cancelled)?;
+        if entry.cancel.is_none() || entry.wifi.is_none() {
+            return Err(ApiError::Cancelled);
+        }
+        // Serialize the durable dispatch boundary with CancelOperation's claim.
+        api.mark_wifi_connect_dispatched(operation).await
+    }
+
+    pub(crate) async fn begin_wifi_cleanup(
+        &self,
+        operation: &OperationId,
+    ) -> (Option<tokio::sync::oneshot::Receiver<()>>, Option<Registration>) {
+        let mut targets = self.targets.lock().await;
+        let Some(target) = targets.get_mut(operation.as_str()) else {
+            return (None, None);
+        };
+        target.wifi = None;
+        let settle = target.wifi_settle.take();
+        let registration = target.registration.take();
+        (settle, registration)
     }
 
     pub(crate) async fn advance_wifi(
@@ -178,6 +235,15 @@ impl Registry {
         let Some(target) = targets.get_mut(id.as_str()) else { return false };
         target.registration.take();
         true
+    }
+}
+
+fn broker_failure(failure: Failure) -> ApiError {
+    match failure {
+        Failure::InvalidArg => ApiError::InvalidArg,
+        Failure::AuthRequired => ApiError::AuthRequired,
+        Failure::ServiceUnavailable => ApiError::ServiceUnavailable,
+        Failure::Cancelled => ApiError::Failed,
     }
 }
 
@@ -686,25 +752,62 @@ impl ConnectionApi {
         let operation = OperationId::from_string(operation_id.to_owned());
         let wifi = match targets.get_mut(operation_id) {
             Some(target) if target.profile.is_none() => {
-                Some(target.cancel.take().is_some_and(|cancel| cancel.send(()).is_ok()))
+                if target.cancel.is_some() && target.wifi.is_some() {
+                    let (settle, settle_wait) = tokio::sync::oneshot::channel();
+                    target.wifi_settle = Some(settle_wait);
+                    Some(Some((
+                        target.cancel.take().unwrap(),
+                        target.wifi.take().unwrap(),
+                        target.registration.take(),
+                        settle,
+                    )))
+                } else {
+                    Some(None)
+                }
             }
             Some(_) => None,
             None => {
                 // A persisted Wi-Fi operation without its worker has no proof of cleanup.
                 match self.api.operation_record(&operation).await.map_err(error)? {
                     Some((kind, link)) if kind == "connect" => match self.api.get_link(&link).await {
-                        Ok(link) if link.link_type == "wifi" => Some(false),
+                        Ok(link) if link.link_type == "wifi" => Some(None),
                         Ok(_) | Err(ApiError::NotFound) => None,
                         Err(failure) => return Err(error(failure)),
                     },
-                    _ => Some(false),
+                    _ => Some(None),
                 }
             }
         };
-        if let Some(accepted) = wifi {
+        if let Some(claim) = wifi {
+            let Some((cancel, wifi, registration, settle)) = claim else {
+                return Ok((
+                    dictionary([("accepted", crate::api::boolean(false))]),
+                    false,
+                    None,
+                ));
+            };
+            let _ = cancel.send(());
+            drop(targets);
+            let revoked = tokio::time::timeout_at(
+                wifi.deadline,
+                async {
+                    wifi.client.revoke_input(wifi.slot, operation_id).await?;
+                    wifi.client.check_owner().await
+                },
+            )
+            .await;
+            drop(registration);
+            drop(settle);
+            let revoked = match revoked {
+                Ok(result) => result,
+                Err(_) => return Err(error(ApiError::ServiceUnavailable)),
+            };
+            if let Err(failure) = revoked {
+                return Err(error(broker_failure(failure)));
+            }
             return Ok((
-                dictionary([("accepted", crate::api::boolean(accepted))]),
-                accepted,
+                dictionary([("accepted", crate::api::boolean(true))]),
+                true,
                 None,
             ));
         }

@@ -601,16 +601,14 @@ impl StateManager {
     }
 
     /// Retire an interrupted Wi-Fi activation whose dispatch boundary is
-    /// resolved (MED-130). `confirmed_receipt` is the provider-confirmed
-    /// terminal activation object path the caller observed before calling:
-    /// `finish_wifi_cleanup` is only reached after the provider snapshot in
-    /// the daemon recovery worker (`resolve_cleanup`), never from a device
-    /// name alone.
+    /// resolved (MED-130). `confirmed_receipt` is the provider-confirmed exact
+    /// activation object path for an exact boundary.
     ///  - `NotDispatched`: retires only with `None`; a claimed receipt means an
     ///    activation was sent, so it must be recorded through
     ///    `note_wifi_connect_receipt` first (that upgrades the marker).
     ///  - `Exact(receipt)`: retires only when `confirmed_receipt == Some(receipt)`.
-    ///  - `PossiblyDispatched`: never retires from a device snapshot alone.
+    ///  - `PossiblyDispatched`: never retires here. A matching active path or
+    ///    its ending cannot prove delayed identical activation B ended.
     /// The evidence is read from the persisted row inside the transaction, not
     /// from the caller snapshot. The terminal commit is idempotent: a row
     /// already retired by an earlier attempt returns `Ok` so a retry after a
@@ -622,28 +620,13 @@ impl StateManager {
         confirmed_receipt: Option<&str>,
         deadline: Instant,
     ) -> Result<()> {
-        self.commit_wifi_cleanup(cleanup, confirmed_receipt, None, deadline).await
-    }
-
-    /// A passive observation (matching active object, then terminal object and
-    /// disconnected device) cannot be used as a dispatch receipt.
-    pub async fn finish_observed_wifi_cleanup(
-        &self,
-        cleanup: &WifiCleanup,
-        observed: &str,
-        deadline: Instant,
-    ) -> Result<()> {
-        if observed.is_empty() || observed == "/" || cleanup.evidence_resolves() {
-            return Err(ApiError::Conflict);
-        }
-        self.commit_wifi_cleanup(cleanup, None, Some(observed), deadline).await
+        self.commit_wifi_cleanup(cleanup, confirmed_receipt, deadline).await
     }
 
     async fn commit_wifi_cleanup(
         &self,
         cleanup: &WifiCleanup,
         confirmed_receipt: Option<&str>,
-        observed: Option<&str>,
         deadline: Instant,
     ) -> Result<()> {
         let mut conn = self.conn.lock().await;
@@ -698,7 +681,6 @@ impl StateManager {
                     return Err(ApiError::Conflict);
                 }
             }
-            WifiDispatch::PossiblyDispatched if observed.is_some() => {}
             WifiDispatch::PossiblyDispatched => return Err(ApiError::Conflict),
         }
         check_deadline(Some(deadline), Instant::now())?;
@@ -6652,14 +6634,38 @@ mod tests {
         assert!(matches!(cleanup.evidence(), WifiDispatch::PossiblyDispatched));
         assert!(!cleanup.evidence_resolves());
 
-        // A possibly-dispatched activation is never retired from a device
-        // snapshot alone, with or without a caller receipt claim.
+        // A possibly-dispatched activation is never retired from passive
+        // observation or a caller receipt claim.
         assert_eq!(
             manager.finish_wifi_cleanup(&cleanup, None, wifi_deadline()).await,
             Err(ApiError::Conflict)
         );
         assert_eq!(
             manager.finish_wifi_cleanup(&cleanup, Some("/org/freedesktop/NetworkManager/ActiveConnection/9"), wifi_deadline()).await,
+            Err(ApiError::Conflict)
+        );
+        assert_eq!(wifi_event_count(&manager).await, before);
+        assert_eq!(manager.pending_wifi_cleanups(wifi_deadline()).await.unwrap().len(), 1);
+
+        // The pending row survives another restart without an event or release.
+        drop(manager);
+        let manager = StateManager::new(Some(get_temp_path(&dir))).await.unwrap();
+        assert_eq!(wifi_event_count(&manager).await, before);
+        assert_eq!(
+            manager.get_connection_state("wlan0").await.unwrap(),
+            ConnectionState::StartingProvider
+        );
+        assert_eq!(manager.pending_wifi_cleanups(wifi_deadline()).await.unwrap().len(), 1);
+        assert_eq!(
+            manager.finish_wifi_cleanup(&cleanup, None, wifi_deadline()).await,
+            Err(ApiError::Conflict)
+        );
+        assert_eq!(wifi_event_count(&manager).await, before);
+        assert_eq!(manager.pending_wifi_cleanups(wifi_deadline()).await.unwrap().len(), 1);
+
+        // A foreign identical activation A ending cannot prove delayed B ended.
+        assert_eq!(
+            manager.finish_wifi_cleanup(&cleanup, Some("/org/freedesktop/NetworkManager/ActiveConnection/7"), wifi_deadline()).await,
             Err(ApiError::Conflict)
         );
         assert_eq!(wifi_event_count(&manager).await, before);

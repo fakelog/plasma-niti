@@ -18,6 +18,15 @@ pub struct WifiOperation {
     channel: oneshot::Receiver<UserChannel>,
     authorization: watch::Receiver<()>,
     target: Target,
+    /// MED-130 two-phase barrier, sent once the worker reaches the ready point
+    /// (after `Agent::register_checked` returned with the precommit EOF
+    /// validated and the one-shot agent registered). `AwaitInput` holds the
+    /// matching receiver; an absent sender means the one-phase `Run` path.
+    pub(crate) ready: Option<oneshot::Sender<Result<(), Failure>>>,
+    /// MED-130 two-phase barrier, released by the authenticated `Run` that
+    /// follows `AwaitInput`. The worker blocks on it before
+    /// `dispatch.pending`/`ActivateConnection`. Absent once consumed.
+    pub(crate) resume: Option<oneshot::Receiver<()>>,
 }
 
 #[derive(Default)]
@@ -151,7 +160,12 @@ impl Broker {
     ) -> Result<WifiOperation, Failure> {
         let (registration, channel) = self.admit(id, initiator, authorization, ttl_ms).await?;
         Ok(WifiOperation {
-            registration, channel, authorization: authorization.0.subscribe(), target,
+            registration,
+            channel,
+            authorization: authorization.0.subscribe(),
+            target,
+            ready: None,
+            resume: None,
         })
     }
 }
@@ -253,6 +267,20 @@ impl WifiOperation {
             _ = tokio::time::sleep_until(self.registration.deadline) => return Err(Failure::ServiceUnavailable),
             ready = prepare => ready?,
         };
+        // MED-130 two-phase barrier: the authenticated `AwaitInput` has
+        // already started this worker; confirm EOF/registration readiness and
+        // block until the authenticated `Run` releases the activation gate.
+        // The resume channel being dropped (never released) is an error, not
+        // permission to proceed. Cancellation, the original deadline and
+        // owner checks remain in force around the barrier through the
+        // caller's selects. An absent receiver is the one-phase `Run` path:
+        // no gate is held here.
+        if let Some(ready) = self.ready.take() {
+            let _ = ready.send(Ok(()));
+        }
+        if let Some(resume) = self.resume.take() {
+            resume.await.map_err(|_| Failure::ServiceUnavailable)?;
+        }
         let owner = agent.owner.clone();
         let path = agent.path.clone();
         let device = self.target.device.clone();

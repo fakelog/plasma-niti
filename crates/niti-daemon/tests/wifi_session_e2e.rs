@@ -23,11 +23,14 @@ scenario!(receipt_is_confirmed_before_connected_and_only_then_persisted, rig, {
     rig.mode("hold-confirm").await;
     let (mut writer, _) = rig.begin().await;
     writer.write_all(&rig.marker).unwrap();
-    rig.wait("Run").await;
+    rig.wait("AwaitInput").await;
     rig.state("wlan0", "PreparingCredentials").await;
     let before = rig.snapshot().await;
     before.lifecycle(2, None);
     before.no_write();
+    assert_eq!(before.count("AwaitInput"), 1);
+    assert_eq!(before.count("AwaitInput:ok"), 0);
+    assert_eq!(before.count("Run"), 0);
     assert_eq!(before.count("activate"), 0);
     drop(writer);
     rig.wait("confirm-pending").await;
@@ -82,7 +85,7 @@ scenario!(receipt_is_confirmed_before_connected_and_only_then_persisted, rig, {
     ] {
         result.ordered(&["Run:ok", check, "Connected"]);
     }
-    for label in ["Prepare", "Run", "registered", "activate", "supplied", "Save", "write", "persisted"] {
+    for label in ["Prepare", "Run", "AwaitInput", "registered", "activate", "supplied", "Save", "write", "persisted"] {
         assert_eq!(result.count(label), 1, "{label}");
     }
     assert_eq!(result.count("Cancel"), 0);
@@ -172,22 +175,37 @@ scenario!(wrong_sender_slot_and_premature_save_do_not_consume_grant, rig, {
     let elapsed = rig.monotonic().await;
     rejected(rig.prepare(elapsed).await, "org.niti.UserWifi1.Error.Unavailable", None);
     rig.connect("Lab", "wlan0", "connect").await.unwrap();
-    rig.wait("Run").await;
-    let slot = rig.snapshot().await.slot;
+    rig.wait("AwaitInput").await;
+    let pre = rig.snapshot().await;
+    assert_eq!(pre.count("AwaitInput"), 1);
+    assert_eq!(pre.count("AwaitInput:ok"), 0);
+    assert_eq!(pre.count("Run"), 0);
+    assert_eq!(pre.count("activate"), 0);
+    let slot = pre.slot;
     rejected(rig.prepare(rig.monotonic().await + 5000).await, "org.niti.UserWifi1.Error.Busy", None);
     rejected(rig.authorize("connect", true).await, INVALID, None);
     rejected(rig.save(true, slot, "connect", ACTIVE).await, DENIED, None);
     rejected(rig.save(false, slot + 1, "connect", ACTIVE).await, DENIED, None);
     rejected(rig.save(false, slot, "connect", ACTIVE).await, DENIED, None);
-    let (writer, _) = rig.authorize("connect", false).await.unwrap();
+    rig.wait_n("Save:Denied", 2).await;
+    let saves_before = rig.snapshot().await.count("Save");
+    let (mut writer, _ttl) = rig.authorize("connect", false).await.unwrap();
+    writer.write_all(&rig.marker).unwrap();
     rejected(rig.authorize("connect", false).await, CONFLICT, None);
     assert!(rig.cancel("connect").await);
+    let broken = writer.write_all(&[0u8]).unwrap_err();
+    assert_eq!(broken.kind(), std::io::ErrorKind::BrokenPipe);
     drop(writer);
+    rejected(rig.authorize("connect", false).await, INVALID, None);
+    assert!(!rig.cancel("connect").await);
     rig.wait("Disconnected").await;
     let result = rig.snapshot().await;
     result.no_write();
+    assert_eq!(result.count("Save"), saves_before);
+    assert_eq!(result.count("Save:ok"), 0);
     result.lifecycle(2, Some("cancelled"));
     assert_eq!(result.count("activate"), 0);
+    assert_eq!(result.count("Disconnected"), 1);
 });
 
 scenario!(wrong_receipt_or_operation_cannot_save_staged_secret, rig, {
@@ -448,7 +466,7 @@ scenario!(broker_name_kept_after_connected_permits_persistence_through_save_gate
     // and before its reply. The write must follow the Connected commit.
     rig.mode("hold-save").await;
     rig.connect("Lab", "wlan0", "connect").await.unwrap();
-    rig.wait("Run").await;
+    rig.wait("AwaitInput").await;
     rig.state("wlan0", "PreparingCredentials").await;
     rig.authorize("connect", false).await.unwrap().0.write_all(&rig.marker).unwrap();
     rig.wait_n("Connected", 1).await;
@@ -465,6 +483,7 @@ scenario!(broker_name_kept_after_connected_permits_persistence_through_save_gate
     let gated = rig.snapshot().await;
     gated.lifecycle(6, None);
     assert_eq!(gated.count("Connected"), 1);
+    assert_eq!(gated.count("AwaitInput"), 1);
     assert_eq!(gated.count("Save"), 1);
     assert_eq!(gated.count("save-state:Connected"), 1);
     assert_eq!(gated.count("write"), 1);
@@ -489,37 +508,42 @@ scenario!(broker_name_kept_after_connected_permits_persistence_through_save_gate
     result.no_disconnect();
     assert_eq!(result.current, ACTIVE);
 });
-scenario!(broker_loss_during_activation_recovers_from_provider_transition, rig, {
+scenario!(broker_loss_during_activation_stays_pending_across_provider_transition, rig, {
     rig.mode("lost-broker").await;
     rig.submit().await;
     rig.wait("activation-pending").await;
     rig.close_broker().await;
     rig.release("activation-pending").await;
-    // Wait for the daemon to inspect the device binding on the observed
-    // active connection before changing the provider state.
-    rig.wait("observed-live-activation").await;
+    rig.wait_unresolved_activation().await;
     rig.state("wlan0", "PreparingCredentials").await;
+    // The admission is still held: a competing connect on the link conflicts.
     rejected(rig.connect("Lab", "wlan0", "other").await, CONFLICT, Some("connect"));
     let pending = rig.snapshot().await;
     pending.lifecycle(2, None);
     pending.no_write();
     assert_eq!(pending.current, ACTIVE);
+    assert_eq!(pending.count("AwaitInput"), 1);
+    pending.ordered(&["AwaitInput:ok", "Run", "activate", "activation-pending"]);
+    assert_eq!(pending.count("Run"), 1);
     assert_eq!(pending.count("Run:ok"), 0);
+    // After the provider settles and the replacement becomes the live
+    // activation, the unresolved original stays busy: no terminal event and
+    // no deactivation of either receipt.
     rig.change("settled").await;
-    rig.wait("Disconnected").await;
-    rig.state("wlan0", "Disconnected").await;
+    rig.change("replacement").await;
+    rig.wait_unresolved_activation().await;
+    rejected(rig.connect("Lab", "wlan0", "other").await, CONFLICT, Some("connect"));
     let result = rig.snapshot().await;
-    let error = result.events.last().unwrap()["error"].as_str().unwrap();
-    assert!(matches!(error, UNAVAILABLE | "org.niti.error.AuthRequired"));
-    result.lifecycle(2, Some(error));
-    result.ordered(&["activation-pending", "observed-live-activation", "provider-settled", "Disconnected"]);
+    result.lifecycle(2, None);
     result.no_write();
     result.no_disconnect();
     assert_eq!(result.count("activate"), 1);
     assert_eq!(result.count("Cancel"), 0);
     assert_eq!(result.count("Save"), 0);
+    assert_eq!(result.count("Disconnected"), 0);
     assert_eq!(result.count(&format!("deactivate:{ACTIVE}")), 0);
-    assert_eq!(result.current, "/");
+    assert_eq!(result.count(&format!("deactivate:{REPLACEMENT}")), 0);
+    assert_eq!(result.current, REPLACEMENT);
 });
 
 scenario!(broker_loss_after_activation_never_fabricates_connected_or_writes, rig, {
@@ -936,6 +960,137 @@ scenario!(lost_disconnect_reply_reconciles_without_repeating_provider_action, ri
     assert_eq!(result.current, "/");
     assert_eq!(result.events[6], serde_json::json!({"link_name":"wlan0", "state":"Disconnected",
                                                    "reason":"requested", "operation_id":"lost"}));
+});
+
+scenario!(completed_connect_spontaneous_loss_commits_tokenless_lost_without_deactivation, rig, {
+    rig.connected("wlan0", "connect", 1).await;
+    let connected = rig.snapshot().await;
+    connected.lifecycle(6, None);
+    assert_eq!(connected.events.len(), 6);
+    assert_eq!(connected.count("Disconnected"), 0);
+    assert_eq!(connected.current, ACTIVE);
+    rig.change("settled").await;
+    rig.wait("Disconnected").await;
+    rig.state("wlan0", "Disconnected").await;
+    let result = rig.snapshot().await;
+    result.ordered(&["Connected", "provider-settled", "Disconnected"]);
+    assert_eq!(result.count("Disconnected"), 1);
+    assert_eq!(result.events.len(), 7);
+    assert_eq!(&result.events[..6], &connected.events[..]);
+    let lost = &result.events[6];
+    assert_eq!(lost, &serde_json::json!({
+        "link_name": "wlan0",
+        "state": "Disconnected",
+        "reason": "lost",
+    }));
+    assert!(!lost.as_object().unwrap().contains_key("operation_id"));
+    assert!(!lost.as_object().unwrap().contains_key("error"));
+    assert_eq!(result.current, "/");
+    result.no_disconnect();
+    assert!(!result.entries.iter().any(|entry| entry.starts_with("deactivate:")));
+    assert_eq!(result.count("Save:ok"), 1);
+    assert_eq!(result.count("write"), 1);
+    assert_eq!(result.count("persisted"), 1);
+
+    rig.connected("wlan0", "fresh", 2).await;
+    rig.state("wlan0", "Connected").await;
+    let fresh = rig.snapshot().await;
+    fresh.ordered(&["provider-settled", "Disconnected", "Connected"]);
+    assert_eq!(fresh.events.len(), 13);
+    assert_eq!(&fresh.events[..7], &result.events[..]);
+    for (event, state) in fresh.events[7..].iter().zip([
+        "Validating", "PreparingCredentials", "StartingProvider",
+        "Connecting", "ApplyingNetworkPolicy", "Connected",
+    ]) {
+        assert_eq!(event, &serde_json::json!({
+            "link_name": "wlan0",
+            "state": state,
+            "operation_id": "fresh",
+        }));
+    }
+    assert_eq!(fresh.count("Disconnected"), 1);
+    assert_eq!(fresh.count("Connected"), 2);
+    assert_eq!(fresh.count("Save:ok"), 2);
+    assert_eq!(fresh.count("write"), 2);
+    assert_eq!(fresh.count("persisted"), 2);
+    assert_eq!(fresh.current, ACTIVE);
+    assert_ne!(fresh.slot, result.slot);
+    assert!(!fresh.entries.iter().any(|entry| entry.starts_with("deactivate:")));
+});
+
+scenario!(completed_connect_spontaneous_loss_reconciles_after_restart, rig, {
+    if std::env::var_os("NITI_PRIVATE_WIFI_RESTART").is_none() {
+        rig.connected("wlan0", "connect", 1).await;
+        let connected = rig.snapshot().await;
+        connected.lifecycle(6, None);
+        assert_eq!(connected.events.len(), 6);
+        assert_eq!(connected.count("Disconnected"), 0);
+        assert_eq!(connected.current, ACTIVE);
+        return;
+    }
+    // Startup must already expose authoritative Disconnected before any signal wait.
+    rig.state("wlan0", "Disconnected").await;
+    rig.wait("Disconnected").await;
+    let result = rig.snapshot().await;
+    // The fixture trace spans both component processes. The six connect events
+    // came from the first process; the lost event is the only new event.
+    for (event, state) in result.events[..6].iter().zip([
+        "Validating", "PreparingCredentials", "StartingProvider",
+        "Connecting", "ApplyingNetworkPolicy", "Connected",
+    ]) {
+        assert_eq!(event, &serde_json::json!({
+            "link_name": "wlan0",
+            "state": state,
+            "operation_id": "connect",
+        }));
+    }
+    assert_eq!(result.events.len(), 7);
+    let lost = &result.events[6];
+    assert_eq!(lost, &serde_json::json!({
+        "link_name": "wlan0",
+        "state": "Disconnected",
+        "reason": "lost",
+    }));
+    assert!(!lost.as_object().unwrap().contains_key("operation_id"));
+    assert!(!lost.as_object().unwrap().contains_key("error"));
+    assert_eq!(result.count("Disconnected"), 1);
+    result.ordered(&["Connected", "provider-settled", "Disconnected"]);
+    assert_eq!(result.current, "/");
+    result.no_disconnect();
+    assert!(!result.entries.iter().any(|entry| entry.starts_with("deactivate:")));
+    assert_eq!(result.count("Prepare"), 1);
+    assert_eq!(result.count("activate"), 1);
+    assert_eq!(result.count("Save"), 1);
+    assert_eq!(result.count("Save:ok"), 1);
+    assert_eq!(result.count("write"), 1);
+    assert_eq!(result.count("persisted"), 1);
+    assert_eq!(result.count("provider-settled"), 1);
+
+    rig.connected("wlan0", "fresh", 2).await;
+    rig.state("wlan0", "Connected").await;
+    let fresh = rig.snapshot().await;
+    fresh.ordered(&["provider-settled", "Disconnected", "Connected"]);
+    assert_eq!(fresh.events.len(), 13);
+    assert_eq!(&fresh.events[..7], &result.events[..]);
+    for (event, state) in fresh.events[7..].iter().zip([
+        "Validating", "PreparingCredentials", "StartingProvider",
+        "Connecting", "ApplyingNetworkPolicy", "Connected",
+    ]) {
+        assert_eq!(event, &serde_json::json!({
+            "link_name": "wlan0",
+            "state": state,
+            "operation_id": "fresh",
+        }));
+    }
+    assert_eq!(fresh.count("Disconnected"), 1);
+    assert_eq!(fresh.count("Connected"), 2);
+    assert_eq!(fresh.count("Prepare"), 2);
+    assert_eq!(fresh.count("activate"), 2);
+    assert_eq!(fresh.count("Save:ok"), 2);
+    assert_eq!(fresh.count("write"), 2);
+    assert_eq!(fresh.count("persisted"), 2);
+    assert_eq!(fresh.current, ACTIVE);
+    assert!(!fresh.entries.iter().any(|entry| entry.starts_with("deactivate:")));
 });
 
 scenario!(disconnect_refuses_pre_dispatch_replacement_without_deactivating, rig, {

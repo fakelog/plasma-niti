@@ -234,11 +234,11 @@ impl NetworkManager {
         Ok(())
     }
 
-    /// Fresh post-action down evidence for the persisted receipt: the exclusive
-    /// device settled down and the exact receipt is terminal or gone. The
-    /// post-action watches are installed on the retained `target.ownership`, so
-    /// a device or receipt change during the journal wait invalidates the
-    /// commit; `Ok(true)` only confirms the state and never dispatches.
+    /// Fresh down evidence for the persisted receipt: the exclusive device
+    /// settled down and the exact receipt is terminal or gone. The watches are
+    /// installed on the retained `target.ownership`, so a device or receipt
+    /// change during the caller's journal wait invalidates the commit;
+    /// `Ok(true)` only confirms the state and never dispatches.
     async fn settled_disconnect(
         &self,
         target: &WifiTarget,
@@ -624,8 +624,7 @@ impl NetworkProvider for NetworkManager {
     async fn confirm_cleanup(
         &self,
         target: &WifiTarget,
-        receipt: Option<&OwnedObjectPath>,
-        observed: &mut Option<OwnedObjectPath>,
+        receipt: &OwnedObjectPath,
     ) -> Result<(), ApiError> {
         let (nm, watch) = self.watch_owner().await?;
         if nm != target.nm_owner
@@ -634,24 +633,10 @@ impl NetworkProvider for NetworkManager {
             return Err(ApiError::ServiceUnavailable);
         }
         let current = self.settled_active(&nm, &target.device, &watch).await?;
-        if let Some(receipt) = receipt {
-            if current.as_ref() == Some(receipt)
-                || self.receipt_active(&nm, &watch, target, receipt).await?
-            {
-                return Err(ApiError::ServiceUnavailable);
-            }
-        } else if let Some(active) = current {
-            // Do not infer ownership or issue a disconnect. Require a complete
-            // matching activation followed by terminal evidence on this bus.
-            if observed.is_none() && self.receipt_active(&nm, &watch, target, &active).await? {
-                *observed = Some(active);
-            }
+        if current.as_ref() == Some(receipt)
+            || self.receipt_active(&nm, &watch, target, receipt).await?
+        {
             return Err(ApiError::ServiceUnavailable);
-        } else {
-            let previous = observed.as_ref().ok_or(ApiError::ServiceUnavailable)?;
-            if self.receipt_active(&nm, &watch, target, previous).await? {
-                return Err(ApiError::ServiceUnavailable);
-            }
         }
         watch.check()
     }
@@ -661,8 +646,8 @@ impl NetworkProvider for NetworkManager {
         target: &WifiTarget,
         receipt: Option<&OwnedObjectPath>,
     ) -> Result<(), ApiError> {
-        if receipt.is_some() {
-            return self.confirm_cleanup(target, receipt, &mut None).await;
+        if let Some(receipt) = receipt {
+            return self.confirm_cleanup(target, receipt).await;
         }
         let (nm, watch) = self.watch_owner().await?;
         if nm != target.nm_owner
@@ -673,6 +658,14 @@ impl NetworkProvider for NetworkManager {
         self.settled_active(&nm, &target.device, &watch)
             .await
             .map(|_| ())
+    }
+
+    async fn confirm_disconnected(
+        &self,
+        target: &WifiTarget,
+        receipt: &OwnedObjectPath,
+    ) -> Result<bool, ApiError> {
+        self.settled_disconnect(target, receipt).await
     }
 
     async fn disconnect(&self, target: &WifiTarget, receipt: &OwnedObjectPath) -> Result<(), DisconnectFailure> {
@@ -740,6 +733,23 @@ impl NetworkProvider for NetworkManager {
     }
 
     async fn recovery_changes(&self) -> Result<futures::stream::BoxStream<'static, ()>, ApiError> {
+        let initial = self.recovery_subscriptions().await?;
+        let watcher = NetworkManager::new(self.bus.clone());
+        Ok(futures::stream::unfold(
+            (watcher, initial),
+            |(watcher, mut changes)| async move {
+                if changes.next().await? {
+                    // Subscribe to the replacement before triggering the state scan.
+                    changes = watcher.recovery_subscriptions().await.ok()?;
+                }
+                Some(((), (watcher, changes)))
+            },
+        ).boxed())
+    }
+}
+
+impl NetworkManager {
+    async fn recovery_subscriptions(&self) -> Result<futures::stream::BoxStream<'static, bool>, ApiError> {
         let bus = DBusProxy::new(&self.bus).await.map_err(unavailable)?;
         let mut changes = futures::stream::SelectAll::new();
         for name in [
@@ -753,9 +763,9 @@ impl NetworkProvider for NetworkManager {
                 .receive_name_owner_changed_with_args(&[(0, name)])
                 .await
                 .map_err(unavailable)?;
-            changes.push(names.map(|_| ()).boxed());
+            changes.push(names.map(|_| true).boxed());
             if let Some(name) = owner(&bus, name).await? {
-                changes.push(provider_updates(&self.bus, &name).await?);
+                changes.push(provider_updates(&self.bus, &name).await?.map(|_| false).boxed());
             }
         }
         Ok(changes.boxed())

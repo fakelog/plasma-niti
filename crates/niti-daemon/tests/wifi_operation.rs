@@ -14,7 +14,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use niti_core::{ApiError, DaemonApi, StateManager};
 use niti_daemon::{
     authorization::Authorizer,
@@ -87,6 +87,7 @@ struct Provider {
     disconnect_gate: Mutex<Option<Gate>>,
     refusal: Mutex<Option<DisconnectFailure>>,
     recovery: Mutex<Result<LinkState, ApiError>>,
+    terminal_receipt: Mutex<Option<String>>,
     cleanup_active: Mutex<bool>,
     cleanup_receipts: Mutex<Vec<Option<String>>>,
     cleanup_observed: tokio::sync::Notify,
@@ -111,6 +112,7 @@ impl Provider {
             disconnect_gate: Mutex::new(None),
             refusal: Mutex::new(None),
             recovery: Mutex::new(Err(ApiError::ServiceUnavailable)),
+            terminal_receipt: Mutex::new(None),
             cleanup_active: Mutex::new(false),
             cleanup_receipts: Mutex::new(Vec::new()),
             cleanup_observed: tokio::sync::Notify::new(),
@@ -155,12 +157,11 @@ impl NetworkProvider for Provider {
     async fn confirm_cleanup(
         &self,
         target: &WifiTarget,
-        receipt: Option<&OwnedObjectPath>,
-        _observed: &mut Option<OwnedObjectPath>,
+        receipt: &OwnedObjectPath,
     ) -> Result<(), ApiError> {
         assert_eq!(target.nm_owner, self.owner);
         assert_eq!(target.device.as_str(), DEVICE);
-        let value = receipt.map(|path| path.to_string());
+        let value = Some(receipt.to_string());
         let mut receipts = self.cleanup_receipts.lock().unwrap();
         if receipts.last() != Some(&value) {
             receipts.push(value);
@@ -168,11 +169,10 @@ impl NetworkProvider for Provider {
         drop(receipts);
         self.cleanup_observed.notify_waiters();
         if *self.cleanup_active.lock().unwrap() {
-            return match receipt {
-                // Missing receipt never proves that no activation happened.
-                None => Err(ApiError::ServiceUnavailable),
-                Some(path) if path.as_str() == ACTIVE => Err(ApiError::ServiceUnavailable),
-                Some(_) => Ok(()),
+            return if receipt.as_str() == ACTIVE {
+                Err(ApiError::ServiceUnavailable)
+            } else {
+                Ok(())
             };
         }
         Ok(())
@@ -212,6 +212,15 @@ impl NetworkProvider for Provider {
         Ok(())
     }
 
+    async fn confirm_disconnected(
+        &self,
+        target: &WifiTarget,
+        receipt: &OwnedObjectPath,
+    ) -> Result<bool, ApiError> {
+        Ok(target.device.as_str() == DEVICE
+            && self.terminal_receipt.lock().unwrap().as_deref() == Some(receipt.as_str()))
+    }
+
     async fn link_state(&self, link: &str, ssid: &str) -> Result<(WifiTarget, LinkState), ApiError> {
         assert_eq!((link, ssid), ("wlan0", "Lab"));
         let target = self.psk_profile(link, ssid).await?;
@@ -232,11 +241,33 @@ impl NetworkProvider for Provider {
 struct SessionState {
     inner: Mutex<SessionInner>,
     reading: tokio::sync::Notify,
+    input_ready: tokio::sync::Notify,
+    input_reply_gate: Mutex<Option<Gate>>,
     saved: tokio::sync::Notify,
     activated: tokio::sync::Notify,
     activation_gate: Mutex<Option<Gate>>,
     save_gate: Mutex<Option<Gate>>,
     pending_cleanup: tokio::sync::Notify,
+    open_gate: Mutex<Option<Gate>>,
+    /// Holds the broker's `RevokeInput` reply alone behind a bounded gate so
+    /// tests can park the revoke on the still-live unique connection after
+    /// the revoke already removed any still-registered opener and recorded
+    /// the ack (a matching prepared slot is revoked unconditionally; only a
+    /// wrong binding is denied). The gate delays only the reply, never the
+    /// removal or the record.
+    revoke_gate: Mutex<Option<Gate>>,
+}
+
+impl SessionState {
+    /// Exact (slot, operation) acks recorded by RevokeInput, in order. Each
+    /// entry proves the revoke ran for a matching prepared slot and recorded
+    /// the ack after the opener removal, before its reply — which the
+    /// regression test checks synchronously the moment the cancel reply
+    /// lands. The record claims nothing about physical closure of an fd
+    /// already handed off at Open, mirroring the production broker.
+    fn revoked_input_records(&self) -> Vec<(u64, String)> {
+        self.inner.lock().unwrap().revoked_inputs.clone()
+    }
 }
 
 #[derive(Default)]
@@ -257,8 +288,11 @@ struct SessionInner {
     cancel_denied: bool,
     save_failure: bool,
     run_failure: bool,
+    run_calls: usize,
     saves: Vec<String>,
     wrong_receipt: bool,
+    revoked_inputs: Vec<(u64, String)>,
+    ready: Option<(u64, String)>,
 }
 
 #[derive(Debug, zbus::DBusError)]
@@ -325,7 +359,11 @@ impl SessionServer {
         Ok(slot)
     }
 
-    async fn run(&self, slot: u64, operation_id: &str) -> Result<OwnedObjectPath, WifiError> {
+    async fn await_input(
+        &self,
+        slot: u64,
+        operation_id: &str,
+    ) -> Result<(), WifiError> {
         let pending = {
             let mut inner = self.state.inner.lock().unwrap();
             if inner.prepared.as_ref() != Some(&(slot, operation_id.to_owned())) {
@@ -349,6 +387,35 @@ impl SessionServer {
         if !(8..=63).contains(&bytes.len()) {
             return Err(WifiError::Denied(String::new()));
         }
+        {
+            let mut inner = self.state.inner.lock().unwrap();
+            if inner.prepared.as_ref() != Some(&(slot, operation_id.to_owned())) {
+                return Err(WifiError::Cancelled(String::new()));
+            }
+            if inner.ready.is_some() {
+                return Err(WifiError::Cancelled(String::new()));
+            }
+            // Record the ready point for the exact prepared slot; `run`
+            // consumes it exactly once before the activating path.
+            inner.ready = Some((slot, operation_id.to_owned()));
+        }
+        self.state.input_ready.notify_one();
+        wait_gate(&self.state.input_reply_gate).await;
+        Ok(())
+    }
+
+    async fn run(&self, slot: u64, operation_id: &str) -> Result<OwnedObjectPath, WifiError> {
+        let ready = {
+            let mut inner = self.state.inner.lock().unwrap();
+            inner.run_calls += 1;
+            if inner.prepared.as_ref() != Some(&(slot, operation_id.to_owned())) {
+                return Err(WifiError::Denied(String::new()));
+            }
+            inner.ready.take().filter(|(s, id)| *s == slot && id == operation_id)
+        };
+        let Some(_) = ready else {
+            return Err(WifiError::Denied(String::new()));
+        };
         {
             let mut inner = self.state.inner.lock().unwrap();
             if inner.prepared.as_ref() != Some(&(slot, operation_id.to_owned())) {
@@ -418,6 +485,43 @@ impl SessionServer {
         }
         Err(WifiError::Denied(String::new()))
     }
+
+    /// Internal authenticated revoke: records the revoke for the exact slot and
+    /// operation without touching the provider and without blocking on it.
+    /// Independent of a later Cancel, which must still succeed.
+    ///
+    /// Only a wrong binding is denied (the slot is not prepared for this
+    /// operation). A matching prepared slot is revoked unconditionally: the
+    /// pending opener is removed when one is still registered (Open may
+    /// already have handed it off at EOF — this revoke is still owed, as in
+    /// production) and the ack is recorded after that removal, inside the
+    /// single lock scope below. The record therefore never precedes the
+    /// removal; it makes no claim about physical closure of an fd that was
+    /// already handed off. The reply alone is held behind the file's bounded
+    /// gate; no lock guard is carried across the await (the lock scope ends
+    /// before the gate).
+    async fn revoke_input(&self, slot: u64, operation_id: &str) -> Result<(), WifiError> {
+        // One lexical lock scope: deny only a wrong binding; for a matching
+        // prepared slot remove any still-registered opener and record the
+        // revoke ack after the removal. The scope ends before the await
+        // below, so no guard survives across the gate.
+        {
+            let mut inner = self.state.inner.lock().unwrap();
+            if inner.prepared.as_ref() != Some(&(slot, operation_id.to_owned())) {
+                return Err(WifiError::Denied(String::new()));
+            }
+            inner.openers.remove(&(slot, operation_id.to_owned()));
+            inner.revoked_inputs.push((slot, operation_id.to_owned()));
+        }
+        // Hold only the reply behind the file's bounded gate so tests can
+        // lose the well-known broker name while the revoke is parked on the
+        // still-live unique connection, after the removal and record above
+        // are already durable. The gate is taken and released inside
+        // `wait_gate`; the lock scope above is closed before this await, so
+        // nothing is held across it.
+        wait_gate(&self.state.revoke_gate).await;
+        Ok(())
+    }
 }
 
 fn tokserver(mut reader: std::os::unix::net::UnixStream) -> Result<Vec<u8>, WifiError> {
@@ -445,6 +549,10 @@ struct SecretServer {
 #[interface(name = "org.niti.UserSecret1")]
 impl SecretServer {
     async fn open(&self, slot: u64, operation_id: &str) -> Result<ZOwnedFd, SecretError> {
+        // Hold the reply behind a bounded gate so tests can exercise an open
+        // cancellation while the authorization is still outstanding; the
+        // gate fires before the opener is consumed or any fd is created.
+        wait_gate(&self.state.open_gate).await;
         let opener = {
             let mut inner = self.state.inner.lock().unwrap();
             if inner.prepared.as_ref() != Some(&(slot, operation_id.to_owned())) {
@@ -773,9 +881,9 @@ async fn broker_name_release_after_run_forbids_connected_and_exact_cleanup() {
     wait(h.state.reading.notified()).await;
     next_state(&mut events).await;
     next_state(&mut events).await;
-    // Lose the well-known name while the broker connection and session live on.
-    h.release_broker_name().await;
     wait(ready).await.unwrap();
+    // AwaitInput can finish before Run starts; lose the name inside Run.
+    h.release_broker_name().await;
     resume.send(()).unwrap();
     let mut seen = Vec::new();
     let mut terminal_reason = None;
@@ -946,6 +1054,26 @@ async fn connect_rollback_transaction_failure_retries_without_repeating_provider
     let retry = call_dict(&h.client, "ConnectWifi", &("Lab", "wlan0", "retry")).await.unwrap();
     assert_eq!(retry["operation_id"].downcast_ref::<&str>().unwrap(), "retry");
     assert!(h.state.inner.lock().unwrap().saves.is_empty());
+}
+
+#[tokio::test]
+async fn broker_loss_at_input_reply_releases_undispatched_admission() {
+    let h = setup().await;
+    let connection = connection(&h).await;
+    let mut events = Box::pin(connection.receive_signal("ConnectionStateChanged").await.unwrap());
+    let (ready, reply) = gate(&h.state.input_reply_gate);
+    connect_with_channel(&h, "preflight").await;
+    wait(ready).await.unwrap();
+    next_state(&mut events).await;
+    next_state(&mut events).await;
+    h.release_broker_name().await;
+    reply.send(()).unwrap();
+    let terminal = next_state(&mut events).await;
+    assert_eq!(terminal["state"].downcast_ref::<&str>().unwrap(), "Disconnected");
+    assert_eq!(h.state.inner.lock().unwrap().run_calls, 0);
+    assert_eq!(*h.provider.cleanup_receipts.lock().unwrap(), vec![None]);
+    call_dict(&h.client, "DisconnectWifi", &("wlan0", "released")).await.unwrap();
+    assert!(h.provider.disconnected.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1153,42 +1281,64 @@ async fn lost_activation_reply_with_active_connection_never_fabricates_disconnec
     next_state(&mut events).await;
     next_state(&mut events).await;
     wait(h.state.activated.notified()).await;
-    // The Run reply is lost after activation: no receipt exists, the provider
-    // still reports an active connection. Cleanup must remain pending, never
-    // release the link with a false Disconnected.
-    assert!(tokio::time::timeout(Duration::from_millis(200), next_state_or_none(&mut events)).await.unwrap().is_none());
+    // The Run reply is lost after activation: no receipt exists and the
+    // provider still reports an active connection. The worker commits the
+    // exclusion first: the activation is durable cleanup_pending and a device
+    // snapshot alone must never retire a possibly-dispatched cleanup.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    wait(async {
+        loop {
+            let pending = h.api.state().pending_wifi_cleanups(deadline).await.unwrap();
+            if let Some(cleanup) = pending.into_iter().find(|c| c.operation_id.as_str() == "lost-receipt") {
+                if matches!(cleanup.evidence(), niti_core::WifiDispatch::PossiblyDispatched) {
+                    break;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await;
     assert_eq!(
         h.api.get_connection_state("wlan0").await.unwrap(),
         niti_core::ConnectionState::PreparingCredentials
     );
     assert!(h.state.inner.lock().unwrap().saves.is_empty());
-    wait(async {
-        loop {
-            if !h.provider.cleanup_receipts.lock().unwrap().is_empty() { break; }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }).await;
-    assert_eq!(h.provider.cleanup_receipts.lock().unwrap().as_slice(), &[None]);
+
+    // The foreign activation going away must not fabricate a Disconnected
+    // event: a possibly-dispatched cleanup stays durable for exact evidence.
     *h.provider.cleanup_active.lock().unwrap() = false;
-    for _ in 0..20 {
-        h._broker.emit_signal(
-            None::<&str>, DEVICE, "org.freedesktop.DBus.Properties", "PropertiesChanged",
-            &("org.freedesktop.NetworkManager.Device",
-              std::collections::HashMap::<String, zbus::OwnedVariant>::new(),
-              vec!["State".to_owned()]),
-        ).await.unwrap();
-        if let Ok(Some(message)) = tokio::time::timeout(Duration::from_millis(50), events.next()).await {
-            let terminal: HashMap<String, zbus::OwnedVariant> = message.body().deserialize().unwrap();
-            assert_eq!(terminal["state"].downcast_ref::<&str>().unwrap(), "Disconnected");
-            assert_eq!(terminal["operation_id"].downcast_ref::<&str>().unwrap(), "lost-receipt");
-            assert!(h.state.inner.lock().unwrap().deactivated.is_empty());
-            if h.provider.cleanup_receipts.lock().unwrap().iter().all(Option::is_some) {
-                panic!("cleanup skipped the absent-receipt observation");
-            }
-            return;
-        }
-    }
-    panic!("pending cleanup never settled after provider reconciliation");
+    h._broker.emit_signal(
+        None::<&str>, DEVICE, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+        &("org.freedesktop.NetworkManager.Device",
+          std::collections::HashMap::<String, zbus::OwnedVariant>::new(),
+          vec!["State".to_owned()]),
+    ).await.unwrap();
+    assert!(
+        futures::FutureExt::now_or_never(events.next()).is_none(),
+        "provider signal fabricated a Disconnected event for a possibly-dispatched cleanup"
+    );
+    let durable = h.api.state().pending_wifi_cleanups(deadline).await.unwrap();
+    assert!(
+        durable.into_iter().any(|c| c.operation_id.as_str() == "lost-receipt"
+            && matches!(c.evidence(), niti_core::WifiDispatch::PossiblyDispatched)),
+        "durable cleanup_pending row disappeared after the provider signal"
+    );
+
+    // No exact evidence exists, so the admission is still held: another
+    // connect operation on the link must conflict, and nothing was saved,
+    // deactivated or disconnected.
+    let err = call_dict(&h.client, "ConnectWifi", &("Lab", "wlan0", "other")).await.unwrap_err();
+    assert!(matches!(err, zbus::Error::MethodError(name, detail, _)
+        if name.as_str() == "org.niti.error.Conflict" && detail.as_deref() == Some("lost-receipt")));
+    assert_eq!(
+        h.api.get_connection_state("wlan0").await.unwrap(),
+        niti_core::ConnectionState::PreparingCredentials
+    );
+    let inner = h.state.inner.lock().unwrap();
+    assert!(inner.saves.is_empty());
+    assert!(inner.deactivated.is_empty());
+    drop(inner);
+    assert!(h.provider.disconnected.lock().unwrap().is_empty());
+    assert!(h.provider.cleanup_receipts.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1673,6 +1823,38 @@ async fn next_state_or_none(
 }
 
 #[tokio::test]
+async fn eof_while_revoke_reply_is_held_cannot_dispatch_run() {
+    use std::io::Write;
+    let h = setup().await;
+    let connection = connection(&h).await;
+    let mut events = Box::pin(connection.receive_signal("ConnectionStateChanged").await.unwrap());
+    let mut writer = open_channel(&h, "cancel-eof").await;
+    wait(h.state.reading.notified()).await;
+    next_state(&mut events).await;
+    next_state(&mut events).await;
+    let (revoked, reply) = gate(&h.state.revoke_gate);
+    let (accepted, ()) = wait(async {
+        tokio::join!(cancel(&connection, "cancel-eof"), async {
+            revoked.await.unwrap();
+            writer.write_all(b"synthetic-psk").unwrap();
+            drop(writer);
+            h.state.input_ready.notified().await;
+            assert!(!cancel(&connection, "cancel-eof").await);
+            assert!(h.state.inner.lock().unwrap().prepared.is_some());
+            reply.send(()).unwrap();
+        })
+    }).await;
+    assert!(accepted);
+    let terminal = next_state(&mut events).await;
+    assert_eq!(terminal["state"].downcast_ref::<&str>().unwrap(), "Disconnected");
+    assert_eq!(terminal["reason"].downcast_ref::<&str>().unwrap(), "cancelled");
+    let inner = h.state.inner.lock().unwrap();
+    assert_eq!(inner.run_calls, 0);
+    assert!(inner.deactivated.is_empty());
+    assert!(inner.prepared.is_none());
+}
+
+#[tokio::test]
 async fn cancel_before_activation_rolls_back_without_provider_disconnect() {
     let harness = setup().await;
     *harness.provider.active.lock().unwrap() = false;
@@ -1720,6 +1902,311 @@ async fn cancel_before_activation_rolls_back_without_provider_disconnect() {
         niti_core::ConnectionState::Disconnected
     );
     assert!(next_state_or_none(&mut events).await.is_none());
+}
+
+#[tokio::test]
+async fn open_cancellation_invalidates_outstanding_authorization_before_reply() {
+    let harness = setup().await;
+    let connection = connection(&harness).await;
+    let mut events = Box::pin(
+        connection
+            .receive_signal("ConnectionStateChanged")
+            .await
+            .unwrap(),
+    );
+
+    // Hold the broker's Open reply behind the file's bounded gate so the
+    // secret authorization stays outstanding with no fd delivered.
+    let (entered, resume) = gate(&harness.state.open_gate);
+
+    let _ = call_dict(&harness.client, "ConnectWifi", &("Lab", "wlan0", "open-cancel"))
+        .await
+        .unwrap();
+    next_state(&mut events).await;
+    next_state(&mut events).await;
+
+    let client = harness.client.clone();
+    let authorization = tokio::spawn(async move {
+        let secret = Proxy::new(&client, "org.niti.v1", "/org/niti/v1", "org.niti.v1.Secret")
+            .await
+            .unwrap();
+        let authorized: Result<(zbus::OwnedFd, String, u64), zbus::Error> =
+            secret.call("AuthorizeSecret", &("open-cancel", "wifi_psk")).await;
+        authorized
+    });
+    wait(entered).await.unwrap();
+
+    // Cancel accepted while the authorization is still pending: the
+    // outstanding authorization is invalidated before the cancel reply.
+    assert!(
+        cancel(&connection, "open-cancel").await,
+        "cancel must be accepted while the secret authorization is pending"
+    );
+
+    // Immediate, synchronous evidence that the revoke ran to completion
+    // before the cancel reply: the mock recorded the exact (slot, id) ack
+    // before returning. No await may occur between the accepted reply and
+    // this observation, so a late revoke cannot hide behind the later waits.
+    let revoked_records = harness.state.revoked_input_records();
+    assert_eq!(
+        revoked_records.len(),
+        1,
+        "exactly one RevokeInput ack must be recorded before any further await"
+    );
+    assert_eq!(
+        revoked_records[0].1, "open-cancel",
+        "the recorded RevokeInput ack must name the exact slot and operation"
+    );
+
+    // While the broker Open reply is still held, the public authorization
+    // must resolve with the exact InvalidArg verdict (invalidation visible
+    // before any fd or broker reply, no quiet-timeout guesswork). The
+    // assertion only records the verdict classification, never the value.
+    let public_result = wait(authorization).await.unwrap();
+    let public_denied_with_exact_invalid_arg = matches!(
+        public_result,
+        Err(zbus::Error::MethodError(name, _, _))
+            if name.as_str() == "org.niti.error.InvalidArg"
+    );
+    assert!(
+        public_denied_with_exact_invalid_arg,
+        "the public authorization must be denied with exact InvalidArg while the broker Open is held"
+    );
+
+    // Release the held open after the verdict. No fd may escape: the mock
+    // creates no channel pair on the invalidated path.
+    resume.send(()).unwrap();
+
+    // A duplicate cancel after the accepted one must report not accepted.
+    assert!(
+        !cancel(&connection, "open-cancel").await,
+        "a duplicate cancel must report not accepted"
+    );
+
+    // Wait for the explicit terminal via next_state, then check duplicates
+    // instead of relying on the short quiet timeout for the first terminal.
+    let mut connected_seen = false;
+    let terminal = loop {
+        let event = next_state(&mut events).await;
+        if event["state"].downcast_ref::<&str>().ok() == Some("Connected") {
+            connected_seen = true;
+        }
+        if event["state"].downcast_ref::<&str>().ok() == Some("Disconnected")
+            && event["operation_id"].downcast_ref::<&str>().ok() == Some("open-cancel")
+            && event["reason"].downcast_ref::<&str>().ok() == Some("cancelled")
+        {
+            break event;
+        }
+    };
+    assert_eq!(terminal["operation_id"].downcast_ref::<&str>().unwrap(), "open-cancel");
+    assert_eq!(terminal["reason"].downcast_ref::<&str>().unwrap(), "cancelled");
+    assert!(!connected_seen, "no activation may complete after the open cancellation");
+    assert!(
+        next_state_or_none(&mut events).await.is_none(),
+        "the terminal cancelled event must arrive exactly once"
+    );
+    assert!(
+        harness.provider.confirmed.lock().unwrap().is_empty(),
+        "the provider must not confirm any activation"
+    );
+    assert_eq!(
+        harness.api.get_connection_state("wlan0").await.unwrap(),
+        niti_core::ConnectionState::Disconnected
+    );
+
+    // Reauthorization is denied with the exact same verdict.
+    let secret = Proxy::new(
+        &harness.client,
+        "org.niti.v1",
+        "/org/niti/v1",
+        "org.niti.v1.Secret",
+    )
+    .await
+    .unwrap();
+    let reauthorized: Result<(zbus::OwnedFd, String, u64), zbus::Error> =
+        secret.call("AuthorizeSecret", &("open-cancel", "wifi_psk")).await;
+    let reauth_denied_with_exact_invalid_arg = matches!(
+        reauthorized,
+        Err(zbus::Error::MethodError(name, _, _))
+            if name.as_str() == "org.niti.error.InvalidArg"
+    );
+    assert!(
+        reauth_denied_with_exact_invalid_arg,
+        "reauthorization after the open cancellation must be denied with exact InvalidArg"
+    );
+}
+
+#[tokio::test]
+async fn broker_name_loss_while_revoke_is_gated_fails_closed_without_accepted_cleanup() {
+    let harness = setup().await;
+    let connection = connection(&harness).await;
+    let mut events = Box::pin(
+        connection
+            .receive_signal("ConnectionStateChanged")
+            .await
+            .unwrap(),
+    );
+
+    // Hold the broker's Open reply behind the file's bounded gate so the
+    // secret authorization stays outstanding with no fd delivered and the
+    // admitted operation stays live on the broker's unique connection.
+    let (open_entered, open_resume) = gate(&harness.state.open_gate);
+
+    let _ = call_dict(&harness.client, "ConnectWifi", &("Lab", "wlan0", "gated-revoke"))
+        .await
+        .unwrap();
+    next_state(&mut events).await;
+    next_state(&mut events).await;
+
+    let client = harness.client.clone();
+    let authorization = tokio::spawn(async move {
+        let secret = Proxy::new(&client, "org.niti.v1", "/org/niti/v1", "org.niti.v1.Secret")
+            .await
+            .unwrap();
+        let authorized: Result<(zbus::OwnedFd, String, u64), zbus::Error> =
+            secret.call("AuthorizeSecret", &("gated-revoke", "wifi_psk")).await;
+        authorized
+    });
+    wait(open_entered).await.unwrap();
+
+    // Gate the broker's RevokeInput while the broker's unique connection and
+    // session are still live: the daemon's Cancel is parked at the revoke's
+    // reply gate. Delivery of the call already ran the whole revoke to
+    // completion on the live unique connection — a matching prepared slot
+    // removed any still-registered opener and recorded the ack under one
+    // lock scope at delivery (no claim about an fd already handed off at
+    // Open), so only the reply itself waits on the gate.
+    let (revoke_entered, revoke_resume) = gate(&harness.state.revoke_gate);
+
+    let client_for_cancel = harness.client.clone();
+    let cancel_outcome = tokio::spawn(async move {
+        let proxy = Proxy::new(&client_for_cancel, "org.niti.v1", "/org/niti/v1", "org.niti.v1.Connection")
+            .await
+            .unwrap();
+        let outcome: Result<HashMap<String, zbus::OwnedVariant>, zbus::Error> =
+            proxy.call("CancelOperation", &("gated-revoke",)).await;
+        outcome
+    });
+    wait(revoke_entered).await.unwrap();
+
+    // Lose the well-known broker name while the revoke reply is still gated on
+    // the still-live unique connection: the binding is invalidated, not the
+    // link. The opener close and its recorded ack are already durable, so
+    // the name loss can only affect the reply and the daemon's owner check.
+    harness.release_broker_name().await;
+
+    // Release the gated revoke reply. The completed-close ack was already
+    // recorded synchronously on the live unique connection at delivery; the
+    // daemon's owner check then fails closed.
+    revoke_resume.send(()).unwrap();
+
+    // The cancel reply must never report accepted=true. The binding is lost
+    // while the revoke is gated, so once the revoke ack lands the daemon's
+    // `check_owner` observes the absent well-known name (`get_name_owner`
+    // resolves NameHasNoOwner to AuthRequired through the same `fdo_failure`
+    // map `check_owner` falls back to) and `cancel_operation_inner` returns
+    // the error verdict before the unconditional `cancel.send(())` cleanup —
+    // the reply is an error, never an acceptance.
+    let cancel_reply = wait(cancel_outcome).await.unwrap();
+    let denied_with_exact_auth_required = matches!(cancel_reply, Err(zbus::Error::MethodError(name, _, _))
+        if name.as_str() == "org.niti.error.AuthRequired");
+    assert!(
+        denied_with_exact_auth_required,
+        "the gated revoke must fail closed with exact AuthRequired once the well-known name is lost"
+    );
+
+    // The revoke ack was recorded exactly once at delivery — after the opener
+    // removal, with no await between the cancel reply and the observation —
+    // so a late revoke cannot hide behind the later waits: the revoke
+    // removed the pending opener and recorded the ack on the still-live
+    // unique connection, independently of the failed owner check and the
+    // rejected cancel reply.
+    let revoked_records = harness.state.revoked_input_records();
+    assert_eq!(
+        revoked_records.len(),
+        1,
+        "exactly one RevokeInput ack must be recorded before any further await"
+    );
+    assert_eq!(
+        revoked_records[0].1, "gated-revoke",
+        "the recorded RevokeInput ack must name the exact slot and operation"
+    );
+
+    // Release the held open: no fd may escape — after the revoke removed any
+    // still-registered opener the broker's Open finds none for this slot and
+    // denies (an opener already handed off at Open was never reusable); the
+    // public authorization is denied with the exact InvalidArg verdict.
+    open_resume.send(()).unwrap();
+    let public_result = wait(authorization).await.unwrap();
+    let public_denied_with_exact_invalid_arg = matches!(public_result, Err(zbus::Error::MethodError(name, _, _))
+        if name.as_str() == "org.niti.error.InvalidArg");
+    assert!(
+        public_denied_with_exact_invalid_arg,
+        "the public authorization must be denied with exact InvalidArg once the revoke has completed"
+    );
+
+    // The cleanup ran independently of the rejected cancel reply: the
+    // terminal cancelled event arrives exactly once, no Connected is
+    // published, no save is persisted, the provider cleanup runs exactly
+    // once, the provider is never asked to disconnect, and the link is
+    // Disconnected.
+    let mut connected_seen = false;
+    let terminal = loop {
+        let event = next_state(&mut events).await;
+        if event["state"].downcast_ref::<&str>().ok() == Some("Connected") {
+            connected_seen = true;
+        }
+        if event["state"].downcast_ref::<&str>().ok() == Some("Disconnected")
+            && event["operation_id"].downcast_ref::<&str>().ok() == Some("gated-revoke")
+            && matches!(
+                event["reason"].downcast_ref::<&str>().ok(),
+                Some("cancelled") | Some("failed")
+            )
+        {
+            break event;
+        }
+    };
+    assert_eq!(terminal["operation_id"].downcast_ref::<&str>().unwrap(), "gated-revoke");
+    let terminal_reason = terminal["reason"].downcast_ref::<&str>().unwrap();
+    assert!(
+        matches!(terminal_reason, "cancelled" | "failed"),
+        "the terminal event must report the cancelled or failed reason observed at cleanup"
+    );
+    assert!(!connected_seen, "no activation may complete after the gated revoke is cancelled");
+    assert!(
+        next_state_or_none(&mut events).await.is_none(),
+        "the terminal cancelled event must arrive exactly once"
+    );
+    assert!(
+        harness.state.inner.lock().unwrap().saves.is_empty(),
+        "no activation may be persisted after the rejected cancel"
+    );
+    assert_eq!(
+        harness.provider.cleanup_receipts.lock().unwrap().as_slice(),
+        &[None],
+        "the provider cleanup must run exactly once, independently of the rejected cancel reply"
+    );
+    assert!(
+        harness.provider.disconnected.lock().unwrap().is_empty(),
+        "the provider must not disconnect the link for the rejected cancel"
+    );
+    assert_eq!(
+        harness.api.get_connection_state("wlan0").await.unwrap(),
+        niti_core::ConnectionState::Disconnected
+    );
+
+    // A later cancel on the settled operation must report not accepted: the
+    // rejected gated revoke still left the link exactly cleaned up.
+    let later: HashMap<String, zbus::OwnedVariant> = connection
+        .call("CancelOperation", &("gated-revoke",))
+        .await
+        .unwrap();
+    assert!(
+        !later["accepted"].downcast_ref::<bool>().unwrap(),
+        "a later cancel after the gated revoke must report not accepted"
+    );
+    call_dict(&harness.client, "DisconnectWifi", &("wlan0", "new")).await.unwrap();
+    assert!(harness.provider.disconnected.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1854,6 +2341,27 @@ async fn storage_failure_after_activation_rolls_back_and_reports_failed() {
         harness.api.get_connection_state("wlan0").await.unwrap(),
         niti_core::ConnectionState::Disconnected
     );
+}
+
+#[tokio::test]
+async fn final_loss_notification_retries_a_failed_link_read_without_another_signal() {
+    let h = setup().await;
+    *h.provider.recovery.lock().unwrap() = Ok(LinkState::Connected);
+    connect_with_channel(&h, "before-loss").await;
+    wait(h.state.saved.notified()).await;
+    wait(h.provider.observed.notified()).await;
+    let connection = connection(&h).await;
+    let mut events = Box::pin(connection.receive_signal("ConnectionStateChanged").await.unwrap());
+    *h.provider.recovery.lock().unwrap() = Err(ApiError::ServiceUnavailable);
+    h.provider.changed.notify_one();
+    wait(h.provider.observed.notified()).await;
+    *h.provider.terminal_receipt.lock().unwrap() = Some(ACTIVE.to_owned());
+    *h.provider.recovery.lock().unwrap() = Ok(LinkState::Disconnected);
+    let lost = next_state(&mut events).await;
+    assert_eq!(lost["state"].downcast_ref::<&str>().unwrap(), "Disconnected");
+    assert_eq!(lost["reason"].downcast_ref::<&str>().unwrap(), "lost");
+    assert!(!lost.contains_key("operation_id"));
+    assert!(h.provider.disconnected.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -2438,7 +2946,7 @@ mod nm_provider {
             fixture.set_active_state(state);
             assert!(
                 matches!(
-                    provider.confirm_cleanup(&target, Some(&active), &mut None).await,
+                    provider.confirm_cleanup(&target, &active).await,
                     Err(ApiError::ServiceUnavailable)
                 ),
                 "active state {state} must retain cleanup-pending"
@@ -2446,18 +2954,18 @@ mod nm_provider {
         }
 
         fixture.set_active_state(4);
-        assert!(provider.confirm_cleanup(&target, Some(&active), &mut None).await.is_err());
+        assert!(provider.confirm_cleanup(&target, &active).await.is_err());
         fixture.set_device(30, "/");
-        assert!(provider.confirm_cleanup(&target, Some(&active), &mut None).await.is_ok());
+        assert!(provider.confirm_cleanup(&target, &active).await.is_ok());
 
         let gone: OwnedObjectPath = "/org/freedesktop/NetworkManager/ActiveConnection/404"
             .try_into()
             .unwrap();
-        assert!(provider.confirm_cleanup(&target, Some(&gone), &mut None).await.is_ok());
+        assert!(provider.confirm_cleanup(&target, &gone).await.is_ok());
 
         fixture.set_device(100, REPLACEMENT_PATH);
         fixture.set_active_state(4);
-        assert!(provider.confirm_cleanup(&target, Some(&active), &mut None).await.is_ok());
+        assert!(provider.confirm_cleanup(&target, &active).await.is_ok());
 
         fixture.set_device(30, "/");
         fixture.set_active_state(1);
@@ -2470,43 +2978,6 @@ mod nm_provider {
 
         fixture.set_device(100, REPLACEMENT_PATH);
         assert!(provider.settled_cleanup(&target, Some(&active)).await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn nm_confirm_cleanup_without_receipt_stays_pending_for_initially_disconnected_and_late_activation(
-    ) {
-        use niti_daemon::wifi::{nm::NetworkManager, provider::NetworkProvider};
-        let fixture = Fixture::start().await;
-        let provider = NetworkManager::new(fixture.client.clone());
-        let target = fixture.target();
-        let mut observed = None;
-
-        assert!(matches!(
-            provider.confirm_cleanup(&target, None, &mut observed).await,
-            Err(ApiError::ServiceUnavailable)
-        ));
-
-        fixture.set_device(100, ACTIVE_PATH);
-        fixture.set_active_state(1);
-        assert!(matches!(
-            provider.confirm_cleanup(&target, None, &mut observed).await,
-            Err(ApiError::ServiceUnavailable)
-        ));
-
-        fixture.set_device(30, "/");
-        assert!(matches!(
-            provider.confirm_cleanup(&target, None, &mut observed).await,
-            Err(ApiError::ServiceUnavailable)
-        ));
-        assert!(observed.is_none());
-        fixture.set_device(100, ACTIVE_PATH);
-        fixture.set_active_state(2);
-        assert!(provider.confirm_cleanup(&target, None, &mut observed).await.is_err());
-        assert_eq!(observed, Some(receipt()));
-        fixture.set_device(30, "/");
-        assert!(provider.confirm_cleanup(&target, None, &mut observed).await.is_err());
-        fixture.set_active_state(4);
-        provider.confirm_cleanup(&target, None, &mut observed).await.unwrap();
     }
 
     #[tokio::test]
@@ -2705,6 +3176,26 @@ mod nm_provider {
             2,
             "the live activation state must survive an acknowledged dispatch"
         );
+    }
+
+    #[tokio::test]
+    async fn recovery_watches_late_and_restarted_nm_owners() {
+        use niti_daemon::wifi::nm::NetworkManager;
+        let bus = PrivateBus::start();
+        let provider = NetworkManager::new(connect(&bus.address()).await);
+        let mut changes = provider.recovery_changes().await.unwrap();
+        for _ in 0..2 {
+            let server = connect(&bus.address()).await;
+            server.request_name(NM_NAME).await.unwrap();
+            wait(changes.next()).await.unwrap();
+            server.emit_signal(
+                None::<&str>, ACTIVE_PATH, "org.freedesktop.NetworkManager.Connection.Active",
+                "StateChanged", &(ACTIVE_DEACTIVATED, 0u32),
+            ).await.unwrap();
+            wait(changes.next()).await.unwrap();
+            server.release_name(NM_NAME).await.unwrap();
+            wait(changes.next()).await.unwrap();
+        }
     }
 
     #[tokio::test]

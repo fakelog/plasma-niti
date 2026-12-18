@@ -95,14 +95,12 @@ pub trait NetworkProvider: Send + Sync {
         target: &WifiTarget,
         receipt: &OwnedObjectPath,
     ) -> Result<bool, ApiError>;
-    /// Passive recovery after broker loss. Without a receipt, retain a matching
-    /// activation across probes until both the object and the device are down.
+    /// Passive recovery after broker loss for the exact activation receipt.
     /// This observation never authorizes deactivation.
     async fn confirm_cleanup(
         &self,
         target: &WifiTarget,
-        receipt: Option<&OwnedObjectPath>,
-        observed: &mut Option<OwnedObjectPath>,
+        receipt: &OwnedObjectPath,
     ) -> Result<(), ApiError>;
     /// Exact cleanup was already proven by the broker (`Cancel` succeeded for the
     /// operation). The provider verifies the device has settled and, when a
@@ -113,6 +111,18 @@ pub trait NetworkProvider: Send + Sync {
         target: &WifiTarget,
         receipt: Option<&OwnedObjectPath>,
     ) -> Result<(), ApiError>;
+    /// Passively confirm that this exact activation is terminal or gone and
+    /// the retained device is disconnected. Providers without loss evidence
+    /// must not infer it from a replacement or owner change.
+    async fn confirm_disconnected(
+        &self,
+        target: &WifiTarget,
+        receipt: &OwnedObjectPath,
+    ) -> Result<bool, ApiError> {
+        let _ = (target, receipt);
+        Ok(false)
+    }
+
     /// Disconnect the exact activation identified by `receipt` on `target`.
     ///
     /// The persisted generation target (`target`) is re-validated before any

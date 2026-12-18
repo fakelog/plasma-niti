@@ -310,3 +310,10 @@ with ExitStack() as stack:
     if sys.argv[2] == "restart_cannot_fabricate_disconnected_while_cleanup_is_pending":
         os.environ["NITI_PRIVATE_WIFI_RESTART"] = "1"
         run_components()
+    elif sys.argv[2] == "completed_connect_spontaneous_loss_reconciles_after_restart":
+        import dbus
+        conn = dbus.bus.BusConnection(os.environ["DBUS_SYSTEM_BUS_ADDRESS"])
+        fixture = conn.get_object("org.niti.test.Wifi", "/fixture", introspect=False)
+        fixture.Change("settled", dbus_interface="org.niti.test.Wifi")
+        os.environ["NITI_PRIVATE_WIFI_RESTART"] = "1"
+        run_components()

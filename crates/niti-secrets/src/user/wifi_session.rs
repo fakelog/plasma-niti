@@ -101,6 +101,12 @@ struct Admission {
     initiator: OwnedUniqueName,
     session: SessionId,
     start: Option<oneshot::Sender<()>>,
+    /// MED-130 barrier: the worker sends its readiness (post-EOF validation,
+    /// post-agent-registration) here for `AwaitInput`; `None` once consumed.
+    ready: Option<oneshot::Receiver<Result<(), Failure>>>,
+    /// MED-130 barrier: the authenticated `Run` releases this gate so the
+    /// worker proceeds past the barrier to `dispatch.pending`/activation.
+    resume: Option<oneshot::Sender<()>>,
     outcome: Option<oneshot::Receiver<Receipt>>,
     save: Option<(OwnedObjectPath, oneshot::Sender<Decision>)>,
     drain: mpsc::Sender<Reply>,
@@ -325,6 +331,20 @@ impl Worker {
                     }
                     taken
                 };
+                if let Some(ready) = operation.ready.take() {
+                    // The barrier waiter (`AwaitInput`) must receive the same
+                    // early verdict the worker produces, verbatim, as long as
+                    // the worker has not yet reached the ready point.
+                    let report = |failure: &Failure| -> Failure {
+                        match failure {
+                            Failure::InvalidArg => Failure::InvalidArg,
+                            Failure::ServiceUnavailable => Failure::ServiceUnavailable,
+                            Failure::Cancelled => Failure::Cancelled,
+                            Failure::AuthRequired => Failure::AuthRequired,
+                        }
+                    };
+                    let _ = ready.send(Err(report(&failure)));
+                }
                 if self.dispatch.needs_cleanup() {
                     let _ = done.send(Err(failure));
                     self.rollback(None).await;
@@ -535,6 +555,10 @@ impl Session {
         let mut operation = tokio::time::timeout_at(deadline, self.broker.admit_wifi(operation_id,
             initiator.clone(), &grant, remaining, target)).await
             .map_err(|_| error(Failure::ServiceUnavailable))?.map_err(error)?;
+        let (ready_sender, ready_receiver) = oneshot::channel::<Result<(), Failure>>();
+        let (resume_sender, resume_receiver) = oneshot::channel::<()>();
+        operation.ready = Some(ready_sender);
+        operation.resume = Some(resume_receiver);
         operation.constrain(deadline);
         identity.verify().await.map_err(error)?;
         binding.unchanged().map_err(error)?;
@@ -549,7 +573,7 @@ impl Session {
         current.entries.insert(slot, Entry {
             id: operation_id.into(), owner: sender.to_owned().into(), birth, device,
             phase: Phase::Live(Box::new(Admission {
-                start: Some(start), outcome: Some(outcome), grant: Some(grant), initiator, session, save: None, drain,
+                start: Some(start), ready: Some(ready_receiver), resume: Some(resume_sender), outcome: Some(outcome), grant: Some(grant), initiator, session, save: None, drain,
                 reader: operation.reader(), committed: false,
             })),
         });
@@ -567,10 +591,55 @@ impl Session {
             let mut current = self.current.lock().unwrap();
             let entry = current.authorized(slot, &header, operation_id)?;
             let entry = entry.admission().ok_or_else(denied)?;
-            entry.start.take().ok_or_else(denied)?.send(()).map_err(|_| denied())?;
+            // One-shot gate: `Run` after `AwaitInput` releases only the resume
+            // barrier; a bare one-phase `Run` releases the start gate too.
+            // Both absent means the activation was already gated once — a
+            // repeated `Run` is denied rather than re-running anything.
+            if let Some(start) = entry.start.take() {
+                if start.send(()).is_err() { return Err(denied()); }
+            }
+            if let Some(resume) = entry.resume.take() {
+                if resume.send(()).is_err() { return Err(denied()); }
+            } else {
+                return Err(denied());
+            }
             entry.outcome.take().ok_or_else(denied)?
         };
         outcome.await.map_err(|_| Error::Unavailable(String::new()))?.map_err(error)
+    }
+
+    /// `org.niti.UserWifi1.AwaitInput`: MED-130 two-phase barrier.
+    ///
+    /// Starts the same worker the one-phase `Run` would start and blocks until
+    /// it reaches the ready point — the post-EOF validation and one-shot agent
+    /// registration — without permitting activation. Early validation errors
+    /// are forwarded verbatim. Revocation, the original deadline and the owner
+    /// checks remain effective around the barrier (the worker's own selects
+    /// enforce them). The resume sender is installed only after the ready
+    /// confirmation and an authorisation recheck, so a racing premature `Run`
+    /// cannot slip past the barrier. A repeated `AwaitInput`, or one after
+    /// `Run`, is denied.
+    async fn await_input(&self, slot: u64, operation_id: &str, #[zbus(header)] header: Header<'_>,
+                         #[zbus(connection)] bus: &Connection) -> Result<(), Error>
+    {
+        self.caller(bus, &header, slot, operation_id).await?;
+        // The resume sender stays out of the entry until the ready point is
+        // confirmed, so a racing premature `Run` finds nothing to release.
+        let (ready, resume) = {
+            let mut current = self.current.lock().unwrap();
+            let entry = current.authorized(slot, &header, operation_id)?;
+            let entry = entry.admission().ok_or_else(denied)?;
+            let start = entry.start.take().ok_or_else(denied)?;
+            if start.send(()).is_err() { return Err(denied()); }
+            (entry.ready.take().ok_or_else(denied)?, entry.resume.take().ok_or_else(denied)?)
+        };
+        ready.await.map_err(|_| error(Failure::ServiceUnavailable))?.map_err(error)?;
+        // Recheck authorisation after the ready point; only then is the resume
+        // sender installed so a late or racing `Run` can release the barrier.
+        let mut current = self.current.lock().unwrap();
+        let entry = current.authorized(slot, &header, operation_id)?;
+        entry.admission().ok_or_else(denied)?.resume = Some(resume);
+        Ok(())
     }
 
     async fn discard(&self, slot: u64, operation_id: &str, active: OwnedObjectPath,
@@ -829,10 +898,14 @@ mod tests {
         let _writer = std::fs::File::from(writer.into_blocking_fd().unwrap());
         let grant = crate::Authorization::granted();
         let (start, _started) = oneshot::channel::<()>();
+        let (ready_tx, _ready_rx) = oneshot::channel::<Result<(), Failure>>();
+        let (resume_tx, _resume_rx) = oneshot::channel::<()>();
         let mut live = Admission {
             initiator: ":1.1".try_into().unwrap(),
             session: (":1.1".try_into().unwrap(), "/session".try_into().unwrap()),
             start: Some(start),
+            ready: Some(_ready_rx),
+            resume: Some(resume_tx),
             outcome: None,
             save: None,
             drain,

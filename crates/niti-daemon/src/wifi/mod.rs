@@ -12,22 +12,25 @@ use std::{
 use async_trait::async_trait;
 use futures::StreamExt;
 use niti_core::{
-    ApiError, ConnectionState, DaemonApi, OperationId, WifiCleanup, WifiDisconnect,
-    WifiDisconnectReservation, WifiRequestError, WifiTargetIdentity,
+    ApiError, ConnectionState, DaemonApi, OperationId, WifiCleanup,
+    WifiDisconnect, WifiDisconnectReservation, WifiDispatch, WifiRequestError, WifiTargetIdentity,
 };
 use niti_secrets::{
     session,
     user::client::SessionBroker,
     Failure,
 };
-use tokio::{sync::oneshot, time::Instant};
+use tokio::{
+    sync::{oneshot, Notify},
+    time::Instant,
+};
 use zbus::{interface, message::Header, names::OwnedUniqueName, Connection, OwnedObjectPath};
 
 use crate::api::{dictionary, parse_operation_id, text, Dictionary};
 use crate::authorization::{error, Authorizer, NitiError, NitiResult as Result};
 use crate::connection::Registry;
 use crate::events::EventPublisher;
-use crate::other::secrets::{Broker, Channel, Operations, Registration, Request, Scope, Use};
+use crate::other::secrets::{Broker, Channel, Operations, Request, Scope, Use};
 use provider::{DisconnectFailure, LinkState, NetworkProvider, WifiTarget};
 
 const TTL_MS: u64 = 60_000;
@@ -51,6 +54,23 @@ async fn next_cleanup_change(
     false
 }
 
+async fn disconnected_target(
+    provider: &dyn NetworkProvider,
+    link: &str,
+    ssid: &str,
+    expected: &WifiTargetIdentity,
+) -> niti_core::Result<Option<WifiTarget>> {
+    let (target, state) = provider.link_state(link, ssid).await?;
+    if state != LinkState::Disconnected
+        || target.interface != link
+        || target.ssid != ssid
+        || &target.identity() != expected
+    {
+        return Ok(None);
+    }
+    Ok(Some(target))
+}
+
 async fn broker_owner_bound(client: &SessionBroker) -> niti_core::Result<()> {
     // `check_owner` drains the NameOwnerChanged subscription held since
     // `SessionBroker::bind` and re-reads the live owner, so a released,
@@ -63,6 +83,10 @@ struct Entry {
     slot: u64,
     deadline: Instant,
     revoked: oneshot::Sender<()>,
+}
+
+struct Admission {
+    revoked: oneshot::Receiver<()>,
 }
 
 #[derive(Default)]
@@ -90,6 +114,8 @@ impl Broker for SessionBrokers {
             (entry.client.clone(), entry.slot, entry.deadline)
         };
         let secret = client.open(slot, operation).await.map_err(failure_error)?;
+        remaining(deadline.min(Instant::from_std(secret.deadline)))?;
+        client.check_owner().await.map_err(failure_error)?;
         let ttl = remaining(deadline.min(Instant::from_std(secret.deadline)))?;
         Ok((secret.fd, operation.to_owned(), ttl))
     }
@@ -176,12 +202,27 @@ pub struct WifiApi {
     pub publisher: Arc<EventPublisher>,
     pub connection: Connection,
     pub daemon_uid: u32,
+    pub loss_notifications: Arc<Notify>,
 }
 
 enum Recovery {
     Disconnect(WifiDisconnectReservation),
     Refusal(WifiDisconnectReservation, ApiError),
     Activation(WifiCleanup),
+}
+
+struct LossObserver {
+    api: Arc<DaemonApi>,
+    provider: Arc<dyn NetworkProvider>,
+    publisher: Arc<EventPublisher>,
+    connection: Connection,
+    notifications: Arc<Notify>,
+}
+
+pub(crate) struct LossScan {
+    observer: LossObserver,
+    changes: Option<futures::stream::BoxStream<'static, ()>>,
+    retry: bool,
 }
 
 #[interface(name = "org.niti.v1.Wifi")]
@@ -317,7 +358,14 @@ impl WifiApi {
         };
         let cancelled = match self
             .registry
-            .start_wifi(&self.api, &worker.target, &operation, deadline)
+            .start_wifi(
+                &self.api,
+                &worker.target,
+                &operation,
+                deadline,
+                worker.client.clone(),
+                worker.slot,
+            )
             .await
         {
             Ok(Some(cancelled)) => cancelled,
@@ -384,6 +432,9 @@ impl WifiApi {
             });
             return Err(error(ApiError::ServiceUnavailable));
         }
+        if outcome.is_err() {
+            self.loss_notifications.notify_one();
+        }
         outcome.map_err(error)?;
         let _ = self.publisher.publish_new().await;
         Ok(reply(&reservation.operation_id))
@@ -427,9 +478,28 @@ impl WifiApi {
             self.reconcile(Recovery::Disconnect(reservation));
         }
         for cleanup in cleanups {
-            self.reconcile(Recovery::Activation(cleanup));
+            if !matches!(cleanup.evidence(), WifiDispatch::PossiblyDispatched) {
+                self.reconcile(Recovery::Activation(cleanup));
+            }
         }
         Ok(())
+    }
+
+    pub(crate) async fn initial_loss_scan(&self) -> LossScan {
+        let observer = LossObserver {
+            api: self.api.clone(),
+            provider: self.provider.clone(),
+            publisher: self.publisher.clone(),
+            connection: self.connection.clone(),
+            notifications: self.loss_notifications.clone(),
+        };
+        let changes = observer.provider.recovery_changes().await.ok();
+        let retry = observer.recheck().await;
+        LossScan {
+            observer,
+            changes,
+            retry,
+        }
     }
 
     fn reconcile(&self, pending: Recovery) {
@@ -438,7 +508,6 @@ impl WifiApi {
             // Re-evaluate the current exact state after subscription
             // errors and failed attempts; an event only shortens the wait.
             let mut wait = RETRY_MS;
-            let mut observed = None;
             let mut changes: Option<futures::stream::BoxStream<'static, ()>> = None;
             loop {
                 if changes.is_none() {
@@ -452,9 +521,12 @@ impl WifiApi {
                         .finish_wifi_disconnect(reservation, Err(*failure))
                         .await
                         .map_err(|_| ApiError::ServiceUnavailable),
-                    Recovery::Activation(cleanup) => wifi.resolve_cleanup(cleanup, &mut observed).await,
+                    Recovery::Activation(cleanup) => wifi.resolve_cleanup(cleanup).await,
                 };
                 if outcome.is_ok() {
+                    if matches!(&pending, Recovery::Refusal(..)) {
+                        wifi.loss_notifications.notify_one();
+                    }
                     let _ = wifi.publisher.publish_new().await;
                     return;
                 }
@@ -473,37 +545,36 @@ impl WifiApi {
         });
     }
 
-    async fn resolve_cleanup(
-        &self,
-        cleanup: &WifiCleanup,
-        observed: &mut Option<OwnedObjectPath>,
-    ) -> niti_core::Result<()> {
+    async fn resolve_cleanup(&self, cleanup: &WifiCleanup) -> niti_core::Result<()> {
         let deadline = Instant::now() + Duration::from_millis(TTL_MS);
         let expected = cleanup.target.as_ref().ok_or(ApiError::ServiceUnavailable)?;
-        let receipt = cleanup.receipt.as_deref()
-            .map(OwnedObjectPath::try_from).transpose().map_err(|_| ApiError::Failed)?;
-        let target = if receipt.is_none() && cleanup.evidence_resolves() {
-            self.disconnected_target(&cleanup.link_name, &cleanup.ssid, Some(expected)).await?
-        } else {
-            let target = self.provider.psk_profile(&cleanup.link_name, &cleanup.ssid).await?;
-            if &target.identity() != expected || target.ssid != cleanup.ssid {
-                return Err(ApiError::ServiceUnavailable);
+        let (target, confirmed_receipt) = match cleanup.evidence() {
+            WifiDispatch::NotDispatched => (
+                self.disconnected_target(&cleanup.link_name, &cleanup.ssid, Some(expected))
+                    .await?,
+                None,
+            ),
+            WifiDispatch::Exact(path) => {
+                let receipt = OwnedObjectPath::try_from(path.as_str())
+                    .map_err(|_| ApiError::ServiceUnavailable)?;
+                let target = self.provider.psk_profile(&cleanup.link_name, &cleanup.ssid).await?;
+                if &target.identity() != expected || target.ssid != cleanup.ssid {
+                    return Err(ApiError::ServiceUnavailable);
+                }
+                self.provider.confirm_cleanup(&target, &receipt).await?;
+                (target, Some(path))
             }
-            self.provider.confirm_cleanup(&target, receipt.as_ref(), observed).await?;
-            target
+            WifiDispatch::PossiblyDispatched => return Err(ApiError::ServiceUnavailable),
         };
         let state = self.api.state();
         tokio::select! {
             biased;
             _ = target.ownership.invalidated() => Err(ApiError::ServiceUnavailable),
-            result = async {
-                if cleanup.evidence_resolves() {
-                    state.finish_wifi_cleanup(cleanup, cleanup.receipt.as_deref(), deadline).await
-                } else {
-                    let path = observed.as_ref().ok_or(ApiError::ServiceUnavailable)?;
-                    state.finish_observed_wifi_cleanup(cleanup, path.as_str(), deadline).await
-                }
-            } => result,
+            result = state.finish_wifi_cleanup(
+                cleanup,
+                confirmed_receipt.as_deref(),
+                deadline,
+            ) => result,
         }
     }
 
@@ -562,16 +633,135 @@ impl WifiApi {
         expected: Option<&WifiTargetIdentity>,
     ) -> niti_core::Result<WifiTarget> {
         let expected = expected.ok_or(ApiError::ServiceUnavailable)?;
-        let (target, state) = self.provider.link_state(link, ssid).await?;
-        if state != LinkState::Disconnected
-            || target.interface != link
-            || target.ssid != ssid
-            || &target.identity() != expected
-        {
-            return Err(ApiError::ServiceUnavailable);
-        }
-        Ok(target)
+        disconnected_target(self.provider.as_ref(), link, ssid, expected)
+            .await?
+            .ok_or(ApiError::ServiceUnavailable)
     }
+}
+
+impl LossScan {
+    pub(crate) fn spawn(self) {
+        tokio::spawn(self.observer.run(self.changes, self.retry));
+    }
+}
+
+impl LossObserver {
+    async fn run(
+        self,
+        mut changes: Option<futures::stream::BoxStream<'static, ()>>,
+        mut retry_scan: bool,
+    ) {
+        let mut wait = RETRY_MS;
+        loop {
+            let scheduled = retry_scan || changes.is_none();
+            tokio::select! {
+                biased;
+                _ = self.connection.closed() => return,
+                _ = self.notifications.notified() => {
+                    if changes.is_none() {
+                        changes = self.provider.recovery_changes().await.ok();
+                    }
+                    retry_scan = self.recheck().await;
+                    wait = RETRY_MS;
+                }
+                change = async {
+                    match changes.as_mut() {
+                        Some(stream) => stream.next().await,
+                        None => std::future::pending::<Option<()>>().await,
+                    }
+                } => {
+                    wait = RETRY_MS;
+                    if change.is_some() {
+                        retry_scan = self.recheck().await;
+                    } else {
+                        changes = None;
+                        retry_scan = true;
+                    }
+                }
+                _ = async {
+                    if scheduled {
+                        tokio::time::sleep(Duration::from_millis(wait)).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    let unsubscribed = changes.is_none();
+                    if unsubscribed {
+                        changes = self.provider.recovery_changes().await.ok();
+                    }
+                    let resubscribed = unsubscribed && changes.is_some();
+                    if retry_scan || resubscribed {
+                        retry_scan = self.recheck().await;
+                    }
+                    if retry_scan || changes.is_none() {
+                        wait = (wait * 2).min(1_000);
+                    } else {
+                        wait = RETRY_MS;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn recheck(&self) -> bool {
+        let generations = match self.api.state().connected_wifi_generations().await {
+            Ok(generations) => generations,
+            Err(_) => return true,
+        };
+        let mut retry = false;
+        for generation in generations {
+            let Ok(receipt) = OwnedObjectPath::try_from(generation.receipt.as_str()) else {
+                continue;
+            };
+            // A connected or occupied target is terminal for this signal, not
+            // a reason to keep scanning it on a timer.
+            let target = match disconnected_target(
+                self.provider.as_ref(),
+                &generation.link_name,
+                &generation.ssid,
+                &generation.target,
+            )
+            .await
+            {
+                Ok(Some(target)) => target,
+                Ok(None) => continue,
+                Err(_) => {
+                    retry = true;
+                    continue;
+                }
+            };
+            match self.provider.confirm_disconnected(&target, &receipt).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => {
+                    retry = true;
+                    continue;
+                }
+            }
+            let committed = tokio::select! {
+                biased;
+                _ = target.ownership.invalidated() => false,
+                result = self.api.state().commit_wifi_loss(&generation) => {
+                    match result {
+                        Ok(committed) => committed,
+                        Err(_) => {
+                            retry = true;
+                            false
+                        }
+                    }
+                }
+            };
+            if committed {
+                let _ = self.publisher.publish_new().await;
+            }
+        }
+        retry
+    }
+}
+
+enum CleanupOutcome {
+    Proven,
+    Unresolved,
 }
 
 struct Worker {
@@ -592,7 +782,7 @@ impl Worker {
             .await
     }
 
-    async fn admit(&self) -> niti_core::Result<(Registration, oneshot::Receiver<()>)> {
+    async fn admit(&self) -> niti_core::Result<Admission> {
         self.advance(ConnectionState::PreparingCredentials).await?;
         remaining(self.deadline)?;
         let (revoked, receiver) = oneshot::channel();
@@ -606,50 +796,73 @@ impl Worker {
                 revoked,
             },
         );
-        let grant = self
+        if let Err(failure) = self
             .wifi
-            .operations
-            .register_until(self.request.clone(), Some(self.deadline));
-        match grant {
-            Ok(registration) => Ok((registration, receiver)),
-            Err(failure) => {
-                self.wifi.sessions.revoke(&self.request);
-                Err(failure)
-            }
+            .registry
+            .admit_wifi(&self.wifi.operations, &self.request, self.deadline)
+            .await
+        {
+            self.wifi.sessions.revoke(&self.request);
+            return Err(failure);
         }
+        Ok(Admission { revoked: receiver })
     }
 
     async fn run(
         self,
         mut cancelled: oneshot::Receiver<()>,
-        grant: niti_core::Result<(Registration, oneshot::Receiver<()>)>,
+        grant: niti_core::Result<Admission>,
     ) {
         let mut receipt = None;
+        let mut dispatched = false;
         let result = match grant {
             Err(failure) => Err(failure),
-            Ok((registration, mut revoked)) => {
-                let result = tokio::select! {
-                    biased;
-                    _ = &mut cancelled => Err(ApiError::Cancelled),
-                    _ = &mut revoked => Err(ApiError::ServiceUnavailable),
-                    _ = tokio::time::sleep_until(self.deadline) => Err(ApiError::ServiceUnavailable),
-                    _ = self.target.ownership.invalidated() => Err(ApiError::Conflict),
-                    result = self.activate(&mut receipt) => result,
-                };
-                drop(registration);
-                result
-            }
+            Ok(Admission {
+                revoked: mut revoked,
+            }) => tokio::select! {
+                biased;
+                _ = &mut cancelled => Err(ApiError::Cancelled),
+                _ = &mut revoked => Err(ApiError::ServiceUnavailable),
+                _ = tokio::time::sleep_until(self.deadline) => Err(ApiError::ServiceUnavailable),
+                _ = self.target.ownership.invalidated() => Err(ApiError::Conflict),
+                result = self.activate(&mut receipt, &mut dispatched) => result,
+            },
         };
         match result {
             Ok(active) => {
+                self.wifi.loss_notifications.notify_one();
                 let _ = self.wifi.publisher.publish_new().await;
                 self.save(&active).await;
             }
             Err(failure) => {
+                let (settle, registration) = self
+                    .wifi
+                    .registry
+                    .begin_wifi_cleanup(&self.request.operation)
+                    .await;
+                drop(registration);
+                if let Some(settle) = settle {
+                    let _ = settle.await;
+                }
                 // Missing slot/receipt never proves that no activation was
-                // dispatched. Only exact provider-confirmed cleanup may release
-                // the admission; otherwise it stays durable cleanup-pending.
-                self.cleanup(receipt.as_ref()).await;
+                // dispatched. Only proven cleanup may release the admission;
+                // an unresolved possible dispatch stays durable cleanup-pending.
+                if matches!(
+                    self.cleanup(receipt.as_ref(), dispatched).await,
+                    CleanupOutcome::Unresolved
+                ) {
+                    let _ = self
+                        .wifi
+                        .api
+                        .state()
+                        .fail_connect(
+                            &self.target.interface,
+                            &self.request.operation,
+                            ApiError::ServiceUnavailable,
+                        )
+                        .await;
+                    return;
+                }
                 // Retry the journal commit separately. Never repeat a provider
                 // action after cleanup or let the activation deadline release the link.
                 let mut wait = RETRY_MS;
@@ -680,20 +893,23 @@ impl Worker {
     async fn activate(
         &self,
         receipt: &mut Option<OwnedObjectPath>,
+        dispatched: &mut bool,
     ) -> niti_core::Result<OwnedObjectPath> {
-        // Persist the dispatch boundary before the broker can actually send
-        // the activation (MED-130): after a restart, a device snapshot alone
-        // can no longer retire this cleanup from absence.
-        self
-            .wifi
-            .api
-            .mark_wifi_connect_dispatched(&self.request.operation)
-            .await?;
-        let active = self
-            .client
-            .run(self.slot, self.request.operation.as_str())
+        self.client
+            .await_input(self.slot, self.request.operation.as_str())
             .await
             .map_err(failure_error)?;
+        let run = self
+            .client
+            .prepare_run(self.slot, self.request.operation.as_str())
+            .await
+            .map_err(failure_error)?;
+        self.wifi
+            .registry
+            .claim_wifi_dispatch(&self.wifi.api, &self.request.operation)
+            .await?;
+        *dispatched = true;
+        let active = run.await.map_err(failure_error)?;
         *receipt = Some(active.clone());
         // Record the exact receipt as soon as it is known; only an exact
         // receipt may later retire a possibly-dispatched cleanup.
@@ -786,10 +1002,13 @@ impl Worker {
         }
     }
 
-    async fn cleanup(&self, receipt: Option<&OwnedObjectPath>) {
+    async fn cleanup(
+        &self,
+        receipt: Option<&OwnedObjectPath>,
+        dispatched: bool,
+    ) -> CleanupOutcome {
         let mut wait = RETRY_MS;
         let mut changes = None;
-        let mut observed = None;
         let mut drained = false;
         let mut lost = false;
         loop {
@@ -811,14 +1030,22 @@ impl Worker {
             let confirmed = if drained {
                 provider.settled_cleanup(&self.target, receipt).await.is_ok()
             } else if lost {
-                // Passive observation only. Never direct Cancel to a replacement
-                // broker or disconnect the whole device on an uncertain reply.
-                provider.confirm_cleanup(&self.target, receipt, &mut observed).await.is_ok()
+                if dispatched {
+                    // An unknown activation cannot be retired from a matching
+                    // device path. Only an exact receipt permits passive cleanup.
+                    let Some(receipt) = receipt else {
+                        return CleanupOutcome::Unresolved;
+                    };
+                    provider.confirm_cleanup(&self.target, receipt).await.is_ok()
+                } else {
+                    // A known not-dispatched boundary still needs provider settlement.
+                    provider.settled_cleanup(&self.target, receipt).await.is_ok()
+                }
             } else {
                 false
             };
             if confirmed {
-                return;
+                return CleanupOutcome::Proven;
             }
             if next_cleanup_change(&mut changes, wait).await {
                 wait = RETRY_MS;

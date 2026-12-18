@@ -96,6 +96,13 @@ pub async fn register_interfaces_with_wifi(
     operations: Option<other::secrets::Operations>,
     wifi: Option<wifi::WifiConfig>,
 ) -> Result<(), Box<dyn Error>> {
+    // MED-130: start the object-server dispatch task before startup
+    // recovery/scan so incoming method calls are already dispatched when
+    // reconciliation publishes authoritative state. This only initializes
+    // the dispatch task: no interface is exposed and no name is requested
+    // yet; both still happen below, after the scan.
+    let _ = connection.object_server();
+
     let emitter = SignalEmitter::new(&connection, OBJECT_PATH)?;
 
     // Initialize EventPublisher - single shared publisher, no polling
@@ -117,6 +124,25 @@ pub async fn register_interfaces_with_wifi(
     }
 
     let cancellation_registry = connection::Registry::new(operations.clone());
+    let loss_observer = if let (Some(operations), Some(config)) = (operations.clone(), wifi) {
+        let wifi = wifi::WifiApi {
+            api: api.clone(),
+            authorizer: authorizer.clone(),
+            provider: config.provider,
+            operations,
+            sessions: config.sessions,
+            registry: cancellation_registry.clone(),
+            publisher: publisher.clone(),
+            connection: connection.clone(),
+            daemon_uid: config.daemon_uid,
+            loss_notifications: Arc::new(tokio::sync::Notify::new()),
+        };
+        wifi.recover_pending().await?;
+        let scan = wifi.initial_loss_scan().await;
+        Some((wifi, scan))
+    } else {
+        None
+    };
 
     let profile = ProfileApi {
         api: api.clone(),
@@ -164,20 +190,11 @@ pub async fn register_interfaces_with_wifi(
             },
         )
         .await?;
-    if let (Some(operations), Some(config)) = (operations, wifi) {
-        let wifi = wifi::WifiApi {
-            api: api.clone(),
-            authorizer: authorizer.clone(),
-            provider: config.provider,
-            operations,
-            sessions: config.sessions,
-            registry: cancellation_registry,
-            publisher: publisher.clone(),
-            connection: connection.clone(),
-            daemon_uid: config.daemon_uid,
-        };
-        wifi.recover_pending().await?;
-        connection.object_server().at(OBJECT_PATH, wifi).await?;
+    if let Some((wifi, _)) = &loss_observer {
+        connection
+            .object_server()
+            .at(OBJECT_PATH, wifi.clone())
+            .await?;
     }
     connection
         .object_server()
@@ -187,6 +204,12 @@ pub async fn register_interfaces_with_wifi(
         .object_server()
         .at(OBJECT_PATH, DiagnosticsApi)
         .await?;
+
+    // Start only after every interface admission succeeded: a failed startup
+    // must not leave an observer detached from a daemon that never went live.
+    if let Some((_, scan)) = loss_observer {
+        scan.spawn();
+    }
 
     Ok(())
 }
