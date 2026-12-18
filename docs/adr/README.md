@@ -40,6 +40,7 @@
 | [0011](0011-sfera-credential-metadata.md) | Владелец метаданных сертификатов и ключей Sfera | Accepted |
 | [0012](0012-association-dhcpv4-evidence.md) | Происхождение аренды DHCPv4 подтверждают владельцы ассоциации и IP | Accepted |
 | [0013](0013-one-shot-trust-writer.md) | Разовое повышение прав для записи системного доверия | Accepted |
+| [0014](0014-machine-wifi-executor.md) | Выделенный исполнитель машинного Wi-Fi для NetworkManager | Accepted |
 
 0011 заменяет только пункт 1 ADR 0007 в части владения метаданными
 сертификатов и ключей, обслуживаемых Sfera, и вытекающую из него
