@@ -396,10 +396,19 @@ impl Rig {
     }
 
     pub async fn authorize(&self, id: &str, foreign: bool) -> zbus::Result<(fs::File, u64)> {
+        self.authorize_for(id, foreign, "wifi_psk").await
+    }
+
+    pub async fn authorize_for(
+        &self,
+        id: &str,
+        foreign: bool,
+        purpose: &str,
+    ) -> zbus::Result<(fs::File, u64)> {
         let caller = if foreign { bus().await } else { self.client.clone() };
         let reply = self.checked_reply(
             caller.call_method(Some(DAEMON), ROOT, Some("org.niti.v1.Secret"),
-                               "AuthorizeSecret", &(id, "wifi_psk")).await,
+                               "AuthorizeSecret", &(id, purpose)).await,
         )?;
         let (fd, token, ttl): (zbus::OwnedFd, String, u64) = reply.body().deserialize().unwrap();
         assert!(ttl > 0);

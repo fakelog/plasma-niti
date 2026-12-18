@@ -283,6 +283,16 @@ impl Harness {
             .await
             .unwrap();
     }
+
+    async fn bind_link(&self, id: &ProfileId) {
+        let seed = OperationId::from_string("seed-connect".to_string());
+        self.api
+            .start_connect("wlan0", id, Some(seed.clone()))
+            .await
+            .unwrap();
+        assert!(self.api.cancel_operation(&seed).await.unwrap());
+        self.publisher.publish_new().await.unwrap();
+    }
 }
 
 fn dict_text(dict: &Dictionary, key: &str) -> String {
@@ -355,23 +365,13 @@ async fn connect_link_reports_link_name_and_calls_agent_with_profile_id() {
     // Seed the link wlan0 bound to profile corp-vpn: start a connect, then take it
     // back to Disconnected so the link keeps its profile binding.
     harness.save_profile("corp-vpn").await;
-    let seed_op = OperationId::from_string("seed-connect".to_string());
     harness
-        .api
-        .start_connect(
-            "wlan0",
-            &ProfileId::new("corp-vpn".to_string()).unwrap(),
-            Some(seed_op.clone()),
-        )
-        .await
-        .unwrap();
-    assert!(harness.api.cancel_operation(&seed_op).await.unwrap());
+        .bind_link(&ProfileId::new("corp-vpn".to_string()).unwrap())
+        .await;
 
     let link = harness.api.get_link("wlan0").await.unwrap();
     assert_eq!(link.state, ConnectionState::Disconnected);
     assert_eq!(link.profile_id.unwrap().as_str(), "corp-vpn");
-    // Discard the seed events so only the ConnectLink lifecycle is observed.
-    harness.publisher.publish_new().await.unwrap();
 
     let proxy = harness.connection_proxy().await;
     let mut events = Box::pin(

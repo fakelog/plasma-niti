@@ -4,6 +4,70 @@ use niti_daemon::other::secrets::{Admission, Broker, Channel, Operations, Policy
 use std::{fs::File, io::Write, os::fd::OwnedFd, sync::Mutex};
 use tokio::sync::oneshot;
 
+#[tokio::test]
+async fn certificate_connects_reject_eap_secret_without_contacting_brokers() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Probe(AtomicBool);
+    impl Broker for Probe {
+        fn open(&self, _: &Request) -> niti_core::Result<Channel> {
+            self.0.store(true, Ordering::SeqCst);
+            Err(ApiError::ServiceUnavailable)
+        }
+
+        fn revoke(&self, _: &Request) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    for auth in ["cert", "eap-tls"] {
+        for method in ["ConnectProfile", "ConnectLink"] {
+            let probe = Arc::new(Probe(AtomicBool::new(false)));
+            let operations = Operations::new(probe.clone(), probe.clone());
+            let (agent, started, release) = RecordingAgent::gated();
+            let harness = Harness::with_secrets(agent, Some(operations)).await;
+            let mut profile = make_test_profile("corp-vpn");
+            profile.auth = auth.to_string();
+            if auth == "eap-tls" {
+                profile.eap_id = "eap@example.com".to_string();
+            }
+            let id = profile.id.clone();
+            harness.api.save_profile(profile, None).await.unwrap();
+            let connection = harness.connection_proxy().await;
+            let (proxy, target) = if method == "ConnectLink" {
+                harness.bind_link(&id).await;
+                (connection.clone(), "wlan0")
+            } else {
+                (harness.profile_proxy().await, id.as_str())
+            };
+            let mut events = Box::pin(connection.receive_signal("ConnectionStateChanged").await.unwrap());
+            let secret = zbus::Proxy::new(
+                &harness.connection, "org.niti.v1", "/org/niti/v1", "org.niti.v1.Secret",
+            ).await.unwrap();
+            proxy.call_method(method, &(target, "connect")).await.unwrap();
+            tokio::time::timeout(EVENT_TIMEOUT, started.notified())
+                .await
+                .unwrap_or_else(|_| panic!("{method} {auth} did not reach the agent"));
+            let denial = secret.call_method("AuthorizeSecret", &("connect", "eap_secret")).await;
+            let Err(zbus::Error::MethodError(name, _, reply)) = denial else {
+                panic!("{method} {auth} must reject eap_secret");
+            };
+            assert_eq!(name.as_str(), "org.niti.error.InvalidArg");
+            assert!(reply.data().fds().is_empty());
+            release.notify_one();
+            for state in [
+                "Validating", "PreparingCredentials", "StartingProvider", "Connecting",
+                "ApplyingNetworkPolicy", "Connected",
+            ] {
+                let event = next_state_event(&mut events).await;
+                assert_eq!(dict_text(&event, "state"), state, "{method} {auth}");
+            }
+            assert!(!probe.0.load(Ordering::SeqCst), "{method} {auth}");
+            assert_eq!(harness.agent.calls_of("vpn", "connect").len(), 1);
+        }
+    }
+}
+
 struct Gate {
     machine: bool,
     grant: niti_secrets::Authorization,

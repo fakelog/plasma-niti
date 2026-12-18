@@ -189,6 +189,12 @@ scenario!(wrong_sender_slot_and_premature_save_do_not_consume_grant, rig, {
     rejected(rig.save(false, slot, "connect", ACTIVE).await, DENIED, None);
     rig.wait_n("Save:Denied", 2).await;
     let saves_before = rig.snapshot().await.count("Save");
+    let denial = rig.authorize_for("connect", false, "eap_secret").await;
+    let Err(zbus::Error::MethodError(name, _, reply)) = denial else {
+        panic!("expected rejection of eap_secret for Wi-Fi PSK");
+    };
+    assert_eq!(name.as_str(), INVALID);
+    assert!(reply.data().fds().is_empty());
     let (mut writer, _ttl) = rig.authorize("connect", false).await.unwrap();
     writer.write_all(&rig.marker).unwrap();
     rejected(rig.authorize("connect", false).await, CONFLICT, None);
@@ -746,6 +752,25 @@ async fn expire(ttl: u64) {
     tokio::time::advance(Duration::from_millis(ttl + 1)).await;
     tokio::time::resume();
 }
+
+scenario!(deadline_before_psk_eof_revokes_writer_without_activation_or_save, rig, {
+    let (mut writer, ttl) = rig.begin().await;
+    writer.write_all(&rig.marker).unwrap();
+    rig.wait("AwaitInput").await;
+    expire(ttl).await;
+    rig.wait("Disconnected").await;
+    rig.state("wlan0", "Disconnected").await;
+    let broken = writer.write_all(&[0u8]).unwrap_err();
+    assert_eq!(broken.kind(), std::io::ErrorKind::BrokenPipe);
+    drop(writer);
+    let result = rig.snapshot().await;
+    result.lifecycle(2, Some(UNAVAILABLE));
+    assert_eq!(result.count("Disconnected"), 1);
+    assert_eq!(result.count("Run"), 0);
+    assert_eq!(result.count("activate"), 0);
+    assert_eq!(result.count("Save"), 0);
+    result.no_write();
+});
 
 scenario!(late_storage_reply_cannot_report_success_or_release_writer_early, rig, {
     rig.mode("store-timeout").await;
