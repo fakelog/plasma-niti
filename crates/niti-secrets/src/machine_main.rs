@@ -1,9 +1,7 @@
 //! Machine secret broker entrypoint: `niti-machine-secret`.
 //!
-//! Runs the `org.niti.MachineSecret1` broker on the system bus for the machine
-//! Wi-Fi contour (api/CURRENT.md §5.1): registers `/org/niti/MachineWifi1`
-//! (`Prepare`/`Cancel`) and `/org/niti/MachineSecret1` (`Apply`) on the owned
-//! well-known name `org.niti.MachineSecret1`.
+//! Exposes only `MachineSecret1.Apply` on the system bus. Without a machine
+//! Wi-Fi recipient there must be no admission that could read a PSK (ADR 0017).
 //!
 //! Hardening and contract notes:
 //! - accepts no arguments; refuses to run as root or with a mismatched euid
@@ -16,26 +14,12 @@
 //!   a directory, is opened symlink-free (`O_NOFOLLOW`/`RESOLVE_NO_SYMLINKS`),
 //!   and is handed to `Store::new` as a descriptor — no path from arguments or
 //!   D-Bus is ever used, and the process never falls back to a root-owned path;
-//! - machine-wifi bindings are loaded from the fixed `/etc/niti` directory
-//!   (openat2, `RESOLVE_NO_SYMLINKS`); a missing file is an empty table and the
-//!   broker starts (Prepare then refuses with Unavailable); any other
-//!   `Bindings::load` error is fail-closed and the service refuses to start;
-//! - the Wi-Fi provider handoff is fixed and unavailable in Phase 1:
-//!   `provider_uid` is the constant 0 (NetworkManager runs as root) and the
-//!   recipient is a fixed stub that refuses with `Failure::ServiceUnavailable`
-//!   without reading or logging the value. Phase 1 has no NetworkManager
-//!   activation, so Apply is an explicit refusal and never leaks the secret;
 //! - no `login1`, no user-session contour, no `secret-service` feature, and no
 //!   secret values are logged;
-//! - the `Arc<Broker>` returned by `Broker::register_wifi` is held for the
-//!   whole service lifetime (the registered D-Bus objects keep only weak
-//!   references to it); dropping it would revoke the broker state immediately
-//!   after registration and turn every `Prepare` into `Denied`;
 //! - shutdown waits for `SIGINT`/`SIGTERM` (tokio `ctrl_c` and unix `SIGTERM`)
 //!   and only then returns, releasing the broker.
 
-use niti_secrets::machine::{Bindings, Broker, Store};
-use niti_secrets::Failure;
+use niti_secrets::machine::{Broker, Store};
 use nix::unistd::User;
 use rustix::fs::{openat2, Mode, OFlags, ResolveFlags, CWD};
 use rustix::process::{geteuid, getuid};
@@ -43,14 +27,6 @@ use std::env;
 use std::fs::File;
 use std::path::Path;
 use zbus::Connection;
-
-/// NetworkManager runs as root; the fixed recipient UID is 0 and is never
-/// taken from D-Bus, the environment or arguments.
-const PROVIDER_UID: u32 = 0;
-
-/// The single machine-wifi binding table location, fixed by the contract
-/// (api/CURRENT.md §5.1.6); never supplied by a caller.
-const BINDINGS_DIRECTORY: &str = "/etc/niti";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -86,29 +62,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .map_err(|_| "credentials directory not openable")?;
     let store = Store::new(File::from(credentials_dir)).map_err(|_| "credentials directory not usable")?;
 
-    // Machine-wifi bindings: fail-closed on an invalid table, empty on absence.
-    // The strict production loader is the only path: it returns an empty table
-    // when `/etc/niti` or `machine-wifi.conf` is absent (the broker then starts
-    // and `Prepare` refuses with `Unavailable`) and fails closed on any other
-    // error (unreadable directory, wrong type or ownership — root:root only —
-    // or malformed contents). No fallback, no owner substitution, no test-only
-    // API is used here.
-    let bindings = Bindings::load(Path::new(BINDINGS_DIRECTORY)).map_err(|_| "bindings table invalid")?;
-
     let bus = Connection::system().await?;
-    // Phase 1: fixed NetworkManager provider UID and a fixed recipient stub.
-    // The handoff inside Apply refuses without reading the value; no NetworkManager
-    // activation exists yet, so a successful Apply is not offered to callers.
-    let recipient = |_: &niti_secrets::machine::WifiTarget, _: &[u8]| Err(Failure::ServiceUnavailable);
-    // The broker is kept alive for the whole service run: the D-Bus objects
-    // registered above hold only weak references to it.
-    let _broker = Broker::register_wifi(&bus, daemon.as_raw(), store, bindings, PROVIDER_UID, recipient)
-        .await
-        .map_err(|_| "machine broker unavailable")?;
-    bus.request_name("org.niti.MachineSecret1").await?;
+    let _broker = register(&bus, daemon.as_raw(), store).await?;
 
     shutdown_signal().await;
     Ok(())
+}
+
+pub(crate) async fn register(
+    bus: &Connection,
+    daemon_uid: u32,
+    store: Store,
+) -> Result<Broker, Box<dyn std::error::Error>> {
+    let broker = Broker::register(bus, daemon_uid, store)
+        .await
+        .map_err(|_| "machine broker unavailable")?;
+    bus.request_name("org.niti.MachineSecret1").await?;
+    Ok(broker)
 }
 
 /// Waits for `SIGINT` (ctrl_c) or, on Unix, `SIGTERM` from the supervisor.

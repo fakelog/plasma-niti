@@ -1,4 +1,4 @@
-use futures::future::BoxFuture;
+use futures::{future::BoxFuture, StreamExt};
 use niti_secrets::{
     machine::{Bindings, Broker, Recipient, Store, WifiTarget, WIFI_INTERFACE, WIFI_PATH},
     Failure,
@@ -145,6 +145,10 @@ impl Marker {
 
 #[path = "common/startup.rs"]
 mod startup;
+
+#[allow(dead_code)]
+#[path = "../src/machine_main.rs"]
+mod machine_main;
 
 const NM: &str = "org.freedesktop.NetworkManager";
 const PROFILE: &str = "/org/freedesktop/NetworkManager/Settings/4";
@@ -637,6 +641,58 @@ async fn setup_with(
         count,
         service: Some(service),
     }
+}
+
+#[tokio::test]
+async fn shipped_broker_denies_wifi_before_read_even_with_a_valid_binding() {
+    let f = setup().await;
+    let uid = rustix::process::geteuid().as_raw();
+    let control = Client::new(&f.daemon, &f.broker).await;
+    let slot = control.prepare(b"Lab").await.unwrap();
+    control.apply(slot, "connect").await.unwrap();
+    expect_error(control.apply(slot, "connect").await, DENIED);
+    assert!(f.access.read());
+    assert_eq!(f.count.load(SeqCst), 1);
+
+    let broker = f.bus.broker_connection().await;
+    let store = Store::new(File::open(f.dir.path()).unwrap()).unwrap();
+    let _service = machine_main::register(&broker, uid, store).await.unwrap();
+    let owner = Client::new(&f.daemon, &broker).await;
+    f._nm.request_name(format!("org.niti.UserSecret1.u{uid}")).await.unwrap();
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::MethodCall)
+        .build()
+        .unwrap();
+    let mut calls = zbus::MessageStream::for_match_rule(rule, &f._nm, None).await.unwrap();
+    let errors = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Error)
+        .sender(broker.unique_name().unwrap().clone())
+        .build()
+        .unwrap();
+    let mut replies = zbus::MessageStream::for_match_rule(errors, &f.daemon, None).await.unwrap();
+    let prepared = owner.prepare(b"Lab").await;
+    let applied = owner.apply(prepared.as_ref().copied().unwrap_or(slot), "connect").await;
+    assert!(!f.access.read(), "shipped broker read the Wi-Fi credential");
+    assert!(prepared.is_err(), "shipped broker issued a Wi-Fi slot");
+    let message = tokio::time::timeout(Duration::from_secs(5), replies.next())
+        .await
+        .expect("no Prepare error on the wire")
+        .unwrap()
+        .unwrap();
+    check_reply(&message);
+    assert_eq!(message.header().error_name().unwrap().as_str(), "org.freedesktop.DBus.Error.UnknownObject");
+    expect_error(applied, DENIED);
+    assert_eq!(f.count.load(SeqCst), 1);
+
+    // Both provider and user broker names belong to this peer. Ping fences their call stream.
+    broker_ping_roundtrip(&broker, &f._nm).await;
+    let first = tokio::time::timeout(Duration::from_secs(5), calls.next())
+        .await
+        .expect("peer did not observe the Ping")
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.header().member().unwrap().as_str(), "Ping");
+    assert_eq!(first.header().sender().unwrap().as_str(), broker.unique_name().unwrap().as_str());
 }
 
 #[tokio::test]
