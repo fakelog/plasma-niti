@@ -53,7 +53,7 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
 | `niti-system-agent` (M1) | `/usr/lib/niti/niti-system-agent` | `systemd/niti-system-agent.service` → юнит; `dbus/org.niti.SystemAgent.service` + `dbus/org.niti.SystemAgent.conf` |
 | `niti-trust-store` (M3, только чтение) | `/usr/lib/niti/niti-trust-store`; `/usr/lib/systemd/system/niti-trust-store.service`; `/usr/share/dbus-1/system.d/org.niti.TrustStore1.conf`; `/usr/share/dbus-1/system-services/org.niti.TrustStore1.service` | Отдельный бинарник из `crates/niti-system-agent/Cargo.toml`. Учётная запись `niti-trust` объявлена в `/usr/lib/sysusers.d/niti.conf`. |
 | `niti-user-session` (MED-127, непривилегированный получатель сеанса) | `/usr/lib/niti/niti-user-session`; `/etc/xdg/autostart/org.niti.UserSecret1.desktop`; `/usr/share/dbus-1/system.d/org.niti.UserSecret1.conf` | Отдельный бинарник из `crates/niti-secrets/Cargo.toml` (`[[bin]] niti-user-session`, включается фичей `secret-service`, не фичей демона). Собирается `_build_niti` с `--features trust-arch,niti-secrets/secret-service`; `_package_niti` ставит бинарник (0755), KDE XDG Autostart и политику шины. Запуск от непривилегированного пользователя сеанса, не root и без аргументов. |
-| **Машинный Wi-Fi-контур MED-126 — библиотека + строка рецепта в кандидате (production runtime не проверен)** | `/usr/lib/niti/niti-machine-secret` (0755); `/usr/lib/systemd/system/niti-secret.service`; `/usr/lib/sysusers.d/niti-secret.conf` (`u! niti-secret - "Niti machine secret broker"`); `/usr/share/dbus-1/system.d/org.niti.MachineSecret1.conf` (deny-by-default); `/usr/share/dbus-1/system-services/org.niti.MachineSecret1.service` (activation stub `Exec=/bin/false`, `User=niti-secret`, `SystemdService=niti-secret.service`) | В `crates/niti-secrets` реализованы и проверены приватной шиной (не системной/установленными службами) `Bindings`, `Broker::register_wifi`, `MachineWifi1.Prepare`/`Cancel`, `MachineSecret1.Apply` (фиксированное `wifi-psk`/NetworkManager); точка входа `crates/niti-secrets/src/machine_main.rs` (`[[bin]] niti-machine-secret`, без `required-features`, workspace-сборка). Рецепт кандидата ставит контур (§1.2: бинарь 0755, юнит/sysusers/deny-by-default политика/activation-stub `Exec=/bin/false`); `tests/test_machine_package.py` — фикстурный масштаб, без установки/запуска демона/systemd/NM ([TESTING.md §2.10](TESTING.md#med126-acceptance)). Юнит/sysusers ставятся без `Environment`/credential-import и не запускаются/включаются пакетом; брокер отказывается стартовать без supervisor-supplied `CREDENTIALS_DIRECTORY` (openat2 `RESOLVE_NO_SYMLINKS`, дескриптор в `Store::new`), `Bindings::load` fail-closed на невалидной таблице и пустой на отсутствии `/etc/niti`/`machine-wifi.conf`. Пакет не поставляет `/etc/niti`-привязки и credentials; строка рецепта — в кандидате (`PKGBUILD`), вне снимка `crates/niti-secrets`; её наличие не подтверждает поставку/запуск юнита или совместимость с реальным NetworkManager/systemd/шиной.
+| Системный брокер (MED-134) | `/usr/lib/niti/niti-machine-secret` (0755); `/usr/lib/systemd/system/niti-secret.service`; `/usr/lib/sysusers.d/niti-secret.conf`; `/usr/share/dbus-1/system.d/org.niti.MachineSecret1.conf`; `/usr/share/dbus-1/system-services/org.niti.MachineSecret1.service` | Отдельная учётная запись `niti-secret`, политика с отказом по умолчанию. Без привязок, секретов и сетевого потребителя машинного PSK. |
 | Перевод `tr` `.mo` | `/usr/share/locale/tr/LC_MESSAGES/plasma_applet_org.kde.plasma.networkmanagement.mo` | имя пакета `networkmanagement`; `plasma_applet_org.kde.plasma.networkd.mo` — только alias перевода, не ID установки/удаления |
 | Политика polkit M0 (переходная) | `/usr/share/polkit-1/actions/org.kde.niti.helper.policy` | actions `vpn`, `vpn.read`, `cert`, `cert.read`, `trust`, `trust.read` (argv1-группы helper) |
 | Политика polkit M1 (текущая граница API) | `/usr/share/polkit-1/actions/org.niti.v1.policy` | 12 действий `org.niti.v1.*` по операции; `credential.trust` — `auth_admin`, остальные записи — `auth_admin_keep`, чтения без polkit, `owner` `unix-user:niti`; проверка `crates/niti-daemon/tests/polkit_live.rs` (`#[ignore]`, без песочницы пропускается) |
@@ -122,8 +122,9 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
   `/usr/share/dbus-1/system.d/org.niti.UserSecret1.conf`. Префикс владения —
   `org.niti.UserSecret1` (имя процесса `org.niti.UserSecret1.u<uid>`); политика
   разрешает демону `niti` только `Open` на `/org/niti/UserSecret1`
-  (интерфейс `org.niti.UserSecret1`) и `Prepare`/`Run`/`Cancel` на
-  `/org/niti/UserWifi1` (интерфейс `org.niti.UserWifi1`). Другим вызовам на
+  (интерфейс `org.niti.UserSecret1`) и `Prepare`/`AwaitInput`/`Run`/`Save`/`Cancel`/`RevokeInput` на
+  `/org/niti/UserWifi1` (интерфейс `org.niti.UserWifi1`), как в
+  [`dbus/org.niti.UserSecret1.conf:16-35`](../../dbus/org.niti.UserSecret1.conf). Другим вызовам на
   префикс отказано. Запуск — только непривилегированный пользователь сеанса
   (не root, uid равен euid, без аргументов), отдельная учётная запись `niti`
   отлична от пользователя. Запуск не повышает права и сам не включает Wi-Fi
@@ -535,7 +536,13 @@ Polkit, tracing/journald, Qt6/QML/Kirigami для Plasma.
   `sha256:`+64 hex; пути не от клиента — вычисляются из проверенного id
   (`helper/src/paths.rs`); M1: те же правила в `crates/niti-core/src/types.rs`
   (`Profile::validate`: `ProfileId`/`CredentialId`), валидация до вызова агента.
-- **Машинный Wi-Fi-контур (MED-126).** Точка входа `crates/niti-secrets/src/machine_main.rs` (`[[bin]] niti-machine-secret`, без `required-features`) и упаковка входят в кандидат: `PKGBUILD` `_package_niti` (бинарь 0755) + `package()` §7 (юнит/sysusers/политика deny-by-default/activation-stub) и `tests/test_machine_package.py` (фикстурный масштаб — [TESTING.md §2.10](TESTING.md#med126-acceptance)). Production runtime не проверен: демон не запускается, handoff NM — фиксированная заглушка в точке входа (отказ передачи значения; чтение credentials внутри `Apply` не блокируется); fail-closed (брокер не стартует без supervisor-supplied `CREDENTIALS_DIRECTORY`, `Bindings::load` fail-closed на невалидной таблице, пустой на отсутствии `/etc/niti`/`machine-wifi.conf`); юнит без `Environment`/credential-import, не запускается/включается пакетом. «Пакет не поставляет секреты и привязки машинного контура» — утверждённое свойство. `/etc/niti/machine-wifi.conf` (`root:root 0644`, до 64 KiB) создаёт администратор по [api/CURRENT.md §5.1.6](../api/CURRENT.md#med126-machine-wifi); каталог credentials вне пакета (источник только `CREDENTIALS_DIRECTORY`). Preflight таблиц/дескрипторная сверка — [TESTING.md §2.10](TESTING.md#med126-acceptance). Совместимость с реальным NetworkManager/systemd/шиной не объявляется — приёмка на приватной шине с заглушками.
+- **Системный брокер.** По [ADR 0017](../adr/0017-machine-wifi-post-1.md)
+  `niti-machine-secret` регистрирует `MachineSecret1.Apply` без `MachineWifi1`
+  и не загружает `/etc/niti/machine-wifi.conf`. Без `CREDENTIALS_DIRECTORY`
+  от супервизора запуск отклоняется. Юнит не задаёт источник секретов;
+  пакет не включает и не запускает его. Разрешение политики на отправку
+  `Prepare` не создаёт объекта на шине.
+
 Целевые требования безопасности для пакетирования (к реализации, не
 существующие сегодня): изоляция сторонних провайдеров, аудит операций с
 сертификатами, восстановление после сбоя, разделение User Secrets (oo7/KWallet/
@@ -687,7 +694,14 @@ python3 -B -m unittest discover -s tests -p test_package_removal.py
   и точек входа для уже выведенных групп: сертификатов и доверия после M3,
   VPN после M5. Проверка состава пакета дополняет проверку операций на
   приватной шине, но не заменяет её.
-- **MED-126 — машинный Wi-Fi-контур: состав без секретов и привязок.** Статическая проверка состава/политики кандидата — `tests/test_machine_package.py` (фикстурный масштаб: staged-дерево `_package_niti`+`package()` §7, утверждения теста — не отчёт о прогоне и не объявление покрытия; без установки/запуска демона/systemd/NM/login1/реальной шины). Подробный объём проверки (файлы контура и режимы, отсутствие `/etc/niti`-привязок и credentials в дереве, deny-by-default политика без `allow_any`/`allow_default`, загрузка в приватный `dbus-daemon` с uid-подстановкой) — единственный источник в [TESTING.md §2.10](TESTING.md#med126-acceptance). Будущая изолированная проверка установленного состава (после строки рецепта в поставке) — отдельный критерий §1/§9, не выполнена.
+- **M4 — системный брокер.** `tests/test_machine_package.py` проверяет
+  состав и права на фикстурах, а также политику на приватной шине.
+  Это не запуск машинной службы. [Проверка двух процессов](TESTING.md#med130-acceptance)
+  относится к `niti-daemon` и пользовательскому `niti-user-session`.
+- **M10 — ограничение Wi-Fi.** В описании выпуска явно указать отсутствие
+  машинного Wi-Fi PSK через Niti. Проверить на копиях, что пакет, миграция
+  и откат не меняют профили администратора, не теряют пользовательские
+  данные и не возвращают секреты в окружение или конфигурацию.
 - **M9 — пример на клиентском SDK вне дерева.** Пример собирается вне дерева
   Niti по поставляемому SDK; проверяется, что пакет содержит только
   документированные заголовки/интерфейсы SDK и пример не требует внутренних

@@ -198,7 +198,7 @@ stdin (`-passin stdin`); NUL, CR и LF в нём отклоняются до в�
   настроенному UID и текущему владельцу `org.niti.v1`. После чтения файла
   перед передачей провайдеру проверяются непрерывность владения именем и
   отсутствие отзыва. [Внутренний обработчик `MachineSecret1`](../api/CURRENT.md#5-внутренняя-граница-машинных-секретов)
-  реализован в библиотеке, но не подключён к штатному запуску службы.
+  зарегистрирован и в штатной точке входа, но не выдаёт допусков.
   Выбор назначения `wifi-psk`/`wifi-eap`/`vpn-eap` по ссылке проверяется
   тестом библиотеки (`crates/niti-secrets/tests/machine.rs`); сам интерфейс
   машинной операции Wi-Fi (`org.niti.MachineWifi1`, `Prepare`/`Cancel`),
@@ -208,24 +208,12 @@ stdin (`-passin stdin`); NUL, CR и LF в нём отклоняются до в�
   `Broker::register_wifi`). `crates/niti-secrets/tests/machine_wifi.rs` проверяет
   обработчики на разрешающей приватной шине с заглушками, а не политику
   deny-by-default ([TESTING.md §2.10](../development/TESTING.md#med126-acceptance)).
-  Точка входа `crates/niti-secrets/src/machine_main.rs` (`[[bin]] niti-machine-secret`,
-  без `required-features`, собирается workspace-сборкой), systemd/dbus
-  (`systemd/niti-secret.service`, `systemd/niti-secret.conf` sysusers,
-  `dbus/org.niti.MachineSecret1.conf` deny-by-default, `dbus/org.niti.MachineSecret1.service`
-  activation-stub) и упаковка (`PKGBUILD` `_package_niti` бинарь + `package()` §7) входят в
-  кандидат; `tests/test_machine_package.py` проверяет staged-дерево и загруженную
-  deny-by-default политику (фикстурный масштаб — утверждения теста, не отчёт о прогоне и не
-  объявление покрытия; без установки, запуска демона, systemd/NM). Production runtime не проверен:
-  демон не запускается, handoff NM — фиксированная заглушка в точке входа, отказывающая в передаче
-  значения (`Failure::ServiceUnavailable`); чтение credentials внутри `Apply` этой заглушкой не
-  блокируется (fail-closed = непередача NM/в журнал). Брокер отказывается запускаться без
-  supervisor-supplied `CREDENTIALS_DIRECTORY` (путь только от супервизора, openat2
-  `RESOLVE_NO_SYMLINKS`, дескриптор в `Store::new`), `Bindings::load` fail-closed на
-  невалидной таблице и пустой на отсутствии `/etc/niti`/`machine-wifi.conf`; идентичность — UID
-  демона из БД учётных записей (`User::from_name("niti")`), не D-Bus/env, брокер как `niti-secret`. Production handoff NetworkManager (Phase 2) не
-  реализован. Пакет не поставляет привязки и
-  credentials. VPN EAP/wifi EAP по-прежнему недоступны; совместимость с реальным
-  NetworkManager/systemd/шиной/установкой не заявляется.
+  [В 1.0](../adr/0017-machine-wifi-post-1.md) `niti-machine-secret` не
+  регистрирует `MachineWifi1` и не читает таблицу привязок. Даже отправитель
+  с UID демона и именем `org.niti.v1` не может получить слот Wi-Fi.
+  Без допуска `Apply` отклоняется до чтения файла. Ни пользовательский
+  брокер, ни профиль NetworkManager не служат запасным хранилищем.
+
   **Контур машинной операции Wi-Fi (контракт MED-126; библиотека реализована и проверена на приватной шине; не установленная служба).** На уникальном имени брокера (`org.niti.MachineSecret1`)
   добавляется объект `/org/niti/MachineWifi1` с интерфейсом
   `org.niti.MachineWifi1`: `Prepare(s operation_id, s initiator, s uuid,
@@ -249,30 +237,19 @@ stdin (`-passin stdin`); NUL, CR и LF в нём отклоняются до в�
   неизменяемой администраторской таблицей `/etc/niti/machine-wifi.conf`
   (единственный артефакт привязок — §2.7; единственный нормативный формат —
   [api/CURRENT.md §5.1.6](../api/CURRENT.md#med126-machine-wifi)).
-  Для 1.0 [ADR 0015](../adr/0015-standalone-machine-wifi.md) исключает
+  В библиотеке [ADR 0015](../adr/0015-standalone-machine-wifi.md) исключает
   контроллеры, порты и зависимые активации. При обнаружении такой топологии
   до чтения брокер не читает credential; проверка перед выдачей при изменении
   топологии запрещает передачу. Профиль не изменяется.
   Получатель фиксирован: назначение
   `wifi-psk` (`niti.wifi-psk.<64hex>` в каталоге credentials брокера),
-  внутри `Apply` — фиксированный Wi-Fi-провайдер NetworkManager; `wifi-eap` и
+  внутри `Apply` — назначенный тестовый получатель; `wifi-eap` и
   `vpn-eap` в поставляемый контракт не входят — VPN EAP не включается, пока
   для него нет безопасного контракта. Явное недоступное поведение и приёмка
   на приватной шине — [api/CURRENT.md §5.1.8–5.1.9](../api/CURRENT.md#med126-machine-wifi),
   [TESTING.md §2.10](../development/TESTING.md#med126-acceptance); пакет не
   поставляет ни записей привязок, ни credentials
   ([PACKAGING.md §1.2](../development/PACKAGING.md#12-артефакты-которые-ставит-package)).
-  Предлагаемый production-брокер `niti-machine-secret` (Phase 1 MED-126)
-  переносит имя на well-known `org.niti.MachineSecret1` системной шины и
-  добавляет внутренний интерфейс `org.niti.MachineWifi1`; формат админских
-  привязок, фиксированное назначение `WifiPsk`/NetworkManager и каталог
-  credentials — в [§2.7](#27-админские-привязки-машинного-контура).
-  Точка входа `crates/niti-secrets/src/machine_main.rs` (`[[bin]] niti-machine-secret`,
-  без `required-features`), systemd/dbus-артефакты и упаковка входят в кандидат
-  (`PKGBUILD` `_package_niti` + `package()` §7; `tests/test_machine_package.py` — фикстурный
-  масштаб, утверждения теста, не отчёт о прогоне и не объявление покрытия); production runtime
-  не проверен (демон не запускается, handoff NM — заглушка, отказывающая в передаче значения;
-  fail-closed запуск/`Bindings::load`; без install/NM/systemd-исполнения).
 - **Secret API**: диспетчеризация проверена с двумя тестовыми брокерами.
   Внутренний [UserSecret1](../api/CURRENT.md#6-внутренняя-граница-пользовательских-секретов)
   выдаёт демону только записывающий конец канала. Чтение остаётся в процессе
@@ -280,8 +257,10 @@ stdin (`-passin stdin`); NUL, CR и LF в нём отклоняются до в�
   принимает решение о допуске только от проверенного владельца `org.niti.v1`
   с UID `niti`. Он не запускает `pkexec` и не выполняет `SetTrust`.
   Доступ Python к Secret Service не проходит через этот процесс. В поставке
-  `AuthorizeSecret` после авторизации возвращает `NotInstalled` до подключения
-  политики операций ([MED-128](https://linear.app/medusium/issue/MED-128)).
+  `AuthorizeSecret` после авторизации возвращает `NotInstalled` без таблицы
+  допусков и `InvalidArg` при таблице без допуска для операции (в штатном
+  демоне таблица жива, но политика операций не подключена — для VPN-операций
+  допуск не регистрируется; [MED-128](https://linear.app/medusium/issue/MED-128)).
 
 **Стейджинг/очистка и граница необратимой записи пользовательского PSK
 (рабочее дерево MED-130 — `crates/niti-secrets/src/user/wifi_session.rs` реализует внутренний протокол: `Prepare` полной идентичности, `Run → o active` квитанция, одноразовый `Save`, `Cancel`-очистка с точной квитанцией; **брокер регистрируется на системной шине** — `user_session_main.rs` `Connection::system()`, well-known `org.niti.UserSecret1.u<uid>`, UID владельца и сеанс инициатора проверяются; `secret_service` (библиотечный контур) и в-процессная `wifi_session_e2e`/`med130` проверяют только приватную шину с заглушками **в роли системной** (`DBUS_SYSTEM_BUS_ADDRESS` в e2e); [TESTING.md §2.11](../development/TESTING.md#med130-acceptance); формальная приёмка/развёртывание и совместимость с реальными службами не объявляются; внутренние параметры могут уточняться текущими правками).** Брокер контура сеанса регистрируется на **системной шине** (рабочее дерево:
@@ -312,6 +291,9 @@ stderr/событиях), записывается санитизированн�
 внешних эффектов — [PROVIDER_CONTRACTS.md §2.2](../architecture/PROVIDER_CONTRACTS.md#user-wifi-med130).
 
 ### 2.7 Админские привязки машинного контура
+
+Формат относится к библиотеке и будущей интеграции MED-126.
+Создавать таблицу для Niti 1.0 не требуется: она не включает машинный Wi-Fi.
 
 Контракт формата привязок (единственный нормативный формат —
 [api/CURRENT.md §5.1.6](../api/CURRENT.md#med126-machine-wifi); D-Bus-контракт

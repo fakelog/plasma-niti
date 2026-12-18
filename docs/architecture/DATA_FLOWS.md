@@ -234,7 +234,9 @@ flowchart TD
 секретов не пишутся, не читаются и не удаляются, `swanctl --load-conns`
 вызывается без `--load-creds`. M1 добавляет объявление `Secret.AuthorizeSecret`
 с polkit-действием `org.niti.v1.secret.authorize` (чтения без секрета через
-агента; сама авторизация секрета возвращает `NotInstalled` — M4 не реализован).
+агента; сама авторизация секрета без таблицы допусков возвращает `NotInstalled`,
+при таблице без допуска для операции — `InvalidArg`; диспетчеризация
+зарегистрированных допусков — рабочее дерево MED-130, не-Wi-Fi контуры — M4).
 Системного контура (systemd credentials/TPM) нет — целевой (TARGET.md §4, ADR 0005).
 
 ## 8. Чего нет в потоках (защита от «planned as implemented»)
@@ -253,7 +255,9 @@ flowchart TD
 **Остаётся целевым** (не реализовано):
 - D-Bus-потоки разделов 1–4 в полном целевом виде: Credential Framework
   (импорт/доверие через провайдер + store), Secret `AuthorizeSecret` канал
-  (`Secret.AuthorizeSecret` → `NotInstalled`), Policy Engine, Diagnostics
+  (`Secret.AuthorizeSecret` → `NotInstalled` без таблицы допусков,
+  `InvalidArg` при таблице без допуска для операции; диспетчеризация
+  зарегистрированных допусков — рабочее дерево MED-130), Policy Engine, Diagnostics
   (минимальная VPN-диагностика в M5), провайдеры по контракту
   (Lifecycle Manager, реестр, движки).
 - Переходные операции §5 сохраняют условия замены из [CURRENT.md#transition](CURRENT.md#transition).

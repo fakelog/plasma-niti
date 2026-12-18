@@ -50,6 +50,9 @@ system) реализует единый версионированный кон�
 
 ### 2.1. Машинный Wi-Fi-контур — не контракт провайдера
 
+Ниже описан **библиотечный** путь. В [поставке 1.0](CURRENT.md#machine-wifi-contour)
+нет получателя машинного PSK и регистрации `MachineWifi1`.
+
 `org.niti.MachineWifi1` (`Prepare`/`Cancel`) и `org.niti.MachineSecret1.Apply`
 — внутренние интерфейсы брокера на его уникальном имени
 ([api/CURRENT.md §5.1](../api/CURRENT.md#med126-machine-wifi)), а не
@@ -97,7 +100,8 @@ system) реализует единый версионированный кон�
 
 Для машинного Wi-Fi [ADR 0014](../adr/0014-machine-wifi-executor.md)
 требует отдельного исполнителя и только `psk-flags=2` (`NOT_SAVED`).
-В 1.0 допустим только самостоятельный профиль по
+Для будущего подключения после 1.0 по [ADR 0017](../adr/0017-machine-wifi-post-1.md)
+сохраняется требование самостоятельного профиля из
 [ADR 0015](../adr/0015-standalone-machine-wifi.md); зависимые активации
 отклоняются брокером с `UnsupportedProfile`, без изменения профиля.
 Это не разрешает подключение без системного допуска и не меняет
@@ -368,31 +372,7 @@ lifecycle как у прочих провайдеров; polkit — границ
 - Переходные сетевые адаптеры в `backend.py` и `niti/network.py`
   используют API служб и утилиты. Версионированного контракта
   провайдера у них пока нет (CURRENT.md §4).
-- Машинный Wi-Fi-контур (MED-126) не является контрактом провайдера: ни
-  `MachineWifi1`, ни `MachineSecret1` не попадают в реестр/контракт §2/§7,
-  получатель фиксирован (`wifi-psk`, NetworkManager внутри `Apply`), общий
-  policy DSL не вводится (§2.1). Реализация интерфейса/объекта контура
-  (`org.niti.MachineWifi1` `Prepare`/`Cancel`, `/org/niti/MachineWifi1`,
-  `Broker::register_wifi`, парсер/загрузчик `Bindings` для
-  `/etc/niti/machine-wifi.conf`) находится в библиотеке `crates/niti-secrets`.
-  `tests/machine_bindings.rs` проверяет парсер и файловые фикстуры, а
-  `tests/machine_wifi.rs` — обработчики на разрешающей приватной шине с
-  заглушкой NetworkManager ([TESTING.md §2.10](../development/TESTING.md#med126-acceptance)).
-  Это не контракт провайдера и не поставляемая служба. Точка входа `crates/niti-secrets/src/machine_main.rs` (`[[bin]] niti-machine-secret`, без
-  `required-features`), systemd/dbus (`systemd/niti-secret.service`, `systemd/niti-secret.conf`
-  sysusers, `dbus/org.niti.MachineSecret1.conf` deny-by-default, `dbus/org.niti.MachineSecret1.service`
-  activation-stub) и упаковка (`PKGBUILD` `_package_niti` бинарь + `package()` §7) входят в кандидат;
-  `tests/test_machine_package.py` проверяет staged-дерево и загруженную deny-by-default политику
-  (фикстурный масштаб — утверждения теста, не отчёт о прогоне и не объявление покрытия; без
-  установки, запуска демона, systemd/NM). Production runtime не проверен: демон не запускается,
-  handoff NM — фиксированная заглушка в точке входа, отказывающая в передаче значения
-  (`Failure::ServiceUnavailable`); чтение credentials внутри `Apply` этой заглушкой не блокируется
-  (fail-closed = непередача NM/в журнал); брокер отказывается запускаться без supervisor-supplied
-  `CREDENTIALS_DIRECTORY` (путь только от супервизора, openat2 `RESOLVE_NO_SYMLINKS`,
-  дескриптор в `Store::new`), `Bindings::load` fail-closed на невалидной таблице и пустой на
-  отсутствии `/etc/niti`/`machine-wifi.conf`, без install/NM/systemd-исполнения (юнит без
-  `Environment`/credential-import директивы, не запускается/включается пакетом). Production handoff
-  NetworkManager (Phase 2) не реализован. `/etc/niti/machine-wifi.conf` создаёт администратор вне пакета;
-  пакет не поставляет привязки и credentials; совместимость с реальным
-  NetworkManager/systemd/шиной не объявляется (топология —
-  architecture/CURRENT.md §2.2).
+- [Библиотечная операция машинного Wi-Fi](#machine-wifi-is-not-a-provider-contract)
+  не регистрируется как возможность сетевого провайдера. Успех у получателя
+  [на приватной шине](../development/TESTING.md#med126-acceptance)
+  не подтверждает работу с реальным NetworkManager.

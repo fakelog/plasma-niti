@@ -170,13 +170,13 @@ polkit на каждой чувствительной операции гран�
 
 ## 5. Внутренняя граница машинных секретов
 
-Контракт [MED-126](https://linear.app/medusium/issue/MED-126) для изолированного
-брокера, не публичный метод `Secret` и не объявление установленной службы.
-Обработчик `MachineSecret1.Apply` существует в библиотеке
-(`crates/niti-secrets/src/machine/service.rs`: объект, таблица допусков, отзыв
-по `Grant`, чтение systemd-credentials по дескриптору каталога от супервизора),
-но не подключён к штатному запуску в библиотечном снимке. Точка входа `crates/niti-secrets/src/machine_main.rs` (`[[bin]] niti-machine-secret` без `required-features` — сам бинар фичи `secret-service` не требует; workspace-сборка пакета включает `niti-secrets/secret-service`, `PKGBUILD:57`), systemd/dbus-артефакты и упаковка входят в кандидат; рецепт, состав и режимы — [PACKAGING.md §1.2](../development/PACKAGING.md#12-артефакты-которые-ставит-package), статическая проверка staged-дерева и deny-by-default политики на приватном `dbus-daemon` — [TESTING.md §2.10](../development/TESTING.md#med126-acceptance). Production runtime не проверен: демон не запускается, handoff NM — фиксированная заглушка в точке входа, отказывающая в передаче значения (`provider_uid`=0, `Failure::ServiceUnavailable`); чтение credentials внутри `Apply` этой заглушкой не блокируется (fail-closed = непередача NM/в журнал). Брокер отказывается запускаться без supervisor-supplied `CREDENTIALS_DIRECTORY` (openat2 `RESOLVE_NO_SYMLINKS`, дескриптор в `Store::new`; `StateDirectory=niti-secret/credentials` — не замена дескриптора), `Bindings::load` fail-closed на невалидной таблице и пустой на отсутствии `/etc/niti`/`machine-wifi.conf`; юнит без `Environment`/credential-import и не запускается/включается пакетом. Идентичность: UID демона из БД учётных записей (`User::from_name("niti")`), не D-Bus/env, брокер как `niti-secret`; политика шины — только `unix-user:niti` Prepare/Cancel/Apply, deny-by-default. Preflight таблиц и сверка владельца/режима credentials по дескриптору — в [TESTING.md §2.10](../development/TESTING.md#med126-acceptance).
-Предлагаемая производственная топология —
+Внутренний контракт, не публичный метод `Secret`. По [ADR 0017](../adr/0017-machine-wifi-post-1.md)
+`niti-machine-secret` через `Broker::register` публикует только `MachineSecret1.Apply`.
+Нет загрузки привязок Wi-Fi или объекта `/org/niti/MachineWifi1`. Прямой вызов
+`Prepare` по этому пути на приватной шине даёт `org.freedesktop.DBus.Error.UnknownObject`,
+`Apply` без допуска — `org.niti.MachineSecret1.Error.Denied` до чтения секрета.
+Без защищённого каталога `CREDENTIALS_DIRECTORY` от супервизора запуск отклоняется.
+Точка входа и разграничение ролей —
 [architecture/CURRENT.md §2.2](../architecture/CURRENT.md#machine-wifi-contour);
 приёмка — только на приватной шине с заглушками
 ([TESTING.md §2.10](../development/TESTING.md#med126-acceptance)).
@@ -211,10 +211,10 @@ NetworkManager); выбор по операции отсутствует. Это
 фикстуры, `machine_wifi.rs` — обработчики на разрешающей приватной шине с
 заглушками ([TESTING.md §2.10](../development/TESTING.md#med126-acceptance)).
 Это не проверка политики поставки или совместимости с установленными службами.
-`PKGBUILD` `_package_niti` + `package()` §7 собирают и ставят `niti-machine-secret`, `systemd/niti-secret.service`, `systemd/niti-secret.conf`, `dbus/org.niti.MachineSecret1.conf` и `dbus/org.niti.MachineSecret1.service`; `tests/test_machine_package.py` — [TESTING.md §2.10](../development/TESTING.md#med126-acceptance) (фикстурный масштаб). Production handoff NetworkManager (Phase 2) не реализован; получатель в точке входа — фиксированная заглушка, отказывающая в передаче значения; чтение credentials внутри `Apply` не блокируется заглушкой (fail-closed = непередача NM/в журнал). Идентичность, ENOENT, NUL, preflight таблиц и источник каталога credentials — [TESTING.md §2.10](../development/TESTING.md#med126-acceptance). Пакет не поставляет записей `/etc/niti/machine-wifi.conf` и credentials. Решение MED-126 не меняет публичный API (`org.niti.v1.*`).
+Весь §5.1 описывает библиотеку, а не способ подключения в 1.0. Реальный
+потребитель машинного PSK отложен в [MED-126](https://linear.app/medusium/issue/MED-126).
 
-По [ADR 0015](../adr/0015-standalone-machine-wifi.md) в 1.0 принимается только
-самостоятельный профиль. Если проверка выявляет неподдерживаемую топологию,
+Если библиотека выявляет неподдерживаемую топологию по [ADR 0015](../adr/0015-standalone-machine-wifi.md),
 `Prepare` возвращает `org.niti.MachineWifi1.Error.UnsupportedProfile` без слота,
 а `Apply` — `org.niti.MachineSecret1.Error.UnsupportedProfile` с расходованием
 слота. Отзыв по сигналу изменения профиля по-прежнему даёт `Denied`.
@@ -389,7 +389,10 @@ Prepare/Cancel/Apply) — TESTING.md §2.10, критерии, не резуль
 Ожидание `Open` и регистрации не продлевает срок канала. Выбор владельца
 интерфейса остаётся обязанностью политики демона.
 
-**MED-130 в рабочем дереве (внутренний протокол пользовательского Wi-Fi; не поставка и не формальная приёмка).** Авторизация двухстадийная: брокер-стейджинг активации (ограниченный PSK-стейдж и квитанция активации остаются у брокера) и раздельный одноразовый `Save` демона после зафиксированного `Connected`; демон владеет `Connected` и жизненным циклом, брокер — квитанцией и точной очисткой (§6.1, [PROVIDER_CONTRACTS.md §2](../architecture/PROVIDER_CONTRACTS.md#2-сетевые-провайдеры), [KEY_MANAGEMENT.md §2.6](../security/KEY_MANAGEMENT.md#26-изоляция-контуров-текущеепереходное), приёмка — [TESTING.md §2.11](../development/TESTING.md#med130-acceptance)). Реализация существует в рабочем дереве (незакоммиченный MED-130 дифф; `UserWifi1.Prepare` полной идентичности, `Run → o active`-квитанция, одноразовый `Save`, `Cancel`-очистка рабочим процессом) и проверяется только на приватной шине с заглушками — private-bus тест `secret_service` для библиотечного контура и в-процессная связка `wifi_session_e2e`/`med130` для демона+брокера (TESTING.md §2.11). На общей шине, с реальным NetworkManager/systemd/установленным пакетом протокол не запущен и не объявлен: заглушка NM, приватная шина и фикстуры каталога не являются установленным NetworkManager/systemd или реальной активацией. Формальная приёмка (выделенная ВМ), раздельные production-исполняемые файлы демона и `niti-user-session`, systemd/dbus/упаковка не объявлены. Внутренние параметры (срок `Prepare` — абсолютный монотонный ms; `Save` потребляет/освобождает стейдж при отказе; `Cancel`-очистка доступна авторизованному демону и после потери сеанса инициатора; запоздалая активация; cleanup-pending) — текущее состояние рабочего дерева и могут уточняться текущими правками. Совместимость с реальными службами не объявляется. `Connected` фиксирует демон не по сигналу, а по независимой проверке квитанции и непрерывного владения; только затем закрывается публичный допуск и удерживается отдельное staged-save разрешение. `Save`-отказ после `Connected` не отменяет подключение, стирает стейдж и не публикует второго события (§6.1). Полнота watch-множества и неатомарность внешних эффектов — PROVIDER_CONTRACTS.md §2.
+Для пользовательского Wi-Fi демон проверяет цель, инициатора и сессию до
+допуска. Он ждёт `AwaitInput` перед `Run` и разрешает однократный `Save`
+только после независимой проверки квитанции и фиксации `Connected`.
+Без доказанного исхода возможной активации остаётся `cleanup_pending`.
 
 ### 6.1. Управление сеансовой операцией Wi-Fi
 
@@ -404,7 +407,11 @@ UID владельца сеансового имени и сеанс иници�
 имени, авторизовать операцию и удерживать исключительное владение устройством
 по ADR 0008 до завершения. Номер слота не является полномочием.
 
-**Реализованный внутренний протокол (рабочее дерево; `crates/niti-secrets/src/user/wifi_session.rs`).** Брокер регистрирует `org.niti.UserWifi1` на **системной шине** (рабочее дерево: `niti-user-session` вызывает `wifi_session::register` на `Connection::system()`; `med130`-e2e — приватная шина в роли системной; демон регистрирует Wi-Fi из штатной точки входа `register_interfaces_with_wifi`/`Registry::start_wifi`). Проверен только приватной шиной с заглушками в роли системной — private-bus `secret_service` (библиотечный контур) и в-процессная связка `wifi_session_e2e`/`med130` (демон+брокер на отдельных соединениях; [TESTING.md §2.6/§2.11](../development/TESTING.md#26-проверки-на-утечку-секретов)); это результат, не формальная приёмка и не совместимость с реальными службами (реальные NetworkManager/KWallet/systemd, раздельные production-исполняемые файлы демона и `niti-user-session`, systemd/dbus/упаковка не проверяются). Внутренние параметры — текущее состояние рабочего дерева и могут уточняться текущими правками (см. §6; последний аргумент `Prepare` — абсолютный монотонный ms-срок CLOCK_MONOTONIC `deadline_ms`, брокер выводит оставшийся TTL, который не продлевается и не перезапускается). Сигнатуры и полный контракт — единственный раз ниже в §6.1 (методы, статусы, каталог `org.niti.UserWifi1.Error`, порядок, watch-множество, неатомарные эффекты); §6 не дублирует их таблиц. `UserWifi1.Prepare` SSID остаётся строкой `s` (не `ay`; `ay` — только `MachineWifi1.Prepare`, §5.1.1 — не возвращать `UserWifi1` к `ay`).Ниже — полный контракт (единственный раз; §6 не дублирует его таблиц): привязка (владелец NM, путь профиля/UUID, путь устройства/интерфейс, байты SSID, эпоха/поколение) фиксируется демоном до `Prepare`, удерживается через брокер → подтверждение/`Save` и проверяется обеими сторонами независимо.
+`niti-user-session` регистрирует `org.niti.UserWifi1` на системной шине.
+Перед `Prepare` демон фиксирует владельца NM, путь и UUID профиля, устройство,
+интерфейс и SSID. Обе стороны независимо проверяют эту привязку до сохранения.
+Проверки библиотеки, двух соединений и двух исполняемых файлов на приватных
+шинах разделены в [TESTING.md §2.11](../development/TESTING.md#med130-acceptance).
 
 - `Prepare(s operation_id, s initiator, s uuid, s ssid, o device, s nm_owner, o profile, s interface, t deadline_ms) → t slot`
   связывает полный выбранный демоном целевой объект и исходную аренду;
@@ -507,7 +514,9 @@ NUL в `ssid`, устройство `/`, `deadline_ms` 0, недопустимо
 рабочему процессу: повтор после зафиксированного `Disconnected`
 (§EVENTS §4) — `{accepted:false}`, не второе событие. Это не публичное API:
 `Secret.AuthorizeSecret` на объявленной шине не публикует Wi-Fi-допуски
-(в поставленной политике остаётся `NotInstalled`); внутренний `UserWifi1`
+(в поставленном демоне таблица допусков зарегистрирована, поэтому для операции
+без зарегистрированного допуска — `InvalidArg`, а `NotInstalled` — только без
+таблицы допусков); внутренний `UserWifi1`
 проверяется только приватной шиной с заглушками. Запуск поставленного
 процесса не включает Wi-Fi через публичный `Secret.AuthorizeSecret`.
 
