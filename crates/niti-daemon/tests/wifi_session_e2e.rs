@@ -256,6 +256,52 @@ scenario!(absent_user_broker_fails_without_machine_fallback, rig, {
     result.no_disconnect();
 });
 
+scenario!(polkit_denies_only_secret_authorize_for_live_psk_operation, rig, {
+    rig.mode("deny-authorize").await;
+    // The connect admission itself uses org.niti.v1.connection.connect, which
+    // the fixture policy still allows. The operation is live and waiting for
+    // its PSK.
+    rig.connect("Lab", "wlan0", "connect").await.unwrap();
+    rig.wait("PreparingCredentials").await;
+    // Policy refuses only org.niti.v1.secret.authorize. The same initiator on
+    // the same live operation is denied a secret channel, and the refusal is a
+    // MethodError that carries no file descriptor.
+    let Err(denial) = rig.authorize("connect", false).await else {
+        panic!("expected policy denial of org.niti.v1.secret.authorize");
+    };
+    let zbus::Error::MethodError(name, _, reply) = denial else {
+        panic!("expected MethodError denial");
+    };
+    assert_eq!(name.as_str(), "org.niti.error.AuthRequired");
+    assert!(reply.data().fds().is_empty(), "denial must not deliver a file descriptor");
+    // A second refusal on the same operation is forwarded to policy again.
+    rejected(rig.authorize("connect", false).await, "org.niti.error.AuthRequired", None);
+    // Re-enabling the policy action proves the grant outlived the refusals:
+    // the same initiator authorizes the same operation and keeps its writer.
+    rig.mode("").await;
+    let (mut writer, _ttl) = rig.authorize("connect", false).await.unwrap();
+    // The writer stays open through the cancellation; only after it completes
+    // is the secret input revoked and the descriptor closed.
+    assert!(rig.cancel("connect").await);
+    rig.wait("Disconnected").await;
+    rig.state("wlan0", "Disconnected").await;
+    let broken = writer.write_all(&[0u8]).unwrap_err();
+    assert_eq!(broken.kind(), std::io::ErrorKind::BrokenPipe);
+    drop(writer);
+    let result = rig.snapshot().await;
+    result.lifecycle(2, Some("cancelled"));
+    // No activation, no persistence and no machine-broker call happened for
+    // the refused-then-granted PSK; the two refusals and the successful grant
+    // each reached policy exactly once.
+    assert_eq!(result.count("activate"), 0);
+    assert_eq!(result.count("Save"), 0);
+    assert_eq!(result.count("org.niti.v1.secret.authorize"), 3);
+    result.no_write();
+    result.no_disconnect();
+    assert_eq!(result.current, "/");
+    rig.assert_machine_untouched();
+});
+
 scenario!(unavailable_secret_service_fails_save_without_rollback_or_write, rig, {
     rig.mode("store-unavailable").await;
     rig.submit().await;

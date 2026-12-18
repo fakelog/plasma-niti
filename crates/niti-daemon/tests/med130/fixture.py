@@ -188,6 +188,11 @@ class Policy(Object):
             out_signature="(bba{ss})", async_callbacks=("done", "failed"))
     def CheckAuthorization(self, subject, action, details, flags, cancel, done, failed):
         trace.record(str(action))
+        if action == "org.niti.v1.secret.authorize" and trace.mode == "deny-authorize":
+            # Refuse only the live Wi-Fi PSK authorization check. Other actions
+            # (connect, disconnect, cancel) keep their ordinary decision.
+            done((False, False, {}))
+            return
         decision = (subject[0] == "system-bus-name", False, {})
         if action == "org.niti.v1.connection.connect" and trace.mode == "hold-authorization":
             trace.hold("authorizing", lambda: done(decision))
