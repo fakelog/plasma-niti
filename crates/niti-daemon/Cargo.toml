@@ -29,6 +29,7 @@ niti-secrets = { path = "../niti-secrets" }
 
 [dev-dependencies]
 niti-helper = { path = "../../helper", features = ["trust-fixture"] }
+niti-core = { path = "../niti-core", features = ["vpn-domain-fixture"] }
 rusqlite = "0.43"
 tempfile = "3"
 zbus = { version = "6.6", features = ["tokio"] }

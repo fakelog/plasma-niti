@@ -79,7 +79,7 @@ Rust-каталог, KCM и проверку `DESTDIR` ([MED-63](https://linear.
 
 | Файл | Что покрывает |
 |---|---|
-| `crates/niti-core/src/*` (lib) | 49: типы, `DaemonApi` (CRUD профилей, connect/disconnect/cancel/advance, reconcile), `StateManager` (SQLite `/var/lib/niti/state/state.sqlite3`, `schema_migrations` v1, журнал `CommittedEvent`, реестр операций), `ApiError::NotInstalled`, секретные поля вне ответов |
+| `crates/niti-core/src/*` (lib) | Типы, `DaemonApi` (CRUD профилей, connect/disconnect/cancel/advance, reconcile), `StateManager` (SQLite `/var/lib/niti/state/state.sqlite3`, `schema_migrations` v3, журнал `CommittedEvent`, реестр операций и резервирование VPN-контуров), `ApiError::NotInstalled`, секретные поля вне ответов |
 | `crates/niti-daemon/tests/integration_tests.rs` | 16: демон на session/temporary bus — version/capabilities, CRUD профиля, lifecycle, cancel, disconnect no-op, конфликт, компенсация save/delete |
 | `crates/niti-daemon/tests/dbus_integration_tests.rs` | 9: D-Bus-контракт `org.niti.v1` на `/org/niti/v1` (интерфейсы/сигналы/коды, polkit-отказ) |
 | `crates/niti-daemon/tests/connect_regression.rs` | 5: отмена из промежуточных состояний → один `ConnectionStateChanged(state=Disconnected, reason=cancelled)`, повторная отмена идемпотентна, неизвестный/завершённый токен `{accepted:false}` без события |
@@ -158,9 +158,8 @@ Rust-каталог, KCM и проверку `DESTDIR` ([MED-63](https://linear.
    fail-closed (§1.1, §2.5), но помечен `#[ignore]` и в обычном прогоне не
    выполняется. Проверки политик и приватной шины — §1.5, §2.5.
 8. **Персистентность: SQLite M1 есть** (`StateManager`, `state.sqlite3`,
-   `schema_migrations` v1, восстановление после перезапуска — B3 reconciliation в
-   `niti-core/src/state.rs`); версионированные миграции с откатом (M10) —
-   §2.7 цель, тестов миграций нет.
+   `schema_migrations` v3, восстановление после перезапуска — B3 reconciliation в
+   `niti-core/src/state.rs`); миграции с откатом (M10) — цель §2.7.
 
 ### 1.3 Что можно проверить локально без установки
 
@@ -441,6 +440,22 @@ cargo test --offline --locked -p niti-system-agent --lib vici::tests
 используется UID тестового процесса. Это не проверка установленной
 политики, реального strongSwan, управления туннелем или приёмка M5.
 
+### 1.7 Резервирование VPN-контура
+
+В выделенной ВМ с изоляцией §1.3 из корня репозитория:
+
+```sh
+cargo test --offline --locked -p niti-core --lib vpn_domain_claims
+cargo test --offline --locked -p niti-daemon --test connect_regression domain
+```
+
+Фикстура задаёт соответствие профилей контурам при открытии временной БД.
+На приватной шине проверяется, что запрос второго профиля того же контура
+не доходит до агента, в том числе после отмены, потери ответа и повторного
+открытия БД. Доказанный отказ до запуска отличается от неизвестного исхода.
+Проверки не устанавливают идентичность реального netns и не подтверждают
+очистку XFRM или восстановление после вмешательства администратора.
+
 ## 2. Целевая стратегия тестирования (требует реализации; не существует)
 
 [Целевая архитектура](../architecture/TARGET.md) (`Cargo test / QEMU /
@@ -652,12 +667,11 @@ SQLite и открытых каталогах.
 
 ### 2.7 Персистентность / миграции / rollback
 
-M1 (текущее, принятое по локальным проверкам): SQLite-состояние существует —
-`StateManager`/`/var/lib/niti/state/state.sqlite3` (WAL, `schema_migrations`
-v1), профили (ссылки `cert_id`/`ca_id`), журнал `CommittedEvent` для событий и
-восстановление после перезапуска (B3: `reconcile_running_operations` + демона
-`recover_running_operations` → `vpn disconnect` для прерванных профилей). Тест:
-`integration_tests` (recovery) — локальный прогон, не стенд.
+`StateManager` хранит профили (ссылки `cert_id`/`ca_id`), журнал `CommittedEvent`
+и резервирования VPN-контуров в `/var/lib/niti/state/state.sqlite3` (WAL,
+`schema_migrations` v3). После перезапуска `reconcile_running_operations`
+сохраняет неопределённый исход без отключения по имени. Проверки на копиях
+и временных БД не подтверждают сетевой откат.
 
 Целевое (M10, не существует): версионированные миграции `/var/lib/niti/migrations/`
 с откатом; каждая применяется и откатывается на копии БД без потери профиля;

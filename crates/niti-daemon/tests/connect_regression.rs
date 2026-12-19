@@ -89,6 +89,7 @@ struct AgentGate {
     started: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
     skip_first: bool,
+    only_profile: Option<String>,
 }
 
 /// Agent stub that records every call and can hold `vpn connect` open.
@@ -97,6 +98,7 @@ struct RecordingAgent {
     gate: Option<AgentGate>,
     unavailable: bool,
     connect_reply: std::sync::Mutex<Option<String>>,
+    connect_transport_error: bool,
 }
 
 fn helper_error_reply(code: &str) -> String {
@@ -110,6 +112,7 @@ impl RecordingAgent {
             gate: None,
             unavailable: false,
             connect_reply: std::sync::Mutex::new(None),
+            connect_transport_error: false,
         })
     }
 
@@ -120,6 +123,18 @@ impl RecordingAgent {
             gate: None,
             unavailable: true,
             connect_reply: std::sync::Mutex::new(None),
+            connect_transport_error: false,
+        })
+    }
+
+    /// Agent whose `vpn connect` fails at the transport boundary after the call is recorded.
+    fn transport_failing_connect() -> Arc<Self> {
+        Arc::new(Self {
+            calls: std::sync::Mutex::new(Vec::new()),
+            gate: None,
+            unavailable: false,
+            connect_reply: std::sync::Mutex::new(None),
+            connect_transport_error: true,
         })
     }
 
@@ -129,6 +144,7 @@ impl RecordingAgent {
             gate: None,
             unavailable: false,
             connect_reply: std::sync::Mutex::new(Some(helper_error_reply(code))),
+            connect_transport_error: false,
         })
     }
 
@@ -149,9 +165,33 @@ impl RecordingAgent {
                 started: started.clone(),
                 release: release.clone(),
                 skip_first: false,
+                only_profile: None,
             }),
             unavailable: false,
             connect_reply: std::sync::Mutex::new(None),
+            connect_transport_error: false,
+        });
+        (agent, started, release)
+    }
+
+    fn gated_profile(profile_id: &str) -> (
+        Arc<Self>,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let agent = Arc::new(Self {
+            calls: std::sync::Mutex::new(Vec::new()),
+            gate: Some(AgentGate {
+                started: started.clone(),
+                release: release.clone(),
+                skip_first: false,
+                only_profile: Some(profile_id.to_string()),
+            }),
+            unavailable: false,
+            connect_reply: std::sync::Mutex::new(None),
+            connect_transport_error: false,
         });
         (agent, started, release)
     }
@@ -169,9 +209,11 @@ impl RecordingAgent {
                 started: started.clone(),
                 release: release.clone(),
                 skip_first: true,
+                only_profile: None,
             }),
             unavailable: false,
             connect_reply: std::sync::Mutex::new(None),
+            connect_transport_error: false,
         });
         (agent, started, release)
     }
@@ -197,6 +239,10 @@ impl SystemAgentProxy for RecordingAgent {
             payload.to_string(),
         ));
 
+        if self.connect_transport_error && group == "vpn" && action == "connect" {
+            return Err(niti_core::ApiError::ServiceUnavailable);
+        }
+
         if self.unavailable {
             return Ok(helper_error_reply("service_unavailable"));
         }
@@ -209,6 +255,10 @@ impl SystemAgentProxy for RecordingAgent {
 
         if let Some(gate) = &self.gate {
             if group == "vpn" && action == "connect" {
+                let matched = gate
+                    .only_profile
+                    .as_deref()
+                    .map_or(true, |id| agent_payload_id(payload) == id);
                 let seen = self
                     .calls
                     .lock()
@@ -216,7 +266,7 @@ impl SystemAgentProxy for RecordingAgent {
                     .iter()
                     .filter(|(g, a, _)| g == "vpn" && a == "connect")
                     .count();
-                if !gate.skip_first || seen > 1 {
+                if matched && (!gate.skip_first || seen > 1) {
                     gate.started.notify_one();
                     gate.release.notified().await;
                 }
@@ -242,16 +292,40 @@ impl Harness {
         Self::with_secrets(agent, None).await
     }
 
+    async fn start_with_domains(
+        agent: Arc<RecordingAgent>,
+        domains: &[(&str, &str)],
+    ) -> Self {
+        Self::start_with(agent, None, tempfile::tempdir().unwrap(), domains).await
+    }
+
     async fn with_secrets(
         agent: Arc<RecordingAgent>,
         operations: Option<niti_daemon::other::secrets::Operations>,
     ) -> Self {
+        Self::start_with(agent, operations, tempfile::tempdir().unwrap(), &[]).await
+    }
+
+    async fn start_with(
+        agent: Arc<RecordingAgent>,
+        operations: Option<niti_daemon::other::secrets::Operations>,
+        state_dir: tempfile::TempDir,
+        domains: &[(&str, &str)],
+    ) -> Self {
         let (connection, bus) = start_private_bus().await;
-        let state_dir = tempfile::tempdir().unwrap();
         let state = Arc::new(
-            StateManager::new(Some(state_dir.path().to_str().unwrap().to_string()))
+            if domains.is_empty() {
+                StateManager::new(Some(state_dir.path().to_str().unwrap().to_string()))
+                    .await
+                    .unwrap()
+            } else {
+                StateManager::new_with_vpn_domains(
+                    state_dir.path().to_str().unwrap().to_string(),
+                    domains,
+                )
                 .await
-                .unwrap(),
+                .unwrap()
+            },
         );
         let api = Arc::new(DaemonApi::new(state));
 
@@ -353,6 +427,25 @@ impl Harness {
         assert!(self.api.cancel_operation(&seed).await.unwrap());
         self.publisher.publish_new().await.unwrap();
     }
+
+    async fn restart_with(self, agent: Arc<RecordingAgent>, domains: &[(&str, &str)]) -> Self {
+        let Harness {
+            connection,
+            api,
+            publisher,
+            agent: old_agent,
+            registry,
+            state_dir,
+            _bus,
+        } = self;
+        connection.close().await.unwrap();
+        drop(registry);
+        drop(publisher);
+        drop(api);
+        drop(old_agent);
+        drop(_bus);
+        Self::start_with(agent, None, state_dir, domains).await
+    }
 }
 
 fn dict_text(dict: &Dictionary, key: &str) -> String {
@@ -450,6 +543,8 @@ fn agent_payload_id(payload: &str) -> String {
 
 #[path = "connect_regression/credentials.rs"]
 mod credentials;
+#[path = "connect_regression/domain.rs"]
+mod domain;
 #[path = "common/leaks.rs"]
 mod leaks;
 
