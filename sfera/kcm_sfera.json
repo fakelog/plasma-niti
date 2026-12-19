@@ -3,8 +3,8 @@
         "Description": "Manage personal and machine certificates, sign files, and view system trust",
         "Description[ru]": "Управление личными и машинными сертификатами, подпись файлов и просмотр системного доверия",
         "Icon": "preferences-desktop-cryptography",
-        "Name": "Sfera",
-        "Name[ru]": "Сфера"
+        "Name": "Certificates & Trust",
+        "Name[ru]": "Сертификаты и доверие"
     },
     "X-KDE-ParentApp": "kcontrol",
     "X-KDE-System-Settings-Parent-Category": "security-privacy"
