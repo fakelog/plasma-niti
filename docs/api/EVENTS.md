@@ -115,6 +115,7 @@ error=<имя из ERRORS.md §2>)` без секретов (§6). Никако�
 | `CredentialChanged` | `{credential_id, change, operation_id}` | да (import/delete/trust применено) |
 | `PolicyChanged` | `{scope, operation_id}` | да (policy применено) |
 | `CapabilitiesChanged` | `{provider_id, declared, implemented, change, available}` (§3.4) | после M1: изменения внутреннего реестра ([MED-16](https://linear.app/medusium/issue/MED-16), PUBLIC_API §5) |
+| `OwnershipChanged` | `{link_name, change, provider_id?}` (§3.5) | целевое для M6: изменение [подтверждённого владельца Ethernet](PUBLIC_API.md#ethernet-ownership) |
 | `Validating` / `PreparingCredentials` / `StartingProvider` / `Connecting` / `ApplyingNetworkPolicy` / `Connected` / `Disconnected` | — | **нет** — не сигналы. `Disconnected` — значение `state`; `cancelled`/`failed` — значения `reason` у `ConnectionStateChanged`. Именованные **фильтры подписки** клиента на `ConnectionStateChanged` (значение `state`/`reason`), публикуются как события никогда (§3.1/§7.3). |
 
 3.1. `state` в `ConnectionStateChanged` — одно из значений §2.1. `reason` —
@@ -161,6 +162,29 @@ payload). Именованные фильтры §3 не сигналы и не 
 принятый снимок. До успешного discovery у нового владельца операции
 провайдера недоступны. Ответ, запрошенный до инвалидации или смены владельца,
 не должен восстановить устаревшие возможности. После разрыва действует §5.
+
+<a id="ethernet-ownership"></a>
+
+3.5. **Изменение подтверждённого владельца Ethernet** — целевое расширение
+([MED-159](https://linear.app/medusium/issue/MED-159), ADR 0008 §6).
+`OwnershipChanged` передаёт один словарь `a{sv}`. Обязательны `link_name`
+и `change` (оба `s`). При `change=verified` обязателен непустой `provider_id`
+(`s`) нового владельца. При `change=withdrawn` ключа `provider_id` нет:
+прежнее подтверждение больше не действует, новый владелец неизвестен.
+
+После фиксации каждого изменения [видимого снимка](PUBLIC_API.md#ethernet-ownership)
+демон публикует в порядке фиксации по одному сигналу на изменившийся интерфейс.
+Замена одного владельца другим за одну фиксацию даёт один `verified`.
+Если интерфейс сначала исчез из снимка, а затем вернулся, это два изменения:
+`withdrawn`, затем `verified`. Без изменения словаря сигнала нет. Ошибка
+чтения не означает отзыв. Изменение только владения не порождает
+`CapabilitiesChanged` или `ConnectionStateChanged`. Оно не сообщает об
+успехе операции передачи владения.
+
+Клиент подписывается до чтения снимка. При сигнале от текущего владельца
+имени демона он сбрасывает снимок владения и перечитывает `GetCapabilities`.
+При смене владельца имени или разрыве соединения действует §5. Ответы на
+запросы, начатые до сброса, не восстанавливают прежний снимок.
 
 ## 4. Отмена и операции
 

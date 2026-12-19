@@ -144,7 +144,7 @@ ADR 0008). Дополнительные объекты не вводятся б�
 | `Connection` | `GetVersion()` | чтение | нет | `{api: "org.niti.v1", milestone: "M1"|"unstable", provider_contract: string}` |
 | `Connection` | `ListLinks()` | чтение | нет | `[{link_name, type, state, carrier, ...}]` |
 | `Connection` | `GetLink(link_name)` | чтение | нет | состояние линка (query, §6) |
-| `Connection` | `GetCapabilities()` | чтение | нет | `{declared: {...}, implemented: {...}}`; после M1 также `providers` (§5) |
+| `Connection` | `GetCapabilities()` | чтение | нет | `{declared: {...}, implemented: {...}}`; расширения `providers` и `vpn_observation` (§5); целевое для M6 — [владение Ethernet](#ethernet-ownership) |
 | `Connection` | `ConnectLink(link_name, operation_id?)` | запись | connect | `{operation_id}` — клиентский токен (§3.4) обязателен для идемпотентности (§7), сервер создаёт его, если не передан |
 | `Connection` | `DisconnectLink(link_name, operation_id?)` | запись | disconnect | `{operation_id}` |
 | `Connection` | `CancelOperation(operation_id)` | запись | cancel | `{accepted: bool}` (§6.3) — `operation_id` живой операции; неизвестный/завершённый → `{accepted:false}`, не ошибка |
@@ -632,6 +632,31 @@ KCM запрашивает снимок только по явному дейс�
 до нового discovery. При изменении ссылки или владельца клиент сбрасывает
 снимок и игнорирует запоздалые ответы. `Installed` и `Absent` не являются
 состояниями подключения.
+
+<a id="ethernet-ownership"></a>
+
+5.8. **Подтверждённое владение Ethernet** — целевое расширение `v1`
+([MED-159](https://linear.app/medusium/issue/MED-159), ADR 0008 §6).
+Необязательное поле `ethernet_ownership` верхнего уровня
+`Connection.GetCapabilities()` — словарь `a{ss}`: `link_name` → `provider_id`
+(§3.3). Отсутствие поля означает, что демон не поддерживает расширение.
+Пустой словарь означает, что сейчас нет подтверждённых владельцев Ethernet.
+Ошибка чтения снимка — `org.niti.error.ServiceUnavailable`, не пустой словарь.
+
+Снимок согласован с `providers` (§5.5) в том же ответе. Для каждого имени
+допустима только одна запись: настроенный и наблюдаемый владельцы совпадают,
+провайдер доступен, объявил `ether`, а подтверждение относится к его
+действующему экземпляру и текущему поколению наблюдения. Пока проверка
+не завершена, при конфликте, потере подтверждения или после перезапуска до
+нового подтверждения интерфейс в словарь не входит. Сбой разбора расширения
+у клиента не делает владельца известным и не отключает независимые функции.
+
+Владение не означает наличие несущей, подключение, поддержку операции
+или разрешение на запись. Оно не добавляет строк в `ListLinks`/`GetLink`
+и не меняет их при совпадении имени с Wi-Fi или VPN. Смысл полей M1,
+`providers`, `vpn_observation` и ответ `GetVersion` сохраняются.
+Старые клиенты игнорируют расширение. Порядок обновления снимка —
+[событие владения](EVENTS.md#ethernet-ownership).
 
 ## 6. Запрос состояния vs событие; отмена
 
