@@ -234,6 +234,9 @@ Connecting → ApplyingNetworkPolicy → Connected`, cancel/rollback на шаг
 disconnect no-op на `Disconnected`) в `niti-daemon` (`CURRENT.md` §2.1.6);
 провайдеры по контракту (capabilities/lifecycle для движков) — целевые (M5).
 
+Для управления через VICI [ADR 0019](../adr/0019-vpn-dedicated-strongswan-vici.md)
+требует отдельного сетевого пространства имён и `charon-systemd` на туннель.
+
 ## 6. Network Framework
 
 **Целевой.** Унифицированное управление:
@@ -446,6 +449,7 @@ security by design вместо избыточных root privileges; desktop-in
 - [`0010-sfera-credential-service.md`](../adr/0010-sfera-credential-service.md) — Sfera владеет сервисом сертификатов и ключей.
 - [`0011-sfera-credential-metadata.md`](../adr/0011-sfera-credential-metadata.md) — метаданные сертификатов и ключей Sfera принадлежат Sfera (заменяет пункт 1 ADR 0007 в этой части).
 - [`0016-vpn-native-key-provider.md`](../adr/0016-vpn-native-key-provider.md) — штатный доступ VPN-движка к внешнему ключу для машинного IKEv2, исключение из обязательного посредничества брокера.
+- [`0019-vpn-dedicated-strongswan-vici.md`](../adr/0019-vpn-dedicated-strongswan-vici.md) — изоляция экземпляров strongSwan и условия отката.
 
 Эти ADR — основание целевых границ этого документа. Любое изменение решения —
 новый ADR, не переписывание существующего (правило согласованности docs/README).

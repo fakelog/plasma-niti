@@ -296,6 +296,9 @@ UNIX-сокета. Для наблюдения по VICI 6.0.5 достаточ�
 ID SA и результаты не сохраняются, не дают права управления и не
 регистрируют возможность подключения в реестре.
 
+Этот сокет не используется для управления. Условия допуска выделенного
+экземпляра определяет [ADR 0019](../adr/0019-vpn-dedicated-strongswan-vici.md).
+
 ### 3.2. Машинный IKEv2 с индивидуальной авторизацией внешнего ключа (после 1.0)
 
 По [ADR 0016](../adr/0016-vpn-native-key-provider.md) VICI служит для
@@ -440,7 +443,8 @@ lifecycle как у прочих провайдеров; polkit — границ
   [0002](../adr/0002-dbus-versioned-api-and-events.md),
   [0007](../adr/0007-metadata-storage-and-filesystem-layout.md)
   (layout манифестов и баз версионирования), [0008](../adr/0008-exclusive-interface-ownership.md)
-  (один владелец интерфейса).
+  (один владелец интерфейса), [0019](../adr/0019-vpn-dedicated-strongswan-vici.md)
+  (изоляция экземпляров strongSwan).
 
 ## 9. Чего нет (защита от «planned as implemented»)
 
