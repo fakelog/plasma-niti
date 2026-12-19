@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+vpn-domain-fixture = []
+
 [dependencies]
 niti-helper = { path = "../../helper" }
 rusqlite = { version = "0.43", features = ["bundled"] }

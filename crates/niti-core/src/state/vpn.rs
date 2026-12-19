@@ -10,6 +10,178 @@ pub(super) fn connect_payload(payload: &str) -> Result<Option<serde_json::Value>
     Ok(Some(value))
 }
 
+pub(super) fn reserve_domain(
+    tx: &Transaction<'_>,
+    profile_id: &ProfileId,
+    operation_id: &OperationId,
+    link_name: &str,
+    domain: Option<&str>,
+) -> Result<()> {
+    let prior_owner: Option<String> = tx
+        .query_row(
+            "SELECT owner_operation_id FROM vpn_domain_claims
+             WHERE owner_profile_id = ? LIMIT 1",
+            params![profile_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| ApiError::Failed)?;
+    if prior_owner.is_some() {
+        return Err(ApiError::Conflict);
+    }
+    let Some(domain) = domain else {
+        return Ok(());
+    };
+    let inserted = tx
+        .execute(
+            "INSERT OR IGNORE INTO vpn_domain_claims
+             (domain, owner_profile_id, owner_operation_id, owner_link_name)
+             VALUES (?, ?, ?, ?)",
+            params![domain, profile_id.as_str(), operation_id.as_str(), link_name],
+        )
+        .map_err(|_| ApiError::Failed)?;
+    if inserted != 1 {
+        return Err(ApiError::Conflict);
+    }
+    Ok(())
+}
+
+pub(super) fn replay_domain_claim(
+    tx: &Transaction<'_>,
+    profile_id: &ProfileId,
+    operation_id: &OperationId,
+    link_name: &str,
+    domain: Option<&str>,
+) -> Result<()> {
+    let own: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT domain, owner_profile_id, owner_link_name
+             FROM vpn_domain_claims WHERE owner_operation_id = ?",
+            params![operation_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| ApiError::Failed)?;
+    if let Some((claimed_domain, owner_profile, owner_link)) = own {
+        if owner_profile != profile_id.as_str()
+            || owner_link != link_name
+            || domain != Some(claimed_domain.as_str())
+        {
+            return Err(ApiError::Conflict);
+        }
+        return Ok(());
+    }
+    // A released claim is not reacquired on exact token replay; the current owner is untouched.
+    Ok(())
+}
+
+fn claimed_operation(
+    tx: &Transaction<'_>,
+    operation: &str,
+    link: &str,
+) -> Result<Option<(Option<String>, serde_json::Value)>> {
+    let row: Option<(
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+    )> = tx
+        .query_row(
+            "SELECT c.owner_profile_id, c.owner_link_name,
+                    o.operation_kind, o.target_type, o.target_id, o.payload, o.error
+             FROM vpn_domain_claims c
+             JOIN operations o ON o.id = c.owner_operation_id
+             WHERE c.owner_operation_id = ?",
+            params![operation],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|_| ApiError::Failed)?;
+    let Some((
+        owner_profile,
+        owner_link,
+        kind,
+        target_type,
+        target_id,
+        payload,
+        error,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    if owner_link != link
+        || kind != "connect"
+        || target_type != "link"
+        || target_id != link
+    {
+        return Ok(None);
+    }
+    let Some(request) = connect_payload(&payload)? else {
+        return Ok(None);
+    };
+    if request.get("link_name").and_then(serde_json::Value::as_str) != Some(link)
+        || request.get("profile_id").and_then(serde_json::Value::as_str)
+            != Some(owner_profile.as_str())
+    {
+        return Ok(None);
+    }
+    Ok(Some((error, request)))
+}
+
+pub(super) fn release_uninitiated_claim(
+    tx: &Transaction<'_>,
+    operation: &str,
+    link: &str,
+) -> Result<()> {
+    let Some((error, request)) = claimed_operation(tx, operation, link)? else {
+        return Ok(());
+    };
+    if error.is_some() {
+        return Ok(());
+    }
+    let uninitiated = matches!(
+        request.get("dispatch").and_then(serde_json::Value::as_str),
+        Some("not_dispatched")
+    );
+    if uninitiated {
+        tx.execute(
+            "DELETE FROM vpn_domain_claims WHERE owner_operation_id = ?",
+            params![operation],
+        )
+        .map_err(|_| ApiError::Failed)?;
+    }
+    Ok(())
+}
+
+pub(super) fn release_refused_claim(
+    tx: &Transaction<'_>,
+    operation: &str,
+    link: &str,
+) -> Result<()> {
+    if claimed_operation(tx, operation, link)?.is_none() {
+        return Ok(());
+    }
+    tx.execute(
+        "DELETE FROM vpn_domain_claims WHERE owner_operation_id = ?",
+        params![operation],
+    )
+    .map_err(|_| ApiError::Failed)?;
+    Ok(())
+}
+
 pub(super) fn possibly_dispatched(request: &serde_json::Value) -> bool {
     // A fresh preclaim is explicitly marked not dispatched; missing legacy markers
     // stay distinguishable at restart, and any unknown marker is unresolved.
@@ -338,6 +510,7 @@ impl StateManager {
             if operation_error.as_deref() != Some("cleanup_pending") {
                 return Err(ApiError::Conflict);
             }
+            release_refused_claim(&tx, operation_id.as_str(), link_name)?;
             self.retire_interrupted_connect(
                 &tx,
                 operation_id.as_str(),
@@ -355,6 +528,7 @@ impl StateManager {
         if operation_error.is_some() {
             return Err(ApiError::Conflict);
         }
+        release_refused_claim(&tx, operation_id.as_str(), link_name)?;
         let result = self.rollback_connect_failed(
             &tx,
             link_name,

@@ -233,7 +233,14 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
     Ошибка до отправки или подтверждённый отказ helper до запуска
     (`NotFound`, `NotInstalled`, `Conflict`) завершает операцию без очистки.
     Если результат запуска неизвестен, ядро сохраняет `cleanup_pending`
-    и блокирует повторный запуск профиля. Отключать туннель по имени нельзя;
+    и блокирует повторный запуск профиля. Отключать туннель по имени нельзя.
+    Если нескольким профилям назначен один VPN-контур, `StateManager`
+    резервирует его в той же транзакции, что и операцию. Резервирование
+    снимается при доказанном отсутствии запуска. После возможной отправки
+    ни перезапуск, ни завершение операции, ни очистка истории сами по себе
+    не освобождают контур. Проверка отката по [ADR 0020](../adr/0020-vpn-rollback-verification.md)
+    пока не реализована. Привязки задаёт только изолированная фикстура:
+    штатный демон не выводит их из профилей или данных наблюдения VICI;
   - `CancelOperation(operation_id)`: реестр операций
     (`cancellation_registry`) согласует отправку с `cancel_operation`
     в ядре; до фиксации возможной отправки — одно событие
@@ -262,7 +269,9 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
 - `crates/niti-core/src/state.rs`: `StateManager` — единственный источник
   правды; БД `/var/lib/niti/state/state.sqlite3` (WAL, foreign keys),
   каталог из `NITI_STATE_DIR` (default; `StateDirectory=niti/state` в юните);
-  таблица `schema_migrations`, `SCHEMA_VERSION = 1`; профили (ссылки
+  таблица `schema_migrations`, `SCHEMA_VERSION = 3`. В версии 3 добавлена
+  таблица `vpn_domain_claims` для резервирования VPN-контуров. Состояние
+  также включает профили (ссылки
   `cert_id`/`ca_id`, не пути к ключам и не секреты), линки/состояния
   соединений (`ConnectionState`: `Validating`/`PreparingCredentials`/
   `StartingProvider`/`Connecting`/`ApplyingNetworkPolicy`/`Connected`/
@@ -705,7 +714,7 @@ sequenceDiagram
 - `helper/PROTOCOL.md` — нормативный протокол helper (ссылка, не копия);
   внутренний контракт переходной реализации и агента (ADR 0002, 0006).
 - `crates/niti-core/src/{lib,api,state,types,error,client}.rs` — State Manager
-  (SQLite `state.sqlite3`, `schema_migrations` v1), `DaemonApi` (профили,
+  (SQLite `state.sqlite3`, `schema_migrations` v3), `DaemonApi` (профили,
   lifecycle, cancel, recovery), `AgentClient`/`SystemAgentClient`,
   `ApiError::NotInstalled`, `CommittedEvent`.
 - `crates/niti-daemon/src/{lib,api,connection,profile,events,authorization,other,agent}.rs` —

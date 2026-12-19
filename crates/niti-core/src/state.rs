@@ -7,6 +7,7 @@ use crate::types::{
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -42,7 +43,7 @@ const DEFAULT_STATE_DIR: &str = "/var/lib/niti/state";
 const DEFAULT_DB_NAME: &str = "state.sqlite3";
 
 /// Current schema version
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum WifiRequestError {
@@ -202,11 +203,46 @@ pub struct StateManager {
     state_dir: String,
     // Interrupted connects can only be retired, never resumed against a new epoch.
     epoch: Instant,
+    // Trusted profile-to-domain bindings; empty in production until an authoritative mapping exists.
+    vpn_domains: Arc<HashMap<String, String>>,
 }
 
 impl StateManager {
     /// Create a new StateManager with default paths (can be overridden by config)
     pub async fn new(state_dir: Option<String>) -> Result<Self> {
+        Self::open(state_dir, HashMap::new()).await
+    }
+
+    /// Fixture-only trusted profile-to-domain bindings. Mappings are copied once and
+    /// immutable; the explicit state directory must be an isolated test location.
+    #[cfg(any(test, feature = "vpn-domain-fixture"))]
+    pub async fn new_with_vpn_domains(
+        state_dir: String,
+        bindings: &[(&str, &str)],
+    ) -> Result<Self> {
+        let path = Path::new(&state_dir);
+        if path.as_os_str().is_empty() || path == Path::new(DEFAULT_STATE_DIR) {
+            return Err(ApiError::InvalidArg);
+        }
+        let mut vpn_domains: HashMap<String, String> = HashMap::new();
+        for (profile_id, domain) in bindings {
+            if !ProfileId::is_valid(profile_id) || domain.is_empty() {
+                return Err(ApiError::InvalidArg);
+            }
+            if vpn_domains
+                .insert((*profile_id).to_owned(), (*domain).to_owned())
+                .is_some()
+            {
+                return Err(ApiError::InvalidArg);
+            }
+        }
+        Self::open(Some(state_dir), vpn_domains).await
+    }
+
+    async fn open(
+        state_dir: Option<String>,
+        vpn_domains: HashMap<String, String>,
+    ) -> Result<Self> {
         let state_dir = state_dir.unwrap_or_else(|| DEFAULT_STATE_DIR.to_string());
         std::fs::create_dir_all(&state_dir).map_err(|_| ApiError::Failed)?;
 
@@ -223,6 +259,7 @@ impl StateManager {
             conn: Arc::new(Mutex::new(conn)),
             state_dir,
             epoch: Instant::now(),
+            vpn_domains: Arc::new(vpn_domains),
         };
 
         manager.run_migrations().await?;
@@ -385,6 +422,7 @@ impl StateManager {
                 .map_err(|_| ApiError::Failed)?;
 
             let profile_id = profile_id_str.map(|p| ProfileId::new(p).ok()).flatten();
+            vpn::release_uninitiated_claim(&tx, &op_id, &target_id)?;
             self.retire_interrupted_connect(&tx, &op_id, &target_id, profile_id.clone(), None)?;
             recovered.push((target_id, profile_id));
         }
@@ -756,6 +794,9 @@ impl StateManager {
         if version < 2 {
             Self::migration_002_wifi(&tx)?;
         }
+        if version < 3 {
+            Self::migration_003_vpn_domain_claims(&tx)?;
+        }
 
         // Record migration
         tx.execute(
@@ -987,6 +1028,23 @@ impl StateManager {
                     .map_err(|_| ApiError::Failed)?;
             }
         }
+        Ok(())
+    }
+
+    /// Migration 003: durable exclusive VPN domain claims (MED-33). Claims are
+    /// owned by the exact connect operation and are not tied to its status.
+    fn migration_003_vpn_domain_claims(tx: &Transaction) -> Result<()> {
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS vpn_domain_claims (
+                domain TEXT PRIMARY KEY,
+                owner_profile_id TEXT NOT NULL,
+                owner_operation_id TEXT NOT NULL UNIQUE,
+                owner_link_name TEXT NOT NULL,
+                claimed_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )",
+            [],
+        )
+        .map_err(|_| ApiError::Failed)?;
         Ok(())
     }
 
@@ -1474,13 +1532,15 @@ impl StateManager {
         initiator: Option<VpnInitiator<'_>>,
     ) -> Result<ConnectResult> {
         let mut conn = self.conn.lock().await;
-        let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ApiError::Failed)?;
 
         // A pruned terminal token is a tombstone: it must never replay as a
         // fresh request after housekeeping pruned it (MED-130).
         if Self::operation_is_pruned(&tx, operation_id)? {
             return Err(ApiError::Conflict);
         }
+        let domain = self.vpn_domains.get(profile_id.as_str()).map(String::as_str);
 
         // Check idempotency - same operation_id with operation_kind + target + payload
         let existing: Option<(String, String, String, String)> = tx
@@ -1534,6 +1594,7 @@ impl StateManager {
                 .optional()
                 .map_err(|_| ApiError::Failed)?
                 .unwrap_or(ConnectionState::Disconnected);
+            vpn::replay_domain_claim(&tx, profile_id, operation_id, link_name, domain)?;
             tx.commit().map_err(|_| ApiError::Failed)?;
             return Ok(ConnectResult {
                 operation_id: operation_id.clone(),
@@ -1635,6 +1696,8 @@ impl StateManager {
         if current_state != ConnectionState::Disconnected {
             return Err(ApiError::InvalidArg);
         }
+
+        vpn::reserve_domain(&tx, profile_id, operation_id, link_name, domain)?;
 
         // Ensure link exists
         tx.execute(
@@ -2275,6 +2338,7 @@ impl StateManager {
                     tx.commit().map_err(|_| ApiError::Failed)?;
                     return Err(ApiError::ServiceUnavailable);
                 }
+                vpn::release_uninitiated_claim(&tx, operation_id.as_str(), link_name)?;
                 let result = self.rollback_connect_failed(
                     &tx,
                     link_name,
@@ -3133,6 +3197,7 @@ impl StateManager {
             tx.commit().map_err(|_| ApiError::Failed)?;
             return Err(ApiError::ServiceUnavailable);
         }
+        vpn::release_uninitiated_claim(&tx, operation_id.as_str(), link_name)?;
         let result =
             self.rollback_connect_failed(&tx, link_name, operation_id, error, event_profile_id)?;
         tx.commit().map_err(|_| ApiError::Failed)?;
@@ -3194,6 +3259,7 @@ impl StateManager {
             .map_err(|_| ApiError::Failed)?
             .filter(|s| !s.is_empty());
 
+        vpn::release_uninitiated_claim(&tx, operation_id.as_str(), &target_id)?;
         tx.execute(
             "UPDATE operations SET status = 'cancelled', completed_at = datetime('now'), error = 'cancelled' WHERE id = ?",
             params![operation_id.as_str()],
@@ -3533,6 +3599,7 @@ mod tests {
     mod trust_journal;
     mod vpn_cancellation;
     mod vpn_diagnostics;
+    mod vpn_domain_claims;
 
     async fn create_test_manager() -> (StateManager, tempfile::TempDir) {
         let dir = tempdir().unwrap();

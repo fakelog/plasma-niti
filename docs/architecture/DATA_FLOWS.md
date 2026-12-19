@@ -272,7 +272,7 @@ flowchart TD
   линка, журнал `CommittedEvent`) → `niti-system-agent` (`vpn` connect/disconnect).
   Апплет и Network & VPN KCM подписаны на реализованные события (M2).
 - SQLite-состояние: `/var/lib/niti/state/state.sqlite3` (WAL, `schema_migrations`
-  v1), journal drains → сигналы `org.niti.v1.Connection` (§2.1.3 CURRENT.md).
+  v3), journal drains → сигналы `org.niti.v1.Connection` (§2.1.3 CURRENT.md).
 
 **Остаётся целевым** (не реализовано):
 - D-Bus-потоки разделов 1–4 в полном целевом виде: Credential Framework
