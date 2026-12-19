@@ -18,6 +18,10 @@ class NitiClient : public QObject
     Q_PROPERTY(QVariantMap vpnService READ vpnService NOTIFY vpnChanged)
     Q_PROPERTY(QVariantList vpnProfiles READ vpnProfiles NOTIFY vpnChanged)
     Q_PROPERTY(QVariantMap vpnActions READ vpnActions NOTIFY vpnActionsChanged)
+    Q_PROPERTY(bool vpnObservationSupported READ vpnObservationSupported NOTIFY vpnObservationChanged)
+    Q_PROPERTY(QString vpnObservationReference READ vpnObservationReference WRITE setVpnObservationReference NOTIFY vpnObservationChanged)
+    Q_PROPERTY(bool canObserveVpn READ canObserveVpn NOTIFY vpnObservationChanged)
+    Q_PROPERTY(QString vpnObservationStatus READ vpnObservationStatus NOTIFY vpnObservationChanged)
     Q_PROPERTY(QVariantList vpnSas READ vpnSas NOTIFY vpnChanged)
     Q_PROPERTY(QVariantList personalCerts READ personalCerts NOTIFY certificatesChanged)
     Q_PROPERTY(QVariantList caCerts READ caCerts NOTIFY certificatesChanged)
@@ -45,6 +49,11 @@ public:
     QVariantMap vpnService() const { return m_service; }
     QVariantList vpnProfiles() const { return m_profiles; }
     QVariantMap vpnActions() const;
+    bool vpnObservationSupported() const { return m_observationSupported; }
+    QString vpnObservationReference() const { return m_observationReference; }
+    void setVpnObservationReference(const QString &reference);
+    bool canObserveVpn() const;
+    QString vpnObservationStatus() const { return m_observationStatus; }
     QVariantList vpnSas() const { return m_sas; }
     QVariantList personalCerts() const { return m_personal; }
     QVariantList caCerts() const { return m_ca; }
@@ -69,6 +78,7 @@ public:
     Q_INVOKABLE void executeLinkAction(const QString &verb, const QString &name);
     Q_INVOKABLE void flushDns();
     Q_INVOKABLE void refreshVpn();
+    Q_INVOKABLE void observeVpn();
     Q_INVOKABLE void refreshCertificates();
     Q_INVOKABLE void saveVpnProfile(QVariantMap profile, const QString &secret);
     Q_INVOKABLE void deleteVpnProfile(const QString &id);
@@ -85,6 +95,7 @@ Q_SIGNALS:
     void bannerChanged();
     void vpnChanged();
     void vpnActionsChanged();
+    void vpnObservationChanged();
     void certificatesChanged();
     void vpnErrorChanged();
     void vpnBusyChanged();
@@ -102,6 +113,7 @@ private:
     QString wifiInterface() const;
     void banner(const QString &text, bool failed);
     void reconcile();
+    void resetVpnObservation(bool supported);
     void reloadProfiles();
     void reloadLinks();
     void reloadLegacy();
@@ -128,6 +140,9 @@ private:
     QVariantList m_managed, m_links, m_legacyProfiles, m_legacySas;
     QSet<QString> m_managedIds, m_nonLegacyIds;
     QStringList m_profileMethods;
+    bool m_observationSupported = false;
+    QString m_observationReference, m_observationStatus;
+    quint64 m_observationRev = 0;
     QString m_statusError, m_banner, m_vpnError, m_pending, m_pendingMethod, m_diagnosticsProfile;
     bool m_failed = false, m_scanning = false, m_started = false;
     bool m_reading = false, m_reread = false, m_readingLegacy = false, m_legacyLoaded = false;

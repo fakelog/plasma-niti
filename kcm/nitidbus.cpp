@@ -222,7 +222,8 @@ void NitiDbus::readCapabilities(Discovery done)
             done({}, error.isEmpty() ? invalid : error);
             return;
         }
-        done(implemented, {});
+        const auto observation = fields.value("vpn_observation");
+        done({implemented, observation.typeId() == QMetaType::Bool && observation.toBool()}, {});
     });
 }
 
@@ -301,6 +302,17 @@ void NitiDbus::listCredentials(const QString &kind, Rows done)
 void NitiDbus::getEntries(const QString &operation, Rows done)
 {
     list(service + ".Diagnostics", "GetEntries", {operation, 200u}, {}, done);
+}
+
+void NitiDbus::observeVpn(const QString &reference, Result done)
+{
+    call(m_owner, service + ".Profile", "ObserveVpn", {reference}, [done](const QDBusMessage &reply, QString error) {
+        if (!error.isEmpty() || reply.signature() != "s") {
+            done({}, error.isEmpty() ? invalid : error);
+            return;
+        }
+        done(reply.arguments().first().toString(), {});
+    });
 }
 
 void NitiDbus::writeProfile(const QString &method, const QVariant &payload, Result done)

@@ -946,6 +946,14 @@ Kirigami.Page {
 
                     Item { Layout.fillWidth: true }
                 }
+
+                QQC2.Button {
+                    Layout.fillWidth: true
+                    visible: client.vpnObservationSupported
+                    text: i18n("Check VPN snapshot…")
+                    icon.name: "view-preview"
+                    onClicked: observationDialog.open()
+                }
             }
         }
 
@@ -1277,6 +1285,72 @@ Kirigami.Page {
                         explanation: i18n("Select a profile on the left to connect to it, edit it or read its events.")
                     }
                 }
+            }
+        }
+    }
+
+    Kirigami.Dialog {
+        id: observationDialog
+        title: i18n("Administrative VPN snapshot")
+        preferredWidth: Kirigami.Units.gridUnit * 26
+        standardButtons: Kirigami.Dialog.Close
+        onClosed: client.vpnObservationReference = ""
+
+        ObservationForm {
+            source: client
+        }
+    }
+
+    component ObservationForm: ColumnLayout {
+        id: form
+        required property var source
+        spacing: Kirigami.Units.smallSpacing
+
+        QQC2.Label {
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+            text: i18n("Enter the reference provided by your administrator. Each check requires separate authorization. A snapshot does not show connection status or network reachability.")
+        }
+
+        QQC2.TextField {
+            objectName: "observationReference"
+            Layout.fillWidth: true
+            Accessible.name: i18n("Administrative VPN reference")
+            placeholderText: i18n("Administrative VPN reference")
+            enabled: form.source.vpnObservationSupported
+            text: form.source.vpnObservationReference
+            onTextChanged: form.source.vpnObservationReference = text
+        }
+
+        QQC2.Button {
+            objectName: "observeOnce"
+            text: i18n("Check once")
+            enabled: form.source.canObserveVpn
+            onClicked: form.source.observeVpn()
+        }
+
+        QQC2.Label {
+            objectName: "observationResult"
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+            visible: text.length > 0
+            text: {
+                switch (form.source.vpnObservationStatus) {
+                case "loading": return i18n("Requesting snapshot…")
+                case "Installed": return i18n("Snapshot: Installed — one installed security association pair was confirmed.")
+                case "Absent": return i18n("Snapshot: Absent — no security association was found for this reference.")
+                case "denied": return i18n("Access to this snapshot was denied.")
+                case "unavailable": return i18n("The VPN snapshot service is unavailable.")
+                case "invalidReference": return i18n("The service rejected this reference.")
+                case "ambiguous": return i18n("The VPN state could not be determined unambiguously.")
+                case "invalidResponse": return i18n("The service returned an invalid snapshot.")
+                case "unsupported": return i18n("This service does not support VPN snapshots.")
+                }
+                if (!form.source.vpnObservationSupported)
+                    return i18n("VPN snapshots are currently unavailable.")
+                if (form.source.vpnObservationReference.length && !form.source.canObserveVpn)
+                    return i18n("Use 1–64 ASCII letters, digits, dots, underscores or hyphens. Start with a letter or digit.")
+                return ""
             }
         }
     }

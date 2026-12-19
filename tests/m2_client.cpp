@@ -30,6 +30,10 @@ public:
     QVariantMap implemented = declared;
     bool holdCapabilities = false;
     QList<QDBusMessage> delayed;
+    QVariant observationCapability, observationResult = QStringLiteral("Installed");
+    QString observationError;
+    QStringList observations;
+    bool holdObservation = false;
     QString profileId = "office";
     QString credentialPrefix = "id-";
     QVariantMap lastWrite;
@@ -47,9 +51,24 @@ public:
                 {"api", service}, {"provider_contract", "org.niti.provider.v1"}, {"milestone", "M1"}})));
         } else if (msg.interface() == service + ".Connection" && msg.member() == "GetCapabilities") {
             ++capabilities;
-            const auto reply = msg.createReply(QVariant::fromValue(QVariantMap{
-                {"declared", declared}, {"implemented", implemented}}));
+            QVariantMap fields{{"declared", declared}, {"implemented", implemented}};
+            if (observationCapability.isValid())
+                fields.insert("vpn_observation", observationCapability);
+            const auto reply = msg.createReply(QVariant::fromValue(fields));
             if (holdCapabilities) {
+                msg.setDelayedReply(true);
+                delayed.append(reply);
+                return true;
+            }
+            return bus.send(reply);
+        } else if (msg.interface() == service + ".Profile" && msg.member() == "ObserveVpn") {
+            if (msg.signature() != "s")
+                return bus.send(msg.createErrorReply("org.niti.error.InvalidArg", "wrong signature"));
+            observations.append(msg.arguments().first().toString());
+            const auto reply = observationError.isEmpty()
+                ? msg.createReply(observationResult)
+                : msg.createErrorReply(observationError, "private fixture detail");
+            if (holdObservation) {
                 msg.setDelayedReply(true);
                 delayed.append(reply);
                 return true;
@@ -113,7 +132,11 @@ public:
         if (delayDiscovery)
             completeDiscovery = std::move(done);
         else
-            done(profileMethods, {});
+            done({profileMethods}, {});
+    }
+    void observeVpn(const QString &, Result) override
+    {
+        QFAIL("Unexpected observation request");
     }
     void listProfiles(Rows done) override
     {
@@ -296,7 +319,7 @@ private Q_SLOTS:
         QCOMPARE(api->discoveries, 2);
         QVERIFY(api->completeDiscovery);
         api->delayDiscovery = false;
-        std::exchange(api->completeDiscovery, {})(profileMethods, {});
+        std::exchange(api->completeDiscovery, {})({profileMethods}, {});
         QVERIFY(client.vpnError().isEmpty());
         QVERIFY(client.vpnStatusLoaded() && client.certificatesLoaded());
         QCOMPARE(replies["network_status"].size(), 1);
@@ -870,6 +893,173 @@ private Q_SLOTS:
         QCOMPARE(daemon.lastWrite["profile_id"].toString(), "branch");
         client.connectVpn("legacy");
         QCOMPARE(legacyWrites, 2);
+    }
+
+    void vpnObservation()
+    {
+        const auto address = privateBusAddress();
+        QVERIFY(!address.isEmpty());
+        auto bus = QDBusConnection::connectToBus(QString::fromUtf8(address), "observation-client");
+        auto server = QDBusConnection::connectToBus(QString::fromUtf8(address), "observation-server");
+        Daemon daemon;
+        daemon.implemented["vpn_observation"] = true;
+        QVERIFY(server.registerVirtualObject(path, &daemon));
+        QVERIFY(server.registerService(service));
+        NitiClient client(new NitiDbus(bus), {});
+        int adapterCalls = 0;
+        client.m_adapter = [&](const QStringList &args, NitiClient::Reply done, const QByteArray &) {
+            ++adapterCalls;
+            if (args.first() == "network_status")
+                done(networkSnapshot, {});
+            else if (args.first() == "vpn_status")
+                done(vpnSnapshot, {});
+            else
+                QFAIL("Unexpected transitional adapter request");
+        };
+        const auto supported = [&] { return client.property("vpnObservationSupported").toBool(); };
+        const auto enabled = [&] { return client.property("canObserveVpn").toBool(); };
+        const auto status = [&] { return client.property("vpnObservationStatus").toString(); };
+        const auto reference = [&](const QString &value) {
+            QVERIFY(client.setProperty("vpnObservationReference", value));
+        };
+        const auto observe = [&] { QVERIFY(QMetaObject::invokeMethod(&client, "observeVpn")); };
+        const auto advertise = [&](const QVariant &value) {
+            daemon.observationCapability = value;
+            auto signal = QDBusMessage::createSignal(path, service + ".Connection", "CapabilitiesChanged");
+            signal << QVariantMap{{"vpn_observation", true}};
+            QVERIFY(server.send(signal));
+        };
+        const auto actions = [&] { return client.vpnActions().value("office").toStringList(); };
+        client.start();
+        QTRY_VERIFY(actions().contains("connect"));
+        const auto profileActions = client.vpnActions();
+        const auto sas = client.vpnSas();
+        const int initialCalls = adapterCalls;
+        const QString adminId = "A.b-_" + QString(59, '7');
+        QVERIFY(client.property("vpnObservationSupported").isValid());
+        QVERIFY(!supported() && !enabled());
+        reference(adminId);
+        observe();
+        for (const auto &value : QVariantList{false, 1, QStringLiteral("true")}) {
+            const int profiles = daemon.profiles;
+            advertise(value);
+            QTRY_COMPARE(daemon.profiles, profiles + 1);
+            QTRY_COMPARE(client.vpnActions(), profileActions);
+            QVERIFY(!supported() && !enabled());
+            observe();
+        }
+        advertise(true);
+        QTRY_VERIFY(supported());
+        QTRY_COMPARE(client.vpnActions(), profileActions);
+        QVERIFY(status().isEmpty() && daemon.observations.isEmpty());
+        for (const auto &bad : QStringList{"", ".office", "-name", " id", "a/b", "a\n", "é", adminId + "1"}) {
+            reference(bad);
+            QVERIFY(!enabled());
+            observe();
+        }
+        reference(adminId);
+        QVERIFY(enabled());
+        daemon.holdObservation = true;
+        observe();
+        QCOMPARE(status(), "loading");
+        QVERIFY(!enabled() && !client.vpnBusy());
+        observe();
+        QTRY_COMPARE(daemon.delayed.size(), 1);
+        QCOMPARE(daemon.observations, QStringList{adminId});
+        QVERIFY(server.send(daemon.delayed.takeFirst()));
+        QTRY_COMPARE(status(), "Installed");
+        reference("B");
+        QVERIFY(status().isEmpty());
+
+        daemon.holdObservation = false;
+        const auto check = [&](const QVariant &result, const QString &error, const QString &expected) {
+            const auto count = daemon.observations.size();
+            daemon.observationResult = result;
+            daemon.observationError = error;
+            observe();
+            QTRY_COMPARE(status(), expected);
+            QCOMPARE(daemon.observations.size(), count + 1);
+            QCOMPARE(daemon.observations.last(), "B");
+            QCOMPARE(client.vpnActions(), profileActions);
+            QCOMPARE(client.vpnSas(), sas);
+            QVERIFY(client.vpnError().isEmpty());
+        };
+        check("Absent", {}, "Absent");
+        check({}, "org.niti.error.AuthRequired", "denied");
+        check({}, "org.freedesktop.DBus.Error.AccessDenied", "denied");
+        check({}, "org.niti.error.ServiceUnavailable", "unavailable");
+        check({}, "org.niti.error.InvalidArg", "invalidReference");
+        check({}, "org.niti.error.Failed", "ambiguous");
+        check("Connected", {}, "invalidResponse");
+        check(1u, {}, "invalidResponse");
+        check({}, "org.freedesktop.DBus.Error.UnknownMethod", "unsupported");
+        QVERIFY(!supported() && !enabled());
+        const auto before = daemon.observations.size();
+        observe();
+        advertise(true);
+        QTRY_VERIFY(supported());
+        QCOMPARE(daemon.observations.size(), before);
+        QVERIFY(status().isEmpty());
+        QCOMPARE(adapterCalls, initialCalls);
+        QCOMPARE(daemon.writes, 0);
+
+        daemon.observationError.clear();
+        daemon.holdObservation = true;
+        daemon.observationResult = "Installed";
+        reference("A");
+        observe();
+        QTRY_COMPARE(daemon.delayed.size(), 1);
+        reference("B");
+        reference("A");
+        QVERIFY(status().isEmpty() && enabled());
+        daemon.observationResult = "Absent";
+        observe();
+        QTRY_COMPARE(daemon.delayed.size(), 2);
+        QVERIFY(server.send(daemon.delayed.takeLast()));
+        QTRY_COMPARE(status(), "Absent");
+        const auto deliverStale = [&] {
+            QVERIFY(server.send(daemon.delayed.takeFirst()));
+            daemon.connected = !daemon.connected;
+            QVERIFY(server.send(QDBusMessage::createSignal(path, service + ".Connection", "ConnectionStateChanged")));
+            QTRY_COMPARE(client.vpnSas().value(0).toMap()["state"].toString(),
+                         daemon.connected ? "ESTABLISHED" : "Disconnected");
+        };
+        deliverStale();
+        QCOMPARE(status(), "Absent");
+        observe();
+        QTRY_COMPARE(daemon.delayed.size(), 1);
+        advertise(false);
+        QTRY_VERIFY(!supported());
+        QVERIFY(status().isEmpty());
+        advertise(true);
+        QTRY_VERIFY(supported());
+        deliverStale();
+        QVERIFY(status().isEmpty());
+        reference("A");
+        observe();
+        QTRY_COMPARE(daemon.delayed.size(), 1);
+        QVERIFY(server.unregisterService(service));
+        QTRY_VERIFY(!supported());
+        QVERIFY(status().isEmpty());
+        QVERIFY(server.registerService(service));
+        QTRY_VERIFY(supported());
+        QTRY_VERIFY(client.vpnStatesKnown() && client.vpnStatusLoaded());
+        QVERIFY(client.vpnObservationReference().isEmpty());
+        reference("A");
+        deliverStale();
+        QVERIFY(status().isEmpty());
+        daemon.implemented["profiles"] = QStringList{};
+        QVERIFY(server.unregisterService(service));
+        QTRY_VERIFY(!supported());
+        QVERIFY(server.registerService(service));
+        QTRY_VERIFY(supported() && client.vpnStatesKnown());
+        QVERIFY(!client.vpnStatusLoaded());
+        reference("A");
+        daemon.holdObservation = false;
+        observe();
+        QTRY_COMPARE(status(), "Absent");
+        QCOMPARE(daemon.observations.size(), before + 5);
+        QCOMPARE(daemon.writes, 0);
     }
 
     void subscriptions()

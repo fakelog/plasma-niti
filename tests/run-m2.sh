@@ -33,7 +33,7 @@ g++ -fPIC -std=c++17 -Wall -I"$work" -Ikcm -Ipackage/plugin tests/m2_client.cpp 
     $(pkg-config --cflags --libs Qt6Core Qt6DBus Qt6Test) -o "$work/client-test"
 "$work/client-test" profileActions injectedContract staleRecreatedProfileState staleDiagnostics wifiAssociationErrors
 if [[ ${1:-} == --private-bus ]]; then
-    for test_case in absentServiceRecovery subscriptions vpnDiagnostics capabilitiesChanged; do
+    for test_case in absentServiceRecovery subscriptions vpnDiagnostics capabilitiesChanged vpnObservation; do
         bus_dir=$(mktemp -d "$work/bus.XXXXXXXX")
         # No service directories: fixtures cannot activate real services.
         cat > "$bus_dir/private.conf" <<EOF
@@ -51,3 +51,4 @@ bash kcm/tests/qml/run-qml-tests.sh
 "$qt/bin/qmltestrunner" -input package/plugin/tests
 QMLTYPES=0 BUILD_DIR="$work/plugin" CXXFLAGS=-O0 LDFLAGS=-Wl,-z,defs bash package/plugin/build-plugin.sh
 "$qt/bin/qmltestrunner" -import "$work/plugin/qml" -input tests/tst_pages.qml
+"$qt/bin/qmltestrunner" -import "$work/plugin/qml" -input tests/tst_observation.qml

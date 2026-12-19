@@ -70,6 +70,7 @@ NitiClient::NitiClient(NitiApi *api, const QString &script, QObject *parent)
         ++m_profileRev;
         m_discovering = m_profilesPending = false;
         m_profileMethods.clear();
+        resetVpnObservation(false);
         Q_EMIT vpnActionsChanged();
         reloadLinks();
         reconcile();
@@ -92,6 +93,8 @@ NitiClient::NitiClient(NitiApi *api, const QString &script, QObject *parent)
         m_discovered = m_discovering = m_profilesPending = m_readingLegacy = m_legacyLoaded = false;
         m_profilesLoaded = m_linksLoaded = m_linksPending = m_certsLoaded = false;
         m_profileMethods.clear();
+        m_observationReference.clear();
+        resetVpnObservation(false);
         m_managed.clear();
         m_links.clear();
         m_ca.clear();
@@ -127,7 +130,9 @@ void NitiClient::reconcile()
     if (!m_started || !m_ownerAvailable || m_discovering || (m_discovered && !m_profileMethods.isEmpty()))
         return;
     m_discovering = true;
-    m_api->discover([this, rev = m_discoveryRev](QStringList methods, QString error) {
+    if (m_observationSupported)
+        resetVpnObservation(false);
+    m_api->discover([this, rev = m_discoveryRev](NitiApi::Capabilities capabilities, QString error) {
         if (rev != m_discoveryRev)
             return;
         m_discovering = false;
@@ -135,7 +140,8 @@ void NitiClient::reconcile()
             vpnFailure(error);
             return;
         }
-        m_profileMethods = std::move(methods);
+        m_profileMethods = std::move(capabilities.profileMethods);
+        resetVpnObservation(capabilities.vpnObservation);
         if (!m_vpnError.isEmpty())
             clearVpnError();
         if (!m_profileMethods.contains("list"))
@@ -749,6 +755,60 @@ void NitiClient::writeProfile(const QString &method, const QString &id, const QV
 void NitiClient::deleteVpnProfile(const QString &id) { writeProfile("DeleteProfile", id); }
 void NitiClient::connectVpn(const QString &id) { writeProfile("ConnectProfile", id); }
 void NitiClient::disconnectVpn(const QString &id) { writeProfile("DisconnectProfile", id); }
+
+void NitiClient::resetVpnObservation(bool supported)
+{
+    ++m_observationRev;
+    m_observationSupported = supported;
+    m_observationStatus.clear();
+    Q_EMIT vpnObservationChanged();
+}
+
+void NitiClient::setVpnObservationReference(const QString &reference)
+{
+    if (m_observationReference == reference)
+        return;
+    m_observationReference = reference;
+    resetVpnObservation(m_observationSupported);
+}
+
+bool NitiClient::canObserveVpn() const
+{
+    static const QRegularExpression validReference("\\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\\z");
+    return m_observationSupported && m_observationStatus != "loading"
+        && validReference.match(m_observationReference).hasMatch();
+}
+
+void NitiClient::observeVpn()
+{
+    if (!canObserveVpn())
+        return;
+    const auto rev = ++m_observationRev;
+    m_observationStatus = "loading";
+    Q_EMIT vpnObservationChanged();
+    if (rev != m_observationRev)
+        return;
+    m_api->observeVpn(m_observationReference, [this, rev](QString snapshot, QString error) {
+        if (rev != m_observationRev)
+            return;
+        if (error == "org.freedesktop.DBus.Error.UnknownMethod") {
+            m_observationSupported = false;
+            m_observationStatus = "unsupported";
+        } else if (error == "org.niti.error.AuthRequired" || error == "org.freedesktop.DBus.Error.AccessDenied")
+            m_observationStatus = "denied";
+        else if (error == "org.niti.error.InvalidArg")
+            m_observationStatus = "invalidReference";
+        else if (error == "org.niti.error.Failed")
+            m_observationStatus = "ambiguous";
+        else if (error.isEmpty() && (snapshot == "Installed" || snapshot == "Absent"))
+            m_observationStatus = snapshot;
+        else if (error.isEmpty() || error == "org.freedesktop.DBus.Error.InvalidSignature")
+            m_observationStatus = "invalidResponse";
+        else
+            m_observationStatus = "unavailable";
+        Q_EMIT vpnObservationChanged();
+    });
+}
 
 void NitiClient::loadVpnDiagnostics(const QString &id)
 {

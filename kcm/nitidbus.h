@@ -13,10 +13,15 @@ class NitiApi : public QObject
 public:
     using QObject::QObject;
     using Rows = std::function<void(QVariantList, QString)>;
-    using Result = std::function<void(QString operation, QString error)>;
-    using Discovery = std::function<void(QStringList, QString)>;
+    using Result = std::function<void(QString value, QString error)>;
+    struct Capabilities {
+        QStringList profileMethods;
+        bool vpnObservation = false;
+    };
+    using Discovery = std::function<void(Capabilities, QString)>;
 
     virtual void discover(Discovery done) = 0;
+    virtual void observeVpn(const QString &reference, Result done) = 0;
     virtual void listProfiles(Rows done) = 0;
     virtual void listLinks(Rows done) = 0;
     virtual void listCredentials(const QString &kind, Rows done) = 0;
@@ -39,6 +44,7 @@ class NitiDbus final : public NitiApi
 public:
     explicit NitiDbus(const QDBusConnection &bus, QObject *parent = nullptr);
     void discover(Discovery done) override;
+    void observeVpn(const QString &reference, Result done) override;
     void listProfiles(Rows done) override;
     void listLinks(Rows done) override;
     void listCredentials(const QString &kind, Rows done) override;
