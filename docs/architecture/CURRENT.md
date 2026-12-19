@@ -320,8 +320,14 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
 `package/plugin/niticlient.cpp` и `kcm/nitidbus.cpp`. Подписка на сигналы
 `org.niti.v1.Connection` устанавливается до первого запроса; при запуске и после
 возврата владельца имени выполняются `GetVersion`/`GetCapabilities`, затем
-`ListProfiles`, `ListLinks`, `ListCredentials(personal|ca)`. `CapabilitiesChanged`
-публикуется при изменении записи реестра (§2.1.3). При изменении профилей,
+`ListProfiles`, `ListLinks`, `ListCredentials(personal|ca)`. При получении
+[`CapabilitiesChanged`](../api/EVENTS.md) клиент сбрасывает прежний набор
+действий и повторно запрашивает `GetCapabilities` у текущего владельца.
+Ответы на запросы до сброса не восстанавливают доступность действий.
+Для управляемых профилей кнопки и отправка `connect`, `disconnect`, `save`
+и `delete` используют одну проверку `implemented.profiles`, состояния
+и незавершённых запросов. Поддержка метода ядром не означает готовность
+VPN-движка. При изменении профилей,
 состояний или метаданных сертификатов клиент заново запрашивает
 соответствующие списки. После смены владельца имени сбрасывает снимки,
 игнорирует запоздалые ответы и при появлении сервиса перечитывает данные.

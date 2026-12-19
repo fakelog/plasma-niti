@@ -99,7 +99,7 @@ PlasmaExtras.ExpandableListItem {
         QQC2.Action {
             text: i18n("Edit Profile…")
             icon.name: "configure"
-            enabled: root.isVpn
+            enabled: root.isVpn && root.itemData.vpnCanEdit === true
             onTriggered: root.vpnEditRequested(root.itemData.vpnId || "")
         },
         QQC2.Action {
@@ -111,7 +111,7 @@ PlasmaExtras.ExpandableListItem {
         QQC2.Action {
             text: i18n("Delete Profile")
             icon.name: "edit-delete"
-            enabled: root.isVpn
+            enabled: root.isVpn && root.itemData.vpnCanDelete === true
             onTriggered: root.vpnDeleteRequested(root.itemData.vpnId || "")
         }
     ]
@@ -475,6 +475,7 @@ PlasmaExtras.ExpandableListItem {
                     PlasmaComponents3.Button {
                         text: i18n("Edit…")
                         icon.name: "configure"
+                        enabled: root.itemData.vpnCanEdit === true
                         font.pointSize: Kirigami.Theme.smallFont.pointSize * 0.9
                         onClicked: root.vpnEditRequested(root.itemData.vpnId || "")
                     }

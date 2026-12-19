@@ -84,6 +84,7 @@ PlasmoidItem {
 
     readonly property var vpnService: client.vpnService
     readonly property var vpnProfiles: client.vpnProfiles
+    readonly property var vpnActions: client.vpnActions
     readonly property var vpnSas: client.vpnSas
     readonly property bool vpnStatesKnown: client.vpnStatesKnown
     readonly property bool vpnStatusLoaded: client.vpnStatusLoaded

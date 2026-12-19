@@ -24,6 +24,11 @@ Item {
     readonly property var wifiRows: network.availableWifiRows.concat(network.disconnectedWifiRows)
 
     readonly property var vpnProfiles: (plasmoidItem && plasmoidItem.vpnProfiles) ? plasmoidItem.vpnProfiles : []
+    readonly property var vpnActions: plasmoidItem?.vpnActions
+
+    function canAct(id, verb) {
+        return profileJob.canAct(vpnActions, id, verb);
+    }
     readonly property var vpnSas: (plasmoidItem && plasmoidItem.vpnSas) ? plasmoidItem.vpnSas : []
     readonly property var vpnService: (plasmoidItem && plasmoidItem.vpnService) ? plasmoidItem.vpnService : ({})
     readonly property bool vpnInstalled: Boolean(plasmoidItem && plasmoidItem.vpnInstalled)
@@ -201,7 +206,9 @@ Item {
                 signal: 0,
                 vpnId: profile.id,
                 vpnBusy: isBusy,
-                vpnCanToggle: profileJob.stateKnown(profile, vpnStatesKnown) && !root.plasmoidItem.vpnBusy,
+                vpnCanToggle: canAct(profile.id, isEstablished ? "disconnect" : "connect"),
+                vpnCanEdit: canAct(profile.id, "save"),
+                vpnCanDelete: canAct(profile.id, "delete"),
                 vpnDiagnostics: selected ? root.plasmoidItem.vpnDiagnosticsEntries : [],
                 vpnDiagnosticsStatus: selected ? root.plasmoidItem.vpnDiagnosticsStatus : "",
                 statusText: profileJob.stateText(vpnSas, profile, vpnStatesKnown,
@@ -256,6 +263,7 @@ Item {
     onBackendDataChanged: updateConnectionsModel()
     onWifiRowsChanged: updateConnectionsModel()
     onVpnProfilesChanged: updateConnectionsModel()
+    onVpnActionsChanged: updateConnectionsModel()
     onVpnSasChanged: updateConnectionsModel()
     onVpnStatesKnownChanged: updateConnectionsModel()
 
@@ -298,7 +306,7 @@ Item {
             wifiAvailable: Boolean(root.plasmoidItem && (root.plasmoidItem.wifiHardwarePresent || (root.wifi && root.wifi.available)))
             onRadioRequested: enabled => root.plasmoidItem.setRadio(enabled)
             wifiEnabled: Boolean(root.plasmoidItem && root.plasmoidItem.wifiRadioOn)
-            vpnAvailable: root.vpnInstalled && Boolean(root.plasmoidItem && root.plasmoidItem.vpnStatusLoaded)
+            vpnAvailable: root.vpnInstalled && root.canAct("", "save")
 
             onSearchTextChanged: root.updateConnectionsModel()
             onRefreshRequested: {
@@ -419,6 +427,8 @@ Item {
                         vpnId: model.vpnId,
                         vpnBusy: model.vpnBusy,
                         vpnCanToggle: model.vpnCanToggle,
+                        vpnCanEdit: model.vpnCanEdit,
+                        vpnCanDelete: model.vpnCanDelete,
                         vpnDiagnostics: model.vpnDiagnostics,
                         vpnDiagnosticsStatus: model.vpnDiagnosticsStatus
                     })
@@ -476,7 +486,7 @@ Item {
     }
 
     function openVpnEditor(profileId) {
-        if (!root.plasmoidItem || root.plasmoidItem.vpnBusy) return;
+        if (!canAct(profileId, "save")) return;
         const profile = profileJob.findProfile(root.vpnProfiles, profileId);
         if (profileId && !profile) return;
         vpnEditor.resetFromProfile(profile);
@@ -487,7 +497,7 @@ Item {
     }
 
     function confirmVpnDelete(profileId) {
-        if (!profileId) {
+        if (!canAct(profileId, "delete")) {
             return;
         }
         vpnDeleteDialog.profileId = profileId;
@@ -605,7 +615,7 @@ Item {
         }
 
         function submit() {
-            if (!root.plasmoidItem) {
+            if (!root.canAct(editingId, "save")) {
                 return;
             }
             const job = {
@@ -909,7 +919,7 @@ Item {
                 icon.name: "document-save"
                 enabled: !vpnEditor.serverIdMissing && !vpnEditor.caMissing
                          && !vpnEditor.certMissing && !vpnEditor.subnetsMissing
-                         && !vpnEditor.profileMissing && root.plasmoidItem && !root.plasmoidItem.vpnBusy
+                         && !vpnEditor.profileMissing && root.canAct(vpnEditor.editingId, "save")
                          && vpnEditor.fieldName.trim().length > 0
                          && vpnEditor.fieldGateway.trim().length > 0
                 onClicked: vpnEditor.submit()
@@ -937,8 +947,9 @@ Item {
             PlasmaComponents3.Button {
                 text: i18n("Delete")
                 icon.name: "edit-delete"
+                enabled: root.canAct(vpnDeleteDialog.profileId, "delete")
                 onClicked: {
-                    if (root.plasmoidItem && profileJob.findProfile(root.vpnProfiles, vpnDeleteDialog.profileId)) {
+                    if (root.canAct(vpnDeleteDialog.profileId, "delete")) {
                         root.plasmoidItem.deleteVpnProfile(vpnDeleteDialog.profileId);
                     }
                     vpnDeleteDialog.close();

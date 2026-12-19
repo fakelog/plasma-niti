@@ -25,6 +25,8 @@ NitiClient::NitiClient(NitiApi *api, const QString &script, QObject *parent)
     : QObject(parent), m_script(script), m_api(api)
 {
     m_api->setParent(this);
+    connect(this, &NitiClient::vpnChanged, this, &NitiClient::vpnActionsChanged);
+    connect(this, &NitiClient::vpnBusyChanged, this, &NitiClient::vpnActionsChanged);
     m_clock.start();
     m_meter.setInterval(1500);
     connect(&m_meter, &QTimer::timeout, this, &NitiClient::sampleTraffic);
@@ -61,6 +63,17 @@ NitiClient::NitiClient(NitiApi *api, const QString &script, QObject *parent)
         reloadProfiles();
         reloadLinks();
     });
+    connect(m_api, &NitiApi::capabilitiesChanged, this, [this] {
+        if (!m_ownerAvailable)
+            return;
+        ++m_discoveryRev;
+        ++m_profileRev;
+        m_discovering = m_profilesPending = false;
+        m_profileMethods.clear();
+        Q_EMIT vpnActionsChanged();
+        reloadLinks();
+        reconcile();
+    });
     connect(m_api, &NitiApi::linksChanged, this, [this](const QString &failure) {
         if (!m_ownerAvailable)
             return;
@@ -70,14 +83,14 @@ NitiClient::NitiClient(NitiApi *api, const QString &script, QObject *parent)
     });
     connect(m_api, &NitiApi::credentialsChanged, this, &NitiClient::reloadCertificates);
     connect(m_api, &NitiApi::ownerChanged, this, [this](bool available) {
-        ++m_ownerRev;
+        ++m_discoveryRev;
         ++m_profileRev;
         ++m_linkRev;
         ++m_certRev;
         ++m_legacyRev;
         m_ownerAvailable = available;
         m_discovered = m_discovering = m_profilesPending = m_readingLegacy = m_legacyLoaded = false;
-        m_profilesLoaded = m_linksLoaded = m_certsLoaded = false;
+        m_profilesLoaded = m_linksLoaded = m_linksPending = m_certsLoaded = false;
         m_profileMethods.clear();
         m_managed.clear();
         m_links.clear();
@@ -111,11 +124,11 @@ void NitiClient::start()
 
 void NitiClient::reconcile()
 {
-    if (!m_started || !m_ownerAvailable || m_discovered || m_discovering)
+    if (!m_started || !m_ownerAvailable || m_discovering || (m_discovered && !m_profileMethods.isEmpty()))
         return;
     m_discovering = true;
-    m_api->discover([this, rev = m_ownerRev](QStringList methods, QString error) {
-        if (rev != m_ownerRev)
+    m_api->discover([this, rev = m_discoveryRev](QStringList methods, QString error) {
+        if (rev != m_discoveryRev)
             return;
         m_discovering = false;
         if (!error.isEmpty()) {
@@ -123,12 +136,21 @@ void NitiClient::reconcile()
             return;
         }
         m_profileMethods = std::move(methods);
-        m_discovered = true;
         if (!m_vpnError.isEmpty())
             clearVpnError();
         if (!m_profileMethods.contains("list"))
             vpnFailure("org.niti.error.NotInstalled");
-        refreshVpn();
+        if (m_discovered) {
+            reloadProfiles();
+            if (m_profileMethods.contains("list") && !m_legacyLoaded)
+                reloadLegacy();
+            return;
+        }
+        m_discovered = true;
+        if (m_profileMethods.contains("list"))
+            refreshVpn();
+        else
+            reloadLinks();
         reloadCertificates();
     });
 }
@@ -405,6 +427,7 @@ void NitiClient::reloadProfiles()
     if (!m_discovered || !m_profileMethods.contains("list"))
         return;
     m_profilesPending = true;
+    Q_EMIT vpnActionsChanged();
     m_api->listProfiles([this, rev = ++m_profileRev](QVariantList rows, QString error) {
         if (rev != m_profileRev)
             return;
@@ -421,9 +444,12 @@ void NitiClient::reloadLinks()
 {
     if (!m_discovered)
         return;
+    m_linksPending = true;
+    Q_EMIT vpnActionsChanged();
     m_api->listLinks([this, rev = ++m_linkRev](QVariantList rows, QString error) {
         if (rev != m_linkRev)
             return;
+        m_linksPending = false;
         m_linksLoaded = error.isEmpty();
         m_links = m_linksLoaded ? rows : QVariantList{};
         if (!m_linksLoaded)
@@ -434,7 +460,7 @@ void NitiClient::reloadLinks()
 
 void NitiClient::refreshVpn()
 {
-    if (!m_discovered) {
+    if (!m_discovered || m_profileMethods.isEmpty()) {
         reconcile();
         return;
     }
@@ -448,6 +474,7 @@ void NitiClient::reloadLegacy()
     if (!m_discovered || m_readingLegacy)
         return;
     m_readingLegacy = true;
+    Q_EMIT vpnActionsChanged();
     run({"vpn_status"}, [this, rev = ++m_legacyRev](QVariantMap result, QString error) {
         if (rev != m_legacyRev)
             return;
@@ -605,32 +632,70 @@ bool NitiClient::isLegacyProfile(const QString &id) const
                        [&id](const QVariant &row) { return row.toMap().value("id") == id; });
 }
 
+QString NitiClient::profileActionError(const QString &id, const QString &verb) const
+{
+    const bool creating = id.isEmpty() && verb == "save";
+    const bool managed = m_managedIds.contains(id);
+    const bool toggle = verb == "connect" || verb == "disconnect";
+    if (vpnBusy() || !m_profilesLoaded || m_profilesPending || !m_profileMethods.contains("list")
+            || (!managed && (!m_legacyLoaded || (m_readingLegacy && !toggle)))
+            || (managed && toggle && (!m_linksLoaded || m_linksPending)))
+        return tr("Profile data is unavailable or a request is pending.");
+    const bool legacy = !creating && isLegacyProfile(id);
+    if (!creating && (id.isEmpty() || (!managed && !legacy)))
+        return notFound;
+    if (!legacy && !m_profileMethods.contains(verb))
+        return "org.niti.error.NotInstalled";
+    if (toggle) {
+        bool connected = false;
+        for (const auto &item : m_sas) {
+            const auto sa = item.toMap();
+            if (sa.value("id") != id && !(legacy && sa.value("ike") == "niti-" + id))
+                continue;
+            const auto state = sa.value("state").toString();
+            if (state == "ESTABLISHED")
+                connected = true;
+            else if (!legacy && state != "Disconnected")
+                return unavailable;
+        }
+        if (connected != (verb == "disconnect"))
+            return unavailable;
+    }
+    return {};
+}
+
+QVariantMap NitiClient::vpnActions() const
+{
+    QVariantMap result;
+    if (profileActionError({}, "save").isEmpty())
+        result.insert("", QStringList{"save"});
+    for (const auto &item : m_profiles) {
+        const auto id = item.toMap().value("id").toString();
+        if (id.isEmpty())
+            continue;
+        QStringList actions;
+        for (const auto verb : {"connect", "disconnect", "save", "delete"}) {
+            if (profileActionError(id, verb).isEmpty())
+                actions.append(verb);
+        }
+        result.insert(id, actions);
+    }
+    return result;
+}
+
 void NitiClient::writeProfile(const QString &method, const QString &id, const QVariantMap &profile, bool creating)
 {
     const bool save = method == "SaveProfile";
-    const bool managed = m_managedIds.contains(id);
     const bool toggle = method == "ConnectProfile" || method == "DisconnectProfile";
-    if (vpnBusy() || !m_profilesLoaded || m_profilesPending || id.isEmpty()
-            || (!managed && (!m_legacyLoaded || (m_readingLegacy && !toggle)))) {
-        vpnFailure(tr("Profile data is unavailable or a request is pending."));
-        if (save)
-            Q_EMIT vpnSaveFinished(false, id);
-        return;
-    }
-    const bool legacy = isLegacyProfile(id);
-    if (!creating && !managed && !legacy) {
-        vpnFailure(notFound);
-        if (save)
-            Q_EMIT vpnSaveFinished(false, id);
-        return;
-    }
     const auto verb = method.chopped(7).toLower();
-    if (!legacy && !m_profileMethods.contains(verb)) {
-        vpnFailure("org.niti.error.NotInstalled");
+    const auto error = profileActionError(creating ? QString{} : id, verb);
+    if (!error.isEmpty()) {
+        vpnFailure(error);
         if (save)
             Q_EMIT vpnSaveFinished(false, id);
         return;
     }
+    const bool legacy = !creating && isLegacyProfile(id);
     clearVpnError();
     m_pending = id;
     m_pendingMethod = method;

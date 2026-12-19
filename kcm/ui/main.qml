@@ -746,6 +746,10 @@ Kirigami.Page {
         readonly property var selectedProfile: vpnPresentation.findProfile(profiles, requestedProfileId)
         readonly property string selectedId: selectedProfile ? String(selectedProfile.id || "") : ""
 
+        function canAct(id, verb) {
+            return vpnPresentation.canAct(client.vpnActions, id, verb);
+        }
+
         function saFor(profile) {
             return vpnPresentation.stateFor(sas, profile, statesKnown);
         }
@@ -926,7 +930,7 @@ Kirigami.Page {
                     QQC2.Button {
                         text: i18n("New Profile")
                         icon.name: "list-add"
-                        enabled: client.vpnStatusLoaded && !client.vpnBusy
+                        enabled: vpnPane.canAct("", "save")
                         onClicked: profileEditor.openForProfile(null)
                     }
 
@@ -1045,8 +1049,7 @@ Kirigami.Page {
                                 QQC2.Button {
                                     icon.name: "network-connect"
                                     text: i18n("Connect")
-                                    enabled: vpnPresentation.stateKnown(vpnPane.selectedProfile, vpnPane.statesKnown)
-                                        && !client.vpnBusy && !vpnPane.isEstablished(vpnPane.selectedProfile)
+                                    enabled: vpnPane.canAct(vpnPane.selectedId, "connect")
                                     onClicked: {
                                         client.connectVpn(vpnPane.selectedId);
                                     }
@@ -1055,7 +1058,7 @@ Kirigami.Page {
                                 QQC2.Button {
                                     icon.name: "network-disconnect"
                                     text: i18n("Disconnect")
-                                    enabled: !client.vpnBusy && vpnPane.isEstablished(vpnPane.selectedProfile)
+                                    enabled: vpnPane.canAct(vpnPane.selectedId, "disconnect")
                                     onClicked: {
                                         client.disconnectVpn(vpnPane.selectedId);
                                     }
@@ -1064,14 +1067,14 @@ Kirigami.Page {
                                 QQC2.Button {
                                     icon.name: "document-edit"
                                     text: i18n("Edit")
-                                    enabled: !client.vpnBusy
+                                    enabled: vpnPane.selectedId.length > 0 && vpnPane.canAct(vpnPane.selectedId, "save")
                                     onClicked: profileEditor.openForProfile(vpnPane.selectedProfile)
                                 }
 
                                 QQC2.Button {
                                     icon.name: "edit-delete"
                                     text: i18n("Delete")
-                                    enabled: !client.vpnBusy
+                                    enabled: vpnPane.canAct(vpnPane.selectedId, "delete")
                                     onClicked: deleteDialog.openForProfile(vpnPane.selectedProfile)
                                 }
                             }
@@ -1285,7 +1288,15 @@ Kirigami.Page {
 
         title: i18n("Delete VPN profile")
 
-        standardButtons: Kirigami.Dialog.Ok | Kirigami.Dialog.Cancel
+        standardButtons: Kirigami.Dialog.Cancel
+        customFooterActions: [
+            Kirigami.Action {
+                text: i18n("Delete")
+                icon.name: "edit-delete"
+                enabled: Boolean(deleteDialog.target && vpnPane.canAct(deleteDialog.target.id, "delete"))
+                onTriggered: deleteDialog.accept()
+            }
+        ]
 
         function openForProfile(profile) {
             target = profile;
@@ -1293,7 +1304,7 @@ Kirigami.Page {
         }
 
         onAccepted: {
-            if (target && vpnPresentation.findProfile(vpnPane.profiles, target.id)) {
+            if (target && vpnPane.canAct(target.id, "delete")) {
                 client.deleteVpnProfile(String(target.id || ""));
             }
         }
@@ -1323,8 +1334,7 @@ Kirigami.Page {
         readonly property bool missingCa: caPicker.currentValue.length === 0
         readonly property bool missingCert: certPicker.currentValue.length === 0
         readonly property bool missingSubnets: modePicker.currentValue === "split" && remoteTsField.text.trim().length === 0
-        readonly property bool canSave: !profileMissing && !missingName && !missingGateway && !missingServerId && !missingCa
-            && !missingCert && !missingSubnets
+        readonly property var saveState: vpnPresentation.editorSaveState(profileEditor, client.vpnActions)
 
         title: isNewProfile ? i18n("New VPN profile") : i18n("Edit VPN profile")
         padding: Kirigami.Units.largeSpacing
@@ -1381,7 +1391,7 @@ Kirigami.Page {
         }
 
         function save() {
-            if (!canSave) {
+            if (!saveState.canSave) {
                 return;
             }
             saveFailed = false;
@@ -1446,8 +1456,9 @@ Kirigami.Page {
             Kirigami.InlineMessage {
                 Layout.fillWidth: true
                 type: Kirigami.MessageType.Information
-                visible: !profileEditor.profileMissing && !profileEditor.canSave
+                visible: text.length > 0
                 text: {
+                    if (!profileEditor.saveState.showRequirements) return "";
                     const reasons = [];
                     if (profileEditor.missingName) {
                         reasons.push(i18n("a profile name"));
@@ -1606,7 +1617,7 @@ Kirigami.Page {
             Kirigami.Action {
                 text: profileEditor.isNewProfile ? i18n("Create") : i18n("Save")
                 icon.name: "dialog-ok-apply"
-                enabled: profileEditor.canSave && !client.vpnBusy
+                enabled: profileEditor.saveState.canSave
                 onTriggered: profileEditor.save()
             },
             Kirigami.Action {

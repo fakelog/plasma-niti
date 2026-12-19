@@ -129,6 +129,36 @@ TestCase {
         compare(vpn.stateText([], office, true, "Connected", "Not connected", "State unknown"), "Not connected");
     }
 
+    function test_profile_actions_are_specific_to_the_selected_id() {
+        const actions = { "": ["save"], office: ["disconnect"], branch: ["connect", "delete"] };
+        verify(vpn.canAct(actions, "", "save"));
+        verify(vpn.canAct(actions, "office", "disconnect"));
+        verify(!vpn.canAct(actions, "office", "connect"));
+        verify(!vpn.canAct(actions, "office", "save"));
+        verify(vpn.canAct(actions, "branch", "delete"));
+        verify(!vpn.canAct(actions, "missing", "delete"));
+        verify(!vpn.canAct(undefined, "office", "disconnect"));
+    }
+
+    function test_editor_requirements_do_not_describe_unavailable_actions() {
+        const editor = {
+            profileIdentity: {id: "office"}, profileMissing: false,
+            missingName: false, missingGateway: false, missingServerId: false,
+            missingCa: false, missingCert: false, missingSubnets: false
+        };
+        const available = {office: ["save"]};
+        verify(vpn.editorSaveState(editor, available).canSave);
+        for (const actions of [{office: ["delete"]}, {office: []}]) {
+            const state = vpn.editorSaveState(editor, actions);
+            verify(!state.canSave);
+            verify(!state.showRequirements);
+        }
+        editor.missingCa = true;
+        const incomplete = vpn.editorSaveState(editor, available);
+        verify(!incomplete.canSave);
+        verify(incomplete.showRequirements);
+    }
+
     function test_legacy_state_and_actions_survive_managed_state_failure() {
         const managed = { id: "office", legacy: false };
         const legacy = { id: "branch", legacy: true };

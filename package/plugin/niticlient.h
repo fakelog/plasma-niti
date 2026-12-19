@@ -17,6 +17,7 @@ class NitiClient : public QObject
     Q_PROPERTY(bool bannerIsError READ bannerIsError NOTIFY bannerChanged)
     Q_PROPERTY(QVariantMap vpnService READ vpnService NOTIFY vpnChanged)
     Q_PROPERTY(QVariantList vpnProfiles READ vpnProfiles NOTIFY vpnChanged)
+    Q_PROPERTY(QVariantMap vpnActions READ vpnActions NOTIFY vpnActionsChanged)
     Q_PROPERTY(QVariantList vpnSas READ vpnSas NOTIFY vpnChanged)
     Q_PROPERTY(QVariantList personalCerts READ personalCerts NOTIFY certificatesChanged)
     Q_PROPERTY(QVariantList caCerts READ caCerts NOTIFY certificatesChanged)
@@ -43,6 +44,7 @@ public:
     bool bannerIsError() const { return m_failed; }
     QVariantMap vpnService() const { return m_service; }
     QVariantList vpnProfiles() const { return m_profiles; }
+    QVariantMap vpnActions() const;
     QVariantList vpnSas() const { return m_sas; }
     QVariantList personalCerts() const { return m_personal; }
     QVariantList caCerts() const { return m_ca; }
@@ -82,6 +84,7 @@ Q_SIGNALS:
     void isScanningChanged();
     void bannerChanged();
     void vpnChanged();
+    void vpnActionsChanged();
     void certificatesChanged();
     void vpnErrorChanged();
     void vpnBusyChanged();
@@ -105,6 +108,7 @@ private:
     void reloadCertificates();
     void mergeVpn();
     bool isLegacyProfile(const QString &id) const;
+    QString profileActionError(const QString &id, const QString &verb) const;
     void forgetProfile(const QString &id);
     void finishProfileWrite(const QString &error);
     void writeProfile(const QString &method, const QString &id, const QVariantMap &profile = {},
@@ -130,9 +134,10 @@ private:
     bool m_wifiReady = false, m_actionPending = false, m_radioChanging = false;
     bool m_ownerAvailable = true, m_discovered = false, m_discovering = false, m_profilesPending = false;
     bool m_profilesLoaded = false, m_linksLoaded = false, m_certsLoaded = false;
+    bool m_linksPending = false;
     QHash<QString, QString> m_operations;
     QString m_diagnosticsStatus;
     quint64 m_profileRev = 0, m_linkRev = 0, m_certRev = 0, m_diagRev = 0;
-    quint64 m_ownerRev = 0, m_legacyRev = 0, m_writeRev = 0;
+    quint64 m_discoveryRev = 0, m_legacyRev = 0, m_writeRev = 0;
     quint64 m_statusRev = 0, m_scanRev = 0, m_actionRev = 0, m_radioRev = 0;
 };

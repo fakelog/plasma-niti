@@ -7,6 +7,7 @@
 #include <QDBusServiceWatcher>
 #include <QMap>
 #include <QUuid>
+#include <algorithm>
 
 namespace {
 const QString service = QStringLiteral("org.niti.v1");
@@ -38,6 +39,25 @@ QVariantMap dictionary(const QDBusMessage &message)
     return message.signature() == "a{sv}"
         ? qdbus_cast<QVariantMap>(message.arguments().first()) : QVariantMap{};
 }
+
+bool hasType(const QVariant &value, int type, const QString &signature)
+{
+    return value.typeId() == type || (value.typeId() == qMetaTypeId<QDBusArgument>()
+        && qvariant_cast<QDBusArgument>(value).currentSignature() == signature);
+}
+
+bool profileMethods(const QVariant &section, QStringList &methods)
+{
+    if (!hasType(section, QMetaType::QVariantMap, "a{sv}"))
+        return false;
+    const auto fields = qdbus_cast<QVariantMap>(section);
+    for (const auto key : {"profiles", "links", "lifecycle"}) {
+        if (!hasType(fields.value(key), QMetaType::QStringList, "as"))
+            return false;
+    }
+    methods = qdbus_cast<QStringList>(fields.value("profiles"));
+    return !methods.contains(QString{}) && !methods.removeDuplicates();
+}
 }
 
 NitiDbus::NitiDbus(const QDBusConnection &bus, QObject *parent)
@@ -47,7 +67,7 @@ NitiDbus::NitiDbus(const QDBusConnection &bus, QObject *parent)
     m_bus.connect(service, path, connection, "ConnectionStateChanged", this, SLOT(connectionEvent(QDBusMessage)));
     m_bus.connect(service, path, connection, "ProfileChanged", this, SLOT(profileEvent(QDBusMessage)));
     m_bus.connect(service, path, connection, "CredentialChanged", this, SLOT(invalidateCredentials(QDBusMessage)));
-    m_bus.connect(service, path, connection, "CapabilitiesChanged", this, SLOT(invalidateLinks(QDBusMessage)));
+    m_bus.connect(service, path, connection, "CapabilitiesChanged", this, SLOT(invalidateCapabilities(QDBusMessage)));
     auto *watcher = new QDBusServiceWatcher(service, bus, QDBusServiceWatcher::WatchForOwnerChange, this);
     connect(watcher, &QDBusServiceWatcher::serviceOwnerChanged, this,
             [this](const QString &name, const QString &previousOwner, const QString &owner) {
@@ -128,7 +148,10 @@ void NitiDbus::connectionEvent(const QDBusMessage &message)
 
 void NitiDbus::discover(Discovery done)
 {
-    resolveOwner(true, done);
+    if (m_owner.isEmpty())
+        resolveOwner(true, done);
+    else
+        readCapabilities(done);
 }
 
 void NitiDbus::resolveOwner(bool allowActivation, Discovery done)
@@ -172,21 +195,34 @@ void NitiDbus::activate(Discovery done)
 void NitiDbus::discoverOwner(const QString &owner, Discovery done)
 {
     call(owner, connection, "GetVersion", {}, [this, done, owner](const QDBusMessage &reply, QString error) {
-        if (!error.isEmpty() || dictionary(reply).value("api").toString() != service) {
+        const auto version = dictionary(reply);
+        const auto api = version.value("api");
+        const auto contract = version.value("provider_contract");
+        const auto milestone = version.value("milestone");
+        if (!error.isEmpty() || api.typeId() != QMetaType::QString || api.toString() != service
+                || contract.typeId() != QMetaType::QString || contract.toString() != "org.niti.provider.v1"
+                || milestone.typeId() != QMetaType::QString || milestone.toString().isEmpty()) {
             done({}, error.isEmpty() ? invalid : error);
             return;
         }
-        call(owner, connection, "GetCapabilities", {}, [this, done, owner](const QDBusMessage &reply, QString error) {
-            const auto implemented = qdbus_cast<QVariantMap>(dictionary(reply).value("implemented"));
-            const auto profiles = implemented.value("profiles");
-            if (error.isEmpty() && profiles.typeId() != QMetaType::QStringList
-                    && (profiles.typeId() != qMetaTypeId<QDBusArgument>()
-                        || qvariant_cast<QDBusArgument>(profiles).currentSignature() != "as"))
-                error = invalid;
-            if (error.isEmpty())
-                m_owner = owner;
-            done(qdbus_cast<QStringList>(profiles), error);
-        });
+        m_owner = owner;
+        readCapabilities(done);
+    });
+}
+
+void NitiDbus::readCapabilities(Discovery done)
+{
+    call(m_owner, connection, "GetCapabilities", {}, [done](const QDBusMessage &reply, QString error) {
+        const auto fields = dictionary(reply);
+        QStringList declared, implemented;
+        if (!error.isEmpty() || !profileMethods(fields.value("declared"), declared)
+                || !profileMethods(fields.value("implemented"), implemented)
+                || !std::all_of(implemented.cbegin(), implemented.cend(),
+                                [&declared](const QString &verb) { return declared.contains(verb); })) {
+            done({}, error.isEmpty() ? invalid : error);
+            return;
+        }
+        done(implemented, {});
     });
 }
 

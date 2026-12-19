@@ -40,6 +40,17 @@ QtObject {
         return sas.filter(sa => sa.state === "ESTABLISHED").map(sa => sa.id)
     }
 
+    function canAct(actions, id, verb) {
+        return actions?.[id]?.includes?.(verb) === true
+    }
+
+    function editorSaveState(editor, actions) {
+        const incomplete = editor.missingName || editor.missingGateway || editor.missingServerId
+            || editor.missingCa || editor.missingCert || editor.missingSubnets
+        const canSave = !editor.profileMissing && !incomplete && canAct(actions, editor.profileIdentity.id, "save")
+        return {canSave, showRequirements: !editor.profileMissing && incomplete}
+    }
+
     function stateKnown(profile, managedStatesKnown) {
         return Boolean(profile?.id && (managedStatesKnown || profile.legacy === true))
     }

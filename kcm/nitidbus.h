@@ -26,6 +26,7 @@ public:
 Q_SIGNALS:
     void profilesChanged(const QString &id = {}, bool deleted = false);
     void linksChanged(const QString &failure = {});
+    void capabilitiesChanged();
     void credentialsChanged();
     void ownerChanged(bool available);
     void networkChanged();
@@ -45,7 +46,7 @@ public:
     void writeProfile(const QString &method, const QVariant &payload, Result done) override;
 
 private Q_SLOTS:
-    void invalidateLinks(const QDBusMessage &message) { if (isOwner(message)) Q_EMIT linksChanged(); }
+    void invalidateCapabilities(const QDBusMessage &message) { if (isOwner(message)) Q_EMIT capabilitiesChanged(); }
     void profileEvent(const QDBusMessage &message);
     void connectionEvent(const QDBusMessage &message);
     void invalidateCredentials(const QDBusMessage &message) { if (isOwner(message)) Q_EMIT credentialsChanged(); }
@@ -59,6 +60,7 @@ private:
     void resolveOwner(bool allowActivation, Discovery done);
     void activate(Discovery done);
     void discoverOwner(const QString &owner, Discovery done);
+    void readCapabilities(Discovery done);
     void list(const QString &interface, const QString &method, const QVariantList &arguments,
               const QString &key, Rows done);
     void call(const QString &destination, const QString &interface, const QString &method, const QVariantList &arguments,
