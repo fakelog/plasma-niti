@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use niti_core::{
     AgentClient, ApiError, ConnectionState, CredentialId, DaemonApi, DisconnectReason, OperationId,
-    Profile, ProfileId,
+    Profile, ProfileId, ProfileMutationPreflight,
 };
 use zbus::{interface, message::Header, object_server::SignalEmitter};
 
@@ -11,9 +11,16 @@ use crate::{
         operation_result, parse_operation_id, profile_id as parse_profile_id, profile_to_dict,
         Dictionary,
     },
-    authorization::{error, Authorizer, NitiResult as Result},
+    authorization::{error, Authorizer, NitiError, NitiResult as Result},
     events::EventPublisher,
 };
+
+fn mutation_conflict(conflict: Option<OperationId>) -> NitiError {
+    match conflict {
+        Some(operation) => NitiError::Conflict(operation.as_str().to_owned()),
+        None => error(ApiError::Conflict),
+    }
+}
 
 #[derive(Clone)]
 pub struct ProfileApi {
@@ -162,9 +169,6 @@ impl ProfileApi {
         let id = ProfileId::new(id_str).map_err(|_| error(ApiError::InvalidArg))?;
         attempt.profile(&id);
 
-        // Get previous profile for potential compensation
-        let previous = self.api.get_profile(&id).await.ok();
-
         let name = get_string(&profile, "name")?;
         let enabled = get_bool(&profile, "enabled", true); // default true
         let gateway = get_string(&profile, "gateway")?;
@@ -217,7 +221,7 @@ impl ProfileApi {
         let always_on = get_bool(&profile, "always_on", false);
 
         let profile = Profile {
-            id,
+            id: id.clone(),
             name,
             enabled,
             gateway,
@@ -239,7 +243,34 @@ impl ProfileApi {
         // Prevalidation: validate profile before any agent call
         profile.validate().map_err(error)?;
 
+        let caller_token = !operation_id.is_empty();
         let operation = parse_operation_id(operation_id).unwrap_or_default();
+        let _profile_guard = self.cancellation_registry.lock_profile(id.as_str()).await;
+        let _token_guard = if caller_token {
+            self.cancellation_registry
+                .lock_mutation_token(operation.as_str())
+                .await
+        } else {
+            None
+        };
+        match self
+            .api
+            .state()
+            .check_save_profile(&profile, &operation, caller_token)
+            .await
+            .map_err(error)?
+        {
+            ProfileMutationPreflight::Replay(replay) => {
+                return crate::api::operation_result_save(&replay).map_err(error);
+            }
+            ProfileMutationPreflight::Conflict(conflict) => {
+                return Err(mutation_conflict(conflict));
+            }
+            ProfileMutationPreflight::Proceed => {}
+        }
+
+        // Get previous profile for potential compensation
+        let previous = self.api.get_profile(&id).await.ok();
         let data = serde_json::to_value(&profile).map_err(|_| error(ApiError::Failed))?;
 
         // Call agent first - agent saves config files
@@ -290,7 +321,31 @@ impl ProfileApi {
     ) -> Result<Dictionary> {
         let id = parse_profile_id(profile_id).map_err(error)?;
         attempt.profile(&id);
+        let caller_token = !operation_id.is_empty();
         let operation = parse_operation_id(operation_id).unwrap_or_default();
+        let _profile_guard = self.cancellation_registry.lock_profile(id.as_str()).await;
+        let _token_guard = if caller_token {
+            self.cancellation_registry
+                .lock_mutation_token(operation.as_str())
+                .await
+        } else {
+            None
+        };
+        match self
+            .api
+            .state()
+            .check_delete_profile(&id, &operation, caller_token)
+            .await
+            .map_err(error)?
+        {
+            ProfileMutationPreflight::Replay(replay) => {
+                return crate::api::operation_result_delete(&replay).map_err(error);
+            }
+            ProfileMutationPreflight::Conflict(conflict) => {
+                return Err(mutation_conflict(conflict));
+            }
+            ProfileMutationPreflight::Proceed => {}
+        }
 
         // Prevalidation: check profile exists and capture it for compensation
         let previous = self.api.get_profile(&id).await.map_err(error)?;
@@ -332,6 +387,7 @@ impl ProfileApi {
         let id = parse_profile_id(profile_id).map_err(error)?;
         attempt.profile(&id);
         let link_name = id.as_str();
+        let _profile_guard = self.cancellation_registry.lock_profile(link_name).await;
         let _link_guard = self.cancellation_registry.lock_link(link_name).await;
         let profile = self.api.get_profile(&id).await.map_err(error)?;
         let operation = parse_operation_id(operation_id).unwrap_or_default();

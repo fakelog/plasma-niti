@@ -192,23 +192,26 @@ pub(super) fn possibly_dispatched(request: &serde_json::Value) -> bool {
     }
 }
 
-pub(super) fn profile_has_running_connect(
-    tx: &Transaction<'_>,
+pub(super) fn running_connect_for_profile(
+    tx: &Connection,
     profile_id: &str,
     operation: &str,
-) -> Result<bool> {
+) -> Result<Option<OperationId>> {
     let mut stmt = tx
         .prepare(
-            "SELECT payload FROM operations
+            "SELECT id, payload FROM operations
              WHERE target_type = 'link' AND operation_kind = 'connect' AND status = 'running'
-               AND id != ?",
+               AND id != ?
+             ORDER BY rowid ASC",
         )
         .map_err(|_| ApiError::Failed)?;
     let rows = stmt
-        .query_map(params![operation], |row| row.get::<_, String>(0))
+        .query_map(params![operation], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
         .map_err(|_| ApiError::Failed)?;
     for row in rows {
-        let payload = row.map_err(|_| ApiError::Failed)?;
+        let (id, payload) = row.map_err(|_| ApiError::Failed)?;
         let Ok(request) = serde_json::from_str::<serde_json::Value>(&payload) else {
             continue;
         };
@@ -219,9 +222,17 @@ pub(super) fn profile_has_running_connect(
         }
         // A still-running connect of the same profile blocks any fresh link,
         // including a fresh preclaim that was not dispatched yet.
-        return Ok(true);
+        return Ok(Some(OperationId::from_string(id)));
     }
-    Ok(false)
+    Ok(None)
+}
+
+pub(super) fn profile_has_running_connect(
+    tx: &Connection,
+    profile_id: &str,
+    operation: &str,
+) -> Result<bool> {
+    Ok(running_connect_for_profile(tx, profile_id, operation)?.is_some())
 }
 
 pub(super) fn record_cancellation(

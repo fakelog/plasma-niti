@@ -220,7 +220,12 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
 - `crates/niti-daemon/src/profile.rs`, `connection.rs`,
   `crates/niti-core/src/api.rs` + `state.rs`:
   - `ListProfiles`/`GetProfile` (без секретов), `SaveProfile`/`DeleteProfile`
-    с компенсацией (сначала агент `vpn save/delete`, затем коммит в состояние;
+    проверяют повтор операции и конфликт с незавершённым подключением
+    до вызова агента. Точный повтор не отправляется заново. Пока подключение
+    профиля не завершено, включая `cleanup_pending` после перезапуска,
+    новая запись или удаление отклоняется с `Conflict` независимо от имени
+    линка. Для разрешённого изменения действует компенсация
+    (сначала агент `vpn save/delete`, затем коммит в состояние;
     при ошибке состояния — откат агента: повторный `vpn save` с предыдущим
     профилем или `vpn delete`), валидация профиля до вызова агента
     (`Profile::validate`: id `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`,

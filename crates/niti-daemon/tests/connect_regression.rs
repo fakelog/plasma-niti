@@ -86,6 +86,7 @@ fn make_test_profile(id: &str) -> Profile {
 }
 
 struct AgentGate {
+    action: &'static str,
     started: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
     skip_first: bool,
@@ -162,6 +163,7 @@ impl RecordingAgent {
         let agent = Arc::new(Self {
             calls: std::sync::Mutex::new(Vec::new()),
             gate: Some(AgentGate {
+                action: "connect",
                 started: started.clone(),
                 release: release.clone(),
                 skip_first: false,
@@ -184,6 +186,7 @@ impl RecordingAgent {
         let agent = Arc::new(Self {
             calls: std::sync::Mutex::new(Vec::new()),
             gate: Some(AgentGate {
+                action: "connect",
                 started: started.clone(),
                 release: release.clone(),
                 skip_first: false,
@@ -206,10 +209,34 @@ impl RecordingAgent {
         let agent = Arc::new(Self {
             calls: std::sync::Mutex::new(Vec::new()),
             gate: Some(AgentGate {
+                action: "connect",
                 started: started.clone(),
                 release: release.clone(),
                 skip_first: true,
                 only_profile: None,
+            }),
+            unavailable: false,
+            connect_reply: std::sync::Mutex::new(None),
+            connect_transport_error: false,
+        });
+        (agent, started, release)
+    }
+
+    fn gated_save(profile_id: &str) -> (
+        Arc<Self>,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let agent = Arc::new(Self {
+            calls: std::sync::Mutex::new(Vec::new()),
+            gate: Some(AgentGate {
+                action: "save",
+                started: started.clone(),
+                release: release.clone(),
+                skip_first: false,
+                only_profile: Some(profile_id.to_string()),
             }),
             unavailable: false,
             connect_reply: std::sync::Mutex::new(None),
@@ -254,7 +281,7 @@ impl SystemAgentProxy for RecordingAgent {
         }
 
         if let Some(gate) = &self.gate {
-            if group == "vpn" && action == "connect" {
+            if group == "vpn" && action == gate.action {
                 let matched = gate
                     .only_profile
                     .as_deref()
@@ -264,7 +291,7 @@ impl SystemAgentProxy for RecordingAgent {
                     .lock()
                     .unwrap()
                     .iter()
-                    .filter(|(g, a, _)| g == "vpn" && a == "connect")
+                    .filter(|(g, a, _)| g == "vpn" && a.as_str() == gate.action)
                     .count();
                 if matched && (!gate.skip_first || seen > 1) {
                     gate.started.notify_one();
@@ -545,6 +572,8 @@ fn agent_payload_id(payload: &str) -> String {
 mod credentials;
 #[path = "connect_regression/domain.rs"]
 mod domain;
+#[path = "connect_regression/profile_mutation.rs"]
+mod profile_mutation;
 #[path = "common/leaks.rs"]
 mod leaks;
 

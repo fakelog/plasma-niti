@@ -23,7 +23,16 @@ pub struct Registry {
     targets: Arc<tokio::sync::Mutex<HashMap<String, Target>>>,
     lifecycles: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
     link_locks: Arc<std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
+    profile_locks: Arc<std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
+    token_locks: Arc<std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
     secrets: Option<Operations>,
+}
+
+#[derive(Clone, Copy)]
+enum LockKind {
+    Link,
+    Profile,
+    Token,
 }
 
 pub(crate) struct LifecycleCompletion {
@@ -45,7 +54,8 @@ impl Drop for LifecycleCompletion {
 
 pub(crate) struct LinkLock {
     registry: Registry,
-    link: String,
+    key: String,
+    kind: LockKind,
     guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     mutex: Option<Arc<tokio::sync::Mutex<()>>>,
 }
@@ -53,13 +63,15 @@ pub(crate) struct LinkLock {
 impl LinkLock {
     fn acquire(
         registry: Registry,
-        link: String,
+        key: String,
+        kind: LockKind,
         mutex: Arc<tokio::sync::Mutex<()>>,
     ) -> impl std::future::Future<Output = LinkLock> {
         async move {
             let mut link_lock = LinkLock {
                 registry,
-                link,
+                key,
+                kind,
                 guard: None,
                 mutex: Some(mutex),
             };
@@ -74,12 +86,17 @@ impl Drop for LinkLock {
     fn drop(&mut self) {
         drop(self.guard.take());
         drop(self.mutex.take());
-        let mut locks = self.registry.link_locks.lock().unwrap();
+        let map = match self.kind {
+            LockKind::Link => &self.registry.link_locks,
+            LockKind::Profile => &self.registry.profile_locks,
+            LockKind::Token => &self.registry.token_locks,
+        };
+        let mut locks = map.lock().unwrap();
         if locks
-            .get(&self.link)
+            .get(&self.key)
             .is_some_and(|weak| weak.strong_count() == 0)
         {
-            locks.remove(&self.link);
+            locks.remove(&self.key);
         }
     }
 }
@@ -142,17 +159,40 @@ impl Registry {
     }
 
     pub(crate) async fn lock_link(&self, link: &str) -> LinkLock {
+        self.lock_named(&self.link_locks, link, LockKind::Link).await
+    }
+
+    pub(crate) async fn lock_profile(&self, profile: &str) -> LinkLock {
+        self.lock_named(&self.profile_locks, profile, LockKind::Profile).await
+    }
+
+    pub(crate) async fn lock_mutation_token(&self, token: &str) -> Option<LinkLock> {
+        if token.is_empty() {
+            return None;
+        }
+        Some(
+            self.lock_named(&self.token_locks, token, LockKind::Token)
+                .await,
+        )
+    }
+
+    async fn lock_named(
+        &self,
+        locks: &std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+        key: &str,
+        kind: LockKind,
+    ) -> LinkLock {
         let mutex = {
-            let mut locks = self.link_locks.lock().unwrap();
-            if let Some(mutex) = locks.get(link).and_then(|weak| weak.upgrade()) {
+            let mut locks = locks.lock().unwrap();
+            if let Some(mutex) = locks.get(key).and_then(|weak| weak.upgrade()) {
                 mutex
             } else {
                 let mutex = Arc::new(tokio::sync::Mutex::new(()));
-                locks.insert(link.to_owned(), Arc::downgrade(&mutex));
+                locks.insert(key.to_owned(), Arc::downgrade(&mutex));
                 mutex
             }
         };
-        LinkLock::acquire(self.clone(), link.to_owned(), mutex).await
+        LinkLock::acquire(self.clone(), key.to_owned(), kind, mutex).await
     }
 
     pub(crate) async fn replay_vpn_disconnect(
@@ -765,13 +805,24 @@ impl ConnectionApi {
         header: &Header<'_>,
     ) -> Result<Dictionary> {
         let op_id = parse_operation_id(operation_id).unwrap_or_default();
+        let profile_id = loop {
+            let link = self.api.state().get_link(link_name).await.map_err(error)?;
+            let profile_id = link.profile_id.ok_or_else(|| error(ApiError::NotFound))?;
+            let _profile_guard = self
+                .cancellation_registry
+                .lock_profile(profile_id.as_str())
+                .await;
+            let current = self.api.state().get_link(link_name).await.map_err(error)?;
+            if current.profile_id.as_ref() == Some(&profile_id) {
+                break (profile_id, _profile_guard);
+            }
+        };
+        let (profile_id, _profile_guard) = profile_id;
         let _link_guard = self.cancellation_registry.lock_link(link_name).await;
-
-        // Check if link exists and has an associated profile
         let link = self.api.state().get_link(link_name).await.map_err(error)?;
-
-        // If link has no profile, we can't connect it - NotFound
-        let profile_id = link.profile_id.ok_or_else(|| error(ApiError::NotFound))?;
+        if link.profile_id.as_ref() != Some(&profile_id) {
+            return Err(error(ApiError::Conflict));
+        }
         let profile = self.api.get_profile(&profile_id).await.map_err(error)?;
         attempt.profile(&profile_id);
 
@@ -1084,6 +1135,67 @@ mod tests {
             .await;
         let targets = registry.targets.lock().await;
         assert!(targets.contains_key("fresh"));
+    }
+
+    #[tokio::test]
+    async fn shared_profile_lock_serializes_identity_and_releases_after_waiter() {
+        let registry = Registry::default();
+        let guard = registry.lock_profile("profile-a").await;
+        {
+            let mut pending = Box::pin(registry.lock_profile("profile-a"));
+            assert!(
+                futures::poll!(&mut pending).is_pending(),
+                "a second holder must wait for the same profile"
+            );
+        }
+        let other = registry.lock_profile("profile-b").await;
+        assert_eq!(registry.profile_locks.lock().unwrap().len(), 2);
+        assert!(
+            registry.link_locks.lock().unwrap().is_empty(),
+            "profile waits must not hold the link lock"
+        );
+        drop(other);
+        let remaining = registry.profile_locks.lock().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining.get("profile-a").is_some());
+        assert!(!remaining.contains_key("profile-b"));
+        drop(remaining);
+        drop(guard);
+        let second = registry.lock_profile("profile-a").await;
+        assert_eq!(registry.profile_locks.lock().unwrap().len(), 1);
+        drop(second);
+        assert!(
+            registry.profile_locks.lock().unwrap().is_empty(),
+            "profile lock entries are removed after the last waiter"
+        );
+    }
+
+    #[tokio::test]
+    async fn mutation_token_lock_serializes_same_token_without_blocking_distinct_tokens() {
+        let registry = Registry::default();
+        assert!(registry.lock_mutation_token("").await.is_none());
+        let first = registry.lock_mutation_token("shared-token").await.unwrap();
+        {
+            let mut pending = Box::pin(registry.lock_mutation_token("shared-token"));
+            assert!(
+                futures::poll!(&mut pending).is_pending(),
+                "a second holder must wait for the same mutation token"
+            );
+        }
+        let other = registry.lock_mutation_token("distinct-token").await.unwrap();
+        assert_eq!(registry.token_locks.lock().unwrap().len(), 2);
+        assert!(registry.profile_locks.lock().unwrap().is_empty());
+        assert!(registry.link_locks.lock().unwrap().is_empty());
+        drop(other);
+        assert_eq!(registry.token_locks.lock().unwrap().len(), 1);
+        drop(first);
+        let second = registry.lock_mutation_token("shared-token").await.unwrap();
+        assert_eq!(registry.token_locks.lock().unwrap().len(), 1);
+        drop(second);
+        assert!(
+            registry.token_locks.lock().unwrap().is_empty(),
+            "shared mutation token entries are removed after the last waiter"
+        );
     }
 
     #[tokio::test]

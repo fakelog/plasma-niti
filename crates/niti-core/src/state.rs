@@ -51,6 +51,16 @@ pub enum WifiRequestError {
     Api(ApiError),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProfileMutationPreflight<T> {
+    Proceed,
+    Replay(T),
+    Conflict(Option<OperationId>),
+}
+
+pub type SaveProfilePreflight = ProfileMutationPreflight<SaveProfileResult>;
+pub type DeleteProfilePreflight = ProfileMutationPreflight<DeleteProfileResult>;
+
 impl From<ApiError> for WifiRequestError {
     fn from(error: ApiError) -> Self {
         match error {
@@ -1229,6 +1239,57 @@ impl StateManager {
         Ok(links)
     }
 
+    fn save_profile_replay(
+        tx: &Connection,
+        profile: &Profile,
+        operation_id: &OperationId,
+        caller_token: bool,
+    ) -> Result<SaveProfilePreflight> {
+        let new_payload = serde_json::to_string(profile).map_err(|_| ApiError::Failed)?;
+        let existing: Option<(String, String, String, String)> = tx
+            .query_row(
+                "SELECT id, operation_kind, target_id, payload FROM operations WHERE id = ?",
+                params![operation_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+
+        if let Some((existing_id, existing_kind, existing_target, existing_payload)) = existing {
+            if existing_kind != "save_profile"
+                || existing_target != profile.id.as_str()
+                || existing_payload != new_payload
+            {
+                return Ok(ProfileMutationPreflight::Conflict(
+                    caller_token.then(|| OperationId::from_string(existing_id)),
+                ));
+            }
+            return Ok(ProfileMutationPreflight::Replay(SaveProfileResult {
+                operation_id: operation_id.clone(),
+                changed: false,
+            }));
+        }
+        if let Some(running) =
+            vpn::running_connect_for_profile(tx, profile.id.as_str(), operation_id.as_str())?
+        {
+            return Ok(ProfileMutationPreflight::Conflict(
+                caller_token.then_some(running),
+            ));
+        }
+        Ok(ProfileMutationPreflight::Proceed)
+    }
+
+    pub async fn check_save_profile(
+        &self,
+        profile: &Profile,
+        operation_id: &OperationId,
+        caller_token: bool,
+    ) -> Result<SaveProfilePreflight> {
+        profile.validate()?;
+        let conn = self.conn.lock().await;
+        Self::save_profile_replay(&conn, profile, operation_id, caller_token)
+    }
+
     /// Save a profile (insert or update)
     pub async fn save_profile(
         &self,
@@ -1240,47 +1301,13 @@ impl StateManager {
         let mut conn = self.conn.lock().await;
         let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
 
-        // Check for existing operation with same id (idempotency) - must match kind
-        let existing: Option<(String, String, String)> = tx
-            .query_row(
-                "SELECT id, operation_kind, payload FROM operations WHERE id = ?",
-                params![operation_id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .map_err(|_| ApiError::Failed)?;
-
-        let new_payload = serde_json::to_string(profile).map_err(|_| ApiError::Failed)?;
-
-        if let Some((_existing_id, existing_kind, existing_payload)) = existing {
-            // Operation already exists - idempotent, check if same target, kind, and payload
-            if existing_kind != "save_profile" {
-                return Err(ApiError::Conflict); // Different operation_kind = Conflict
+        match Self::save_profile_replay(&tx, profile, operation_id, true)? {
+            ProfileMutationPreflight::Replay(replay) => {
+                tx.commit().map_err(|_| ApiError::Failed)?;
+                return Ok(replay);
             }
-
-            let existing_target: Option<String> = tx
-                .query_row(
-                    "SELECT target_id FROM operations WHERE id = ?",
-                    params![operation_id.as_str()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|_| ApiError::Failed)?;
-
-            if existing_target.as_deref() == Some(profile.id.as_str()) {
-                // H1: Compare payload - identical save = changed:false, different payload = Conflict
-                if existing_payload == new_payload {
-                    tx.commit().map_err(|_| ApiError::Failed)?;
-                    return Ok(SaveProfileResult {
-                        operation_id: operation_id.clone(),
-                        changed: false, // Identical save - no change
-                    });
-                } else {
-                    return Err(ApiError::Conflict); // Same token, same target, different payload
-                }
-            } else {
-                return Err(ApiError::Conflict); // Same token, different target
-            }
+            ProfileMutationPreflight::Conflict(_) => return Err(ApiError::Conflict),
+            ProfileMutationPreflight::Proceed => {}
         }
 
         // Use a mutex-like approach: try to update a "lock" record for this profile
@@ -1387,6 +1414,52 @@ impl StateManager {
         })
     }
 
+    fn delete_profile_replay(
+        tx: &Connection,
+        id: &ProfileId,
+        operation_id: &OperationId,
+        caller_token: bool,
+    ) -> Result<DeleteProfilePreflight> {
+        let existing: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT id, operation_kind, target_id FROM operations WHERE id = ?",
+                params![operation_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+
+        if let Some((existing_id, existing_kind, existing_target)) = existing {
+            if existing_kind != "delete_profile" || existing_target != id.as_str() {
+                return Ok(ProfileMutationPreflight::Conflict(
+                    caller_token.then(|| OperationId::from_string(existing_id)),
+                ));
+            }
+            return Ok(ProfileMutationPreflight::Replay(DeleteProfileResult {
+                operation_id: operation_id.clone(),
+                changed: false,
+            }));
+        }
+        if let Some(running) =
+            vpn::running_connect_for_profile(tx, id.as_str(), operation_id.as_str())?
+        {
+            return Ok(ProfileMutationPreflight::Conflict(
+                caller_token.then_some(running),
+            ));
+        }
+        Ok(ProfileMutationPreflight::Proceed)
+    }
+
+    pub async fn check_delete_profile(
+        &self,
+        id: &ProfileId,
+        operation_id: &OperationId,
+        caller_token: bool,
+    ) -> Result<DeleteProfilePreflight> {
+        let conn = self.conn.lock().await;
+        Self::delete_profile_replay(&conn, id, operation_id, caller_token)
+    }
+
     /// Delete a profile
     pub async fn delete_profile(
         &self,
@@ -1396,40 +1469,13 @@ impl StateManager {
         let mut conn = self.conn.lock().await;
         let tx = conn.transaction().map_err(|_| ApiError::Failed)?;
 
-        // Check idempotency - must match kind
-        let existing: Option<(String, String)> = tx
-            .query_row(
-                "SELECT id, operation_kind FROM operations WHERE id = ?",
-                params![operation_id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(|_| ApiError::Failed)?;
-
-        if let Some((_existing_id, existing_kind)) = existing {
-            // Must be same kind for idempotency
-            if existing_kind != "delete_profile" {
-                return Err(ApiError::Conflict); // Different operation_kind = Conflict
-            }
-
-            let existing_target: Option<String> = tx
-                .query_row(
-                    "SELECT target_id FROM operations WHERE id = ?",
-                    params![operation_id.as_str()],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|_| ApiError::Failed)?;
-
-            if existing_target.as_deref() == Some(id.as_str()) {
+        match Self::delete_profile_replay(&tx, id, operation_id, true)? {
+            ProfileMutationPreflight::Replay(replay) => {
                 tx.commit().map_err(|_| ApiError::Failed)?;
-                return Ok(DeleteProfileResult {
-                    operation_id: operation_id.clone(),
-                    changed: false, // Idempotent - no change
-                });
-            } else {
-                return Err(ApiError::Conflict);
+                return Ok(replay);
             }
+            ProfileMutationPreflight::Conflict(_) => return Err(ApiError::Conflict),
+            ProfileMutationPreflight::Proceed => {}
         }
 
         // Check for concurrent operation
@@ -3596,6 +3642,7 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    mod profile_admission;
     mod trust_journal;
     mod vpn_cancellation;
     mod vpn_diagnostics;
