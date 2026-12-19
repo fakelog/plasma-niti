@@ -228,27 +228,34 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
   - `ConnectProfile`/`ConnectLink`: prevalidation (профиль/линк существуют),
     `start_connect` → `Validating` (событие записывается State Manager),
     затем `run_connection_lifecycle`: `PreparingCredentials →
-    StartingProvider` (здесь агент `vpn connect`) `→ Connecting →
-    ApplyingNetworkPolicy → Connected`; ошибка/отказ на шаге — агент
-    `vpn disconnect` + `disconnect(reason=Failed)` (rollback), ровно одно
-    событие на переход;
+    StartingProvider` (перед вызовом `vpn connect` ядро фиксирует в SQLite
+    возможность отправки) `→ Connecting → ApplyingNetworkPolicy → Connected`.
+    Ошибка до отправки или подтверждённый отказ helper до запуска
+    (`NotFound`, `NotInstalled`, `Conflict`) завершает операцию без очистки.
+    Если результат запуска неизвестен, ядро сохраняет `cleanup_pending`
+    и блокирует повторный запуск профиля. Отключать туннель по имени нельзя;
   - `CancelOperation(operation_id)`: реестр операций
-    (`cancellation_registry`), `cancel_operation` в ядре, агент `vpn
-    disconnect` при принятой отмене; из промежуточных состояний, один
-    `ConnectionStateChanged(state=Disconnected, reason=cancelled)`;
-    повторная отмена идемпотентна, неизвестный/завершённый токен —
-    `{accepted:false}` без события (реализовано в объёме M1 для
-    profile/connection-операций, `connect_regression.rs` 5 тестов);
+    (`cancellation_registry`) согласует отправку с `cancel_operation`
+    в ядре; до фиксации возможной отправки — одно событие
+    `ConnectionStateChanged(state=Disconnected, reason=cancelled)` без
+    обращения к агенту, после возможной отправки — запись намерения отмены
+    и `cleanup_pending`, `{accepted:true}` без ложного терминального
+    события или `vpn disconnect`; повторная отмена живой VPN-операции
+    идемпотентна, неизвестный/завершённый токен — `{accepted:false}` без
+    события (реализовано в объёме M1 для profile/connection-операций,
+    `connect_regression.rs`);
   - `DisconnectProfile`/`DisconnectLink`: prevalidation конфликта с живым
     connect (Conflict без вызова агента), идемпотентный no-op на
     `Disconnected` без вызова агента,
     компенсация: при сбое state-disconnect после успешного агента —
     повторный `vpn connect` только если был `Connected`;
   - восстановление после перезапуска (B3): `StateManager::new` →
-    `reconcile_running_operations` (SQLite-журнал), демон при старте
-    `recover_running_operations` → агент `vpn disconnect` для каждого
-    восстановленного профиля (cleanup после падения), затем
-    `EventPublisher::initialize` с `latest_event_id`.
+    `reconcile_running_operations` (SQLite-журнал) сохраняет блокировку
+    после возможной отправки, включая старые записи в `StartingProvider`
+    без признака отправки. При подтверждённом отсутствии отправки фиксируется
+    `lost`. Демон не вызывает `vpn disconnect` по одному имени.
+    Затем `EventPublisher::initialize` с
+    `latest_event_id`.
 
 ### 2.1.7. SQLite-состояние (ADR 0007, M1)
 
