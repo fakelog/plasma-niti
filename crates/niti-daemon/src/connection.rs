@@ -655,6 +655,7 @@ impl ConnectionApi {
             ("declared", OwnedVariant::try_from(declared).unwrap()),
             ("implemented", OwnedVariant::try_from(implemented).unwrap()),
             ("providers", providers_dict(providers)?),
+            ("vpn_observation", crate::api::boolean(true)),
         ]))
     }
 

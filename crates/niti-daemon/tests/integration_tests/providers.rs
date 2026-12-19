@@ -21,6 +21,8 @@ fn rows(dict: &Dictionary, key: &str) -> Rows {
 
 async fn snapshot(proxy: &Proxy<'_>) -> Rows {
     let caps: Dictionary = proxy.call("GetCapabilities", &()).await.unwrap();
+    assert_eq!(caps["vpn_observation"].value_signature().to_string(), "b");
+    assert!(bool::try_from(caps["vpn_observation"].clone()).unwrap());
     for key in ["declared", "implemented"] {
         let m1: Dictionary = caps[key].clone().try_into().unwrap();
         assert_eq!(strings(&m1, "links"), ["vpn-profile"]);
