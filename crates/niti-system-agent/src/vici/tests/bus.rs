@@ -10,7 +10,10 @@ use niti_daemon::profile::ProfileApi;
 use serde_json::{json, Value};
 use zbus::{connection::Builder, object_server::SignalEmitter, Connection};
 
-use super::{associations, changed, config_if_requested, exchange, Fixture, CONFIG, SA};
+use super::{
+    associations, changed, config_if_requested, exchange, reply, start_associations, Fixture,
+    CONFIG, SA,
+};
 use crate::{test_bus::PrivateBus, SystemAgentService};
 
 const FORBIDDEN: &[&str] = &[
@@ -442,4 +445,91 @@ async fn observation_leaves_state_policy_and_lifecycle_untouched() {
         profile,
         Err(zbus::Error::MethodError(name, ..)) if name.as_str() == "org.niti.error.NotFound"
     ));
+}
+
+#[tokio::test]
+async fn replacement_socket_reused_ids_and_overlapping_records_are_not_cached_installed() {
+    let mut fixture = Fixture::new();
+    let harness = Harness::start(&fixture, true, fixture.uid).await;
+
+    let initial = exchange(
+        harness.observe("profile-7"),
+        fixture.serve(Some(SA), CONFIG),
+    )
+    .await;
+    assert_eq!(initial.reply(), Ok("Installed"));
+    assert_eq!(initial.audit["result"], "Observed");
+    initial.assert_sanitized(FORBIDDEN);
+    assert!(harness.execute_calls.lock().unwrap().is_empty());
+    assert_no_lifecycle(harness.api.as_ref()).await;
+
+    let lost_reply = async {
+        let mut stream = fixture.configured().await;
+        start_associations(&mut stream).await;
+        reply(&mut stream, SA).await;
+    };
+    let lost = exchange(harness.observe("profile-7"), lost_reply).await;
+    assert_eq!(lost.reply(), Err("org.niti.error.ServiceUnavailable"));
+    assert_eq!(lost.audit["result"], "ServiceUnavailable");
+    lost.assert_sanitized(FORBIDDEN);
+    assert!(harness.execute_calls.lock().unwrap().is_empty());
+    assert_no_lifecycle(harness.api.as_ref()).await;
+
+    let socket = fixture.dir.path().join("run/charon.vici");
+    let previous_socket = fixture.dir.path().join("run/charon.vici.previous");
+    std::fs::rename(&socket, &previous_socket).unwrap();
+    let replacement = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    replacement.set_nonblocking(true).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let previous_listener = std::mem::replace(&mut fixture.listener, replacement);
+    drop(previous_listener);
+    std::fs::remove_file(&previous_socket).unwrap();
+
+    let foreign_local = changed(SA, b"10.0.0.0/24", b"10.9.0.0/24");
+    let foreign = changed(&foreign_local, b"10.0.1.0/24", b"10.9.1.0/24");
+    let reused = exchange(
+        harness.observe("profile-7"),
+        fixture.serve(Some(&foreign), CONFIG),
+    )
+    .await;
+    assert_eq!(reused.reply(), Err("org.niti.error.Failed"));
+    assert_eq!(reused.audit["result"], "Failed");
+    reused.assert_sanitized(FORBIDDEN);
+    reused.assert_sanitized(&["10.9.0.0/24", "10.9.1.0/24"]);
+    assert!(harness.execute_calls.lock().unwrap().is_empty());
+    assert_no_lifecycle(harness.api.as_ref()).await;
+
+    let fresh = exchange(
+        harness.observe("profile-7"),
+        fixture.serve(Some(SA), CONFIG),
+    )
+    .await;
+    assert_eq!(fresh.reply(), Ok("Installed"));
+    assert_eq!(fresh.audit["result"], "Observed");
+    fresh.assert_sanitized(FORBIDDEN);
+    assert!(harness.execute_calls.lock().unwrap().is_empty());
+    assert_no_lifecycle(harness.api.as_ref()).await;
+
+    let rekey = changed(
+        &changed(
+            &changed(SA, b"\x017\x03", b"\x018\x03"),
+            b"lane-9",
+            b"lane-8",
+        ),
+        b"\x019\x03",
+        b"\x018\x03",
+    );
+    let overlap = async {
+        let mut stream = fixture.configured().await;
+        start_associations(&mut stream).await;
+        reply(&mut stream, SA).await;
+        reply(&mut stream, &rekey).await;
+    };
+    let overlap = exchange(harness.observe("profile-7"), overlap).await;
+    assert_eq!(overlap.reply(), Err("org.niti.error.Failed"));
+    assert_eq!(overlap.audit["result"], "Failed");
+    overlap.assert_sanitized(FORBIDDEN);
+    assert!(harness.execute_calls.lock().unwrap().is_empty());
+    assert_no_lifecycle(harness.api.as_ref()).await;
+    fixture.untouched();
 }
