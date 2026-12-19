@@ -48,6 +48,7 @@
 | [0019](0019-vpn-dedicated-strongswan-vici.md) | Сетевое пространство имён на туннель со штатным charon-systemd (VICI) | Accepted |
 | [0020](0020-vpn-rollback-verification.md) | Независимая проверка отката выделенного VPN-контура | Accepted |
 | [0021](0021-vpn-unit-lifecycle.md) | Штатный запуск и остановка выделенного VPN-юнита | Proposed |
+| [0022](0022-vpn-dedicated-strongswan-management-post-1.0.md) | Управление выделенным strongSwan — после 1.0 | Accepted |
 
 0018 переносит индивидуальную авторизацию операций внешнего машинного
 ключа по 0016 за пределы 1.0, сохраняя требования безопасности.

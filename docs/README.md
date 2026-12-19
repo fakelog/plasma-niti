@@ -46,7 +46,9 @@
 Приёмка: [история M0–M1](https://linear.app/medusium/document/istoriya-priyomki-m0-i-m1-06d6b4fcfffd),
 [M2](https://linear.app/medusium/issue/MED-2),
 [M3 Sfera](https://linear.app/medusium/issue/MED-30) и [M3 Niti](https://linear.app/medusium/issue/MED-3),
-[M4](https://linear.app/medusium/issue/MED-5), [M5](https://linear.app/medusium/issue/MED-4),
+[M4](https://linear.app/medusium/issue/MED-5),
+[M5 для 1.0](https://linear.app/medusium/issue/MED-158)
+([полная приёмка после выпуска](https://linear.app/medusium/issue/MED-4) по [ADR 0022](adr/0022-vpn-dedicated-strongswan-management-post-1.0.md)),
 [M6](https://linear.app/medusium/issue/MED-18), [M7](https://linear.app/medusium/issue/MED-24),
 [M8](https://linear.app/medusium/issue/MED-31), [M9](https://linear.app/medusium/issue/MED-41),
 [M10](https://linear.app/medusium/issue/MED-48). [M11](https://linear.app/medusium/issue/MED-55) — исследование.
