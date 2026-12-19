@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::{Stream, StreamExt};
+use futures::{FutureExt, Stream, StreamExt};
 use niti_core::{
     AgentClient, AgentClientConfig, ConnectionState, CredentialId, DaemonApi, OperationId, Profile,
     ProfileId, StateManager, SystemAgentProxy,
@@ -20,7 +20,6 @@ use niti_daemon::{
 use zbus::{connection::Builder, object_server::SignalEmitter, zvariant::OwnedVariant};
 
 const EVENT_TIMEOUT: Duration = Duration::from_secs(10);
-const QUIET_TIMEOUT: Duration = Duration::from_millis(500);
 
 type Dictionary = HashMap<String, OwnedVariant>;
 
@@ -89,6 +88,7 @@ fn make_test_profile(id: &str) -> Profile {
 struct AgentGate {
     started: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
+    skip_first: bool,
 }
 
 /// Agent stub that records every call and can hold `vpn connect` open.
@@ -96,6 +96,11 @@ struct RecordingAgent {
     calls: std::sync::Mutex<Vec<(String, String, String)>>,
     gate: Option<AgentGate>,
     unavailable: bool,
+    connect_reply: std::sync::Mutex<Option<String>>,
+}
+
+fn helper_error_reply(code: &str) -> String {
+    serde_json::json!({"ok": false, "error": code, "detail": "fixture"}).to_string()
 }
 
 impl RecordingAgent {
@@ -104,16 +109,31 @@ impl RecordingAgent {
             calls: std::sync::Mutex::new(Vec::new()),
             gate: None,
             unavailable: false,
+            connect_reply: std::sync::Mutex::new(None),
         })
     }
 
-    /// Agent whose every call fails with `service_unavailable`.
+    /// Agent whose replies are the serialized helper error `service_unavailable`.
     fn unavailable() -> Arc<Self> {
         Arc::new(Self {
             calls: std::sync::Mutex::new(Vec::new()),
             gate: None,
             unavailable: true,
+            connect_reply: std::sync::Mutex::new(None),
         })
+    }
+
+    fn failing_connect_code(code: &str) -> Arc<Self> {
+        Arc::new(Self {
+            calls: std::sync::Mutex::new(Vec::new()),
+            gate: None,
+            unavailable: false,
+            connect_reply: std::sync::Mutex::new(Some(helper_error_reply(code))),
+        })
+    }
+
+    fn clear_connect_reply(&self) {
+        *self.connect_reply.lock().unwrap() = None;
     }
 
     fn gated() -> (
@@ -128,11 +148,34 @@ impl RecordingAgent {
             gate: Some(AgentGate {
                 started: started.clone(),
                 release: release.clone(),
+                skip_first: false,
             }),
             unavailable: false,
+            connect_reply: std::sync::Mutex::new(None),
         });
         (agent, started, release)
     }
+
+    fn gated_after_first_connect() -> (
+        Arc<Self>,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let agent = Arc::new(Self {
+            calls: std::sync::Mutex::new(Vec::new()),
+            gate: Some(AgentGate {
+                started: started.clone(),
+                release: release.clone(),
+                skip_first: true,
+            }),
+            unavailable: false,
+            connect_reply: std::sync::Mutex::new(None),
+        });
+        (agent, started, release)
+    }
+
 
     fn calls_of(&self, group: &str, action: &str) -> Vec<(String, String, String)> {
         self.calls
@@ -155,13 +198,28 @@ impl SystemAgentProxy for RecordingAgent {
         ));
 
         if self.unavailable {
-            return Err(niti_core::ApiError::ServiceUnavailable);
+            return Ok(helper_error_reply("service_unavailable"));
+        }
+
+        if group == "vpn" && action == "connect" {
+            if let Some(reply) = self.connect_reply.lock().unwrap().clone() {
+                return Ok(reply);
+            }
         }
 
         if let Some(gate) = &self.gate {
             if group == "vpn" && action == "connect" {
-                gate.started.notify_one();
-                gate.release.notified().await;
+                let seen = self
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(g, a, _)| g == "vpn" && a == "connect")
+                    .count();
+                if !gate.skip_first || seen > 1 {
+                    gate.started.notify_one();
+                    gate.release.notified().await;
+                }
             }
         }
 
@@ -174,7 +232,8 @@ struct Harness {
     api: Arc<DaemonApi>,
     publisher: Arc<EventPublisher>,
     agent: Arc<RecordingAgent>,
-    _state_dir: tempfile::TempDir,
+    registry: niti_daemon::connection::Registry,
+    state_dir: tempfile::TempDir,
     _bus: BusGuard,
 }
 
@@ -235,7 +294,7 @@ impl Harness {
                     authorizer: Authorizer::mock(true),
                     emitter,
                     publisher: publisher.clone(),
-                    cancellation_registry: registry,
+                    cancellation_registry: registry.clone(),
                 },
             )
             .await
@@ -247,7 +306,8 @@ impl Harness {
             api,
             publisher,
             agent,
-            _state_dir: state_dir,
+            registry,
+            state_dir,
             _bus: bus,
         }
     }
@@ -319,6 +379,59 @@ fn dict_bool(dict: &Dictionary, key: &str) -> bool {
     value
 }
 
+async fn wait_lifecycle_complete(harness: &Harness, operation: &str) {
+    let operation = OperationId::from_string(operation.to_string());
+    tokio::time::timeout(
+        EVENT_TIMEOUT,
+        harness.registry.wait_lifecycle_complete(&operation),
+    )
+    .await
+    .expect("connection lifecycle reached completion");
+}
+
+fn operation_row(harness: &Harness, operation: &str) -> (String, Option<String>, serde_json::Value) {
+    let db = rusqlite::Connection::open(harness.state_dir.path().join("state.sqlite3")).unwrap();
+    let (status, error, payload): (String, Option<String>, String) = db
+        .query_row(
+            "SELECT status, error, payload FROM operations WHERE id = ?",
+            [operation],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    (status, error, serde_json::from_str(&payload).unwrap())
+}
+
+fn connection_row(harness: &Harness, link: &str) -> (String, Option<String>, Option<String>) {
+    let db = rusqlite::Connection::open(harness.state_dir.path().join("state.sqlite3")).unwrap();
+    db.query_row(
+        "SELECT state, reason, error FROM connection_states WHERE link_name = ?",
+        [link],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .unwrap()
+}
+
+async fn expect_no_more_events_after_barrier<S>(
+    events: &mut S,
+    connection: &zbus::Proxy<'_>,
+    link: &str,
+) where
+    S: Stream<Item = zbus::Message> + Unpin,
+{
+    let _: String = connection
+        .call("GetConnectionState", &(link.to_string(),))
+        .await
+        .unwrap();
+    if let Some(Some(message)) = events.next().now_or_never() {
+        let dict: Dictionary = message.body().deserialize().unwrap();
+        panic!(
+            "unexpected extra ConnectionStateChanged: state={:?} reason={:?}",
+            dict_text_opt(&dict, "state"),
+            dict_text_opt(&dict, "reason")
+        );
+    }
+}
+
 async fn next_state_event<S>(events: &mut S) -> Dictionary
 where
     S: Stream<Item = zbus::Message> + Unpin,
@@ -328,24 +441,6 @@ where
         .expect("ConnectionStateChanged arrived within timeout")
         .expect("signal stream ended");
     message.body().deserialize().unwrap()
-}
-
-async fn expect_no_more_events<S>(events: &mut S)
-where
-    S: Stream<Item = zbus::Message> + Unpin,
-{
-    match tokio::time::timeout(QUIET_TIMEOUT, events.next()).await {
-        Err(_) => {}
-        Ok(Some(message)) => {
-            let dict: Dictionary = message.body().deserialize().unwrap();
-            panic!(
-                "unexpected extra ConnectionStateChanged: state={:?} reason={:?}",
-                dict_text_opt(&dict, "state"),
-                dict_text_opt(&dict, "reason")
-            );
-        }
-        Ok(None) => {}
-    }
 }
 
 fn agent_payload_id(payload: &str) -> String {
@@ -441,10 +536,9 @@ async fn repeated_connect_profile_with_same_operation_id_runs_one_lifecycle() {
     harness.save_profile("corp-vpn-dup").await;
 
     let proxy = harness.profile_proxy().await;
+    let connection_proxy = harness.connection_proxy().await;
     let mut events = Box::pin(
-        harness
-            .connection_proxy()
-            .await
+        connection_proxy
             .receive_signal("ConnectionStateChanged")
             .await
             .unwrap(),
@@ -494,7 +588,7 @@ async fn repeated_connect_profile_with_same_operation_id_runs_one_lifecycle() {
         }
     }
 
-    expect_no_more_events(&mut events).await;
+    expect_no_more_events_after_barrier(&mut events, &connection_proxy, "corp-vpn-dup").await;
 
     let states: Vec<String> = collected.iter().map(|e| dict_text(e, "state")).collect();
     assert_eq!(
@@ -519,7 +613,7 @@ async fn repeated_connect_profile_with_same_operation_id_runs_one_lifecycle() {
 }
 
 #[tokio::test]
-async fn cancel_during_blocked_agent_connect_disconnects_by_profile_id_once() {
+async fn cancel_during_blocked_agent_connect_retains_unresolved_vpn() {
     let (agent, connect_started, release_connect) = RecordingAgent::gated();
     let harness = Harness::start(agent).await;
     harness.save_profile("corp-vpn-cancel").await;
@@ -552,58 +646,214 @@ async fn cancel_during_blocked_agent_connect_disconnects_by_profile_id_once() {
     let result: Dictionary = reply.body().deserialize().unwrap();
     assert!(dict_bool(&result, "accepted"));
 
-    release_connect.notify_one();
+    profile_proxy
+        .call_method(
+            "ConnectProfile",
+            &("corp-vpn-cancel".to_string(), "blocked-op".to_string()),
+        )
+        .await
+        .expect("same-token replay remains idempotent");
+    assert!(
+        profile_proxy
+            .call_method(
+                "ConnectProfile",
+                &("corp-vpn-cancel".to_string(), "blocked-op-fresh".to_string()),
+            )
+            .await
+            .is_err(),
+        "unresolved cleanup must exclude a fresh connect"
+    );
 
+    release_connect.notify_one();
+    wait_lifecycle_complete(&harness, "blocked-op").await;
     let mut collected = Vec::new();
     loop {
         let event = next_state_event(&mut events).await;
-        let finished = dict_text(&event, "state") == "Disconnected";
+        let finished = dict_text(&event, "state") == "StartingProvider";
         collected.push(event);
         if finished {
             break;
         }
     }
-    expect_no_more_events(&mut events).await;
+    expect_no_more_events_after_barrier(&mut events, &connection_proxy, "corp-vpn-cancel").await;
 
-    let cancelled: Vec<_> = collected
-        .iter()
-        .filter(|e| {
-            dict_text(e, "state") == "Disconnected"
-                && dict_text_opt(e, "reason").as_deref() == Some("cancelled")
-        })
-        .collect();
-    assert_eq!(cancelled.len(), 1, "exactly one cancelled event expected");
-    assert_eq!(dict_text(cancelled[0], "profile_id"), "corp-vpn-cancel");
-
-    let disconnects = harness.agent.calls_of("vpn", "disconnect");
-    assert_eq!(
-        disconnects.len(),
-        1,
-        "agent disconnect must run exactly once"
-    );
-    assert_eq!(
-        agent_payload_id(&disconnects[0].2),
-        "corp-vpn-cancel",
-        "cancel must disconnect by profile id"
-    );
-
-    assert_eq!(
-        harness.agent.calls_of("vpn", "connect").len(),
-        1,
-        "the released connect must not start another connect"
+    assert!(
+        collected.iter().all(|event| {
+            dict_text(event, "state") != "Disconnected"
+                && dict_text_opt(event, "reason").is_none()
+        }),
+        "late success must not publish a false terminal event"
     );
     assert!(
-        collected
-            .iter()
-            .all(|e| dict_text_opt(e, "reason").as_deref() != Some("failed")),
-        "cancelling a blocked connect must not report failure"
+        harness.agent.calls_of("vpn", "disconnect").is_empty(),
+        "cancellation has no ownership proof for name-only disconnect"
     );
+    assert_eq!(harness.agent.calls_of("vpn", "connect").len(), 1);
+    assert_eq!(
+        harness.api.get_connection_state("corp-vpn-cancel").await.unwrap(),
+        ConnectionState::StartingProvider
+    );
+    let (status, error, payload) = operation_row(&harness, "blocked-op");
+    assert_eq!(status, "running");
+    assert_eq!(error.as_deref(), Some("cleanup_pending"));
+    assert_eq!(payload["dispatch"], "possibly_dispatched");
+    assert_eq!(payload["cancellation"], "requested");
 }
 
-/// Same cancellation contract through `ConnectLink`, where the link name (`wlan0`)
-/// differs from the profile id (`corp-vpn-cancel-link`) the agent must receive.
 #[tokio::test]
-async fn cancel_link_during_blocked_agent_connect_disconnects_by_profile_id_once() {
+async fn failed_agent_connect_retains_vpn_exclusion_without_name_cleanup() {
+    let harness = Harness::start(RecordingAgent::unavailable()).await;
+    harness.save_profile("corp-vpn-failed-connect").await;
+    let profile_proxy = harness.profile_proxy().await;
+    let connection_proxy = harness.connection_proxy().await;
+    let mut events = Box::pin(
+        connection_proxy
+            .receive_signal("ConnectionStateChanged")
+            .await
+            .unwrap(),
+    );
+
+    profile_proxy
+        .call_method(
+            "ConnectProfile",
+            &(
+                "corp-vpn-failed-connect".to_string(),
+                "failed-connect-op".to_string(),
+            ),
+        )
+        .await
+        .expect("ConnectProfile starts the lifecycle");
+    wait_lifecycle_complete(&harness, "failed-connect-op").await;
+    loop {
+        let event = next_state_event(&mut events).await;
+        assert_ne!(dict_text(&event, "state"), "Disconnected");
+        if dict_text(&event, "state") == "StartingProvider" {
+            break;
+        }
+    }
+    expect_no_more_events_after_barrier(&mut events, &connection_proxy, "corp-vpn-failed-connect").await;
+
+    assert_eq!(
+        harness
+            .api
+            .get_connection_state("corp-vpn-failed-connect")
+            .await
+            .unwrap(),
+        ConnectionState::StartingProvider
+    );
+    let (status, error, payload) = operation_row(&harness, "failed-connect-op");
+    assert_eq!(status, "running");
+    assert_eq!(error.as_deref(), Some("cleanup_pending"));
+    assert_eq!(payload["dispatch"], "possibly_dispatched");
+    assert_eq!(
+        connection_row(&harness, "corp-vpn-failed-connect").0,
+        "StartingProvider"
+    );
+    assert!(harness.agent.calls_of("vpn", "disconnect").is_empty());
+    assert!(
+        profile_proxy
+            .call_method(
+                "ConnectProfile",
+                &(
+                    "corp-vpn-failed-connect".to_string(),
+                    "failed-connect-fresh".to_string(),
+                ),
+            )
+            .await
+            .is_err(),
+        "a failed dispatch reply must not release the operation"
+    );
+    let reply = connection_proxy
+        .call_method("CancelOperation", &("failed-connect-op".to_string(),))
+        .await
+        .expect("the unresolved operation remains cancellable");
+    let result: Dictionary = reply.body().deserialize().unwrap();
+    assert!(dict_bool(&result, "accepted"));
+    let (status, error, payload) = operation_row(&harness, "failed-connect-op");
+    assert_eq!(status, "running");
+    assert_eq!(error.as_deref(), Some("cleanup_pending"));
+    assert_eq!(payload["cancellation"], "requested");
+    expect_no_more_events_after_barrier(
+        &mut events,
+        &connection_proxy,
+        "corp-vpn-failed-connect",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn proven_pre_initiation_agent_failure_terminates_without_cleanup() {
+    for (helper_code, code) in [
+        ("not_found", "org.niti.error.NotFound"),
+        ("not_installed", "org.niti.error.NotInstalled"),
+        ("conflict", "org.niti.error.Conflict"),
+    ] {
+        let harness = Harness::start(RecordingAgent::failing_connect_code(helper_code)).await;
+        harness.save_profile("corp-vpn-preinit").await;
+        let profile_proxy = harness.profile_proxy().await;
+        let connection_proxy = harness.connection_proxy().await;
+        let mut events = Box::pin(
+            connection_proxy
+                .receive_signal("ConnectionStateChanged")
+                .await
+                .unwrap(),
+        );
+
+        profile_proxy
+            .call_method(
+                "ConnectProfile",
+                &("corp-vpn-preinit".to_string(), "preinit-op".to_string()),
+            )
+            .await
+            .expect("ConnectProfile starts the lifecycle");
+        wait_lifecycle_complete(&harness, "preinit-op").await;
+
+        let mut terminal = None;
+        for _ in 0..4 {
+            let event = next_state_event(&mut events).await;
+            if dict_text(&event, "state") == "Disconnected" {
+                terminal = Some(event);
+                break;
+            }
+        }
+        let terminal = terminal.expect("proven pre-initiation failure must terminate");
+        assert_eq!(dict_text_opt(&terminal, "reason").as_deref(), Some("failed"));
+        assert_eq!(dict_text_opt(&terminal, "error").as_deref(), Some(code));
+        assert!(
+            harness.agent.calls_of("vpn", "disconnect").is_empty(),
+            "proven non-initiation must not issue name-only cleanup"
+        );
+        assert_eq!(
+            harness.api.get_connection_state("corp-vpn-preinit").await.unwrap(),
+            ConnectionState::Disconnected
+        );
+        expect_no_more_events_after_barrier(&mut events, &connection_proxy, "corp-vpn-preinit").await;
+        let (status, error, _) = operation_row(&harness, "preinit-op");
+        assert_eq!(status, "completed");
+        assert_eq!(error.as_deref(), Some("failed"));
+        let (state, reason, error) = connection_row(&harness, "corp-vpn-preinit");
+        assert_eq!(state, "Disconnected");
+        assert_eq!(reason.as_deref(), Some("failed"));
+        assert_eq!(error.as_deref(), Some(code));
+
+        harness.agent.clear_connect_reply();
+        profile_proxy
+            .call_method(
+                "ConnectProfile",
+                &("corp-vpn-preinit".to_string(), "preinit-retry".to_string()),
+            )
+            .await
+            .expect("proven terminal failure allows a fresh connect");
+        wait_lifecycle_complete(&harness, "preinit-retry").await;
+        assert_eq!(
+            harness.api.get_connection_state("corp-vpn-preinit").await.unwrap(),
+            ConnectionState::Connected
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancel_link_during_blocked_agent_connect_retains_unresolved_vpn() {
     let (agent, connect_started, release_connect) = RecordingAgent::gated();
     let harness = Harness::start(agent).await;
     harness.save_profile("corp-vpn-cancel-link").await;
@@ -648,52 +898,199 @@ async fn cancel_link_during_blocked_agent_connect_disconnects_by_profile_id_once
     let result: Dictionary = reply.body().deserialize().unwrap();
     assert!(dict_bool(&result, "accepted"));
 
-    release_connect.notify_one();
+    connection_proxy
+        .call_method(
+            "ConnectLink",
+            &("wlan0".to_string(), "blocked-link-op".to_string()),
+        )
+        .await
+        .expect("same-token replay remains idempotent");
+    assert!(
+        connection_proxy
+            .call_method(
+                "ConnectLink",
+                &("wlan0".to_string(), "blocked-link-op-fresh".to_string()),
+            )
+            .await
+            .is_err(),
+        "unresolved cleanup must exclude a fresh connect"
+    );
 
+    release_connect.notify_one();
+    wait_lifecycle_complete(&harness, "blocked-link-op").await;
     let mut collected = Vec::new();
     loop {
         let event = next_state_event(&mut events).await;
-        let finished = dict_text(&event, "state") == "Disconnected";
+        let finished = dict_text(&event, "state") == "StartingProvider";
         collected.push(event);
         if finished {
             break;
         }
     }
-    expect_no_more_events(&mut events).await;
-
-    let cancelled: Vec<_> = collected
-        .iter()
-        .filter(|e| {
-            dict_text(e, "state") == "Disconnected"
-                && dict_text_opt(e, "reason").as_deref() == Some("cancelled")
-        })
-        .collect();
-    assert_eq!(cancelled.len(), 1, "exactly one cancelled event expected");
-    assert_eq!(dict_text(cancelled[0], "link_name"), "wlan0");
-    assert_eq!(
-        dict_text(cancelled[0], "profile_id"),
-        "corp-vpn-cancel-link"
-    );
-
-    let disconnects = harness.agent.calls_of("vpn", "disconnect");
-    assert_eq!(
-        disconnects.len(),
-        1,
-        "agent disconnect must run exactly once"
-    );
-    assert_eq!(
-        agent_payload_id(&disconnects[0].2),
-        "corp-vpn-cancel-link",
-        "cancel must disconnect by profile id, not by link name"
-    );
-
-    assert_eq!(harness.agent.calls_of("vpn", "connect").len(), 1);
+    expect_no_more_events_after_barrier(&mut events, &connection_proxy, "wlan0").await;
     assert!(
-        collected
-            .iter()
-            .all(|e| dict_text_opt(e, "reason").as_deref() != Some("failed")),
-        "cancelling a blocked connect must not report failure"
+        collected.iter().all(|event| {
+            dict_text(event, "state") != "Disconnected"
+                && dict_text_opt(event, "reason").is_none()
+        }),
+        "late success must not publish a false terminal event"
     );
+    assert!(
+        collected.iter().all(|event| dict_text(event, "link_name") == "wlan0"),
+        "link cancellation must retain the link identity"
+    );
+    assert!(
+        harness.agent.calls_of("vpn", "disconnect").is_empty(),
+        "link cancellation must not disconnect by profile or link name"
+    );
+    assert_eq!(harness.agent.calls_of("vpn", "connect").len(), 1);
+    assert_eq!(
+        harness.api.get_connection_state("wlan0").await.unwrap(),
+        ConnectionState::StartingProvider
+    );
+    let (status, error, payload) = operation_row(&harness, "blocked-link-op");
+    assert_eq!(status, "running");
+    assert_eq!(error.as_deref(), Some("cleanup_pending"));
+    assert_eq!(payload["dispatch"], "possibly_dispatched");
+    assert_eq!(payload["cancellation"], "requested");
+}
+
+#[tokio::test]
+async fn replayed_disconnect_token_does_not_drop_fresh_connect_target() {
+    let (agent, connect_started, release_connect) = RecordingAgent::gated_after_first_connect();
+    let harness = Harness::start(agent).await;
+    harness.save_profile("corp-vpn-order").await;
+    harness
+        .bind_link(&ProfileId::new("corp-vpn-order".to_string()).unwrap())
+        .await;
+    let connection_proxy = harness.connection_proxy().await;
+
+    connection_proxy
+        .call_method("ConnectLink", &("wlan0".to_string(), "old-connect".to_string()))
+        .await
+        .expect("first connect starts");
+    wait_lifecycle_complete(&harness, "old-connect").await;
+    assert_eq!(
+        harness.api.get_connection_state("wlan0").await.unwrap(),
+        ConnectionState::Connected
+    );
+
+    connection_proxy
+        .call_method("DisconnectLink", &("wlan0".to_string(), "replayed-disconnect".to_string()))
+        .await
+        .expect("disconnect completes");
+    assert_eq!(harness.agent.calls_of("vpn", "disconnect").len(), 1);
+
+    connection_proxy
+        .call_method("ConnectLink", &("wlan0".to_string(), "fresh-connect".to_string()))
+        .await
+        .expect("fresh connect starts");
+    tokio::time::timeout(EVENT_TIMEOUT, connect_started.notified())
+        .await
+        .expect("fresh connect reached the gated agent");
+    assert_eq!(
+        harness.api.get_connection_state("wlan0").await.unwrap(),
+        ConnectionState::StartingProvider
+    );
+
+    let reply = connection_proxy
+        .call_method(
+            "DisconnectLink",
+            &("wlan0".to_string(), "replayed-disconnect".to_string()),
+        )
+        .await
+        .expect("old disconnect token is an idempotent replay");
+    let result: Dictionary = reply.body().deserialize().unwrap();
+    assert_eq!(dict_text(&result, "operation_id"), "replayed-disconnect");
+    assert_eq!(
+        harness.agent.calls_of("vpn", "disconnect").len(),
+        1,
+        "replayed disconnect must not call the agent again"
+    );
+
+    release_connect.notify_one();
+    wait_lifecycle_complete(&harness, "fresh-connect").await;
+    assert_eq!(
+        harness.api.get_connection_state("wlan0").await.unwrap(),
+        ConnectionState::Connected,
+        "a delayed same-token disconnect must not remove the fresh target"
+    );
+    assert_eq!(harness.agent.calls_of("vpn", "connect").len(), 2);
+}
+
+#[tokio::test]
+async fn replayed_profile_disconnect_after_reconnect_skips_agent_and_keeps_connect() {
+    let harness = Harness::start(RecordingAgent::plain()).await;
+    harness.save_profile("corp-vpn-profile-order").await;
+    let profile_proxy = harness.profile_proxy().await;
+
+    profile_proxy
+        .call_method(
+            "ConnectProfile",
+            &(
+                "corp-vpn-profile-order".to_string(),
+                "profile-connect-one".to_string(),
+            ),
+        )
+        .await
+        .expect("first profile connect starts");
+    wait_lifecycle_complete(&harness, "profile-connect-one").await;
+    assert_eq!(
+        harness.api.get_connection_state("corp-vpn-profile-order").await.unwrap(),
+        ConnectionState::Connected
+    );
+
+    profile_proxy
+        .call_method(
+            "DisconnectProfile",
+            &(
+                "corp-vpn-profile-order".to_string(),
+                "profile-disconnect".to_string(),
+            ),
+        )
+        .await
+        .expect("profile disconnect completes");
+    assert_eq!(harness.agent.calls_of("vpn", "disconnect").len(), 1);
+
+    profile_proxy
+        .call_method(
+            "ConnectProfile",
+            &(
+                "corp-vpn-profile-order".to_string(),
+                "profile-connect-two".to_string(),
+            ),
+        )
+        .await
+        .expect("reconnect starts");
+    wait_lifecycle_complete(&harness, "profile-connect-two").await;
+    assert_eq!(
+        harness.api.get_connection_state("corp-vpn-profile-order").await.unwrap(),
+        ConnectionState::Connected
+    );
+
+    let reply = profile_proxy
+        .call_method(
+            "DisconnectProfile",
+            &(
+                "corp-vpn-profile-order".to_string(),
+                "profile-disconnect".to_string(),
+            ),
+        )
+        .await
+        .expect("completed disconnect token replays idempotently after reconnect");
+    let result: Dictionary = reply.body().deserialize().unwrap();
+    assert_eq!(dict_text(&result, "operation_id"), "profile-disconnect");
+    assert_eq!(
+        harness.agent.calls_of("vpn", "disconnect").len(),
+        1,
+        "replayed profile disconnect must not call the agent again"
+    );
+    assert_eq!(
+        harness.api.get_connection_state("corp-vpn-profile-order").await.unwrap(),
+        ConnectionState::Connected,
+        "replayed disconnect must not disturb the successful reconnect"
+    );
+    assert_eq!(harness.agent.calls_of("vpn", "connect").len(), 2);
 }
 
 /// PUBLIC_API §7.1: `Disconnect*` on an already `Disconnected` target is `ok`
@@ -772,8 +1169,7 @@ async fn disconnect_on_disconnected_is_ok_without_agent_call() {
     let result: Dictionary = reply.body().deserialize().unwrap();
     assert_eq!(dict_text(&result, "operation_id"), "noop-profile-op");
 
-    expect_no_more_events(&mut events).await;
-
+    expect_no_more_events_after_barrier(&mut events, &connection_proxy, "wlan0").await;
     assert!(
         harness.agent.calls_of("vpn", "disconnect").is_empty(),
         "a no-op disconnect must not call the agent"

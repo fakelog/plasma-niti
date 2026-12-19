@@ -331,9 +331,10 @@ impl ProfileApi {
     ) -> Result<Dictionary> {
         let id = parse_profile_id(profile_id).map_err(error)?;
         attempt.profile(&id);
+        let link_name = id.as_str();
+        let _link_guard = self.cancellation_registry.lock_link(link_name).await;
         let profile = self.api.get_profile(&id).await.map_err(error)?;
         let operation = parse_operation_id(operation_id).unwrap_or_default();
-        let link_name = id.as_str();
         let started = self.cancellation_registry
             .start(&self.api, link_name, &profile, &operation, header, attempt).await?;
 
@@ -350,16 +351,22 @@ impl ProfileApi {
         let profile_id_for_lifecycle = id.clone();
         // Only spawn lifecycle if this is a new operation (changed=true)
         if let Some(admission) = started {
-            tokio::spawn(run_connection_lifecycle(
-                api_clone,
-                agent_clone,
-                publisher_clone,
-                link_name_for_lifecycle,
-                profile_id_for_lifecycle,
-                op_for_lifecycle,
-                self.cancellation_registry.clone(),
-                admission,
-            ));
+            let registry = self.cancellation_registry.clone();
+            let completion = registry.begin_lifecycle(&op_for_lifecycle);
+            tokio::spawn(async move {
+                let _completion = completion;
+                run_connection_lifecycle(
+                    api_clone,
+                    agent_clone,
+                    publisher_clone,
+                    link_name_for_lifecycle,
+                    profile_id_for_lifecycle,
+                    op_for_lifecycle,
+                    registry,
+                    admission,
+                )
+                .await;
+            });
         }
 
         operation_result(&operation).map_err(error)
@@ -375,6 +382,19 @@ impl ProfileApi {
         attempt.profile(&id);
         let link_name = id.as_str();
         let operation = parse_operation_id(operation_id).unwrap_or_default();
+        let _link_guard = self.cancellation_registry.lock_link(link_name).await;
+
+        // Replays of a completed disconnect must not call the agent after reconnect.
+        if let Some(result) = self
+            .cancellation_registry
+            .replay_vpn_disconnect(&self.api, link_name, &id, &operation, attempt)
+            .await?
+        {
+            if result.changed {
+                let _ = self.publisher.publish_new().await;
+            }
+            return operation_result(&result.operation_id).map_err(error);
+        }
 
         // PREVALIDATION: check for running connect conflict BEFORE agent call
         let current_state = self
@@ -459,6 +479,35 @@ pub(crate) async fn run_connection_lifecycle(
     registry: crate::connection::Registry,
     admission: crate::connection::Preparation,
 ) {
+    run_connection_lifecycle_inner(
+        api.clone(),
+        agent,
+        publisher,
+        link_name.clone(),
+        profile_id,
+        operation.clone(),
+        registry.clone(),
+        admission,
+    )
+    .await;
+    if matches!(
+        api.get_connection_state(&link_name).await,
+        Ok(ConnectionState::Connected | ConnectionState::Disconnected)
+    ) {
+        registry.finish_vpn_target(&operation).await;
+    }
+}
+
+async fn run_connection_lifecycle_inner(
+    api: Arc<DaemonApi>,
+    agent: Arc<dyn AgentClient>,
+    publisher: Arc<EventPublisher>,
+    link_name: String,
+    profile_id: niti_core::ProfileId,
+    operation: OperationId,
+    registry: crate::connection::Registry,
+    admission: crate::connection::Preparation,
+) {
     let mut admission = Some(admission);
     // Define lifecycle states in order (Validating is already set by start_connect)
     let lifecycle_states = [
@@ -512,24 +561,43 @@ pub(crate) async fn run_connection_lifecycle(
 
                 // At StartingProvider, call agent to initiate connection with profile_id
                 if state == ConnectionState::StartingProvider {
+                    if let Err(failure) = registry.claim_vpn_dispatch(&api, &operation).await {
+                        if !matches!(
+                            failure,
+                            ApiError::Cancelled | ApiError::Conflict | ApiError::ServiceUnavailable
+                        ) {
+                            let _ = api
+                                .disconnect(
+                                    &link_name,
+                                    DisconnectReason::Failed,
+                                    Some(operation.clone()),
+                                )
+                                .await;
+                            let _ = publisher.publish_new().await;
+                        }
+                        return;
+                    }
                     let payload = serde_json::json!({"id": profile_id.as_str()});
-                    if let Err(_e) = agent.execute("vpn", "connect", payload).await {
-                        // Agent failed - do agent disconnect cleanup + core rollback reason=failed
-                        let _ = agent
-                            .execute(
-                                "vpn",
-                                "disconnect",
-                                serde_json::json!({"id": profile_id.as_str()}),
-                            )
-                            .await;
-                        let _ = api
-                            .disconnect(
-                                &link_name,
-                                DisconnectReason::Failed,
-                                Some(operation.clone()),
-                            )
-                            .await;
-                        // StateManager records the event, publish it
+                    if let Err(failure) = agent.execute("vpn", "connect", payload).await {
+                        if proven_pre_initiation_refusal(failure) {
+                            // The helper refused before swanctl ran: NotFound/NotInstalled
+                            // are local preflight checks, and Conflict is the legacy-sidecar
+                            // refusal emitted by check_legacy_files before initiation.
+                            let _ = api
+                                .state()
+                                .fail_vpn_connect_uninitiated(&link_name, &operation, failure)
+                                .await;
+                        } else {
+                            // A transport or general reply cannot prove that a same-named
+                            // foreign SA is ours; preserve the exclusion without cleanup.
+                            let _ = api
+                                .disconnect(
+                                    &link_name,
+                                    DisconnectReason::Failed,
+                                    Some(operation.clone()),
+                                )
+                                .await;
+                        }
                         let _ = publisher.publish_new().await;
                         return;
                     }
@@ -560,4 +628,11 @@ pub(crate) async fn run_connection_lifecycle(
             }
         }
     }
+}
+
+fn proven_pre_initiation_refusal(failure: ApiError) -> bool {
+    matches!(
+        failure,
+        ApiError::NotFound | ApiError::NotInstalled | ApiError::Conflict
+    )
 }

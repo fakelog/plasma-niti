@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use niti_core::{
     providers::{Capabilities, ProviderSnapshot, PROVIDER_CONTRACT},
@@ -21,7 +21,67 @@ use crate::{
 #[derive(Clone, Default)]
 pub struct Registry {
     targets: Arc<tokio::sync::Mutex<HashMap<String, Target>>>,
+    lifecycles: Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
+    link_locks: Arc<std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
     secrets: Option<Operations>,
+}
+
+pub(crate) struct LifecycleCompletion {
+    registry: Registry,
+    operation: OperationId,
+}
+
+impl Drop for LifecycleCompletion {
+    fn drop(&mut self) {
+        let sender = {
+            let mut lifecycles = self.registry.lifecycles.lock().unwrap();
+            lifecycles.remove(self.operation.as_str())
+        };
+        if let Some(sender) = sender {
+            sender.send_replace(true);
+        }
+    }
+}
+
+pub(crate) struct LinkLock {
+    registry: Registry,
+    link: String,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    mutex: Option<Arc<tokio::sync::Mutex<()>>>,
+}
+
+impl LinkLock {
+    fn acquire(
+        registry: Registry,
+        link: String,
+        mutex: Arc<tokio::sync::Mutex<()>>,
+    ) -> impl std::future::Future<Output = LinkLock> {
+        async move {
+            let mut link_lock = LinkLock {
+                registry,
+                link,
+                guard: None,
+                mutex: Some(mutex),
+            };
+            let waiter = link_lock.mutex.as_ref().unwrap().clone();
+            link_lock.guard = Some(waiter.lock_owned().await);
+            link_lock
+        }
+    }
+}
+
+impl Drop for LinkLock {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        drop(self.mutex.take());
+        let mut locks = self.registry.link_locks.lock().unwrap();
+        if locks
+            .get(&self.link)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            locks.remove(&self.link);
+        }
+    }
 }
 
 struct WifiCancel {
@@ -59,6 +119,94 @@ impl Preparation {
 impl Registry {
     pub fn new(secrets: Option<Operations>) -> Self {
         Self { secrets, ..Self::default() }
+    }
+
+    pub(crate) fn begin_lifecycle(&self, operation: &OperationId) -> LifecycleCompletion {
+        let (sender, _receiver) = tokio::sync::watch::channel(false);
+        self.lifecycles
+            .lock()
+            .unwrap()
+            .insert(operation.to_string(), sender);
+        LifecycleCompletion {
+            registry: self.clone(),
+            operation: operation.clone(),
+        }
+    }
+
+    pub async fn wait_lifecycle_complete(&self, operation: &OperationId) {
+        let Some(sender) = self.lifecycles.lock().unwrap().get(operation.as_str()).cloned() else {
+            return;
+        };
+        let mut receiver = sender.subscribe();
+        let _ = receiver.wait_for(|done| *done).await;
+    }
+
+    pub(crate) async fn lock_link(&self, link: &str) -> LinkLock {
+        let mutex = {
+            let mut locks = self.link_locks.lock().unwrap();
+            if let Some(mutex) = locks.get(link).and_then(|weak| weak.upgrade()) {
+                mutex
+            } else {
+                let mutex = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(link.to_owned(), Arc::downgrade(&mutex));
+                mutex
+            }
+        };
+        LinkLock::acquire(self.clone(), link.to_owned(), mutex).await
+    }
+
+    pub(crate) async fn replay_vpn_disconnect(
+        &self,
+        api: &DaemonApi,
+        link_name: &str,
+        profile_id: &ProfileId,
+        operation: &OperationId,
+        attempt: &crate::audit::Attempt,
+    ) -> Result<Option<niti_core::ConnectResult>> {
+        let Some((kind, target)) = api.operation_record(operation).await.map_err(error)? else {
+            return Ok(None);
+        };
+        if kind != "disconnect" || target != link_name {
+            return Err(error(ApiError::Conflict));
+        }
+        api.state()
+            .disconnect_vpn(link_name, profile_id, operation, attempt.vpn_initiator())
+            .await
+            .map_err(error)
+            .map(Some)
+    }
+
+    pub(crate) async fn finish_vpn_target(&self, operation: &OperationId) {
+        self.targets.lock().await.remove(operation.as_str());
+    }
+
+    pub(crate) async fn vpn_targets_for_link(&self, link: &str) -> Vec<String> {
+        let targets = self.targets.lock().await;
+        targets
+            .iter()
+            .filter(|(_, target)| target.link == link && target.profile.is_some())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub(crate) async fn remove_stale_vpn_targets(
+        &self,
+        link: &str,
+        stale: &[String],
+        changed: bool,
+    ) {
+        if !changed {
+            return;
+        }
+        let mut registry = self.targets.lock().await;
+        for operation in stale {
+            if registry
+                .get(operation)
+                .is_some_and(|target| target.link == link && target.profile.is_some())
+            {
+                registry.remove(operation);
+            }
+        }
     }
 
     pub(crate) async fn start(
@@ -167,6 +315,20 @@ impl Registry {
         }
         // Serialize the durable dispatch boundary with CancelOperation's claim.
         api.mark_wifi_connect_dispatched(operation).await
+    }
+
+    pub(crate) async fn claim_vpn_dispatch(
+        &self,
+        api: &DaemonApi,
+        operation: &OperationId,
+    ) -> niti_core::Result<()> {
+        let targets = self.targets.lock().await;
+        let entry = targets.get(operation.as_str()).ok_or(ApiError::Cancelled)?;
+        if entry.cancel.is_none() || entry.profile.is_none() {
+            return Err(ApiError::Cancelled);
+        }
+        // The same registry lock orders CancelOperation with the durable boundary.
+        api.state().mark_vpn_connect_dispatched(operation).await
     }
 
     pub(crate) async fn begin_wifi_cleanup(
@@ -602,6 +764,7 @@ impl ConnectionApi {
         header: &Header<'_>,
     ) -> Result<Dictionary> {
         let op_id = parse_operation_id(operation_id).unwrap_or_default();
+        let _link_guard = self.cancellation_registry.lock_link(link_name).await;
 
         // Check if link exists and has an associated profile
         let link = self.api.state().get_link(link_name).await.map_err(error)?;
@@ -627,7 +790,9 @@ impl ConnectionApi {
             let op_for_lifecycle = op_id.clone();
             let link_for_lifecycle = link_name.to_string();
             let profile_id_for_lifecycle = profile_id.clone();
+            let completion = registry.begin_lifecycle(&op_id);
             tokio::spawn(async move {
+                let _completion = completion;
                 crate::profile::run_connection_lifecycle(
                     api_clone,
                     agent_clone,
@@ -652,6 +817,7 @@ impl ConnectionApi {
         attempt: &mut crate::audit::Attempt,
     ) -> Result<Dictionary> {
         let op_id = parse_operation_id(operation_id).unwrap_or_default();
+        let _link_guard = self.cancellation_registry.lock_link(link_name).await;
 
         // Get the link to check if it exists and has a profile
         let link = self.api.state().get_link(link_name).await.map_err(error)?;
@@ -659,6 +825,22 @@ impl ConnectionApi {
         // If no profile associated, can't disconnect via agent
         let profile_id = link.profile_id.ok_or_else(|| error(ApiError::NotFound))?;
         attempt.profile(&profile_id);
+
+        // Replays of a completed disconnect must not call the agent or remove a
+        // newer connect target for the same link.
+        if let Some(result) = self
+            .cancellation_registry
+            .replay_vpn_disconnect(&self.api, link_name, &profile_id, &op_id, attempt)
+            .await?
+        {
+            if result.changed {
+                let _ = self.publisher.publish_new().await;
+            }
+            return Ok(dictionary([(
+                "operation_id",
+                text(result.operation_id.as_str()),
+            )]));
+        }
 
         // PREVALIDATION: check for running connect conflict BEFORE agent call
         let current_state = self
@@ -693,6 +875,10 @@ impl ConnectionApi {
         }
 
         let was_connected = matches!(current_state, ConnectionState::Connected);
+        let existing_targets = self
+            .cancellation_registry
+            .vpn_targets_for_link(link_name)
+            .await;
 
         // Call agent first to disconnect
         let agent_result = self
@@ -732,11 +918,9 @@ impl ConnectionApi {
         }
         let result = result.unwrap();
 
-        // Remove from cancellation registry
-        {
-            let mut registry = self.cancellation_registry.targets.lock().await;
-            registry.retain(|_, target| target.link != link_name);
-        }
+        self.cancellation_registry
+            .remove_stale_vpn_targets(link_name, &existing_targets, result.changed)
+            .await;
 
         // Publish the disconnect event
         let _ = self.publisher.publish_new().await;
@@ -814,8 +998,6 @@ impl ConnectionApi {
                 None,
             ));
         }
-        let pending = targets.get_mut(operation_id)
-            .and_then(|target| target.registration.take()).is_some();
         let accepted = self.api.cancel_operation(&operation).await.map_err(error)?;
 
         let target = if accepted { targets.remove(operation_id) } else { None };
@@ -827,12 +1009,6 @@ impl ConnectionApi {
             target.profile
         });
         if accepted {
-            if let Some(profile_id) = typed_profile_id.as_ref().filter(|_| !pending) {
-                let _ = self
-                    .agent
-                    .execute("vpn", "disconnect", serde_json::json!({"id": profile_id.as_str()}))
-                    .await;
-            }
             let _ = self.publisher.publish_new().await;
         }
 
@@ -841,5 +1017,106 @@ impl ConnectionApi {
             accepted,
             typed_profile_id,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vpn_target(link: &str, profile: &str) -> Target {
+        let (cancel, _) = tokio::sync::oneshot::channel();
+        Target {
+            link: link.to_owned(),
+            profile: Some(ProfileId::new(profile.to_owned()).unwrap()),
+            registration: None,
+            cancel: Some(cancel),
+            wifi: None,
+            wifi_settle: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnect_cleanup_keeps_a_fresh_target_for_the_same_link() {
+        let registry = Registry::default();
+        registry
+            .targets
+            .lock()
+            .await
+            .insert("old".to_owned(), vpn_target("tun0", "old-profile"));
+        let stale = registry.vpn_targets_for_link("tun0").await;
+        registry
+            .targets
+            .lock()
+            .await
+            .insert("fresh".to_owned(), vpn_target("tun0", "fresh-profile"));
+        registry
+            .remove_stale_vpn_targets("tun0", &stale, true)
+            .await;
+        let targets = registry.targets.lock().await;
+        assert!(!targets.contains_key("old"));
+        assert!(targets.contains_key("fresh"));
+    }
+
+    #[tokio::test]
+    async fn delayed_same_token_disconnect_keeps_fresh_target_after_changed_false() {
+        let registry = Registry::default();
+        registry
+            .targets
+            .lock()
+            .await
+            .insert("old".to_owned(), vpn_target("tun0", "old-profile"));
+        let old = registry.vpn_targets_for_link("tun0").await;
+        registry.remove_stale_vpn_targets("tun0", &old, true).await;
+
+        // Another disconnect completed and a fresh connect registered a new target
+        // for the same link before the delayed same-token disconnect snapshotted.
+        registry
+            .targets
+            .lock()
+            .await
+            .insert("fresh".to_owned(), vpn_target("tun0", "fresh-profile"));
+        let delayed = registry.vpn_targets_for_link("tun0").await;
+        assert_eq!(delayed, vec!["fresh".to_owned()]);
+        registry
+            .remove_stale_vpn_targets("tun0", &delayed, false)
+            .await;
+        let targets = registry.targets.lock().await;
+        assert!(targets.contains_key("fresh"));
+    }
+
+    #[tokio::test]
+    async fn per_link_lock_is_released_when_idle() {
+        let registry = Registry::default();
+        for link in ["ghost0", "ghost1"] {
+            let guard = registry.lock_link(link).await;
+            assert_eq!(registry.link_locks.lock().unwrap().len(), 1);
+            drop(guard);
+            assert!(
+                registry.link_locks.lock().unwrap().is_empty(),
+                "released unknown link lock must not be retained"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_link_lock_serializes_users_and_cleans_up_after_waiter() {
+        let registry = Registry::default();
+        let guard = registry.lock_link("tun0").await;
+        {
+            let mut pending = Box::pin(registry.lock_link("tun0"));
+            assert!(
+                futures::poll!(&mut pending).is_pending(),
+                "a second holder must wait for the same link"
+            );
+        }
+        drop(guard);
+        let second = registry.lock_link("tun0").await;
+        assert_eq!(registry.link_locks.lock().unwrap().len(), 1);
+        drop(second);
+        assert!(
+            registry.link_locks.lock().unwrap().is_empty(),
+            "the shared link entry is removed after the last waiter"
+        );
     }
 }

@@ -126,7 +126,7 @@ async fn check_connect_sinks(harness: &Harness, marker: &leaks::Marker, id: &str
     marker.check("event journal", &serde_json::to_vec(&journal).unwrap());
     let calls = harness.agent.calls.lock().unwrap();
     marker.check("agent requests", &serde_json::to_vec(&*calls).unwrap());
-    let root = harness._state_dir.path();
+    let root = harness.state_dir.path();
     assert!(root.join("state.sqlite3").is_file());
     marker.tree(root);
     marker.tree(harness._bus._dir.path());
@@ -191,6 +191,14 @@ async fn only_committed_credentials_advance_to_provider() {
             }
             assert!(harness.agent.calls_of("vpn", "connect").is_empty());
             assert!(harness.agent.calls_of("vpn", "disconnect").is_empty());
+        }
+        if case == "cancel" {
+            profile.call_method("ConnectProfile", &("pending", case)).await.unwrap();
+            assert!(
+                gate.result.lock().unwrap().is_none(),
+                "a cancelled replay must not prepare another credential grant"
+            );
+            assert!(harness.agent.calls_of("vpn", "connect").is_empty());
         }
         assert!(secret.call::<_, _, Channel>("AuthorizeSecret", &(case, "eap_secret")).await.is_err());
         check_connect_sinks(&harness, &marker, case).await;

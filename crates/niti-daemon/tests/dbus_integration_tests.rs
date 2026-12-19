@@ -27,6 +27,10 @@ struct MockAgentProxy {
     calls: std::sync::Mutex<Vec<(String, String, String)>>,
 }
 
+fn helper_error_reply(code: &str) -> String {
+    serde_json::json!({"ok": false, "error": code, "detail": "fixture"}).to_string()
+}
+
 impl MockAgentProxy {
     fn new() -> Self {
         Self {
@@ -868,20 +872,14 @@ async fn test_cancel_exactly_one_disconnected_reason_cancelled() {
 }
 
 #[tokio::test]
-async fn test_failed_agent_does_not_commit_profile_no_false_disconnected() {
+async fn test_failed_agent_retains_unresolved_connect_without_false_disconnected() {
     let (connection, _guard) = start_private_bus().await;
 
+    let dir = private_bus::isolated_temp_dir().unwrap();
     let state = Arc::new(
-        StateManager::new(Some(
-            tempfile::tempdir()
-                .unwrap()
-                .path()
-                .to_str()
-                .unwrap()
-                .to_string(),
-        ))
-        .await
-        .unwrap(),
+        StateManager::new(Some(dir.path().to_str().unwrap().to_string()))
+            .await
+            .unwrap(),
     );
     let api = Arc::new(DaemonApi::new(state));
     let authorizer = Authorizer::mock(true);
@@ -891,20 +889,21 @@ async fn test_failed_agent_does_not_commit_profile_no_false_disconnected() {
         proxy.clone(),
     ));
 
-    // Make agent fail on connect
-    proxy.set_connect_result(Err(ApiError::ServiceUnavailable));
+    // Serialized helper refusal goes through the real helper-code mapping.
+    proxy.set_connect_result(Ok(helper_error_reply("service_unavailable")));
 
     let emitter = SignalEmitter::new(&connection, "/org/niti/v1").unwrap();
     let publisher = Arc::new(EventPublisher::new(api.clone(), emitter.clone()));
     publisher.initialize().await.unwrap();
 
+    let registry = niti_daemon::connection::Registry::default();
     let profile_api = ProfileApi {
         api: api.clone(),
         agent: agent.clone(),
         authorizer: Authorizer::mock(true),
         emitter: emitter.clone(),
         publisher: publisher.clone(),
-        cancellation_registry: niti_daemon::connection::Registry::default(),
+        cancellation_registry: registry.clone(),
     };
 
     let connection_api = ConnectionApi {
@@ -913,7 +912,7 @@ async fn test_failed_agent_does_not_commit_profile_no_false_disconnected() {
         authorizer: Authorizer::mock(true),
         milestone: "M1".to_string(),
         publisher: publisher.clone(),
-        cancellation_registry: niti_daemon::connection::Registry::default(),
+        cancellation_registry: registry.clone(),
     };
 
     connection
@@ -943,20 +942,6 @@ async fn test_failed_agent_does_not_commit_profile_no_false_disconnected() {
         .receive_signal("ConnectionStateChanged")
         .await
         .unwrap();
-
-    let collector = SignalCollector::new();
-    let collector_clone = collector.clone();
-    let listen_task = tokio::spawn(async move {
-        while let Some(signal) = stream.next().await {
-            let dict: std::collections::HashMap<String, OwnedVariant> =
-                signal.body().deserialize().unwrap();
-            collector_clone
-                .connection_state_changed
-                .lock()
-                .unwrap()
-                .push(dict);
-        }
-    });
 
     // First save a profile via core API
     let profile = make_test_profile("fail-agent-test", "Fail Agent Test");
@@ -988,48 +973,60 @@ async fn test_failed_agent_does_not_commit_profile_no_false_disconnected() {
     let _result: std::collections::HashMap<String, OwnedVariant> =
         reply.body().deserialize().unwrap();
 
-    // Wait for the lifecycle to fail and emit Disconnected signal
-    let mut got_disconnected = false;
-    for _ in 0..20 {
-        let signals = collector.connection_state_changed.lock().unwrap().clone();
-        if signals.iter().any(|s| {
-            let v: zbus::Str = s["state"].clone().try_into().unwrap();
-            v.to_string() == "Disconnected"
-        }) {
-            got_disconnected = true;
-            break;
+    let operation = OperationId::from_string("fail-agent-op".to_string());
+    tokio::time::timeout(Duration::from_secs(10), registry.wait_lifecycle_complete(&operation))
+        .await
+        .expect("failed connect lifecycle reached deterministic completion");
+    // Same-connection barrier: the reply is ordered after the lifecycle's signals.
+    let observed: String = signal_proxy
+        .call("GetConnectionState", &("fail-agent-test",))
+        .await
+        .unwrap();
+    assert_eq!(observed, "StartingProvider");
+    use futures::FutureExt;
+    let mut states = Vec::new();
+    loop {
+        match stream.next().now_or_never() {
+            Some(Some(signal)) => {
+                let dict: std::collections::HashMap<String, OwnedVariant> =
+                    signal.body().deserialize().unwrap();
+                let state: zbus::Str = dict["state"].clone().try_into().unwrap();
+                states.push(state.to_string());
+            }
+            Some(None) | None => break,
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(
-        got_disconnected,
-        "Expected Disconnected signal when agent fails"
-    );
+    assert_eq!(states, ["Validating", "PreparingCredentials", "StartingProvider"]);
 
     publisher.publish_new().await.unwrap();
-
-    // Check: Disconnected should have reason=failed (not cancelled)
-    let signals = collector.connection_state_changed.lock().unwrap().clone();
-    let disconnected_signals: Vec<_> = signals
-        .iter()
-        .filter(|s| {
-            let v: zbus::Str = s["state"].clone().try_into().unwrap();
-            v.to_string() == "Disconnected"
-        })
-        .collect();
-
-    assert_eq!(
-        disconnected_signals.len(),
-        1,
-        "Should have exactly one Disconnected signal"
+    assert!(
+        proxy_obj
+            .call_method(
+                "ConnectProfile",
+                &("fail-agent-test".to_string(), "fail-agent-fresh".to_string()),
+            )
+            .await
+            .is_err(),
+        "unresolved failure must exclude a fresh connect"
     );
-    let get_str = |s: &std::collections::HashMap<String, OwnedVariant>, key: &str| -> String {
-        let v: zbus::Str = s[key].clone().try_into().unwrap();
-        v.to_string()
-    };
-    assert_eq!(get_str(disconnected_signals[0], "reason"), "failed");
-
-    listen_task.abort();
+    assert_eq!(
+        api.get_connection_state("fail-agent-test").await.unwrap(),
+        niti_core::ConnectionState::StartingProvider
+    );
+    let db = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+    let (status, error, payload): (String, Option<String>, String) = db
+        .query_row(
+            "SELECT status, error, payload FROM operations WHERE id = 'fail-agent-op'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(status, "running");
+    assert_eq!(error.as_deref(), Some("cleanup_pending"));
+    let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(payload["dispatch"], "possibly_dispatched");
+    assert_eq!(payload["profile_id"], "fail-agent-test");
+    assert!(payload.get("cancellation").is_none());
 }
 
 #[tokio::test]
