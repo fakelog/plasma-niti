@@ -22,7 +22,10 @@ async fn wifi_secret_is_bound_to_the_selected_profile_and_provider_epoch() {
     }
     let grant = Authorization::granted();
     for case in ["foreign", "path", "system", "not-saved", "both", "security", "updated", "removed", "restart", "success"] {
-        let bound = Profile::bind(&broker, uid, UUID, "Lab").await.unwrap();
+        // Each case needs a fresh signal stream: restart emits both loss and acquisition.
+        let broker = client(&bus).await;
+        let bound = Profile::bind(&broker, uid, UUID, "Lab").await
+            .unwrap_or_else(|error| panic!("{case}: binding failed: {error:?}"));
         let (fd, _lease, channel) = UserChannel::open(
             &broker, user.unique_name().unwrap().clone(), uid, &grant, 10000,
         ).await.unwrap();
