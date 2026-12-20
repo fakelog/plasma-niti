@@ -37,11 +37,23 @@ pub struct Instance {
     token: Arc<()>,
 }
 
+/// Snapshot of a verified provider binding. It is invalidated by any registry
+/// mutation for that provider, including revocation and same-ID re-registration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderVerification {
+    pub provider_id: String,
+    pub epoch: u64,
+    pub identity: String,
+    pub kind: String,
+    pub operation: String,
+}
+
 struct Entry {
     identity: String,
     routes: Capabilities,
     token: Option<Arc<()>>,
     revision: Option<u64>,
+    epoch: u64,
     snapshot: ProviderSnapshot,
 }
 
@@ -76,6 +88,17 @@ impl ProviderRegistry {
         self.entries.lock().map_err(|_| ApiError::ServiceUnavailable)
     }
 
+    fn next_epoch() -> Result<u64> {
+        // A replacement registry can share the same StateManager. Its SQLite
+        // epochs must not alias earlier bindings before restart invalidation.
+        static LAST_EPOCH: Mutex<i64> = Mutex::new(0);
+        let mut epoch = LAST_EPOCH
+            .lock()
+            .map_err(|_| ApiError::ServiceUnavailable)?;
+        *epoch = epoch.checked_add(1).ok_or(ApiError::Failed)?;
+        Ok(*epoch as u64)
+    }
+
     pub fn subscribe(&self) -> Result<mpsc::UnboundedReceiver<(String, ProviderChange)>> {
         let (tx, rx) = mpsc::unbounded_channel();
         self.publisher.set(tx).map_err(|_| ApiError::Conflict)?;
@@ -91,6 +114,84 @@ impl ProviderRegistry {
 
     pub fn snapshot(&self) -> Result<BTreeMap<String, ProviderSnapshot>> {
         Ok(self.entries()?.iter().map(|(id, e)| (id.clone(), e.snapshot.clone())).collect())
+    }
+
+    /// Verify that the provider is registered with its trusted backend
+    /// identity, has a bound instance and is ready for observation.
+    pub fn verify_ready(&self, id: &str, expected_identity: &str) -> Result<ProviderVerification> {
+        let entries = self.entries()?;
+        let entry = entries.get(id).ok_or(ApiError::NotFound)?;
+        if entry.identity != expected_identity {
+            return Err(ApiError::AuthRequired);
+        }
+        if entry.token.is_none() || !entry.snapshot.available {
+            return Err(ApiError::ServiceUnavailable);
+        }
+        Ok(ProviderVerification {
+            provider_id: id.to_owned(),
+            epoch: entry.epoch,
+            identity: entry.identity.clone(),
+            kind: String::new(),
+            operation: String::new(),
+        })
+    }
+
+    /// Verify a bound provider's specifically implemented route and operation.
+    pub fn verify_operation(
+        &self,
+        id: &str,
+        expected_identity: &str,
+        kind: &str,
+        operation: &str,
+    ) -> Result<ProviderVerification> {
+        let entries = self.entries()?;
+        let entry = entries.get(id).ok_or(ApiError::NotFound)?;
+        if entry.identity != expected_identity {
+            return Err(ApiError::AuthRequired);
+        }
+        if entry.token.is_none() || !entry.snapshot.available {
+            return Err(ApiError::ServiceUnavailable);
+        }
+        let implemented = entry
+            .snapshot
+            .implemented
+            .get(kind)
+            .ok_or(ApiError::ServiceUnavailable)?;
+        if !implemented.operations.contains(operation) {
+            return Err(ApiError::ServiceUnavailable);
+        }
+        Ok(ProviderVerification {
+            provider_id: id.to_owned(),
+            epoch: entry.epoch,
+            identity: entry.identity.clone(),
+            kind: kind.to_owned(),
+            operation: operation.to_owned(),
+        })
+    }
+
+    /// True only while the exact verified provider epoch and route remain live.
+    pub fn is_current(&self, verification: &ProviderVerification) -> bool {
+        let Ok(entries) = self.entries() else {
+            return false;
+        };
+        let Some(entry) = entries.get(&verification.provider_id) else {
+            return false;
+        };
+        if entry.epoch != verification.epoch
+            || entry.identity != verification.identity
+            || entry.token.is_none()
+            || !entry.snapshot.available
+        {
+            return false;
+        }
+        if verification.kind.is_empty() && verification.operation.is_empty() {
+            return true;
+        }
+        entry
+            .snapshot
+            .implemented
+            .get(&verification.kind)
+            .is_some_and(|caps| caps.operations.contains(&verification.operation))
     }
 
     pub fn register(&self, manifest: Manifest) -> Result<()> {
@@ -118,13 +219,17 @@ impl ProviderRegistry {
             declared: manifest.declared,
             implemented: Capabilities::new(),
         };
-        entries.insert(manifest.id.clone(), Entry {
-            identity: manifest.identity,
-            routes: manifest.routes,
-            token: None,
-            revision: None,
-            snapshot: snapshot.clone(),
-        });
+        entries.insert(
+            manifest.id.clone(),
+            Entry {
+                identity: manifest.identity,
+                routes: manifest.routes,
+                token: None,
+                revision: None,
+                epoch: 0,
+                snapshot: snapshot.clone(),
+            },
+        );
         self.notify(&manifest.id, ProviderChange::Registered(snapshot));
         Ok(())
     }
@@ -173,6 +278,7 @@ impl ProviderRegistry {
                 implemented.insert(kind, caps);
             }
         }
+        entry.epoch = Self::next_epoch()?;
         entry.revision = Some(revision);
         if !entry.snapshot.available || entry.snapshot.implemented != implemented {
             entry.snapshot.available = true;
@@ -187,6 +293,7 @@ impl ProviderRegistry {
         let entry = entries.get_mut(&instance.id).ok_or(ApiError::NotFound)?;
         entry.check_instance(instance)?;
         entry.token = None;
+        entry.epoch = 0;
         if entry.snapshot.available {
             entry.snapshot.available = false;
             entry.snapshot.implemented.clear();

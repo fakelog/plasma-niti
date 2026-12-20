@@ -15,6 +15,11 @@ use tokio::time::Instant;
 
 mod diagnostics;
 pub use diagnostics::{DiagnosticEntry, VpnInitiator};
+mod network;
+pub use network::{
+    ConfiguredInterface, EthernetBackend, InterfaceClaim, InterfaceOwnership,
+    NetworkObservationOutcome, OwnershipState,
+};
 mod trust;
 pub use trust::{TrustAdmission, TrustOutcome, TrustRequest};
 mod vpn;
@@ -43,7 +48,7 @@ const DEFAULT_STATE_DIR: &str = "/var/lib/niti/state";
 const DEFAULT_DB_NAME: &str = "state.sqlite3";
 
 /// Current schema version
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum WifiRequestError {
@@ -273,6 +278,7 @@ impl StateManager {
         };
 
         manager.run_migrations().await?;
+        manager.network_invalidate_after_restart().await?;
         // B3: Reconciliation - handle running operations after process loss
         let _interrupted = manager.reconcile_running_operations().await?;
         Ok(manager)
@@ -807,6 +813,9 @@ impl StateManager {
         if version < 3 {
             Self::migration_003_vpn_domain_claims(&tx)?;
         }
+        if version < 4 {
+            Self::migration_004_network_ownership(&tx)?;
+        }
 
         // Record migration
         tx.execute(
@@ -1051,6 +1060,46 @@ impl StateManager {
                 owner_operation_id TEXT NOT NULL UNIQUE,
                 owner_link_name TEXT NOT NULL,
                 claimed_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )",
+            [],
+        )
+        .map_err(|_| ApiError::Failed)?;
+        Ok(())
+    }
+
+    /// Migration 004: durable per-interface network ownership (MED-23). The
+    /// configured and verified identities are distinct; the verified identity is
+    /// cleared on restart and each change advances the observation generation.
+    fn migration_004_network_ownership(tx: &Transaction) -> Result<()> {
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS network_interface_ownership (
+                interface TEXT PRIMARY KEY,
+                generation INTEGER NOT NULL DEFAULT 0,
+                configured_provider_id TEXT,
+                configured_backend TEXT,
+                verified_provider_id TEXT,
+                verified_backend TEXT,
+                verified_provider_epoch INTEGER,
+                service_owner TEXT,
+                link_identity TEXT,
+                state TEXT NOT NULL,
+                reason TEXT,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )",
+            [],
+        )
+        .map_err(|_| ApiError::Failed)?;
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS network_execution_claims (
+                reservation_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                interface TEXT NOT NULL UNIQUE,
+                claim_id TEXT NOT NULL UNIQUE,
+                provider_id TEXT NOT NULL,
+                backend TEXT NOT NULL,
+                observation_generation INTEGER NOT NULL,
+                provider_epoch INTEGER NOT NULL,
+                operation TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )",
             [],
         )
@@ -1705,7 +1754,8 @@ impl StateManager {
             )
             .optional()
             .map_err(|_| ApiError::Failed)?;
-        if existing_kind.as_deref() == Some("wifi") {
+        if existing_kind.as_deref() == Some("wifi") || network::has_execution_claim(&tx, link_name)?
+        {
             return Err(ApiError::Conflict);
         }
 
@@ -1874,6 +1924,9 @@ impl StateManager {
         let replay = Self::wifi_replay(tx, link_name, operation_id, Some(ssid))?;
         let link = Self::wifi_link(tx, link_name, true)?;
         if !replay {
+            if network::has_execution_claim(tx, link_name)? {
+                return Err(WifiRequestError::Conflict(None));
+            }
             Self::check_wifi_idle(tx, link_name, link.state)?;
             if link.state == ConnectionState::Disconnected {
                 return Ok(None);
@@ -3642,6 +3695,7 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    mod network_ownership;
     mod profile_admission;
     mod trust_journal;
     mod vpn_cancellation;

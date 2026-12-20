@@ -40,6 +40,7 @@ flowchart TD
   Q -->|"Переходные операции"| D["backend.py"]
   T["Sfera TrustPanel (SetTrust)"] --> N
   D -->|"Сетевые операции"| F["NetworkManager или networkd с iwd / wpa_supplicant"]
+  N -->|"Наблюдение Ethernet по D-Bus, без записи"| F
   D -->|"pkexec и JSON через stdin"| E["niti-helper"]
 ```
 
@@ -80,6 +81,14 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
 
 ### 2.1.2. niti-daemon: непривилегированный, `org.niti.v1` на `/org/niti/v1`
 
+- `crates/niti-daemon/src/network.rs`: при запуске демон регистрирует
+  [встроенные наблюдатели Ethernet](PROVIDER_CONTRACTS.md#72-первый-срез-владения-ethernet-med-23-только-чтение-и-допуск)
+  и подписывается на сигналы до первого чтения `/etc/niti/providers.d/network.json`.
+  Для настроенных интерфейсов он сверяет данные NetworkManager и
+  systemd-networkd по D-Bus. Готовность наблюдателя в `GetCapabilities`
+  не означает, что служба запущена, владеет интерфейсом или доступна запись.
+  Встроенные провайдеры не объявляют операций управления. Новый публичный
+  метод и вызов системного агента для этого пути отсутствуют.
 - `crates/niti-daemon/src/lib.rs`: `WELL_KNOWN_NAME = "org.niti.v1"`,
   `OBJECT_PATH = "/org/niti/v1"`; системная шина (`Builder::system()`),
   имя запрашивается демоном; `systemd`-юнит `niti-daemon.service`
@@ -275,8 +284,14 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
 - `crates/niti-core/src/state.rs`: `StateManager` — единственный источник
   правды; БД `/var/lib/niti/state/state.sqlite3` (WAL, foreign keys),
   каталог из `NITI_STATE_DIR` (default; `StateDirectory=niti/state` в юните);
-  таблица `schema_migrations`, `SCHEMA_VERSION = 3`. В версии 3 добавлена
-  таблица `vpn_domain_claims` для резервирования VPN-контуров. Состояние
+  таблица `schema_migrations`, `SCHEMA_VERSION = 4`. В версии 3 добавлена
+  таблица `vpn_domain_claims`; в версии 4 — `network_interface_ownership`
+  (настроенный и проверенный провайдер, backend, экземпляр провайдера,
+  владелец имени D-Bus, идентификатор линка, состояние, причина и поколение)
+  и `network_execution_claims` (одно резервирование на интерфейс, привязанное
+  к экземпляру провайдера и поколению наблюдения). Перезапуск
+  сбрасывает проверенные идентичности и claims, сохраняя конфигурацию.
+  Состояние
   также включает профили (ссылки
   `cert_id`/`ca_id`, не пути к ключам и не секреты), линки/состояния
   соединений (`ConnectionState`: `Validating`/`PreparingCredentials`/
@@ -378,6 +393,10 @@ VPN-движка. При изменении профилей,
 ограничен дедлайном. Данные M1 по таймеру не читаются; Python запускается
 периодически только для переходного `vpn_status` (30 с), пока панель апплета
 или страница KCM видимы.
+
+Наблюдение Ethernet в демоне (§2.1.2, [MED-23](https://linear.app/medusium/issue/MED-23))
+не заменяет переходный Python-адаптер: клиентские операции с физическими
+интерфейсами пока выполняются по прежнему маршруту.
 
 В `niti/network.py` проверка владельца выполняется отдельно для каждого
 интерфейса по `Device.Managed` NetworkManager и `Link.AdministrativeState`
@@ -512,8 +531,9 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
 - **Нет полного переноса в демон**. Физические интерфейсы остаются за
   адаптером §4.
   У клиента M2 нет канала для сохранения пароля VPN.
-- **Нет внешней регистрации и запуска движков**: [внутренний реестр](PROVIDER_CONTRACTS.md#7-версионирование-и-реестр)
-  в поставке пуст. `Policy.*` возвращают `NotInstalled` (декларативная
+- **Нет внешней регистрации и запуска движков**: в [реестре](PROVIDER_CONTRACTS.md#7-версионирование-и-реестр)
+  штатного демона есть только встроенные наблюдатели Ethernet.
+  `Policy.*` возвращают `NotInstalled` (декларативная
   политика — целевая); `Diagnostics.GetEntries` поставляется и авторизуется
   `org.niti.v1.diagnostics.read` (13-е поставляемое действие).
 - **Границы Secret Framework**: `backend.py` отклоняет присутствие `NITI_SECRET_B64`
@@ -712,7 +732,7 @@ sequenceDiagram
 - `package/contents/ui/*.qml`, `kcm/ui/*.qml`, `package/plugin/niticlient.cpp`,
   `kcm/nitidbus.cpp` — клиенты M2 и адаптер D-Bus.
 - `package/contents/scripts/backend.py`, `niti/network.py` — оставшиеся
-  переходные операции (только VPN; обработчики `cert`/`trust` сняты, MED-12);
+  переходные операции сети и VPN (обработчики `cert`/`trust` сняты, MED-12);
   `backend.py` отклоняет присутствие `NITI_SECRET_B64` для сохранений
   Wi-Fi/VPN; пароль Wi-Fi — stdin или Secret Service.
 - `package/contents/scripts/niti/{paths,secrets}.py` — id-валидация, Secret
@@ -731,8 +751,8 @@ sequenceDiagram
   для авторизованного агентского маршрута демона.
 - `helper/PROTOCOL.md` — нормативный протокол helper (ссылка, не копия);
   внутренний контракт переходной реализации и агента (ADR 0002, 0006).
-- `crates/niti-core/src/{lib,api,state,types,error,client}.rs` — State Manager
-  (SQLite `state.sqlite3`, `schema_migrations` v3), `DaemonApi` (профили,
+- `crates/niti-core/src/{lib,api,state,state/network,providers,types,error,client}.rs` — State Manager
+  (SQLite `state.sqlite3`, `schema_migrations` v4), `DaemonApi` (профили,
   lifecycle, cancel, recovery), `AgentClient`/`SystemAgentClient`,
   `ApiError::NotInstalled`, `CommittedEvent`.
 - `crates/niti-daemon/src/{lib,api,connection,profile,events,authorization,other,agent}.rs` —

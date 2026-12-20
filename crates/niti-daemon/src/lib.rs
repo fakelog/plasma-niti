@@ -4,6 +4,7 @@ pub mod audit;
 pub mod authorization;
 pub mod connection;
 pub mod events;
+pub mod network;
 pub mod other;
 pub mod profile;
 pub mod sfera;
@@ -31,6 +32,12 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
     let state = Arc::new(StateManager::new(state_dir).await?);
     let api = Arc::new(DaemonApi::new(state));
     let connection = Builder::system().name(WELL_KNOWN_NAME).build().await?;
+    let _builtin_providers = network::register_builtin_providers(&api)?;
+    let ownership = network::EthernetOwnership::new(
+        api.clone(),
+        connection.clone(),
+        network::NetworkProviderConfig::system(),
+    );
     let authorizer = Authorizer::system(&connection).await?;
     let proxy = Arc::new(agent::SystemAgentProxy::new(&connection).await?);
     let agent: Arc<dyn niti_core::AgentClient> = Arc::new(niti_core::SystemAgentClient::new(
@@ -57,8 +64,17 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         }),
     )
     .await?;
-    std::future::pending::<()>().await;
-    Ok(())
+    let mut monitor = ownership.start_monitor().await?;
+    tokio::select! {
+        stopped = &mut monitor => stopped?,
+        result = ownership.reload_config() => {
+            if let Err(error) = result {
+                eprintln!("Ethernet ownership configuration unavailable: {error}");
+            }
+            monitor.await?;
+        }
+    }
+    Err("Ethernet ownership monitor stopped".into())
 }
 
 pub async fn serve(
