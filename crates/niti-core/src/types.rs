@@ -476,6 +476,14 @@ impl VpnObservation {
 /// AgentClient trait for daemon-to-agent async calls
 #[async_trait::async_trait]
 pub trait AgentClient: Send + Sync + 'static {
+    async fn reconfigure_ethernet(
+        &self,
+        _interface: &str,
+        _owner: &crate::ethernet::ObservedIdentity,
+    ) -> crate::error::Result<()> {
+        Err(ApiError::NotInstalled)
+    }
+
     async fn observe_vpn(
         &self,
         _profile_id: &ProfileId,

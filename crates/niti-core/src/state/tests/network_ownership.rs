@@ -98,6 +98,38 @@ async fn claim(
         .await
 }
 
+fn transfer_caps() -> crate::providers::Capabilities {
+    let mut caps = crate::providers::LinkCapabilities::default();
+    caps.operations.insert("connect".into());
+    [("ether".to_owned(), caps)].into()
+}
+
+fn register_transfer_provider(
+    manager: &StateManager,
+    backend: EthernetBackend,
+) -> (crate::providers::Instance, u64) {
+    use crate::providers::{Manifest, PROVIDER_CONTRACT};
+
+    let id = backend.as_str();
+    let identity = backend.builtin_identity();
+    let caps = transfer_caps();
+    let registry = manager.providers.as_ref();
+    registry
+        .register(Manifest {
+            id: id.to_owned(),
+            identity: identity.to_owned(),
+            contract: PROVIDER_CONTRACT.to_owned(),
+            minors: [0].into(),
+            declared: caps.clone(),
+            routes: caps.clone(),
+        })
+        .unwrap();
+    let instance = registry.bind(id, identity).unwrap();
+    registry.update(&instance, 0, 1, caps).unwrap();
+    let epoch = registry.verify_ready(id, identity).unwrap().epoch;
+    (instance, epoch)
+}
+
 #[tokio::test]
 async fn configured_replacement_is_atomic_and_invalidates_only_changed_interfaces() {
     let (manager, _dir) = manager_with_config(&[
@@ -747,13 +779,25 @@ async fn ethernet_claim_blocks_competing_link_admission_only_until_release() {
     ));
     assert!(manager.operation_record(&wifi).await.unwrap().is_none());
     assert!(manager.operation_record(&vpn).await.unwrap().is_none());
+    let first_write = manager.begin_network_execution(&first).await.unwrap();
+    let second_write = manager.begin_network_execution(&live).await.unwrap();
     assert!(manager.release_network_claim(&first).await.unwrap());
+    assert!(matches!(
+        manager.start_wifi_connect("eth0", "Cafe", &wifi).await,
+        Err(ApiError::Conflict)
+    ));
+    drop(first_write);
     manager
         .start_wifi_connect("eth0", "Cafe", &wifi)
         .await
         .unwrap();
     assert_eq!(manager.validate_network_claim(&live).await.unwrap(), live);
     assert!(manager.release_network_claim(&live).await.unwrap());
+    assert!(matches!(
+        manager.start_connect("eth1", &profile, &vpn).await,
+        Err(ApiError::Conflict)
+    ));
+    drop(second_write);
     manager.start_connect("eth1", &profile, &vpn).await.unwrap();
 }
 
@@ -984,5 +1028,351 @@ async fn claim_requires_exact_provider_epoch_and_pending_observation_keeps_other
     assert_eq!(
         manager.validate_network_claim(&claim).await,
         Err(ApiError::NotFound)
+    );
+}
+
+#[tokio::test]
+async fn exclusive_write_fence_survives_sql_deletion_until_guard_drops() {
+    let backend = EthernetBackend::NetworkManager;
+    let (manager, _dir) = manager_with_config(&[config("eth0", "nm", backend)]).await;
+    let owner = verify(&manager, "eth0", "nm", backend, ":1.10", "nm:/Devices/1").await;
+    let claim = claim(&manager, &owner, "inflight").await.unwrap();
+
+    let (left, right) = tokio::join!(
+        manager.begin_network_execution(&claim),
+        manager.begin_network_execution(&claim)
+    );
+    let fence = match (left, right) {
+        (Ok(fence), Err(ApiError::Conflict)) | (Err(ApiError::Conflict), Ok(fence)) => fence,
+        _ => panic!("expected exactly one live write fence"),
+    };
+    assert_eq!(fence.interface(), "eth0");
+    assert_eq!(fence.observation_generation(), owner.generation);
+    assert_eq!(
+        manager.begin_network_execution(&claim).await.unwrap_err(),
+        ApiError::Conflict
+    );
+    assert_eq!(
+        manager.begin_network_observation("eth0").await,
+        Err(ApiError::Conflict)
+    );
+
+    {
+        let conn = manager.conn.lock().await;
+        conn.execute("DELETE FROM network_execution_claims", [])
+            .unwrap();
+    }
+    assert_eq!(
+        manager.validate_network_claim(&claim).await,
+        Err(ApiError::NotFound)
+    );
+    assert!(!manager.release_network_claim(&claim).await.unwrap());
+    assert_eq!(
+        manager.begin_network_execution(&claim).await.unwrap_err(),
+        ApiError::NotFound
+    );
+    assert_eq!(
+        self::claim(&manager, &owner, "replacement").await,
+        Err(ApiError::Conflict)
+    );
+
+    drop(fence);
+    let replacement = self::claim(&manager, &owner, "replacement").await.unwrap();
+    assert_eq!(
+        manager.validate_network_claim(&replacement).await.unwrap(),
+        replacement
+    );
+    assert!(!manager.release_network_claim(&claim).await.unwrap());
+    assert_eq!(
+        manager.validate_network_claim(&replacement).await.unwrap(),
+        replacement
+    );
+    let next_fence = manager.begin_network_execution(&replacement).await.unwrap();
+    assert_eq!(next_fence.interface(), "eth0");
+}
+
+#[tokio::test]
+async fn invalidation_during_execution_keeps_write_fence_held() {
+    let backend = EthernetBackend::NetworkManager;
+    let (manager, _dir) = manager_with_config(&[config("eth0", "nm", backend)]).await;
+    let owner = verify(&manager, "eth0", "nm", backend, ":1.10", "nm:/Devices/1").await;
+    let claim = claim(&manager, &owner, "inflight").await.unwrap();
+    let fence = manager.begin_network_execution(&claim).await.unwrap();
+
+    manager
+        .invalidate_network_observation_token("eth0", owner.generation, backend, "transfer")
+        .await
+        .unwrap();
+    let invalidated = manager.interface_ownership("eth0").await.unwrap();
+    assert_eq!(invalidated.state, OwnershipState::Invalidated);
+    assert_eq!(invalidated.generation, owner.generation + 1);
+    assert_eq!(
+        invalidated.configured_provider_id,
+        owner.configured_provider_id
+    );
+    assert_eq!(invalidated.verified_provider_id, None);
+    assert_eq!(
+        manager.validate_network_claim(&claim).await,
+        Err(ApiError::NotFound)
+    );
+    assert!(!manager.release_network_claim(&claim).await.unwrap());
+    assert_eq!(
+        manager.begin_network_execution(&claim).await.unwrap_err(),
+        ApiError::NotFound
+    );
+    assert_eq!(
+        manager.begin_network_observation("eth0").await,
+        Err(ApiError::Conflict)
+    );
+
+    drop(fence);
+    let refreshed = verify(&manager, "eth0", "nm", backend, ":1.11", "nm:/Devices/1").await;
+    assert_eq!(refreshed.generation, invalidated.generation + 1);
+    let next_claim = self::claim(&manager, &refreshed, "after").await.unwrap();
+    let next_fence = manager.begin_network_execution(&next_claim).await.unwrap();
+    assert_eq!(next_fence.interface(), "eth0");
+}
+
+#[tokio::test]
+async fn transfer_commit_is_atomic_under_fence_and_requires_current_epoch() {
+    let source_backend = EthernetBackend::NetworkManager;
+    let target_backend = EthernetBackend::Networkd;
+    let target_id = target_backend.as_str();
+    let (manager, _dir) = manager_with_config(&[
+        config("eth0", "provider-nm", source_backend),
+        config("eth1", "provider-nm", source_backend),
+    ])
+    .await;
+    let (target_instance, first_target_epoch) =
+        register_transfer_provider(&manager, target_backend);
+    let eth0 = verify(
+        &manager,
+        "eth0",
+        "provider-nm",
+        source_backend,
+        ":1.10",
+        "nm:/Devices/1",
+    )
+    .await;
+    let eth1 = verify(
+        &manager,
+        "eth1",
+        "provider-nm",
+        source_backend,
+        ":1.11",
+        "nm:/Devices/2",
+    )
+    .await;
+    let source_claim = manager
+        .claim_network_execution(
+            "eth0",
+            "transfer-source",
+            "provider-nm",
+            source_backend,
+            eth0.generation,
+            "disconnect",
+            eth0.verified_provider_epoch.unwrap(),
+        )
+        .await
+        .unwrap();
+    let peer_claim = claim(&manager, &eth1, "peer").await.unwrap();
+    let fence = manager
+        .begin_network_execution(&source_claim)
+        .await
+        .unwrap();
+    let peer_fence = manager.begin_network_execution(&peer_claim).await.unwrap();
+
+    manager
+        .invalidate_network_observation_token("eth0", eth0.generation, source_backend, "transfer")
+        .await
+        .unwrap();
+    let post = manager.interface_ownership("eth0").await.unwrap();
+    assert_eq!(post.generation, eth0.generation + 1);
+    assert_eq!(post.state, OwnershipState::Invalidated);
+
+    assert_eq!(
+        manager
+            .commit_network_transfer(
+                &fence,
+                eth0.generation,
+                verified_outcome(
+                    target_id,
+                    target_backend,
+                    first_target_epoch,
+                    ":1.20",
+                    "netd:2:/link/_32",
+                ),
+            )
+            .await,
+        Err(ApiError::Conflict)
+    );
+    assert_eq!(manager.interface_ownership("eth0").await.unwrap(), post);
+
+    manager
+        .providers
+        .update(&target_instance, 0, 2, transfer_caps())
+        .unwrap();
+    assert_eq!(
+        manager
+            .commit_network_transfer(
+                &fence,
+                post.generation,
+                verified_outcome(
+                    target_id,
+                    target_backend,
+                    first_target_epoch,
+                    ":1.20",
+                    "netd:2:/link/_32",
+                ),
+            )
+            .await,
+        Err(ApiError::Conflict)
+    );
+    assert_eq!(manager.interface_ownership("eth0").await.unwrap(), post);
+
+    let current_epoch = manager
+        .providers
+        .verify_ready(target_id, target_backend.builtin_identity())
+        .unwrap()
+        .epoch;
+    assert_ne!(current_epoch, first_target_epoch);
+    let updated = manager
+        .commit_network_transfer(
+            &fence,
+            post.generation,
+            verified_outcome(
+                target_id,
+                target_backend,
+                current_epoch,
+                ":1.20",
+                "netd:2:/link/_32",
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.generation, post.generation);
+    assert_eq!(updated.configured_provider_id.as_deref(), Some(target_id));
+    assert_eq!(updated.configured_backend, Some(target_backend));
+    assert_eq!(updated.verified_provider_id.as_deref(), Some(target_id));
+    assert_eq!(updated.verified_backend, Some(target_backend));
+    assert_eq!(updated.verified_provider_epoch, Some(current_epoch));
+    assert_eq!(updated.service_owner.as_deref(), Some(":1.20"));
+    assert_eq!(updated.link_identity.as_deref(), Some("netd:2:/link/_32"));
+    assert_eq!(updated.state, OwnershipState::Verified);
+    assert_eq!(updated.reason, None);
+
+    assert_eq!(manager.interface_ownership("eth1").await.unwrap(), eth1);
+    assert_eq!(
+        manager.validate_network_claim(&peer_claim).await.unwrap(),
+        peer_claim
+    );
+    assert_eq!(
+        manager.validate_network_claim(&source_claim).await,
+        Err(ApiError::NotFound)
+    );
+    assert!(!manager.release_network_claim(&source_claim).await.unwrap());
+    assert_eq!(
+        manager
+            .claim_network_execution(
+                "eth0",
+                "while-fenced",
+                target_id,
+                target_backend,
+                updated.generation,
+                "connect",
+                current_epoch,
+            )
+            .await,
+        Err(ApiError::Conflict)
+    );
+
+    drop(fence);
+    assert_eq!(
+        manager.begin_network_observation("eth1").await,
+        Err(ApiError::Conflict)
+    );
+    drop(peer_fence);
+    let next_claim = manager
+        .claim_network_execution(
+            "eth0",
+            "after-transfer",
+            target_id,
+            target_backend,
+            updated.generation,
+            "connect",
+            current_epoch,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        manager.validate_network_claim(&next_claim).await.unwrap(),
+        next_claim
+    );
+    let next_fence = manager.begin_network_execution(&next_claim).await.unwrap();
+    assert_eq!(next_fence.interface(), "eth0");
+}
+
+#[tokio::test]
+async fn transfer_commit_requires_unchanged_configured_assignment_and_verified_outcome() {
+    let source_backend = EthernetBackend::NetworkManager;
+    let target_backend = EthernetBackend::Networkd;
+    let target_id = target_backend.as_str();
+    let (manager, _dir) =
+        manager_with_config(&[config("eth0", "provider-nm", source_backend)]).await;
+    let (_, target_epoch) = register_transfer_provider(&manager, target_backend);
+    let owner = verify(
+        &manager,
+        "eth0",
+        "provider-nm",
+        source_backend,
+        ":1.10",
+        "nm:/Devices/1",
+    )
+    .await;
+    let claim = claim(&manager, &owner, "inflight").await.unwrap();
+    let fence = manager.begin_network_execution(&claim).await.unwrap();
+
+    assert_eq!(
+        manager
+            .commit_network_transfer(
+                &fence,
+                owner.generation,
+                NetworkObservationOutcome::Unresolved,
+            )
+            .await,
+        Err(ApiError::InvalidArg)
+    );
+    let (rows, observe) = manager
+        .replace_configured_interfaces_tracking(&[config("eth0", target_id, target_backend)])
+        .await
+        .unwrap();
+    assert_eq!(observe, ["eth0"]);
+    let changed = rows.iter().find(|row| row.interface == "eth0").unwrap();
+    assert_eq!(changed.generation, owner.generation + 1);
+    assert_eq!(changed.configured_provider_id.as_deref(), Some(target_id));
+    assert_eq!(
+        manager
+            .commit_network_transfer(
+                &fence,
+                changed.generation,
+                verified_outcome(
+                    target_id,
+                    target_backend,
+                    target_epoch,
+                    ":1.20",
+                    "netd:2:/link/_32",
+                ),
+            )
+            .await,
+        Err(ApiError::Conflict)
+    );
+    assert_eq!(
+        manager
+            .interface_ownership("eth0")
+            .await
+            .unwrap()
+            .configured_provider_id
+            .as_deref(),
+        Some(target_id)
     );
 }

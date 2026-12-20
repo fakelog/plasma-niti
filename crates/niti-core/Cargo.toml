@@ -9,6 +9,7 @@ license.workspace = true
 vpn-domain-fixture = []
 
 [dependencies]
+libc = "0.2"
 niti-helper = { path = "../../helper" }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde.workspace = true

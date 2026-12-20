@@ -25,6 +25,8 @@ use niti_daemon::{
 use tokio::{sync::oneshot, time::timeout};
 use zbus::{interface, message::Type, Connection, MatchRule, MessageStream, OwnedObjectPath};
 
+#[path = "network_ownership/execution.rs"]
+mod execution;
 #[path = "common/private_bus.rs"]
 mod private_bus;
 #[path = "common/profile.rs"]
@@ -719,7 +721,7 @@ async fn ethernet_observation_preserves_same_named_wifi_and_vpn_links() {
 }
 
 #[tokio::test]
-async fn builtins_verify_both_interfaces_without_advertising_operations() {
+async fn builtins_verify_both_interfaces_and_only_advertise_reconfigure() {
     let fixture = Fixture::pair().await;
     let _builtins = register_builtin_providers(&fixture.api).unwrap();
     let snapshot = fixture.ownership.reload_config().await.unwrap();
@@ -755,8 +757,12 @@ async fn builtins_verify_both_interfaces_without_advertising_operations() {
             row.service_owner.as_deref(),
             Some(service.unique_name().unwrap().as_str())
         );
-        assert!(providers[id].declared["ether"].operations.is_empty());
-        assert!(providers[id].implemented.is_empty());
+        assert_eq!(
+            providers[id].declared["ether"].operations,
+            ["reconfigure".to_owned()].into()
+        );
+        assert_eq!(providers[id].implemented, providers[id].declared);
+        assert!(providers[id].implemented["ether"].lifecycle.is_empty());
         assert_eq!(
             fixture
                 .admit(interface, backend, interface)
@@ -1012,6 +1018,36 @@ async fn monitor_ignores_foreign_signals_and_revokes_only_the_changed_device() {
         ApiError::Conflict
     );
     assert_eq!(fixture.claim(&claim).await.unwrap_err(), ApiError::NotFound);
+    monitor.abort();
+    assert!(monitor.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn networkd_configuring_suspends_then_reconfirms_the_same_owner() {
+    let fixture = Fixture::pair().await;
+    fixture.configure(serde_json::json!([
+        {"interface": "eth1", "provider_id": "networkd", "backend": "networkd"}
+    ]));
+    let _providers = register_builtin_providers(&fixture.api).unwrap();
+    let proxy = fixture.public_api().await;
+    let mut events = proxy.receive_signal("OwnershipChanged").await.unwrap();
+    let monitor = fixture.ownership.start_monitor().await.unwrap();
+    fixture.ownership.reload_config().await.unwrap();
+    expect_owner(&mut events, "eth1", Some("networkd")).await;
+    let before = fixture.row("eth1").await;
+
+    fixture.netd.replace(22, "eth1", NETD_LINK, "configuring");
+    property_changed(
+        &fixture.netd_conn,
+        NETD_LINK,
+        "org.freedesktop.network1.Link",
+        "AdministrativeState",
+    )
+    .await;
+    expect_owner(&mut events, "eth1", None).await;
+    expect_owner(&mut events, "eth1", Some("networkd")).await;
+    assert_eq!(public_owners(&proxy).await["eth1"], "networkd");
+    assert_eq!(fixture.row("eth1").await, before);
     monitor.abort();
     assert!(monitor.await.unwrap_err().is_cancelled());
 }

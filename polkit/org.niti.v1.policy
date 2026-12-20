@@ -53,6 +53,20 @@
     <annotate key="org.freedesktop.policykit.owner">unix-user:niti</annotate>
   </action>
 
+  <action id="org.niti.v1.connection.reconfigure">
+    <description>Reapply Ethernet configuration</description>
+    <description xml:lang="ru">Повторное применение конфигурации Ethernet</description>
+    <message>Authentication is required to reapply Ethernet configuration</message>
+    <message xml:lang="ru">Требуется авторизация для повторного применения конфигурации Ethernet</message>
+    <icon_name>view-refresh</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:niti</annotate>
+  </action>
+
   <action id="org.niti.v1.profile.save">
     <description>Create or change a network profile</description>
     <description xml:lang="ru">Создание или изменение сетевого профиля</description>

@@ -1,9 +1,9 @@
 //! Privileged half of the M1 privilege boundary (ADR 0004).
 //!
 //! The agent performs the network/system operations the unprivileged daemon
-//! cannot. Both `org.niti.SystemAgent1.Execute` (helper handlers) and
-//! `ObserveVpn` (admin-mapped VPN observation) require the daemon:
-//! the caller's UID, read from the bus with
+//! cannot. `org.niti.SystemAgent1.Execute` (helper handlers), `ObserveVpn`
+//! (admin-mapped VPN observation), and `ReconfigureEthernet` require the
+//! daemon: the caller's UID, read from the bus with
 //! `org.freedesktop.DBus.GetConnectionUnixUser`, must equal the configured
 //! daemon UID. Everything else is denied by default.
 //!
@@ -20,6 +20,7 @@ pub use service::{
     denied, reply_json, run, SystemAgentService, INTERFACE_NAME, OBJECT_PATH, WELL_KNOWN_NAME,
 };
 
+mod ethernet;
 pub mod service;
 mod vici;
 

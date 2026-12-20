@@ -1,6 +1,7 @@
 pub mod api;
 pub mod client;
 pub mod error;
+pub mod ethernet;
 pub mod profile_migration;
 pub mod providers;
 pub mod state;

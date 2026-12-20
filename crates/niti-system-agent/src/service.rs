@@ -15,6 +15,7 @@ pub use niti_core::{
 pub struct SystemAgentService {
     daemon_uid: u32,
     pub(crate) observer: crate::vici::Observer,
+    pub(crate) ethernet: crate::ethernet::Ethernet,
 }
 
 impl SystemAgentService {
@@ -22,6 +23,7 @@ impl SystemAgentService {
         Self {
             daemon_uid,
             observer: crate::vici::Observer::system(),
+            ethernet: crate::ethernet::Ethernet::system(),
         }
     }
 
@@ -105,6 +107,28 @@ impl SystemAgentService {
         match self.observer.observe(profile_id, observer_uid).await {
             Ok(state) => state.as_str().to_owned(),
             Err(error) => error.to_string(),
+        }
+    }
+
+    async fn reconfigure_ethernet(
+        &self,
+        interface: &str,
+        backend: &str,
+        service_owner: &str,
+        link_identity: &str,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> String {
+        if !self.is_authorized(connection, &header).await {
+            return niti_core::ApiError::AuthRequired.code().to_owned();
+        }
+        match self
+            .ethernet
+            .reconfigure(connection, interface, backend, service_owner, link_identity)
+            .await
+        {
+            Ok(()) => "Ok".to_owned(),
+            Err(error) => error.code().to_owned(),
         }
     }
 

@@ -159,15 +159,7 @@ impl ProviderRegistry {
         });
     }
 
-    pub(crate) fn commit_ownership(
-        &self,
-        rows: Vec<InterfaceOwnership>,
-        commit: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
-        // Serialize the SQLite commit and its delta with provider epoch changes.
-        let mut state = self.lock()?;
-        let next = state.visible(rows);
-        commit()?;
+    fn finish_ownership_commit(&self, state: &mut RegistryState, next: BTreeMap<String, String>) {
         for name in state.owners.keys() {
             if !next.contains_key(name) {
                 self.notify_owner(name, None);
@@ -179,6 +171,36 @@ impl ProviderRegistry {
             }
         }
         state.owners = next;
+    }
+
+    pub(crate) fn commit_ownership(
+        &self,
+        rows: Vec<InterfaceOwnership>,
+        commit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        // Serialize the SQLite commit and its delta with provider epoch changes.
+        let mut state = self.lock()?;
+        let next = state.visible(rows);
+        commit()?;
+        self.finish_ownership_commit(&mut state, next);
+        Ok(())
+    }
+
+    pub(crate) fn commit_ownership_verified(
+        &self,
+        verification: &ProviderVerification,
+        rows: Vec<InterfaceOwnership>,
+        commit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        // Re-check the exact target epoch while holding the registry lock
+        // through the SQLite commit and its ordered ownership notification.
+        let mut state = self.lock()?;
+        if !Self::entry_is_current(&state, verification) {
+            return Err(ApiError::Conflict);
+        }
+        let next = state.visible(rows);
+        commit()?;
+        self.finish_ownership_commit(&mut state, next);
         Ok(())
     }
 
@@ -263,11 +285,7 @@ impl ProviderRegistry {
         })
     }
 
-    /// True only while the exact verified provider epoch and route remain live.
-    pub fn is_current(&self, verification: &ProviderVerification) -> bool {
-        let Ok(state) = self.lock() else {
-            return false;
-        };
+    fn entry_is_current(state: &RegistryState, verification: &ProviderVerification) -> bool {
         let Some(entry) = state.entries.get(&verification.provider_id) else {
             return false;
         };
@@ -286,6 +304,13 @@ impl ProviderRegistry {
             .implemented
             .get(&verification.kind)
             .is_some_and(|caps| caps.operations.contains(&verification.operation))
+    }
+
+    /// True only while the exact verified provider epoch and route remain live.
+    pub fn is_current(&self, verification: &ProviderVerification) -> bool {
+        self.lock()
+            .map(|state| Self::entry_is_current(&state, verification))
+            .unwrap_or(false)
     }
 
     pub fn register(&self, manifest: Manifest) -> Result<()> {

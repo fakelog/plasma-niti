@@ -18,7 +18,7 @@ pub use diagnostics::{DiagnosticEntry, VpnInitiator};
 mod network;
 pub use network::{
     ConfiguredInterface, EthernetBackend, InterfaceClaim, InterfaceOwnership,
-    NetworkObservationOutcome, OwnershipState,
+    NetworkObservationOutcome, NetworkWriteFence, OwnershipState,
 };
 mod trust;
 pub use trust::{TrustAdmission, TrustOutcome, TrustRequest};
@@ -221,6 +221,7 @@ pub struct StateManager {
     epoch: Instant,
     // Trusted profile-to-domain bindings; empty in production until an authoritative mapping exists.
     vpn_domains: Arc<HashMap<String, String>>,
+    network_write_fences: Arc<std::sync::Mutex<network::NetworkWriteFenceState>>,
 }
 
 impl StateManager {
@@ -277,6 +278,7 @@ impl StateManager {
             state_dir,
             epoch: Instant::now(),
             vpn_domains: Arc::new(vpn_domains),
+            network_write_fences: Arc::default(),
         };
 
         manager.run_migrations().await?;
@@ -1756,7 +1758,9 @@ impl StateManager {
             )
             .optional()
             .map_err(|_| ApiError::Failed)?;
-        if existing_kind.as_deref() == Some("wifi") || network::has_execution_claim(&tx, link_name)?
+        if existing_kind.as_deref() == Some("wifi")
+            || self.has_active_write_fence(link_name)?
+            || network::has_execution_claim(&tx, link_name)?
         {
             return Err(ApiError::Conflict);
         }
@@ -1903,15 +1907,15 @@ impl StateManager {
         let mut conn = self.conn.lock().await;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| ApiError::Failed)?;
-        let result = Self::wifi_connect_admission(
-            &tx, link_name, ssid, operation_id, Some(deadline), &now,
-        )?;
+        let result =
+            self.wifi_connect_admission(&tx, link_name, ssid, operation_id, Some(deadline), &now)?;
         check_deadline(Some(deadline), now())?;
         tx.commit().map_err(|_| ApiError::Failed)?;
         Ok(result)
     }
 
     fn wifi_connect_admission(
+        &self,
         tx: &Transaction<'_>,
         link_name: &str,
         ssid: &str,
@@ -1926,7 +1930,9 @@ impl StateManager {
         let replay = Self::wifi_replay(tx, link_name, operation_id, Some(ssid))?;
         let link = Self::wifi_link(tx, link_name, true)?;
         if !replay {
-            if network::has_execution_claim(tx, link_name)? {
+            if self.has_active_write_fence(link_name)?
+                || network::has_execution_claim(tx, link_name)?
+            {
                 return Err(WifiRequestError::Conflict(None));
             }
             Self::check_wifi_idle(tx, link_name, link.state)?;
@@ -1983,9 +1989,9 @@ impl StateManager {
         if Self::operation_is_pruned(&tx, operation_id)? {
             return Err(WifiRequestError::Conflict(Some(operation_id.clone())));
         }
-        if let Some(result) = Self::wifi_connect_admission(
-            &tx, link_name, ssid, operation_id, deadline, Instant::now,
-        )? {
+        if let Some(result) =
+            self.wifi_connect_admission(&tx, link_name, ssid, operation_id, deadline, Instant::now)?
+        {
             check_deadline(deadline, Instant::now())?;
             tx.commit().map_err(|_| ApiError::Failed)?;
             return Ok(result);

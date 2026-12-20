@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 const NM_BACKEND: &str = "networkmanager";
 const NETD_BACKEND: &str = "networkd";
@@ -176,6 +177,48 @@ impl InterfaceClaim {
     }
 }
 
+#[derive(Debug, Default)]
+pub(super) struct NetworkWriteFenceState {
+    active: BTreeSet<String>,
+    last_write: BTreeMap<String, i64>,
+}
+
+/// Exclusive in-flight write ownership for one Ethernet interface. It is
+/// released only by dropping this guard, never by SQL claim deletion or
+/// ownership invalidation. A stale guard cannot release a newer fence.
+#[derive(Debug)]
+pub struct NetworkWriteFence {
+    fences: Arc<std::sync::Mutex<NetworkWriteFenceState>>,
+    claim: InterfaceClaim,
+    quarantined: bool,
+}
+
+impl NetworkWriteFence {
+    /// An uncertain write or rollback requires reconciliation on daemon restart.
+    pub fn quarantine(mut self) {
+        self.quarantined = true;
+    }
+
+    pub fn interface(&self) -> &str {
+        &self.claim.interface
+    }
+
+    pub fn observation_generation(&self) -> u64 {
+        self.claim.observation_generation
+    }
+}
+
+impl Drop for NetworkWriteFence {
+    fn drop(&mut self) {
+        if self.quarantined {
+            return;
+        }
+        if let Ok(mut fences) = self.fences.lock() {
+            fences.active.remove(self.interface());
+        }
+    }
+}
+
 fn valid_text(value: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
 }
@@ -326,13 +369,166 @@ fn confirmed_interfaces(conn: &Connection) -> Result<Vec<InterfaceOwnership>> {
     Ok(rows)
 }
 
-pub(super) fn has_execution_claim(tx: &Transaction<'_>, interface: &str) -> Result<bool> {
+pub(super) fn has_execution_claim(tx: &Connection, interface: &str) -> Result<bool> {
     tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM network_execution_claims WHERE interface = ?)",
         params![interface],
         |row| row.get(0),
     )
     .map_err(|_| ApiError::Failed)
+}
+
+impl StateManager {
+    pub(super) fn has_active_write_fence(&self, interface: &str) -> Result<bool> {
+        Ok(self
+            .network_write_fences
+            .lock()
+            .map_err(|_| ApiError::ServiceUnavailable)?
+            .active
+            .contains(interface))
+    }
+
+    pub(crate) fn last_network_write(&self, interface: &str) -> Result<Option<i64>> {
+        Ok(self
+            .network_write_fences
+            .lock()
+            .map_err(|_| ApiError::ServiceUnavailable)?
+            .last_write
+            .get(interface)
+            .copied())
+    }
+
+    /// Take the single exclusive in-flight write fence for the exact claim
+    /// reservation. The fence lives in memory until its guard drops: SQL claim
+    /// deletions and ownership invalidation cannot release or replace it.
+    pub async fn begin_network_execution(
+        &self,
+        claim: &InterfaceClaim,
+    ) -> Result<NetworkWriteFence> {
+        let mut conn = self.conn.lock().await;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ApiError::Failed)?;
+        if !claim.is_reserved(&tx)? {
+            return Err(ApiError::NotFound);
+        }
+        require_verified_owner(
+            &tx,
+            &claim.interface,
+            &claim.provider_id,
+            claim.backend,
+            claim.observation_generation,
+            claim.provider_epoch,
+        )?;
+        tx.commit().map_err(|_| ApiError::Failed)?;
+        let mut fences = self
+            .network_write_fences
+            .lock()
+            .map_err(|_| ApiError::ServiceUnavailable)?;
+        if !fences.active.insert(claim.interface.clone()) {
+            return Err(ApiError::Conflict);
+        }
+        fences
+            .last_write
+            .insert(claim.interface.clone(), claim.reservation_id);
+        Ok(NetworkWriteFence {
+            fences: Arc::clone(&self.network_write_fences),
+            claim: claim.clone(),
+            quarantined: false,
+        })
+    }
+
+    /// Atomically record a successful ownership transfer under the exact live
+    /// write fence. Only this interface's configured and verified assignment
+    /// changes, and only if the old configured assignment is still present and
+    /// the row generation equals the supplied post-invalidation generation.
+    /// The target provider epoch is re-checked under the registry lock through
+    /// the SQLite commit and ordered ownership notification.
+    pub async fn commit_network_transfer(
+        &self,
+        fence: &NetworkWriteFence,
+        generation: u64,
+        outcome: NetworkObservationOutcome,
+    ) -> Result<InterfaceOwnership> {
+        let NetworkObservationOutcome::Verified {
+            provider_id,
+            backend,
+            provider_epoch,
+            service_owner,
+            link_identity,
+        } = outcome
+        else {
+            return Err(ApiError::InvalidArg);
+        };
+        let provider_epoch = i64::try_from(provider_epoch).map_err(|_| ApiError::Conflict)?;
+        if provider_epoch == 0
+            || !valid_provider_id(&provider_id)
+            || !valid_unique_owner(&service_owner)
+            || backend.link_path(&link_identity).is_none()
+        {
+            return Err(ApiError::Conflict);
+        }
+        if !Arc::ptr_eq(&self.network_write_fences, &fence.fences)
+            || backend == fence.claim.backend
+            || provider_id != backend.as_str()
+            || fence.claim.operation != "disconnect"
+            || fence.observation_generation().checked_add(1) != Some(generation)
+        {
+            return Err(ApiError::Conflict);
+        }
+        let mut conn = self.conn.lock().await;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ApiError::Failed)?;
+        let row = load_ownership(&tx, fence.interface())?.ok_or(ApiError::NotFound)?;
+        if row.generation != generation
+            || row.state != OwnershipState::Invalidated
+            || row.reason.as_deref() != Some("transfer")
+            || row.configured_provider_id.as_ref() != Some(&fence.claim.provider_id)
+            || row.configured_backend != Some(fence.claim.backend)
+        {
+            return Err(ApiError::Conflict);
+        }
+        let changed = tx
+            .execute(
+                "UPDATE network_interface_ownership
+                 SET configured_provider_id = ?, configured_backend = ?,
+                     verified_provider_id = ?, verified_backend = ?,
+                     verified_provider_epoch = ?, service_owner = ?,
+                     link_identity = ?, state = 'verified',
+                     reason = NULL, updated_at = datetime('now')
+                 WHERE interface = ? AND generation = ?",
+                params![
+                    provider_id,
+                    backend.as_str(),
+                    provider_id,
+                    backend.as_str(),
+                    provider_epoch,
+                    service_owner,
+                    link_identity,
+                    fence.interface(),
+                    generation as i64,
+                ],
+            )
+            .map_err(|_| ApiError::Failed)?;
+        if changed != 1 {
+            return Err(ApiError::Conflict);
+        }
+        let committed = load_ownership(&tx, fence.interface())?.ok_or(ApiError::Failed)?;
+        let rows = confirmed_interfaces(&tx)?;
+        let verification = crate::providers::ProviderVerification {
+            provider_id,
+            epoch: provider_epoch as u64,
+            identity: backend.builtin_identity().to_owned(),
+            kind: "ether".into(),
+            operation: "connect".into(),
+        };
+        self.providers
+            .commit_ownership_verified(&verification, rows, || {
+                tx.commit().map_err(|_| ApiError::Failed)
+            })?;
+        Ok(committed)
+    }
 }
 
 fn delete_claims(tx: &Transaction<'_>, interface: &str) -> Result<()> {
@@ -519,6 +715,9 @@ impl StateManager {
         if row.configured_provider_id.is_none() || row.configured_backend.is_none() {
             return Err(ApiError::Conflict);
         }
+        if self.has_active_write_fence(interface)? {
+            return Err(ApiError::Conflict);
+        }
         if let Some(previous) = interrupted {
             // The monitor may already have revoked this exact in-flight generation.
             let active = row.state == OwnershipState::Observing && row.generation == previous;
@@ -688,9 +887,21 @@ impl StateManager {
     /// from every affected row and blocks later refreshes until valid input is
     /// loaded again.
     pub async fn invalidate_network_configuration(&self, reason: &str) -> Result<Vec<String>> {
+        self.revoke_unmatched_assignments(&[], reason).await
+    }
+
+    pub(crate) async fn revoke_unmatched_assignments(
+        &self,
+        policy: &[ConfiguredInterface],
+        reason: &str,
+    ) -> Result<Vec<String>> {
         if !valid_reason(reason) {
             return Err(ApiError::InvalidArg);
         }
+        let desired: BTreeMap<_, _> = policy
+            .iter()
+            .map(|entry| (entry.interface.as_str(), entry.backend))
+            .collect();
         let mut conn = self.conn.lock().await;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -698,7 +909,9 @@ impl StateManager {
         let rows = load_all_ownership(&tx)?;
         let mut affected = Vec::new();
         for row in rows {
-            if row.configured_provider_id.is_none() {
+            if row.configured_provider_id.is_none()
+                || desired.get(row.interface.as_str()).copied() == row.configured_backend
+            {
                 continue;
             }
             let generation = row.generation.checked_add(1).ok_or(ApiError::Failed)?;
@@ -758,7 +971,7 @@ impl StateManager {
         reason: &str,
     ) -> Result<Vec<String>> {
         let (affected, _) = self
-            .apply_network_change(backend, Some(path), false, reason)
+            .apply_network_change(backend, Some(path), false, Some(reason))
             .await?;
         Ok(affected)
     }
@@ -777,8 +990,17 @@ impl StateManager {
             "owner_changed"
         };
         let (_, checks) = self
-            .apply_network_change(backend, path, present, reason)
+            .apply_network_change(backend, path, present, Some(reason))
             .await?;
+        Ok(checks)
+    }
+
+    pub(crate) async fn recheck_network_status(
+        &self,
+        backend: EthernetBackend,
+    ) -> Result<Vec<(InterfaceOwnership, i64)>> {
+        // A status transition may leave the device and its owner unchanged.
+        let (_, checks) = self.apply_network_change(backend, None, true, None).await?;
         Ok(checks)
     }
 
@@ -787,9 +1009,9 @@ impl StateManager {
         backend: EthernetBackend,
         path: Option<&str>,
         present: bool,
-        reason: &str,
+        reason: Option<&str>,
     ) -> Result<(Vec<String>, Vec<(InterfaceOwnership, i64)>)> {
-        if !valid_reason(reason)
+        if reason.is_some_and(|value| !valid_reason(value))
             || path.is_some_and(|path| {
                 !path.starts_with('/') || path.len() > 512 || path.chars().any(char::is_control)
             })
@@ -821,7 +1043,7 @@ impl StateManager {
                             .as_deref()
                             .and_then(|id| backend.link_path(id))
                             == path));
-            if matches {
+            if let Some(reason) = reason.filter(|_| matches) {
                 let generation = row.generation.checked_add(1).ok_or(ApiError::Failed)?;
                 update_invalidated(
                     &tx,
@@ -905,6 +1127,9 @@ impl StateManager {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| ApiError::Failed)?;
+        if self.has_active_write_fence(interface)? {
+            return Err(ApiError::Conflict);
+        }
         require_verified_owner(
             &tx,
             interface,
@@ -993,6 +1218,24 @@ impl StateManager {
             .map_err(|_| ApiError::Failed)?;
         tx.commit().map_err(|_| ApiError::Failed)?;
         Ok(changed == 1)
+    }
+
+    pub(crate) async fn network_write_candidate(
+        &self,
+        interface: &str,
+    ) -> Result<(InterfaceOwnership, Option<i64>)> {
+        if !valid_interface_name(interface) {
+            return Err(ApiError::InvalidArg);
+        }
+        let conn = self.conn.lock().await;
+        let row = load_ownership(&conn, interface)?.ok_or(ApiError::NotFound)?;
+        if self.has_active_write_fence(interface)?
+            || has_execution_claim(&conn, interface)?
+            || !confirmed(&conn, &row)?
+        {
+            return Err(ApiError::Conflict);
+        }
+        Ok((row, self.last_network_write(interface)?))
     }
 
     pub async fn interface_ownership(&self, interface: &str) -> Result<InterfaceOwnership> {

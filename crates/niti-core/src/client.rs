@@ -15,6 +15,14 @@ pub use niti_helper::{secret_field, SECRET_FIELDS};
 /// by the generated zbus proxy below; tests implement it with a stub.
 #[async_trait]
 pub trait SystemAgentProxy: Send + Sync + 'static {
+    async fn reconfigure_ethernet(
+        &self,
+        _interface: &str,
+        _owner: &crate::ethernet::ObservedIdentity,
+    ) -> Result<String> {
+        Err(ApiError::NotInstalled)
+    }
+
     async fn observe_vpn(&self, _profile_id: &str, _observer_uid: u32) -> Result<String> {
         Err(ApiError::NotInstalled)
     }
@@ -28,12 +36,47 @@ pub trait SystemAgentProxy: Send + Sync + 'static {
     default_path = "/org/niti/SystemAgent"
 )]
 pub trait SystemAgentBus {
+    fn reconfigure_ethernet(
+        &self,
+        interface: &str,
+        backend: &str,
+        service_owner: &str,
+        link_identity: &str,
+    ) -> zbus::Result<String>;
     fn observe_vpn(&self, profile_id: &str, observer_uid: u32) -> zbus::Result<String>;
     fn execute(&self, group: &str, action: &str, payload: &str) -> zbus::Result<String>;
 }
 
 #[async_trait]
 impl SystemAgentProxy for SystemAgentBusProxy<'static> {
+    async fn reconfigure_ethernet(
+        &self,
+        interface: &str,
+        owner: &crate::ethernet::ObservedIdentity,
+    ) -> Result<String> {
+        SystemAgentBusProxy::reconfigure_ethernet(
+            self,
+            interface,
+            owner.backend.as_str(),
+            &owner.service_owner,
+            &owner.link_identity,
+        )
+        .await
+        .map_err(|error| match error {
+            zbus::Error::MethodError(name, _, _)
+                if matches!(
+                    name.as_str(),
+                    "org.freedesktop.DBus.Error.ServiceUnknown"
+                        | "org.freedesktop.DBus.Error.NameHasNoOwner"
+                        | "org.freedesktop.DBus.Error.UnknownMethod"
+                ) =>
+            {
+                ApiError::NotInstalled
+            }
+            _ => ApiError::ServiceUnavailable,
+        })
+    }
+
     async fn observe_vpn(&self, profile_id: &str, observer_uid: u32) -> Result<String> {
         SystemAgentBusProxy::observe_vpn(self, profile_id, observer_uid)
             .await
@@ -65,6 +108,24 @@ impl<P: SystemAgentProxy> SystemAgentClient<P> {
 
 #[async_trait]
 impl<P: SystemAgentProxy> AgentClient for SystemAgentClient<P> {
+    async fn reconfigure_ethernet(
+        &self,
+        interface: &str,
+        owner: &crate::ethernet::ObservedIdentity,
+    ) -> Result<()> {
+        let reply = self.proxy.reconfigure_ethernet(interface, owner).await?;
+        match reply.as_str() {
+            "Ok" => Ok(()),
+            code if code == ApiError::AuthRequired.code() => Err(ApiError::AuthRequired),
+            code if code == ApiError::NotInstalled.code() => Err(ApiError::NotInstalled),
+            code if code == ApiError::InvalidArg.code() => Err(ApiError::InvalidArg),
+            code if code == ApiError::InvalidRequest.code() => Err(ApiError::InvalidRequest),
+            code if code == ApiError::Conflict.code() => Err(ApiError::Conflict),
+            code if code == ApiError::Failed.code() => Err(ApiError::Failed),
+            _ => Err(ApiError::ServiceUnavailable),
+        }
+    }
+
     async fn observe_vpn(&self, profile_id: &ProfileId, observer_uid: u32) -> Result<VpnObservation> {
         let reply = self.proxy.observe_vpn(profile_id.as_str(), observer_uid).await?;
         match reply.as_str() {

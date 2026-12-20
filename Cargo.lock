@@ -436,6 +436,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures",
+ "libc",
  "niti-helper",
  "rusqlite",
  "serde",

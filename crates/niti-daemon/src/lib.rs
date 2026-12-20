@@ -50,6 +50,13 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
     let machine: Arc<dyn Broker> = Arc::new(wifi::UnavailableMachine);
     let operations = Some(Operations::new(user, machine));
     let provider = Arc::new(wifi::nm::NetworkManager::new(connection.clone()));
+    network::register_ethernet(
+        &connection,
+        ownership.clone(),
+        agent.clone(),
+        authorizer.clone(),
+    )
+    .await?;
     register_interfaces_with_wifi(
         connection,
         api,

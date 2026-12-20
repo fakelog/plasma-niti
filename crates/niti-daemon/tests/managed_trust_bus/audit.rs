@@ -9,6 +9,7 @@ use niti_daemon::{
     authorization::Authorizer,
     connection::ConnectionApi,
     events::EventPublisher,
+    network::{register_ethernet, EthernetOwnership, NetworkProviderConfig},
     other::{
         trust::{TrustCoordinator, TrustExecutor},
         CredentialApi, DiagnosticsApi, PolicyApi, SecretApi,
@@ -170,6 +171,19 @@ impl AuditFixture {
             .map(|store| -> Arc<dyn TrustExecutor> { store });
         let registry = niti_daemon::connection::Registry::default();
 
+        register_ethernet(
+            &daemon,
+            EthernetOwnership::fixture(
+                api.clone(),
+                daemon.clone(),
+                NetworkProviderConfig::fixture(dir.path().join("providers"), 0),
+                dir.path().join("net"),
+            ),
+            agent.clone(),
+            authorizer.clone(),
+        )
+        .await
+        .unwrap();
         daemon
             .object_server()
             .at(
@@ -383,6 +397,15 @@ async fn denied_protected_methods_answer_auth_required_and_audit_one_denial_each
     fixture.expect_one(&identity, "org.niti.v1.connection.disconnect", None, None, "Denied");
     denied(&connection, "CancelOperation", &(OPERATION,)).await;
     fixture.expect_one(&identity, "org.niti.v1.connection.cancel", None, None, "Denied");
+    let ethernet = fixture.proxy("org.niti.v1.Ethernet").await;
+    denied(&ethernet, "Reconfigure", &(ABSENT_LINK, "networkd")).await;
+    fixture.expect_one(
+        &identity,
+        "org.niti.v1.connection.reconfigure",
+        None,
+        None,
+        "Denied",
+    );
 
     let saved = dictionary([
         ("profile_id", text(ABSENT_PROFILE_ID)),
