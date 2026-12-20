@@ -61,6 +61,7 @@ struct FakeState {
     faults: Vec<Fault>,
     log: Vec<ChangeLog>,
     overlap_attempted: bool,
+    pending_selector: bool,
 }
 
 fn state_for(before: &TestSnapshot, owner: Option<&str>) -> Arc<Mutex<FakeState>> {
@@ -71,6 +72,7 @@ fn state_for(before: &TestSnapshot, owner: Option<&str>) -> Arc<Mutex<FakeState>
         faults: Vec::new(),
         log: Vec::new(),
         overlap_attempted: false,
+        pending_selector: false,
     }))
 }
 
@@ -193,7 +195,35 @@ impl Platform for TestPlatform {
 
     async fn position(&self, before: &TestSnapshot) -> Result<Position, ApiError> {
         let state = self.state.lock().unwrap();
+        if state.pending_selector {
+            return Err(ApiError::Conflict);
+        }
         position_of(&state, before)
+    }
+
+    async fn selector_lag(
+        &self,
+        before: &TestSnapshot,
+        acquiring: bool,
+    ) -> Result<bool, ApiError> {
+        let state = self.state.lock().unwrap();
+        Ok(state.pending_selector && acquiring && position_of(&state, before)? == Position::Free)
+    }
+
+    async fn restore_selector(
+        &self,
+        before: &TestSnapshot,
+        selected: bool,
+        reversing: bool,
+    ) -> Result<(), ApiError> {
+        let mut state = self.state.lock().unwrap();
+        if state.pending_selector {
+            assert!(reversing);
+            assert!(!selected);
+            assert_eq!(position_of(&state, before)?, Position::Free);
+            state.pending_selector = false;
+        }
+        Ok(())
     }
 
     async fn change(
@@ -475,6 +505,32 @@ async fn lost_release_reply_quarantines_and_rolls_back_after_reopen() {
     );
     assert_settled(&journal, 1, TOKEN_A, false);
     assert_eq!(manager(&journal, &state).idle(), Ok(()));
+}
+
+#[tokio::test]
+async fn recovery_after_selector_write_requires_networkd_confirmation() {
+    let dir = state_dir();
+    let before = snapshot("networkmanager", "networkd", 1);
+    let state = state_for(&before, Some(&before.source));
+    {
+        let journal = Journal::fixture(dir.path()).unwrap();
+        fault(&state, Position::Free, Position::Target, ApiError::ServiceUnavailable, Effect::Applied);
+        assert_eq!(manager(&journal, &state).stage(1, TOKEN_A, &before).await,
+                   Err(ApiError::ServiceUnavailable));
+        assert_pending(&journal, 1, TOKEN_A, "Acquiring");
+    }
+    set_owner(&state, None);
+    state.lock().unwrap().pending_selector = true;
+    let journal = Journal::fixture(dir.path()).unwrap();
+    set_config(&state, 2);
+    assert_eq!(manager(&journal, &state).finish(1, TOKEN_A, false).await,
+               Err(ApiError::Conflict));
+    assert_pending(&journal, 1, TOKEN_A, "Acquiring");
+    set_config(&state, 1);
+    manager(&journal, &state).finish(1, TOKEN_A, false).await.unwrap();
+    assert_owner(&state, Some("networkmanager"));
+    assert_settled(&journal, 1, TOKEN_A, false);
+    assert!(!overlap_attempted(&state));
 }
 
 #[tokio::test]

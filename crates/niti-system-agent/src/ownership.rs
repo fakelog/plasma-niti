@@ -120,10 +120,17 @@ struct Host<'a> {
     config: &'a NetworkProviderConfig,
 }
 
+enum SelectorCheck {
+    Strict,
+    Written(bool),
+    Compensating,
+}
+
 impl Host<'_> {
     async fn inspect(
         &self,
         before: &Snapshot,
+        selector: SelectorCheck,
     ) -> Result<(Position, Pair, kernel::Link, OwnershipWatch), ApiError> {
         let binding = &before.binding;
         let interface = &binding.interface;
@@ -141,9 +148,23 @@ impl Host<'_> {
             {
                 return Err(ApiError::Conflict);
             }
+            let mut networkd_view = link.clone();
+            let pending = match selector {
+                SelectorCheck::Strict => false,
+                SelectorCheck::Written(value) => value == link.selected,
+                SelectorCheck::Compensating => true,
+            };
+            if pending && pair.managed != Some(EthernetBackend::NetworkManager) {
+                // Only an in-flight marker write may explain a stale networkd snapshot.
+                networkd_view.selected = pair.managed == Some(EthernetBackend::Networkd);
+            }
             for identity in [&pair.source, &pair.target] {
                 let endpoint = Endpoint::new(interface, identity)?;
-                let managed = adapter(identity.backend).observe(bus, &endpoint, &link).await?;
+                let view = match identity.backend {
+                    EthernetBackend::Networkd => &networkd_view,
+                    EthernetBackend::NetworkManager => &link,
+                };
+                let managed = adapter(identity.backend).observe(bus, &endpoint, view).await?;
                 if managed != (pair.managed == Some(identity.backend)) {
                     return Err(ApiError::Conflict);
                 }
@@ -165,6 +186,43 @@ impl Host<'_> {
         };
         Ok((position, pair, link, watch))
     }
+
+    async fn sync_networkd(
+        &self,
+        before: &Snapshot,
+        selected: bool,
+        reversing: bool,
+    ) -> Result<(), ApiError> {
+        if reversing {
+            let (_, pair, link, _) = self.inspect(before, SelectorCheck::Compensating).await?;
+            if pair.managed == Some(EthernetBackend::NetworkManager) {
+                return Err(ApiError::Conflict);
+            }
+            // networkd may have caught up since the compensation intent was persisted.
+            if link.selected != selected {
+                kernel::select(&link, selected).await?;
+            }
+        }
+        let (_, pair, link, mut watch) = self.inspect(before, SelectorCheck::Written(selected)).await?;
+        if link.selected != selected || pair.managed == Some(EthernetBackend::NetworkManager) {
+            return Err(ApiError::Conflict);
+        }
+        if !reversing && (pair.managed == Some(EthernetBackend::Networkd)) == selected {
+            return Ok(());
+        }
+        let identity = if pair.source.backend == EthernetBackend::Networkd {
+            &pair.source
+        } else {
+            &pair.target
+        };
+        let endpoint = Endpoint::new(&before.binding.interface, identity)?;
+        let proxy = tokio::select! {
+            biased;
+            _ = watch.changed() => return Err(ApiError::Conflict),
+            result = networkd::prepare_reconfigure(self.observer.bus(), &endpoint, &link) => result?,
+        };
+        proxy.call("Reconfigure", &()).await.map_err(|_| ApiError::ServiceUnavailable)
+    }
 }
 
 #[async_trait]
@@ -172,7 +230,28 @@ impl Platform for Host<'_> {
     type Snapshot = Snapshot;
 
     async fn position(&self, before: &Snapshot) -> Result<Position, ApiError> {
-        self.inspect(before).await.map(|v| v.0)
+        self.inspect(before, SelectorCheck::Strict).await.map(|v| v.0)
+    }
+
+    async fn selector_lag(&self, before: &Snapshot, acquiring: bool) -> Result<bool, ApiError> {
+        if (before.binding.source()? == EthernetBackend::Networkd) == acquiring {
+            return Ok(false);
+        }
+        let (_, pair, link, _) = self.inspect(before, SelectorCheck::Written(acquiring)).await?;
+        Ok(link.selected == acquiring && pair.managed != Some(EthernetBackend::NetworkManager)
+            && (pair.managed == Some(EthernetBackend::Networkd)) != acquiring)
+    }
+
+    async fn restore_selector(
+        &self,
+        before: &Snapshot,
+        selected: bool,
+        reversing: bool,
+    ) -> Result<(), ApiError> {
+        if (before.binding.source()? == EthernetBackend::Networkd) != selected {
+            return if reversing { Err(ApiError::Conflict) } else { Ok(()) };
+        }
+        self.sync_networkd(before, selected, reversing).await
     }
 
     async fn change(
@@ -182,7 +261,7 @@ impl Platform for Host<'_> {
         to: Position,
     ) -> Result<(), ApiError> {
         use Position::*;
-        let (position, pair, link, mut watch) = self.inspect(before).await?;
+        let (position, pair, link, mut watch) = self.inspect(before, SelectorCheck::Strict).await?;
         if position != from {
             return Err(ApiError::Conflict);
         }
@@ -197,7 +276,15 @@ impl Platform for Host<'_> {
             .await?;
         // One signal-driven settling window per step, within the synchronous RPC budget.
         tokio::time::timeout(Duration::from_secs(5), async {
+            let mut sync = identity.backend == EthernetBackend::Networkd;
             loop {
+                if sync {
+                    match self.sync_networkd(before, to != Free, false).await {
+                        Ok(()) => sync = false,
+                        Err(ApiError::Conflict) => {}
+                        Err(_) => return Err(ApiError::ServiceUnavailable),
+                    }
+                }
                 match self.position(before).await {
                     Ok(actual) if actual == to => return Ok(()),
                     Ok(actual) if actual != from => return Err(ApiError::ServiceUnavailable),

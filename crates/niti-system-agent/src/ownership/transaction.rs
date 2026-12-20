@@ -19,6 +19,8 @@ enum Phase {
     Acquired,
     UndoTarget,
     UndoSource,
+    CancelSelector,
+    RestoreSelector,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -42,6 +44,21 @@ pub(super) trait Platform: Sync {
     type Snapshot: Eq + Send + Sync + Serialize + DeserializeOwned;
 
     async fn position(&self, before: &Self::Snapshot) -> Result<Position, ApiError>;
+    async fn selector_lag(
+        &self,
+        _before: &Self::Snapshot,
+        _acquiring: bool,
+    ) -> Result<bool, ApiError> {
+        Ok(false)
+    }
+    async fn restore_selector(
+        &self,
+        _before: &Self::Snapshot,
+        _selected: bool,
+        reversing: bool,
+    ) -> Result<(), ApiError> {
+        if reversing { Err(ApiError::Conflict) } else { Ok(()) }
+    }
     async fn change(
         &self,
         before: &Self::Snapshot,
@@ -171,13 +188,31 @@ impl<P: Platform> OwnershipManager<'_, P> {
     ) -> Result<(), ApiError> {
         use Phase::*;
         use Position::*;
+        let phase = match phase {
+            Acquiring | Releasing if self.platform.selector_lag(before, phase == Acquiring).await? => {
+                let undo = if phase == Acquiring { CancelSelector } else { RestoreSelector };
+                self.pending(serial, token, before, undo)?;
+                undo
+            }
+            other => other,
+        };
+        match phase {
+            CancelSelector | UndoTarget | RestoreSelector | UndoSource => {
+                self.platform.restore_selector(
+                    before,
+                    matches!(phase, RestoreSelector | UndoSource),
+                    matches!(phase, CancelSelector | RestoreSelector),
+                ).await?;
+            }
+            _ => {}
+        }
         match (phase, self.platform.position(before).await?) {
             (Acquiring | Acquired, Target) => {
                 self.change(serial, token, before, UndoTarget, Target, Free)
                     .await?;
             }
-            (Releasing | Released | UndoTarget, Free) => {}
-            (Prepared | UndoSource, Source) => return Ok(()),
+            (Releasing | Released | UndoTarget | CancelSelector, Free) => {}
+            (Prepared | UndoSource | RestoreSelector, Source) => return Ok(()),
             // A lost reply can precede a delayed acquisition. Never enable its peer.
             _ => return Err(ApiError::Conflict),
         }
@@ -305,6 +340,8 @@ mod scope_tests {
             Phase::Acquired,
             Phase::UndoTarget,
             Phase::UndoSource,
+            Phase::CancelSelector,
+            Phase::RestoreSelector,
         ] {
             let dir = tempfile::tempdir().unwrap();
             {

@@ -132,6 +132,10 @@ Unix-сокет `io.systemd.Network`) идут внутри него; возни
 агента, а не новые параметры от публичного клиента. Повторное применение
 настроек и передача не разрешают друг друга. Допустимые изменения
 ограничены [ADR 0023](../adr/0023-ethernet-ownership-transactions.md).
+В рамках этого решения [ADR 0024](../adr/0024-networkd-selector-confirmation.md)
+допускает внутренний `Link.Reconfigure` только для подтверждения записи
+селектора или её компенсации на проверенном объекте networkd. Это не
+разрешение клиенту вызвать `Ethernet.Reconfigure` или выбрать иной объект.
 
 Для [Profile.ObserveVpn](../api/PUBLIC_API.md#vpn-observation) в рабочем дереве
 демон отдельно проверяет `org.niti.v1.profile.observe` для отправителя и

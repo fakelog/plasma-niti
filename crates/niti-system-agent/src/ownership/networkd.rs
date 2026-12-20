@@ -48,6 +48,27 @@ const FORBIDDEN_DESCRIBE_FIELDS: &[&str] = &[
 
 pub(super) struct Networkd;
 
+pub(super) async fn prepare_reconfigure(
+    bus: &Connection,
+    endpoint: &super::Endpoint,
+    link: &kernel::Link,
+) -> Result<Proxy<'static>, ApiError> {
+    let owner = parse_owner(endpoint)?;
+    let proxy = zbus::proxy::Builder::<Proxy<'static>>::new(bus)
+        .destination(owner.clone())
+        .path(parse_link_path(endpoint)?)
+        .interface(NETD_LINK_IFACE)
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+        .map_err(read_error)?;
+    check_owner(bus, &owner).await?;
+    if kernel::inspect(&endpoint.interface).await? != *link {
+        return Err(ApiError::Conflict);
+    }
+    Ok(proxy)
+}
+
 #[async_trait]
 impl super::Adapter for Networkd {
     async fn observe(
