@@ -18,3 +18,4 @@ package/plugin/build/
 .upstream/
 plasma-niti/
 target/
+graphify-out/
