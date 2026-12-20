@@ -23,6 +23,26 @@ pub trait SystemAgentProxy: Send + Sync + 'static {
         Err(ApiError::NotInstalled)
     }
 
+    async fn stage_ethernet_transfer(
+        &self,
+        _serial: u64,
+        _token: &str,
+        _interface: &str,
+        _source: &crate::ethernet::ObservedIdentity,
+        _target: &crate::ethernet::ObservedIdentity,
+    ) -> Result<String> {
+        Err(ApiError::NotInstalled)
+    }
+
+    async fn finish_ethernet_transfer(
+        &self,
+        _serial: u64,
+        _token: &str,
+        _committed: bool,
+    ) -> Result<String> {
+        Err(ApiError::NotInstalled)
+    }
+
     async fn observe_vpn(&self, _profile_id: &str, _observer_uid: u32) -> Result<String> {
         Err(ApiError::NotInstalled)
     }
@@ -43,6 +63,23 @@ pub trait SystemAgentBus {
         service_owner: &str,
         link_identity: &str,
     ) -> zbus::Result<String>;
+    fn stage_ethernet_transfer(
+        &self,
+        serial: u64,
+        token: &str,
+        interface: &str,
+        source_backend: &str,
+        source_owner: &str,
+        source_identity: &str,
+        target_owner: &str,
+        target_identity: &str,
+    ) -> zbus::Result<String>;
+    fn finish_ethernet_transfer(
+        &self,
+        serial: u64,
+        token: &str,
+        committed: bool,
+    ) -> zbus::Result<String>;
     fn observe_vpn(&self, profile_id: &str, observer_uid: u32) -> zbus::Result<String>;
     fn execute(&self, group: &str, action: &str, payload: &str) -> zbus::Result<String>;
 }
@@ -62,19 +99,41 @@ impl SystemAgentProxy for SystemAgentBusProxy<'static> {
             &owner.link_identity,
         )
         .await
-        .map_err(|error| match error {
-            zbus::Error::MethodError(name, _, _)
-                if matches!(
-                    name.as_str(),
-                    "org.freedesktop.DBus.Error.ServiceUnknown"
-                        | "org.freedesktop.DBus.Error.NameHasNoOwner"
-                        | "org.freedesktop.DBus.Error.UnknownMethod"
-                ) =>
-            {
-                ApiError::NotInstalled
-            }
-            _ => ApiError::ServiceUnavailable,
-        })
+        .map_err(bus_error)
+    }
+
+    async fn stage_ethernet_transfer(
+        &self,
+        serial: u64,
+        token: &str,
+        interface: &str,
+        source: &crate::ethernet::ObservedIdentity,
+        target: &crate::ethernet::ObservedIdentity,
+    ) -> Result<String> {
+        SystemAgentBusProxy::stage_ethernet_transfer(
+            self,
+            serial,
+            token,
+            interface,
+            source.backend.as_str(),
+            &source.service_owner,
+            &source.link_identity,
+            &target.service_owner,
+            &target.link_identity,
+        )
+        .await
+        .map_err(bus_error)
+    }
+
+    async fn finish_ethernet_transfer(
+        &self,
+        serial: u64,
+        token: &str,
+        committed: bool,
+    ) -> Result<String> {
+        SystemAgentBusProxy::finish_ethernet_transfer(self, serial, token, committed)
+            .await
+            .map_err(bus_error)
     }
 
     async fn observe_vpn(&self, profile_id: &str, observer_uid: u32) -> Result<String> {
@@ -87,6 +146,22 @@ impl SystemAgentProxy for SystemAgentBusProxy<'static> {
         SystemAgentBusProxy::execute(self, group, action, payload)
             .await
             .map_err(|_| ApiError::ServiceUnavailable)
+    }
+}
+
+fn bus_error(error: zbus::Error) -> ApiError {
+    match error {
+        zbus::Error::MethodError(name, _, _)
+            if matches!(
+                name.as_str(),
+                "org.freedesktop.DBus.Error.ServiceUnknown"
+                    | "org.freedesktop.DBus.Error.NameHasNoOwner"
+                    | "org.freedesktop.DBus.Error.UnknownMethod"
+            ) =>
+        {
+            ApiError::NotInstalled
+        }
+        _ => ApiError::ServiceUnavailable,
     }
 }
 
@@ -114,16 +189,35 @@ impl<P: SystemAgentProxy> AgentClient for SystemAgentClient<P> {
         owner: &crate::ethernet::ObservedIdentity,
     ) -> Result<()> {
         let reply = self.proxy.reconfigure_ethernet(interface, owner).await?;
-        match reply.as_str() {
-            "Ok" => Ok(()),
-            code if code == ApiError::AuthRequired.code() => Err(ApiError::AuthRequired),
-            code if code == ApiError::NotInstalled.code() => Err(ApiError::NotInstalled),
-            code if code == ApiError::InvalidArg.code() => Err(ApiError::InvalidArg),
-            code if code == ApiError::InvalidRequest.code() => Err(ApiError::InvalidRequest),
-            code if code == ApiError::Conflict.code() => Err(ApiError::Conflict),
-            code if code == ApiError::Failed.code() => Err(ApiError::Failed),
-            _ => Err(ApiError::ServiceUnavailable),
-        }
+        reply_status(&reply)
+    }
+
+    async fn stage_ethernet_transfer(
+        &self,
+        serial: u64,
+        token: &str,
+        interface: &str,
+        source: &crate::ethernet::ObservedIdentity,
+        target: &crate::ethernet::ObservedIdentity,
+    ) -> Result<()> {
+        let reply = self
+            .proxy
+            .stage_ethernet_transfer(serial, token, interface, source, target)
+            .await?;
+        reply_status(&reply)
+    }
+
+    async fn finish_ethernet_transfer(
+        &self,
+        serial: u64,
+        token: &str,
+        committed: bool,
+    ) -> Result<()> {
+        let reply = self
+            .proxy
+            .finish_ethernet_transfer(serial, token, committed)
+            .await?;
+        reply_status(&reply)
     }
 
     async fn observe_vpn(&self, profile_id: &ProfileId, observer_uid: u32) -> Result<VpnObservation> {
@@ -159,6 +253,20 @@ impl<P: SystemAgentProxy> AgentClient for SystemAgentClient<P> {
     }
 }
 
+/// Map the sanitized `Ok`/error-code reply shared by the Ethernet methods.
+fn reply_status(reply: &str) -> Result<()> {
+    match reply {
+        "Ok" => Ok(()),
+        code if code == ApiError::AuthRequired.code() => Err(ApiError::AuthRequired),
+        code if code == ApiError::NotInstalled.code() => Err(ApiError::NotInstalled),
+        code if code == ApiError::InvalidArg.code() => Err(ApiError::InvalidArg),
+        code if code == ApiError::InvalidRequest.code() => Err(ApiError::InvalidRequest),
+        code if code == ApiError::Conflict.code() => Err(ApiError::Conflict),
+        code if code == ApiError::Failed.code() => Err(ApiError::Failed),
+        _ => Err(ApiError::ServiceUnavailable),
+    }
+}
+
 /// Helper reply codes (`niti_helper::errors::Error::code`) to the public API
 /// error space. An unknown code is a plain failure.
 fn api_error_from_helper_code(code: &str) -> ApiError {
@@ -176,6 +284,8 @@ fn api_error_from_helper_code(code: &str) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ethernet::ObservedIdentity;
+    use crate::EthernetBackend;
     use serde_json::json;
     use std::sync::Mutex;
 
@@ -343,5 +453,61 @@ mod tests {
             Some("content_b64")
         );
         assert_eq!(secret_field(&json!({"id": "corp", "gateway": "g"})), None);
+    }
+
+    #[test]
+    fn transfer_reply_mapping_is_sanitized_like_reconfigure() {
+        assert_eq!(reply_status("Ok"), Ok(()));
+        for error in [
+            ApiError::AuthRequired,
+            ApiError::NotInstalled,
+            ApiError::InvalidArg,
+            ApiError::InvalidRequest,
+            ApiError::Conflict,
+            ApiError::Failed,
+        ] {
+            assert_eq!(reply_status(error.code()), Err(error));
+        }
+        for reply in [
+            "",
+            "Ok\nextra",
+            r#"{"ok":true,"data":null}"#,
+            "org.freedesktop.DBus.Error.Failed",
+            "something-new",
+        ] {
+            assert_eq!(
+                reply_status(reply),
+                Err(ApiError::ServiceUnavailable),
+                "{reply}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn default_transfer_methods_are_not_installed() {
+        let (client, proxy) = client("Ok");
+        let source = ObservedIdentity {
+            backend: EthernetBackend::NetworkManager,
+            service_owner: ":1.1".into(),
+            link_identity: "nm:/org/freedesktop/NetworkManager/Devices/1".into(),
+        };
+        let target = ObservedIdentity {
+            backend: EthernetBackend::Networkd,
+            service_owner: ":1.2".into(),
+            link_identity: "netd:11:/org/freedesktop/network1/link/_11".into(),
+        };
+        assert_eq!(
+            client
+                .stage_ethernet_transfer(7, "token-7", "eth0", &source, &target)
+                .await,
+            Err(ApiError::NotInstalled)
+        );
+        assert_eq!(
+            client
+                .finish_ethernet_transfer(7, "token-7", true)
+                .await,
+            Err(ApiError::NotInstalled)
+        );
+        assert!(proxy.calls().is_empty(), "no generic Execute fallback");
     }
 }

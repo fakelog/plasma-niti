@@ -484,6 +484,26 @@ pub trait AgentClient: Send + Sync + 'static {
         Err(ApiError::NotInstalled)
     }
 
+    async fn stage_ethernet_transfer(
+        &self,
+        _serial: u64,
+        _token: &str,
+        _interface: &str,
+        _source: &crate::ethernet::ObservedIdentity,
+        _target: &crate::ethernet::ObservedIdentity,
+    ) -> crate::error::Result<()> {
+        Err(ApiError::NotInstalled)
+    }
+
+    async fn finish_ethernet_transfer(
+        &self,
+        _serial: u64,
+        _token: &str,
+        _committed: bool,
+    ) -> crate::error::Result<()> {
+        Err(ApiError::NotInstalled)
+    }
+
     async fn observe_vpn(
         &self,
         _profile_id: &ProfileId,
