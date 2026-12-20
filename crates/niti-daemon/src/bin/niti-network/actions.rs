@@ -1,13 +1,36 @@
 use super::*;
 use niti_core::ethernet::{NETWORKD_PROVIDER_ID, NETWORKMANAGER_PROVIDER_ID};
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use zbus::{OwnedObjectPath, Proxy};
 
 const UNIT: &str = "systemd-networkd.service";
 const UNAVAILABLE: &str = "provider_unavailable";
 const NETWORKD_SOCKET: &str = "/run/systemd/netif/io.systemd.Network";
+#[cfg(not(test))]
+const OWNERSHIP_DIR: &str = "/etc/niti/providers.d/ownership";
+const OWNERSHIP_MANAGED: &str = "ownership_managed";
+
+#[cfg(not(test))]
+fn ownership_dir() -> Option<PathBuf> {
+    Some(PathBuf::from(OWNERSHIP_DIR))
+}
+
+#[cfg(test)]
+fn ownership_dir() -> Option<PathBuf> {
+    None
+}
+
+fn has_ownership_marker(root: &Path, interface: &str) -> bool {
+    !niti_core::valid_interface_name(interface)
+        || !matches!(
+            fs::symlink_metadata(root.join(interface)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
+}
 
 async fn manager<'a>(
     bus: &'a Connection,
@@ -255,6 +278,19 @@ pub(super) async fn link_with(
     binding: &str,
     admin: impl FnOnce(&str, i32, bool) -> Res<()>,
 ) -> Res<Value> {
+    let ownership = ownership_dir();
+    link_with_markers(bus, view, name, action, binding, ownership.as_deref(), admin).await
+}
+
+async fn link_with_markers(
+    bus: &Connection,
+    view: &Snapshot,
+    name: &str,
+    action: &str,
+    binding: &str,
+    ownership: Option<&Path>,
+    admin: impl FnOnce(&str, i32, bool) -> Res<()>,
+) -> Res<Value> {
     let owner = view.owner(name)?;
     if binding.is_empty() {
         return Err("invalid_arg");
@@ -265,12 +301,9 @@ pub(super) async fn link_with(
     let link = view.link(name)?;
     let verb = match action {
         "connect" if owner == NETD && link.iwd.is_some() => return Err("select_wifi_network"),
-        "disconnect" if owner == NETD && link.iwd.is_some() => {
-            return iwd::disconnect(bus, view, name).await
-        }
+        "disconnect" if owner == NETD && link.iwd.is_some() => "iwd_disconnect",
         "up" | "connect" => "up",
         "down" | "disconnect" => "down",
-        "renew" if owner == NM => return Err("renew_unsupported"),
         "renew" | "reconfigure" => action,
         _ => return Err("invalid_arg"),
     };
@@ -295,7 +328,14 @@ pub(super) async fn link_with(
                 Some("ether" | "ethernet") | None
             )
     };
-    if verb == "reconfigure" && ethernet {
+    let daemon_reconfigure = verb == "reconfigure" && ethernet;
+    if !daemon_reconfigure && ownership.is_some_and(|root| has_ownership_marker(root, name)) {
+        return Err(OWNERSHIP_MANAGED);
+    }
+    if verb == "renew" && owner == NM {
+        return Err("renew_unsupported");
+    }
+    if daemon_reconfigure {
         let provider = if owner == NM {
             NETWORKMANAGER_PROVIDER_ID
         } else {
@@ -314,6 +354,8 @@ pub(super) async fn link_with(
             .call::<_, _, ()>("Reconfigure", &(name, provider))
             .await
             .map_err(|_| "reconfigure_failed")?;
+    } else if verb == "iwd_disconnect" {
+        iwd::disconnect(bus, view, name).await?;
     } else if owner == NM {
         let node = link.nm.as_ref().ok_or("owner_unknown")?;
         if verb == "up" {

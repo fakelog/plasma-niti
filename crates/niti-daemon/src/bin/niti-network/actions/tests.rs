@@ -432,3 +432,113 @@ async fn service_grants_match_the_fixed_unit_and_owner_methods() {
     assert_eq!(service(&bus, "other").await, Err("invalid_arg"));
     assert_eq!(*calls.lock().unwrap(), expected);
 }
+
+fn nm_snapshot(name: &str, kind: u32) -> Snapshot {
+    let mut props = Props::new();
+    props.insert(
+        "Interface".into(),
+        zbus::OwnedVariant::from(zbus::Str::from(name.to_owned())),
+    );
+    props.insert("Managed".into(), zbus::OwnedVariant::from(true));
+    props.insert("DeviceType".into(), zbus::OwnedVariant::from(kind));
+    let mut view = Snapshot::default();
+    view.owners.insert(NM.into(), ":1.1".into());
+    view.links.insert(
+        name.into(),
+        Link {
+            nm: Some(Node {
+                path: "/org/freedesktop/NetworkManager/Devices/9".into(),
+                props,
+            }),
+            ..Default::default()
+        },
+    );
+    view
+}
+
+#[test]
+fn ownership_marker_presence_fails_closed_without_host_access() {
+    assert!(ownership_dir().is_none());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ownership");
+    assert!(!has_ownership_marker(&root, "eth9"));
+    std::fs::create_dir(&root).unwrap();
+    assert!(!has_ownership_marker(&root, "eth9"));
+    std::fs::write(root.join("eth9"), b"").unwrap();
+    assert!(has_ownership_marker(&root, "eth9"));
+    assert!(!has_ownership_marker(&root, "eth10"));
+    assert!(has_ownership_marker(&root, "../eth9"));
+    let blocked = dir.path().join("blocked");
+    std::fs::write(&blocked, b"").unwrap();
+    assert!(has_ownership_marker(&blocked, "eth9"));
+}
+
+#[tokio::test]
+async fn opted_in_link_rejects_direct_actions_but_allows_daemon_reconfigure() {
+    use crate::tests::DEVICE;
+    let private = PrivateBus::start();
+    let address = private.address();
+    let log = Calls::default();
+    let provider = Builder::address(address.as_str()).build().await.unwrap();
+    let bus = Builder::address(address.as_str()).build().await.unwrap();
+    let server = provider.object_server();
+    server
+        .at("/org/freedesktop/NetworkManager", Links(log.clone(), false))
+        .await
+        .unwrap();
+    server.at(DEVICE, Nic(log.clone(), 1, 100)).await.unwrap();
+    server.at(ACTIVE, Active(2)).await.unwrap();
+    server.at("/org/niti/v1", Ethernet(log.clone())).await.unwrap();
+    provider.request_name(NM).await.unwrap();
+    provider.request_name("org.niti.v1").await.unwrap();
+    let view = Snapshot::read(&bus).await.unwrap();
+    let binding = view.binding("eth9").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ownership");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("eth9"), b"020000000001\n").unwrap();
+    for action in ["up", "connect", "down", "disconnect", "renew"] {
+        let result = link_with_markers(
+            &bus,
+            &view,
+            "eth9",
+            action,
+            &binding,
+            Some(root.as_path()),
+            |_, _, _| panic!("admin write must not be reached for an opted-in link"),
+        )
+        .await;
+        assert_eq!(result, Err(OWNERSHIP_MANAGED), "{action}");
+    }
+    assert!(log.lock().unwrap().is_empty());
+    link_with_markers(
+        &bus,
+        &view,
+        "eth9",
+        "reconfigure",
+        &binding,
+        Some(root.as_path()),
+        |_, _, _| panic!("direct admin write must not be reached for ethernet reconfigure"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![("eth9".to_string(), NETWORKMANAGER_PROVIDER_ID.to_string())]
+    );
+    let other = nm_snapshot("eth10", 1);
+    let other_binding = other.binding("eth10").unwrap();
+    assert_eq!(
+        link_with_markers(
+            &bus,
+            &other,
+            "eth10",
+            "renew",
+            &other_binding,
+            Some(root.as_path()),
+            |_, _, _| panic!("unexpected admin write"),
+        )
+        .await,
+        Err("renew_unsupported")
+    );
+}
