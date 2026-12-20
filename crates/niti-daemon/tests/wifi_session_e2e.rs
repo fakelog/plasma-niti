@@ -895,6 +895,33 @@ scenario!(expired_connect_noop_cannot_consume_a_fresh_token, rig, {
     assert_eq!(result.count("Disconnected"), 1);
 });
 
+scenario!(empty_eof_never_requests_a_saved_psk, rig, {
+    let (writer, _) = rig.begin().await;
+    drop(writer);
+    rig.wait("Disconnected").await;
+    let result = rig.snapshot().await;
+    assert_eq!(result.count("activate"), 0);
+    result.no_write();
+});
+
+scenario!(authorized_reconnect_uses_the_confirmed_user_psk, rig, {
+    rig.connected("wlan0", "connect", 1).await;
+    rig.disconnect("wlan0", "disconnect").await.unwrap();
+    rig.wait("Disconnected").await;
+    rig.connect("Lab", "wlan0", "reconnect").await.unwrap();
+    rig.wait_n("PreparingCredentials", 2).await;
+    rejected(rig.authorize("reconnect", true).await, INVALID, None);
+    rig.snapshot().await;
+    rig.mode("saved-lookup").await;
+    rig.authorize("reconnect", false).await.unwrap().0.write_all(&[0]).unwrap();
+    rig.wait_n("Connected", 2).await;
+    rig.wait_n("Save:ok", 2).await;
+    rig.state("wlan0", "Connected").await;
+    let result = rig.snapshot().await;
+    assert_eq!(result.count("supplied"), 2);
+    assert_eq!(result.count("persisted"), 2);
+});
+
 scenario!(disconnect_tokens_cannot_be_reused_after_reconnect, rig, {
     rig.connected("wlan0", "connect", 1).await;
     let old_slot = rig.snapshot().await.slot;

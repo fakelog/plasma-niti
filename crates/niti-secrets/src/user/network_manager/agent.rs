@@ -1,5 +1,5 @@
 use super::{activation::Activation, Binding, Failure, Profile, Settings, UserChannel, SECURITY};
-use crate::user::store::{checked_text, Stage, WifiPsk};
+use crate::user::store::{checked_psk, saved_request, Stage, WifiPsk};
 use futures::{FutureExt, StreamExt};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::oneshot;
@@ -94,10 +94,9 @@ impl Agent {
                 _ = changes.next() => return Err(Failure::AuthRequired),
                 result = channel.read() => result?,
             };
-            let psk = checked_text(&buffer.0[..size])?;
-            if psk.chars().any(char::is_control)
-                || (!(8..=63).contains(&size) && !(size == 64 && psk.bytes().all(|b| b.is_ascii_hexdigit()))) {
-                return Err(Failure::InvalidArg);
+            let saved = saved_request(&buffer.0[..size]);
+            if !saved {
+                checked_psk(&buffer.0[..size])?;
             }
             profile.revalidate(&connection).await?;
             channel.pending.check_live()?;
@@ -106,7 +105,19 @@ impl Agent {
             {
                 return Err(Failure::AuthRequired);
             }
-            Some((buffer, size))
+            if saved {
+                let loaded = store.load_saved(&mut channel, &mut changes).await?;
+                profile.revalidate(&connection).await?;
+                channel.pending.check_live()?;
+                if changes.next().now_or_never().is_some()
+                    || channel.changes.next().now_or_never().is_some()
+                {
+                    return Err(Failure::AuthRequired);
+                }
+                Some(loaded)
+            } else {
+                Some((buffer, size))
+            }
         } else {
             None
         };

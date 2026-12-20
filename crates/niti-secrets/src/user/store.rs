@@ -16,6 +16,7 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+#[derive(Clone)]
 pub struct WifiPsk(CString);
 
 pub(super) struct Stage {
@@ -112,6 +113,22 @@ pub(super) fn checked_text(value: &[u8]) -> Result<&str, Failure> {
     std::str::from_utf8(value).map_err(|_| Failure::InvalidArg)
 }
 
+pub(super) fn checked_psk(value: &[u8]) -> Result<&str, Failure> {
+    let psk = checked_text(value)?;
+    if psk.chars().any(char::is_control)
+        || (!(8..=63).contains(&value.len())
+            && !(value.len() == 64 && psk.bytes().all(|b| b.is_ascii_hexdigit())))
+    {
+        return Err(Failure::InvalidArg);
+    }
+    Ok(psk)
+}
+
+/// Exactly one NUL byte requests the saved PSK; empty input is never a lookup.
+pub(super) fn saved_request(value: &[u8]) -> bool {
+    value == [0]
+}
+
 impl WifiPsk {
     pub fn new(ssid: &str) -> Result<Self, Failure> {
         if ssid.is_empty() {
@@ -199,16 +216,84 @@ impl WifiPsk {
         Ok(())
     }
 
-    pub fn apply(&self, provider: impl FnOnce(&[u8]) -> Result<(), Failure>) -> Result<(), Failure> {
+    pub(super) fn load(&self) -> Result<(Box<Buffer>, usize), Failure> {
         let mut buffer = Box::new(Buffer([0; LIMIT + 1]));
         // A null input selects read; the adapter checks capacity before copying.
         let size = unsafe {
             niti_wifi_secret(self.0.as_ptr(), std::ptr::null(), 0, buffer.0.as_mut_ptr().cast(), LIMIT,
                 None, std::ptr::null_mut())
         };
-        if size <= 0 || checked_text(&buffer.0[..size as usize]).is_err() {
+        if size <= 0 || (size as usize) > LIMIT || checked_psk(&buffer.0[..size as usize]).is_err() {
             return Err(Failure::ServiceUnavailable);
         }
-        provider(&buffer.0[..size as usize])
+        Ok((buffer, size as usize))
+    }
+
+    pub(super) async fn load_saved<I>(
+        &self,
+        channel: &mut super::UserChannel,
+        changes: &mut I,
+    ) -> Result<(Box<Buffer>, usize), Failure>
+    where
+        I: futures::Stream<Item = ()> + Unpin,
+    {
+        super::UserChannel::revalidate(
+            &channel.connection, &channel.sender, channel.uid, &channel.session,
+        ).await?;
+        channel.pending.check_live()?;
+        if changes.next().now_or_never().is_some()
+            || channel.changes.next().now_or_never().is_some()
+        {
+            return Err(Failure::AuthRequired);
+        }
+        let task = self.clone();
+        let loaded = tokio::select! {
+            biased;
+            _ = &mut channel.pending.cancelled => return Err(Failure::Cancelled),
+            _ = channel.changes.next() => return Err(Failure::AuthRequired),
+            _ = channel.pending.authorization.changed() => return Err(Failure::AuthRequired),
+            _ = changes.next() => return Err(Failure::AuthRequired),
+            _ = tokio::time::sleep_until(channel.pending.deadline) => return Err(Failure::ServiceUnavailable),
+            result = tokio::task::spawn_blocking(move || task.load()) => {
+                result.map_err(|_| Failure::ServiceUnavailable)?
+            },
+        };
+        let (buffer, size) = loaded?;
+        checked_psk(&buffer.0[..size])?;
+        super::UserChannel::revalidate(
+            &channel.connection, &channel.sender, channel.uid, &channel.session,
+        ).await?;
+        channel.pending.check_live()?;
+        if changes.next().now_or_never().is_some()
+            || channel.changes.next().now_or_never().is_some()
+        {
+            return Err(Failure::AuthRequired);
+        }
+        Ok((buffer, size))
+    }
+
+    pub fn apply(&self, provider: impl FnOnce(&[u8]) -> Result<(), Failure>) -> Result<(), Failure> {
+        let (buffer, size) = self.load()?;
+        provider(&buffer.0[..size])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{checked_psk, saved_request};
+    use crate::Failure;
+
+    #[test]
+    fn saved_request_is_exactly_one_nul_and_empty_is_never_a_lookup() {
+        assert!(saved_request(b"\0"));
+        assert!(!saved_request(b""));
+        assert!(!saved_request(b"\0\0"));
+        assert!(!saved_request(b"x\0"));
+        assert!(!saved_request(b"synthetic-psk"));
+        assert_eq!(checked_psk(b""), Err(Failure::InvalidArg));
+        assert_eq!(checked_psk(b"\n"), Err(Failure::InvalidArg));
+        assert_eq!(checked_psk(b"\0"), Err(Failure::InvalidArg));
+        assert_eq!(checked_psk(b"short"), Err(Failure::InvalidArg));
+        assert_eq!(checked_psk(b"synthetic-psk"), Ok("synthetic-psk"));
     }
 }

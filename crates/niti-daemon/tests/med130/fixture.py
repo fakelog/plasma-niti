@@ -620,8 +620,11 @@ class Control(Object):
 
     @method(CONTROL, out_signature="s")
     def Snapshot(self):
-        trace.check(not any(set(call).intersection(("get_secret", "get_secrets", "delete", "set_secret"))
-                            for call in storage.STORE.calls), "old password read or restored")
+        forbidden = {"delete", "set_secret"}
+        if trace.mode != "saved-lookup" or trace.entries.count("org.niti.v1.secret.authorize") < 2:
+            forbidden.update(("get_secret", "get_secrets"))
+        trace.check(not any(forbidden.intersection(call) for call in storage.STORE.calls),
+                    "old password read or restored")
         trace.check(not storage.STORE.plaintext_secrets_seen, "plain Secret Service session")
         return json.dumps(dict(entries=trace.entries, events=trace.events, slot=trace.slot,
                                current=first.current, violations=trace.violations))
