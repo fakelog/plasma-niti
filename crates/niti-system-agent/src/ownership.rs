@@ -399,7 +399,7 @@ impl TransferCoordinator for Transfers {
             return Err(ApiError::Conflict);
         }
         let mut link = kernel::inspect(&binding.interface).await?;
-        let policy = policy::inspect(bus, &binding.interface, &link).await?;
+        let policy = policy::prepare(bus, &binding.interface, &link).await?;
         link.selected = false;
         manager.stage(serial, token, &Snapshot { binding, link, policy }).await
     }

@@ -51,6 +51,7 @@
 | [0022](0022-vpn-dedicated-strongswan-management-post-1.0.md) | Управление выделенным strongSwan — после 1.0 | Accepted |
 | [0023](0023-ethernet-ownership-transactions.md) | Транзакционная передача подготовленного Ethernet | Accepted |
 | [0024](0024-networkd-selector-confirmation.md) | Подтверждение селектора networkd при передаче Ethernet | Accepted |
+| [0025](0025-networkd-runtime-directory.md) | Каталог временных правил networkd до начала передачи | Accepted |
 
 0018 переносит индивидуальную авторизацию операций внешнего машинного
 ключа по 0016 за пределы 1.0, сохраняя требования безопасности.

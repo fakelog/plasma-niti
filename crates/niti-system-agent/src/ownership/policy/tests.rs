@@ -158,6 +158,32 @@ fn prepared_profiles_for_another_mac_are_independent() {
 }
 
 #[test]
+fn transfer_requires_runtime_directory_even_with_an_old_parent() {
+    let fixture = Fixture::valid();
+    let root = fixture.dir.path();
+    let runtime = root.join("run/systemd/network");
+    let parent = root.join("run/systemd");
+    let baseline = inspect_networkd(root, fixture.owner, IFACE, MAC, START_USEC).unwrap();
+    set_time(&parent, (START_USEC / 1_000_000) as i64 + 1, 0);
+    require_runtime_directory(root, fixture.owner, START_USEC).unwrap();
+    assert_eq!(inspect_networkd(root, fixture.owner, IFACE, MAC, START_USEC).unwrap(), baseline);
+
+    fs::remove_dir(&runtime).unwrap();
+    set_time(&parent, (START_USEC / 1_000_000) as i64 - 1, 0);
+    assert_eq!(inspect_networkd(root, fixture.owner, IFACE, MAC, START_USEC).unwrap(), baseline);
+    assert_eq!(
+        require_runtime_directory(root, fixture.owner, START_USEC),
+        Err(ApiError::Conflict)
+    );
+    assert!(!runtime.exists());
+    set_time(&parent, (START_USEC / 1_000_000) as i64 + 1, 0);
+    assert_eq!(
+        inspect_networkd(root, fixture.owner, IFACE, MAC, START_USEC).unwrap_err(),
+        ApiError::Conflict
+    );
+}
+
+#[test]
 fn changed_search_directory_cannot_prove_a_loaded_rule_was_absent() {
     let fixture = Fixture::valid();
     let root = fixture.dir.path();

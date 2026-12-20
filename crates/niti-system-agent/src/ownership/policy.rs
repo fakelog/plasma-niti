@@ -11,9 +11,10 @@ use zbus::names::{BusName, OwnedUniqueName};
 use zbus::{Connection, OwnedObjectPath, OwnedVariant, Proxy};
 
 
+const RUNTIME_NETWORK_DIR: &str = "run/systemd/network";
 const NETWORK_DIRS: [&str; 4] = [
     "etc/systemd/network",
-    "run/systemd/network",
+    RUNTIME_NETWORK_DIR,
     "usr/local/lib/systemd/network",
     "usr/lib/systemd/network",
 ];
@@ -124,6 +125,16 @@ struct UnitInfo {
     unit: String,
     active: String,
     exec_start_usec: u64,
+}
+
+pub(super) async fn prepare(
+    bus: &zbus::Connection,
+    interface: &str,
+    link: &super::kernel::Link,
+) -> Result<Baseline, ApiError> {
+    let baseline = inspect(bus, interface, link).await?;
+    require_runtime_directory(Path::new("/"), 0, baseline.services.networkd.exec_start_usec)?;
+    Ok(baseline)
 }
 
 pub(super) async fn inspect(
@@ -519,6 +530,13 @@ async fn inspect_unit(
         active,
         exec_start_usec,
     })
+}
+
+// Only new transfers require a dedicated directory. Existing journals keep their original fences.
+fn require_runtime_directory(root: &Path, owner: u32, started: u64) -> Result<(), ApiError> {
+    network_directory(root, RUNTIME_NETWORK_DIR, owner, started)?
+        .map(|_| ())
+        .ok_or(ApiError::Conflict)
 }
 
 fn network_directory(
