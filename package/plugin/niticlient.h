@@ -75,7 +75,8 @@ public:
     Q_INVOKABLE void connectWifi(const QString &ssid, const QString &password, const QString &iface);
     Q_INVOKABLE void disconnectWifi(const QString &iface);
     Q_INVOKABLE void setRadio(bool on);
-    Q_INVOKABLE void executeLinkAction(const QString &verb, const QString &name);
+    Q_INVOKABLE void executeLinkAction(const QString &verb, const QString &name,
+                                      const QString &binding);
     Q_INVOKABLE void flushDns();
     Q_INVOKABLE void refreshVpn();
     Q_INVOKABLE void observeVpn();
@@ -106,6 +107,11 @@ private:
     friend class ClientTest;
     using Reply = std::function<void(QVariantMap, QString)>;
     using Adapter = std::function<void(const QStringList &, Reply, const QByteArray &)>;
+    struct AdapterCommand {
+        QString program;
+        QStringList arguments;
+    };
+    static AdapterCommand adapterCommand(const QStringList &args, const QString &script);
     void run(const QStringList &args, Reply done, QByteArray input = {});
     void action(const QStringList &args, const QByteArray &input = {}, bool radio = false);
     void invalidateStatus();

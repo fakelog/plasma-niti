@@ -227,6 +227,76 @@ class VpnEnvelopeSemantics(unittest.TestCase):
         self.assertTrue(result["ok"])
 
 
+class CombinedStatus(unittest.TestCase):
+    def test_network_compatibility_execs_only_the_native_adapter(self):
+        for argv in (["network_status"], ["wifi_connect", "Lab", "wlan9", "--stdin"],
+                     ["link_action", "renew", "eth1", "binding"], ["service_action", "reload"],
+                     ["wifi_radio", "off"], ["wifi_scan"], ["wifi_disconnect"], ["flush_dns"]):
+            with (self.subTest(command=argv[0]),
+                  patch.object(backend.os, "environ", {}),
+                  patch.object(sys, "argv", ["backend.py", *argv]),
+                  patch.object(backend.os, "execv", side_effect=FileNotFoundError) as execute,
+                  patch.object(subprocess, "run") as other,
+                  contextlib.redirect_stdout(io.StringIO()) as stdout):
+                backend.main()
+                binary = "/usr/lib/niti/niti-network"
+                execute.assert_called_once_with(binary, [binary, *argv])
+                self.assertEqual(json.loads(stdout.getvalue())["error"], "provider_unavailable")
+                other.assert_not_called()
+
+    def test_invalid_wifi_secret_channels_never_reach_exec(self):
+        for extra, env in [(["invalid-option"], {}), (["--stdin", "extra"], {}),
+                           (["--stdin"], {"NITI_SECRET_B64": ""})]:
+            with (self.subTest(extra=extra),
+                  patch.dict(backend.os.environ, env, clear=True),
+                  patch.object(sys, "argv", ["backend.py", "wifi_connect", "Lab", "wlan9", *extra]),
+                  patch.object(backend.os, "execv") as execute,
+                  contextlib.redirect_stdout(io.StringIO()) as stdout):
+                backend.main()
+                execute.assert_not_called()
+                self.assertEqual(json.loads(stdout.getvalue()), {"success": False, "error": "invalid_arg"})
+
+    def test_aliases_merge_network_and_vpn_without_mutating_either(self):
+        for args in ([], ["status"], ["get_status"]):
+            with (self.subTest(args=args),
+                  patch.object(sys, "argv", ["backend.py", *args]),
+                  patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                      [], 0, '{"online":true}', "")) as adapter,
+                  patch.object(backend, "vpn_summary", return_value={"active": False}),
+                  contextlib.redirect_stdout(io.StringIO()) as stdout):
+                backend.main()
+                self.assertEqual(json.loads(stdout.getvalue()),
+                                 {"online": True, "vpn": {"active": False}})
+                adapter.assert_called_once()
+                self.assertEqual(adapter.call_args.args[0],
+                                 ["/usr/lib/niti/niti-network", "network_status"])
+
+    def test_status_alias_only_queries_vpn_after_a_network_snapshot(self):
+        for body, error in [('[]', 'provider_unavailable'),
+                            ('not json', 'provider_unavailable'),
+                            ('{"success":false,"error":"owner_unknown"}', 'owner_unknown')]:
+            with (self.subTest(error=error),
+                  patch.object(sys, "argv", ["backend.py", "get_status"]),
+                  patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                      [], 0, body, "")) as adapter,
+                  patch.object(backend, "vpn_summary") as vpn,
+                  contextlib.redirect_stdout(io.StringIO()) as stdout):
+                backend.main()
+                self.assertEqual(json.loads(stdout.getvalue()), {"success": False, "error": error})
+                adapter.assert_called_once()
+                vpn.assert_not_called()
+
+    def test_failed_adapter_does_not_try_a_second_route(self):
+        with (patch.object(sys, "argv", ["backend.py", "status"]),
+              patch.object(subprocess, "run", side_effect=FileNotFoundError) as adapter,
+              patch.object(backend, "vpn_summary") as vpn,
+              contextlib.redirect_stdout(io.StringIO()) as stdout):
+            backend.main()
+            self.assertEqual(json.loads(stdout.getvalue())["error"], "provider_unavailable")
+            adapter.assert_called_once()
+            vpn.assert_not_called()
+
+
 class RemovedCertAndTrustCommandsRejected(unittest.TestCase):
     def setUp(self):
         self.addCleanup(backend.reset_helper_state)

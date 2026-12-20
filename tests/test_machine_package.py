@@ -139,6 +139,7 @@ class MachinePackage(unittest.TestCase):
 
     def test_binary_is_staged_executable_and_matches_pkgbuild_list(self):
         self.assertIn("niti-machine-secret", self.binaries)
+        self.assertIn("niti-network", self.binaries)
         for binary in self.binaries:
             path = f"usr/lib/niti/{binary}"
             self.assertIn(path, self.files)

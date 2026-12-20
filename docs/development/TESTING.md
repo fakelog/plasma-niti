@@ -83,7 +83,7 @@ Rust-каталог, KCM и проверку `DESTDIR` ([MED-63](https://linear.
 | `crates/niti-daemon/tests/integration_tests.rs` | 16: демон на session/temporary bus — version/capabilities, CRUD профиля, lifecycle, cancel, disconnect no-op, конфликт, компенсация save/delete |
 | `crates/niti-daemon/tests/dbus_integration_tests.rs` | 9: D-Bus-контракт `org.niti.v1` на `/org/niti/v1` (интерфейсы/сигналы/коды, polkit-отказ) |
 | `crates/niti-daemon/tests/connect_regression.rs` | 5: отмена из промежуточных состояний → один `ConnectionStateChanged(state=Disconnected, reason=cancelled)`, повторная отмена идемпотентна, неизвестный/завершённый токен `{accepted:false}` без события |
-| `crates/niti-daemon/tests/polkit_live.rs` | 1 live (пропуск без песочницы): ровно 13 действий `polkit/org.niti.v1.policy` зарегистрированы и fail-closed для неизвестного действия |
+| `crates/niti-daemon/tests/polkit_live.rs` | 1 live (пропуск без песочницы): проверка регистрации 14 действий `polkit/org.niti.v1.policy` и fail-closed для неизвестного действия |
 | `crates/niti-system-agent/src/lib.rs` | 14: UID-авторизация (свой/чужой UID отказ, read-группы), `run()` маршрутизация (unknown group, read-only группа + write action), отклонение секретных полей до обработчика, коды ошибок helper round-trip |
 | `crates/niti-system-agent/tests/bus.rs` | 16: живой agent на приватной session bus — только UID демона, отказ `cert`/`trust` записи даже для UID демона (M3), `vpn save` неполного профиля → `invalid_arg`, `cert-read`/`trust-read` доходят до helper |
 | `helper` lib + bin | 39 + 39: M0-базис, обработчики переиспользуются агентом |
@@ -131,7 +131,8 @@ Rust-каталог, KCM и проверку `DESTDIR` ([MED-63](https://linear.
    действий `org.niti.v1.policy`, fail-closed; пропуск без песочницы).
    Этот прогон не охватывает обёртку `swanctl`, переходный путь `backend.py`
    и связку `cert`↔`paths`↔`swanctl` на реальных файлах.
-   Отдельная проверка для ВМ из корня репозитория:
+   Отдельная проверка для ВМ из корня репозитория (проверки совместимости
+   текущего контура, `tests/test_backend_helper.py`):
    `python3 -B -m unittest discover -s tests -p test_backend_helper.py`.
    Она входит в задание `workspace` и проверяет маршруты `backend.py`, ответы
    helper и отказ авторизации на заглушке процесса, без запуска `pkexec`.
@@ -154,7 +155,7 @@ Rust-каталог, KCM и проверку `DESTDIR` ([MED-63](https://linear.
    поля до обработчика и события не несут секретов (единичные assert'ы:
    `niti-system-agent` `every_documented_secret_field_is_refused_before_the_handler`, helper
    `PROTOCOL.md`); систематическое сканирование argv/stdout/журнала — §2.6 цель.
-7. **polkit-авторизация — M1 частично**: live-тест регистрирует 13 действий и
+7. **polkit-авторизация — M1 частично**: live-тест регистрирует 14 действий и
    fail-closed (§1.1, §2.5), но помечен `#[ignore]` и в обычном прогоне не
    выполняется. Проверки политик и приватной шины — §1.5, §2.5.
 8. **Персистентность: SQLite M1 есть** (`StateManager`, `state.sqlite3`,
@@ -458,16 +459,23 @@ cargo test --offline --locked -p niti-daemon --test connect_regression domain
 
 <a id="med23-ethernet"></a>
 
-### 1.8 Наблюдение и допуск Ethernet (MED-23, MED-159)
+### 1.8 Владение Ethernet (MED-23, MED-159, MED-22, MED-21)
 
 Адресные проверки текущего кода из корня рабочей копии в изолированной ВМ:
 
 ```sh
 cargo test --offline --locked -p niti-core --lib network_ownership
 cargo test --offline --locked -p niti-daemon --lib network::startup_reconciles
-cargo test --offline --locked -p niti-daemon --test network_ownership
+cargo test --offline --locked -p niti-daemon --bin niti-network
+cargo test --offline --locked -p niti-system-agent --lib ethernet::tests
+cargo test --offline --locked -p niti-daemon --test managed_trust_bus
+cargo test --offline --locked -p niti-daemon --test network_cli
+python3 -B -m unittest discover -s tests -p test_polkit.py
 ```
 
+`--bin niti-network` — Rust-заглушки владельца (MED-23); `--test network_cli` —
+отклонения CLI нативной команды `niti-network` (legacy-канал `NITI_SECRET_B64`
+и позиционные пароли отклоняются до обнаружения, секрет только stdin `--stdin`).
 `niti-core` проверяет во временной SQLite поколения наблюдения, смену
 экземпляра провайдера, конкурирующие запросы и запоздалое освобождение
 после повторного использования идентификатора. `niti-daemon` использует
@@ -482,8 +490,17 @@ cargo test --offline --locked -p niti-daemon --test network_ownership
 пустой и заполненный снимки, отзыв на время перепроверки, повторное
 подтверждение, замену экземпляра, перезапуск и сохранность `ListLinks`
 и `GetLink` при совпадении имён с Wi-Fi и VPN.
-Операции в тестовом реестре не означают их доступности
-у [встроенных наблюдателей](../architecture/PROVIDER_CONTRACTS.md#72-первый-срез-владения-ethernet-med-23-только-чтение-и-допуск).
+Для [MED-22](https://linear.app/medusium/issue/MED-22) проверяются
+`Ethernet.Reconfigure`, допуск только одного владельца, смена поколения
+и политики, неопределённый исход записи, подтверждение того же владельца
+при `configuring`, действия polkit и аудит отказа. Системный агент и
+демон проверяются на приватной шине с заглушками обоих провайдеров.
+Проверки охватывают пересечение запросов во время авторизации, смену
+владельца до доставки сигнала, независимость соседнего интерфейса и
+вызов только `Device.Reapply` либо `Link.Reconfigure` на нужном объекте.
+Для [внутренней передачи](../architecture/PROVIDER_CONTRACTS.md#ethernet-transfer)
+отдельный тестовый драйвер проверяет откат конфигурации без публикации
+нового владельца при сбое. Его возможности не заявляются встроенными провайдерами.
 Эти проверки не подтверждают физическую запись, передачу владения, решение
 реального polkit или совместимость с установленными службами.
 
@@ -500,7 +517,7 @@ cargo test --offline --locked -p niti-daemon --test network_ownership
 |---|---|---|
 | Unit (`tests/unit/`) | чистые функции helper (`cert`, `profile`, `swanctl`, `trust`, `vpn`, `paths`, `errors`), парсинг `swanctl.conf`, валидация профилей, `check_id`/`check_cert_id` | M0 частично существует в `helper/src/*` (37), не вынесено в `tests/unit/`; M1-unit: `crates/niti-core/src/*` (49) + `niti-system-agent/src/lib.rs` (14), `helper` lib (39)/bin (39) — `cargo test --workspace --locked` 188/0 в историческом локальном прогоне (§1.1) |
 | Integration (`tests/integration/`) | проверка рендера конфигурации и контракта VICI на заглушке, сохранение→чтение профиля, импорт PKCS#12→появление в списке на фикстурах | M1 интеграционные тесты есть в `crates/niti-daemon/tests/*`, не в целевом каталоге; заглушка наблюдения VICI — §1.6 |
-| Compatibility (`tests/compatibility/`) | обработка документированных версий контрактов strongSwan/VICI, systemd-networkd, NetworkManager и p11-kit на фикстурах | отдельного набора нет; VICI 6.0.5 — только срез §1.6 |
+| Compatibility (`tests/compatibility/`) | обработка документированных версий контрактов strongSwan/VICI, systemd-networkd, NetworkManager и p11-kit на фикстурах | отдельного набора в целевом каталоге нет; VICI 6.0.5 — только срез §1.6. Проверки совместимости текущего контура — `tests/test_backend_helper.py` (`python3 -B -m unittest discover -s tests -p test_backend_helper.py`, входит в задание `workspace`, §1.2) |
 | E2E (`tests/e2e/`) | полный цикл «импорт сертификата → создать профиль → connect → статус → disconnect → delete» через публичный D-Bus API целевого демона с заглушками провайдеров | нет (в M1 импорт возвращает `NotInstalled`) |
 
 ### 2.2 Изоляция сетевых сценариев
@@ -524,7 +541,7 @@ M1 **существуют** (ревью M1 закрыто — финальный
 - `connect_regression.rs` (5): отмена из промежуточных состояний — ровно один
   сигнал на переход, без ошибки метода, неизвестный/завершённый токен
   `{accepted:false}` без события (EVENTS §4, ERRORS §5);
-- `polkit_live.rs` (1 live): 13 действий `org.niti.v1.policy` зарегистрированы,
+- `polkit_live.rs` (1 live): проверка регистрации 14 действий `org.niti.v1.policy`,
   неизвестное действие fail-closed; тест помечен `#[ignore]`, в обычном прогоне
   не выполняется и работает только при наличии `bwrap`/`dbus-daemon`/`busctl`/
   `polkitd`. Настоящий `polkitd` в штатных проверках не участвует.
@@ -575,7 +592,7 @@ Connecting → ApplyingNetworkPolicy → Connected`, cancel/rollback на шаг
 В отличие от `Authorizer::mock`, в отказных сценариях
 `crates/niti-daemon/tests/managed_trust_bus/audit.rs` используется
 `Authorizer::system` с заглушкой `org.freedesktop.PolicyKit1` на приватной
-шине. Для каждого из 13 действий проверяются единственный запрос от демона,
+шине. Для каждого из 14 действий проверяются единственный запрос от демона,
 имя исходного клиента в `system-bus-name` и одна запись аудита на попытку.
 Отказ и сбой службы дают публичный `org.niti.error.AuthRequired`, но в аудите
 различаются как `Denied` и `AuthorizationFailed`. Тест `polkit_live.rs`
@@ -646,17 +663,6 @@ Wi-Fi, допустимость networkd на другом интерфейсе 
 Для каждого запрещённого поля он проверяет причину отказа, stdout/stderr
 и отсутствие новых файлов в рабочем каталоге фикстуры.
 
-`python3 -m unittest discover -s tests -p test_backend_network.py` проверяет
-передачу PSK через анонимный `passwd-file`. Дочерняя заглушка читает его
-по `/proc/self/fd`, проверяет отсутствие маркера в argv и окружении и
-возвращает его в оба потока. Ни при успехе, ни при ошибке активации маркер
-не должен попасть в ответ клиенту. Настоящий `nmcli` не запускается.
-
-`python3 -m unittest discover -s tests -p test_network.py` проверяет
-stdin, argv и окружение дочерней заглушки `iwctl`. При отказе ассоциации
-и при неподтверждённой аренде DHCPv4 клиент получает только код ошибки,
-а пароль не сохраняется в Secret Service.
-
 `cargo test --offline --locked -p niti-secrets --test channel` проверяет
 приём в брокере: последний писатель закрывает канал, 4096 байт допустимы,
 лишний байт отклоняется без ожидания EOF. Отзыв и истечение срока до
@@ -717,7 +723,10 @@ SQLite и открытых каталогах.
 
 Текущие проверки [M2](../README.md#linear) запускаются
 из корня репозитория. Нужны Python с dbus-python и PyGObject (`python-dbus`,
-`python-gobject`), Qt 6 (Core, DBus, Test, QML, Quick Test), модули
+`python-gobject`) — это потребности самих тестов M2, не пакета: после MED-23
+`PKGBUILD` `python-dbus`/`python-gobject` не требует (проверки владения
+выполняет нативная команда `niti-network`); тесты Plasma по-прежнему могут их
+использовать. Также Qt 6 (Core, DBus, Test, QML, Quick Test), модули
 Plasma/Kirigami, g++ и pkg-config.
 
 ```bash
@@ -1050,9 +1059,15 @@ systemd, `login1`, шину с реальной активацией или по
 Тест запускается отдельно от Cargo из дерева вне `/tmp` (включая target):
 
 ```sh
-cargo build --offline --locked -p niti-daemon -p niti-secrets --features secret-service --bin niti-daemon --bin niti-user-session
+cargo build --offline --locked -p niti-daemon --bin niti-daemon
+cargo build --offline --locked -p niti-secrets --features secret-service --bin niti-user-session
 python3 -B crates/niti-daemon/tests/med130/test_processes.py -v
 ```
+
+Фича `secret-service` нужна только сеансовому брокеру `niti-user-session`
+(включается как `niti-secrets/secret-service`), демону она не нужна: вместо
+`--features secret-service` для `niti-daemon` собирается обычный workspace-вызов
+(PACKAGING.md §1.2). `wifi_session_e2e` — `cargo test --offline --locked -p niti-daemon --features secret-service --test wifi_session_e2e`.
 
 Это успешный сценарий с заглушками, не проверка установленных служб.
 Отказы и откат проверяет `wifi_session_e2e` на отдельных соединениях

@@ -56,7 +56,10 @@ M1-слой (текущий; принятый по локальным прове
 Rust workspace — корневой `Cargo.toml` (`helper` lib `niti_helper` + bin,
 `crates/niti-core` с SQLite-состоянием, `crates/niti-daemon`, `crates/niti-system-agent`);
 `niti-daemon` обслуживает версионированный D-Bus API `org.niti.v1` на `/org/niti/v1`
-(события, polkit по операции — 13 действий `org.niti.v1.*`, прочие чтения `ListLinks`/`GetLink`/`GetCapabilities`/`GetConnectionState`/`ListProfiles`/`GetProfile`/`GetPolicy` polkit не авторизует; `GetEntries` авторизуется `org.niti.v1.diagnostics.read`, `ObserveVpn` отдельно требует поставляемое администратором `org.niti.v1.profile.observe` (не входит в 13 поставляемых));
+(события, polkit по операции — 14 действий `org.niti.v1.*`; состав и уровни
+прав — в [AUTHORIZATION.md](../security/AUTHORIZATION.md#12-действующая-polkit-политика-api),
+`ObserveVpn` отдельно требует поставляемое администратором `org.niti.v1.profile.observe`
+(не входит в 14 поставляемых));
 `niti-system-agent` (`org.niti.SystemAgent1`, UID-авторизация, группы
 `vpn`/`vpn-read`/`cert-read`/`trust-read`; запись `cert`/`trust` и секретные
 поля отклоняются); systemd-юниты, D-Bus conf/services, `polkit/org.niti.v1.policy`
@@ -80,6 +83,7 @@ compatibility,e2e}/`, QEMU) — направление, не текущая ре
 | Привилегированный helper (M0 бинарник + M1 библиотека) | `cargo build --release --locked --manifest-path helper/Cargo.toml` | `helper/target/release/niti-helper`; `helper/target/release/libniti_helper*.rlib` |
 | niti-daemon (M1) | `cargo build --release --locked --workspace` (PKGBUILD `build()`) | `crates/niti-daemon/target/.../niti-daemon` → `/usr/lib/niti/niti-daemon` |
 | niti-system-agent (M1) | `cargo build --release --locked --workspace` | `/usr/lib/niti/niti-system-agent`; сервис `org.niti.SystemAgent1` |
+| `niti-network` (MED-23) | `cargo build --release --locked --workspace` (bin из `crates/niti-daemon/src/bin/niti-network/main.rs`) | `/usr/lib/niti/niti-network`; проверки на заглушках владельцев и проверка CLI — `cargo test --offline --locked -p niti-daemon --bin niti-network --test network_cli` |
 | Workspace-тесты (M1) | `cargo test --workspace --locked` | Исторически 188/0; тест с настоящим polkit помечен `#[ignore]` ([TESTING.md](TESTING.md)) |
 | Весь пакет | `makepkg -f` (см. `install-system.sh`) | `plasma-niti-*.pkg.tar.zst` — **не запускался** |
 
@@ -177,7 +181,7 @@ SHA-1 цели из имени патча. Изменения между дер�
   `trust-read`); `backend.py` вызывает read-группы для чтений
   (`backend.py:1184,1276,1318`).
 - M1 (текущее; принятое по локальным проверкам): `cargo build --release --locked --workspace`
-  (PKGBUILD `build()`) → `niti-daemon`/`niti-system-agent`/`niti-helper`;
+  (PKGBUILD `build()`) → `niti-daemon`/`niti-system-agent`/`niti-helper`/`niti-network`;
   `cargo test --workspace --locked` — команда для изолированных проверок
   [TESTING.md](TESTING.md), не свидетельство нового прогона.
 - Сборка двух KCM и переводов; локальный overlay через `install.sh` (только
@@ -185,7 +189,7 @@ SHA-1 цели из имени патча. Изменения между дер�
   установки или удаления; манифест `~/.local/state/plasma-niti/overlay-v1.json`).
 - Пакет `plasma-niti` через `makepkg`: polkit-файлы `polkit/*.policy`
   (M0 `org.kde.niti.helper.policy` 6 действий argv1 + M1 `org.niti.v1.policy`
-  13 действий по операции) и systemd/dbus-юниты (`systemd/`, `dbus/`).
+  14 действий по операции) и systemd/dbus-юниты (`systemd/`, `dbus/`).
   `makepkg` получает коммит из `source`, а не локальные изменения. Для сборки
   выпуска используйте `plasma-niti-v${VERSION}.tar.gz` из вложений релиза
   или стабильный AUR-пакет, а не checkout тега ([проверка ревизии](PACKAGING.md) §1.4).
@@ -206,7 +210,7 @@ SHA-1 цели из имени патча. Изменения между дер�
   `/usr/share/niti`, `tests/{unit,integration,compatibility,e2e}/` как целевая
   карта (есть `crates/*/tests/*`), QEMU/namespace-стенды, clippy/fmt/матрицы CI
   (`cargo clippy`/`cargo fmt --check` не настроены), polkit-авторизация как
-  полный контракт (12 действий сформулированы в политике M1; остальное целевое),
+  полный контракт (14 действий сформулированы в политике M1; остальное целевое),
   проверки утечки секретов как автоматический слой, persistence/migrations/
   rollback (M10). Критерии — `TESTING.md` §2 как целевые требования, не отчёты.
 
@@ -228,33 +232,26 @@ SHA-1 цели из имени патча. Изменения между дер�
   (`crates/niti-system-agent/src/service.rs`) переиспользует обработчики как
   библиотеку `niti_helper` и допускает только `vpn`/`vpn-read`/`cert-read`/
   `trust-read` (запись `cert`/`trust` и секретные поля отвергаются до
-  обработчика); граница API M1 — `polkit/org.niti.v1.policy` (13 действий по
-  операции (13 действий: ); прочие
-  чтения (`ListLinks`/`GetLink`/`GetCapabilities`/`GetConnectionState`/`ListProfiles`/`GetProfile`/`GetPolicy`) без polkit, `GetEntries` — `org.niti.v1.diagnostics.read`,
-  `ObserveVpn` — поставляемое администратором `org.niti.v1.profile.observe` не из 13;
-  live-проверка `polkit_live.rs` на 13 действий). Изменение интерфейса
-  агента/тринадцати действий требует синхронного обновления
-  `crates/niti-{daemon,system-agent}/src`, `polkit/org.niti.v1.policy`,
+  обработчика). `ReconfigureEthernet` не относится к группам helper.
+  Изменение интерфейса агента или действий polkit требует согласования
+  `crates/niti-{daemon,system-agent}/src`, `crates/niti-core/src/client.rs`
+  (прокси `ReconfigureEthernet`), `polkit/org.niti.v1.policy`,
   `dbus/org.niti.v1.conf`, `systemd/niti-daemon.service` и тестов.
 - **Секреты.** Запрещено писать секреты в stdout/stderr/argv/журналы; путь не
   принимается от клиента, а вычисляется из проверенного идентификатора
   (`helper/src/paths.rs`). Любой PR, нарушающий это, не принимается.
 - **Идентификаторы.** Профиль: `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`; сертификат:
   `sha256:` + 64 hex. Это проверяется и в `paths.rs`, и в `profile.rs`.
-- **Права polkit.** M0-контур (переходный): группы `vpn-read`, `cert-read`,
-  `trust-read` — `allow_active=yes`; `trust` — `auth_admin`, `vpn` и `cert` —
-  `auth_admin_keep`; список — `helper/PROTOCOL.md` и
-  `polkit/org.kde.niti.helper.policy`. M1 (текущий слой для API): 13 действий
- `polkit/org.niti.v1.policy` по
-  операции (`org.niti.v1.{connection.{connect,disconnect,cancel},profile.{save,
-  delete,connect,disconnect},credential.{import,delete,trust},secret.authorize,
-  policy.set,diagnostics.read}`), `credential.trust` и `diagnostics.read` —
-  `auth_admin`, `diagnostics.read` — `auth_admin`, остальные записи —
-  `auth_admin_keep`; прочие чтения (`ListLinks`/`GetLink`/`GetCapabilities`/`GetConnectionState`/`ListProfiles`/`GetProfile`/`GetPolicy`) без polkit, `GetEntries` —
-  `org.niti.v1.diagnostics.read`, `ObserveVpn` — поставляемое администратором
-  `org.niti.v1.profile.observe` не из 13; `owner`-аннотация `unix-user:niti`; проверка
-  `crates/niti-daemon/src/authorization.rs` + live `polkit_live.rs` (13 действий,
-  fail-closed). Отдельное JS-правило `10-plasma-niti.rules` для read-действий не
+- **Права polkit.** Для API демона см.
+  [AUTHORIZATION.md](../security/AUTHORIZATION.md#12-действующая-polkit-политика-api)
+  (14 действий, `credential.trust`, `connection.reconfigure` и `diagnostics.read` —
+  `auth_admin` на каждый вызов, `allow_any`/`allow_inactive` = `no`,
+  `owner` `unix-user:niti`). Проверка — в `crates/niti-daemon/src/authorization.rs`;
+  `polkit_live.rs` не входит в обычный прогон. M0-контур (переходный):
+  группы `vpn-read`, `cert-read`, `trust-read` — `allow_active=yes`; `trust` —
+  `auth_admin`, `vpn` и `cert` — `auth_admin_keep`; список — `helper/PROTOCOL.md` и
+  `polkit/org.kde.niti.helper.policy`.
+- Отдельное JS-правило `10-plasma-niti.rules` для read-действий не
   требуется (их `allow_active` уже задан политиками); JS-правило охватывает
   только отдельные сетевые действия systemd и NetworkManager. Управление
   юнитами ограничено операциями `start`, `stop`, `restart` для
@@ -263,7 +260,7 @@ SHA-1 цели из имени патча. Изменения между дер�
 ## 4. Rust workspace: текущее состояние (M1)
 
 Корневой `Cargo.toml` workspace объявлен: `members = ["helper", "crates/niti-core",
-"crates/niti-daemon", "crates/niti-system-agent"]`, resolver 2, edition 2021,
+"crates/niti-daemon", "crates/niti-secrets", "crates/niti-system-agent"]`, resolver 2, edition 2021,
 rust-version 1.89, GPL-3.0-or-later; `workspace.dependencies` (serde, serde_json,
 tokio 1.53, zbus 6.6). `Cargo.lock` версионируется в корне (M0: `helper/Cargo.lock`).
 
@@ -280,13 +277,23 @@ tokio 1.53, zbus 6.6). `Cargo.lock` версионируется в корне (
   `org.niti.v1.{Connection,Profile,Credential,Secret,Policy,Diagnostics}`;
   `GetVersion` (`api: "org.niti.v1"`, `milestone: "M1"`,
   `provider_contract: "org.niti.provider.v1"`), события `EventPublisher` (журнал →
-  сигналы), polkit по операции (`crates/niti-daemon/src/authorization.rs`, 12
+  сигналы), polkit по операции (`crates/niti-daemon/src/authorization.rs`, 14
   действий `polkit/org.niti.v1.policy`), `MockAuthorization` для тестов, cancel/
   disconnect no-op/компенсация/lifecycle/восстановление после перезапуска (B3).
+  Та же crate даёт нативную команду `niti-network`
+  (`crates/niti-daemon/src/bin/niti-network/main.rs`, подкоманды `network_status`,
+  `link_action`, `wifi_scan`, `wifi_connect`, `wifi_disconnect`, `wifi_radio`,
+  `flush_dns`, `service_action`). Это непривилегированный клиент API владельцев
+  и демона Niti, а не новый публичный API. См. [маршрутизацию](../api/CURRENT.md).
 - `crates/niti-system-agent`: `niti-system-agent` (`org.niti.SystemAgent1` на
   `/org/niti/SystemAgent`, системная шина, `NITI_SESSION_BUS=0`), авторизация UID
   демона, группы `vpn`/`vpn-read`/`cert-read`/`trust-read` (запись `cert`/`trust`
   и секретные поля отклоняются до обработчика).
+- `crates/niti-secrets`: `niti-user-session` (`[[bin]]`, включается фичей
+  `niti-secrets/secret-service` — фича нужна только сеансовому брокеру
+  `niti-user-session`, не демону; `_build_niti` собирает workspace с
+  `--features trust-arch,niti-secrets/secret-service`) — непривилегированный
+  получатель сеанса (`org.niti.UserSecret1`, `org.niti.UserWifi1`).
 
 Практические следствия для разработки сегодня:
 

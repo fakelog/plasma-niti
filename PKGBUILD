@@ -3,6 +3,7 @@
 pkgname=plasma-niti
 pkgver=0.1.0
 pkgrel=1
+options=(!lto)
 pkgdesc="Plasma applet and System Settings module for network, VPN and certificate management, powered by systemd-networkd & NetworkManager, drop-in replacement for plasma-nm"
 arch=('x86_64' 'aarch64')
 url="https://github.com/fakelog/plasma-niti"
@@ -15,8 +16,6 @@ depends=(
     'qt6-declarative'
     'kdeclarative'
     'python'
-    'python-dbus'
-    'python-gobject'
     'p11-kit'
     'bubblewrap'
     'ca-certificates-utils'
@@ -50,7 +49,7 @@ provides=('plasma-nm' 'plasma-nm-networkd')
 conflicts=('plasma-nm')
 replaces=('plasma-nm-networkd')
 install="${pkgname}.install"
-_commit=cb546ac63995d68a78615be33b62455c2103d191772d7e73d6e040ca26b9fbf7
+_commit=ee61327e490a7ecb87dc2f31f90138f0eaad40ebbcfa602100f6ea65b1b39157
 source=("git+${url}.git#commit=${_commit}")
 sha256sums=('SKIP')
 
@@ -58,7 +57,7 @@ _build_niti() {
     cargo build --release --locked --workspace --features trust-arch,niti-secrets/secret-service --target-dir "${srcdir}/target"
 }
 
-binaries=(niti-helper niti-daemon niti-system-agent niti-trust-store niti-trust-session niti-user-session niti-machine-secret)
+binaries=(niti-helper niti-daemon niti-network niti-system-agent niti-trust-store niti-trust-session niti-user-session niti-machine-secret)
 
 _package_niti() {
     install -Dm644 systemd/org.niti.TrustLauncher1.desktop "${pkgdir}/etc/xdg/autostart/org.niti.TrustLauncher1.desktop"

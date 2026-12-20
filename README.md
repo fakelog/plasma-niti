@@ -33,7 +33,9 @@ It provides both the native system tray applet and the native System Settings mo
 
 ## Architecture
 
-The applet and Network & VPN settings share the `org.niti.qml` module. They subscribe to `org.niti.v1` events and query profiles, VPN links and credential metadata. Physical networking, legacy VPN profiles, diagnostics and the Certificates & Trust settings retain [transitional paths](docs/architecture/CURRENT.md#transition). The network adapter requires `python-dbus` and checks ownership per interface. With networkd, iwd must report that its own IP configuration is disabled.
+The applet and Network & VPN settings share the `org.niti.qml` module. They subscribe to `org.niti.v1` events and query profiles, VPN links and credential metadata. Physical networking, legacy VPN profiles, diagnostics and the Certificates & Trust settings retain [transitional paths](docs/architecture/CURRENT.md#transition).
+
+The applet and KCM run `/usr/lib/niti/niti-network` as the session user for physical networking. The adapter rechecks ownership before changes and uses the daemon for Ethernet reconfiguration and user Wi-Fi PSK operations. Python remains in use for legacy VPN, settings and [CLI compatibility](docs/api/CURRENT.md). A failed Rust operation is never retried through Python.
 
 Run the [isolated M2 checks](docs/development/TESTING.md#28-plasma-совместимость) with `bash tests/run-m2.sh`.
 

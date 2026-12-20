@@ -2,7 +2,7 @@
 
 Статус: **Целевое** (границы целевой платформы) с явно помеченными **Переходным**
 слоем (текущая граница M0-пути — `pkexec` по группе argv1) и **Текущим M1**
-(граница D-Bus API: polkit по операции, 13 действий `org.niti.v1.*`; агент —
+(граница D-Bus API: polkit по операции, 14 действий `org.niti.v1.*`; агент —
 UID-авторизация). Диаграммы валидны для Mermaid (flowchart; метки в кавычках,
 без неэкранированных `|` внутри узлов). Нормативные требования авторизации — в
 [`../security/AUTHORIZATION.md`](../security/AUTHORIZATION.md)
@@ -76,16 +76,11 @@ flowchart TD
    M1: API `org.niti.v1` на `/org/niti/v1` существует (тесты, не UI-клиенты).
 2. **Public API ↔ daemon**: polkit-авторизация каждой чувствительной операции
    (не по группе argv1). Обход границы через другое звено запрещён. **M1 —
-   текущее**: 13 действий `org.niti.v1.*` по операции в
-   `polkit/org.niti.v1.policy` — 13 действий `org.niti.v1.*` по операции
-; `credential.trust` и
-   `diagnostics.read` — `auth_admin` без сохранения, остальные write —
-   `auth_admin_keep`; прочие чтения (`ListLinks`/`GetLink`/`GetCapabilities`/
-   `GetConnectionState`/`ListProfiles`/`GetProfile`/`GetPolicy`) polkit не
-   авторизует; `GetEntries` авторизуется `org.niti.v1.diagnostics.read`;
+   текущее**: в `polkit/org.niti.v1.policy` 14 действий `org.niti.v1.*`
+   ([состав и уровни прав](../security/AUTHORIZATION.md#12-действующая-polkit-политика-api)).
    `ObserveVpn` отдельно требует поставляемое администратором
-   `org.niti.v1.profile.observe` (не в 13).
-   проверка `zbus_polkit` в `crates/niti-daemon/src/authorization.rs`;
+   `org.niti.v1.profile.observe` (не входит в 14 поставляемых).
+   Проверка `zbus_polkit` — в `crates/niti-daemon/src/authorization.rs`;
    отказ проверяется изолированно, без реального `polkitd`
    ([TESTING.md](../development/TESTING.md#23-d-bus-контрактные-тесты)).
 3. **daemon ↔ agent/broker**: daemon координирует и хранит состояние
@@ -100,9 +95,8 @@ flowchart TD
    Целевой писатель системного доверия (M3) — разовый процесс `niti-helper`
    по [ADR 0013](../adr/0013-one-shot-trust-writer.md), не служба чтения.
 4. **User/System secret contours**: изолированы друг от друга (TARGET.md §4).
-   M0/M1: только User-контур (`niti_secrets`/Secret Service для Wi-Fi PSK через
-   stdin или Secret Service; присутствие `NITI_SECRET_B64` для Wi-Fi/VPN-сохранений
-   отклоняется до записи); `Secret.AuthorizeSecret`
+   Пользовательский PSK NetworkManager обслуживает сеансовый брокер
+   `niti-user-session`, без перехода к машинному контуру. `Secret.AuthorizeSecret`
    объявлен на шине — в рабочем дереве MED-130 диспетчеризует зарегистрированные
    допуски (без таблицы допусков `NotInstalled`, при живой таблице без допуска
    для операции `InvalidArg`).
@@ -157,8 +151,9 @@ flowchart TD
 `/usr/share/polkit-1/actions/org.kde.niti.helper.policy`,
 `helper/PROTOCOL.md` «Права»; ссылка, не копия). Секрет не пишется в
 stdout/stderr/журнал/argv (подтверждено `helper/src/vpn.rs`, `backend.py`):
-`backend.py` отклоняет присутствие `NITI_SECRET_B64` для сохранений Wi-Fi/VPN
-(до записи, пустое тоже); пароль Wi-Fi — stdin или Secret Service. После M1
+`backend.py` для `vpn_save` и `niti-network` для `wifi_connect` отклоняют
+`NITI_SECRET_B64` даже с пустым значением. Введённый пароль Wi-Fi поступает
+через stdin; сохранённый PSK NetworkManager читает сеансовый брокер. После M1
 у демона есть и вторая практика секретов: агент отклоняет секретные поля до
 обработчика; события не несут секретов. Сохранение VPN не пишет файлы
 секретов, не читает и не удаляет их и не вызывает `--load-creds` —
@@ -172,10 +167,24 @@ flowchart TD
     H["niti-helper (один процесс, pkexec)"]
     SW["strongSwan (/etc/swanctl)"]
   end
-  Q -->|"QProcess, Wi-Fi через stdin или Secret Service, без env-канала"| BP
+  Q -->|"VPN и запуск настроек"| BP
   BP -->|"pkexec niti-helper <group> · stdin JSON"| H
   H -->|"перезагрузка VPN: swanctl --load-conns (без --load-creds)"| SW
+
+  subgraph M23["Переходный маршрут niti-network"]
+    NN["/usr/lib/niti/niti-network (непривилегированный Rust-процесс, один на запрос)"]
+    NET["NetworkManager / networkd + iwd / wpa_supplicant (нативные API)"]
+  end
+  Q -->|"Сетевые команды; пароль только через stdin"| NN
+  NN -->|"Ethernet.Reconfigure и пользовательский PSK NetworkManager"| ND["niti-daemon"]
+  NN -->|"без pkexec, без polkit-действия маршрута, stderr игнорируется клиентом"| NET
 ```
+
+`niti-network` работает от UID клиента без `pkexec`. Права проверяют владельцы
+операций; у адаптера нет собственного polkit-действия. Для Ethernet и
+пользовательского PSK NetworkManager адаптер вызывает демон Niti. Повторная
+проверка привязки интерфейса не заменяет авторизацию у демона или провайдера.
+Отказ не вызывает повторной попытки через Python.
 
 Вместо авторизации группы требуется авторизация конкретной операции
 ([условие замены звена 6](CURRENT.md#transition)). Для сети действуют демон
@@ -192,18 +201,18 @@ flowchart TD
 - **Демон → polkit по операции (не pkexec, не группа)**: каждый чувствительный
   метод `org.niti.v1.*` авторизуется действием `org.niti.v1.<ресурс>.<операция>`
   через `zbus_polkit` (`crates/niti-daemon/src/authorization.rs`,
-  `Authorizer::system` + `MockAuthorization` для тестов). 13 действий в
-  `polkit/org.niti.v1.policy` (12 действий M1 и `diagnostics.read`):
-  `connection.{connect,disconnect,cancel}`, `profile.{save,delete,connect,disconnect}`,
+  `Authorizer::system` + `MockAuthorization` для тестов).
+  `polkit/org.niti.v1.policy` — 14 действий `org.niti.v1.*` по операции
+  (`connection.{connect,disconnect,cancel,reconfigure}`, `profile.{save,delete,connect,disconnect}`,
   `credential.{import,delete,trust}`, `secret.authorize`, `policy.set`,
-  `diagnostics.read`. `credential.trust` и `diagnostics.read` —
-  `allow_active=auth_admin` (подтверждение администратора не сохраняется
-  между вызовами), остальные записи — `auth_admin_keep`, чтения
+  `diagnostics.read`). `credential.trust`, `connection.reconfigure` и
+  `diagnostics.read` — `allow_active=auth_admin` (подтверждение администратора не
+  сохраняется между вызовами), остальные записи — `auth_admin_keep`, чтения
   (`ListLinks/GetLink/GetCapabilities/GetConnectionState/ListProfiles/
   GetProfile/GetPolicy`) polkit не проверяет; `GetEntries` авторизуется
   `org.niti.v1.diagnostics.read`. `owner`-аннотация `unix-user:niti`
   позволяет непривилегированному демону спрашивать polkit о вызывающих.
-  Live-проверка: `crates/niti-daemon/tests/polkit_live.rs` — ровно 13
+  Live-проверка: `crates/niti-daemon/tests/polkit_live.rs` — ровно 14
   действий, fail-closed
   для `org.niti.v1.unknown`.
 - **Демон → агент**: отдельная привилегированная граница — не по polkit, а по
@@ -213,6 +222,9 @@ flowchart TD
   `vpn`, `vpn-read`, `cert-read`, `trust-read` (чтения через helper-обработчики,
   read-only по правилу протокола); запись `cert`/`trust` (M3) отклоняется даже
   для UID демона; секретные поля отвергаются до обработчика.
+  Для [Ethernet](PROVIDER_CONTRACTS.md#ethernet-transfer) агент принимает
+  только типизированный `ReconfigureEthernet`, а не произвольный метод
+  провайдера. Перед записью он повторно проверяет назначение и владельца.
 - **События/состояние**: журнал `CommittedEvent` в SQLite (без секретов),
   демон дренирует и публикует сигналы — граница «событие не несёт секретов»
   (ADR 0002/0005) проверяема в M1 (тесты).
@@ -223,8 +235,8 @@ flowchart TD
 flowchart TD
   subgraph TN["Переходное (CURRENT.md §4, §7)"]
     N1["присутствие NITI_SECRET_B64 для Wi-Fi/VPN-сохранений отклоняется до записи"]
-    N2["niti_secrets: KWallet/Secret Service, только User-контур"]
-    N3["Wi-Fi PSK: memfd для nmcli или stdin для iwctl"]
+    N2["niti-user-session: Secret Service для пользовательского PSK"]
+    N3["niti-network: stdin, затем авторизованный FD для NM или агент iwd"]
   end
   subgraph TG["Целевое (TARGET.md §4, ADR 0005)"]
     T1["User Secrets: oo7 / KWallet / GNOME Keyring — изолированный контур"]
@@ -235,19 +247,17 @@ flowchart TD
   TN -.->|"условия замены звеньев 5 и 6: env-канал и pkexec-путь секрета"| TG
 ```
 
-В переходном устройстве **нет** System-контура (systemd credentials/TPM) и нет
-broker: env→payload закрыт — присутствие `NITI_SECRET_B64` отклоняется до
-записи, файлы секретов не пишутся; PSK для `nmcli` — анонимный memfd через
-`/proc/self/fd/N`, наследуемый только при активации (без именованного файла и
-fallback); Wi-Fi PSK от UI — stdin или Secret Service. Это целевое направление,
-не выполненное (CURRENT.md §7).
+Ввод Wi-Fi PSK из UI поступает по stdin. Сохранённый PSK для NetworkManager
+получает только сеансовый брокер по явному запросу в авторизованном канале
+([публичный API](../api/PUBLIC_API.md), §9.6). Отказ не переводит операцию в
+машинный контур. Сетевой адаптер не записывает секреты в файлы.
 
 ## 5. Чего нет (защита от «planned as implemented») — и что появилось в M1
 
 **Текущее в объёме M1** (факт кода — `CURRENT.md` §2.1; ревью M1 закрыто (финальный approve, open findings нет)):
-- Граница 2 (polkit по операции) реализована для D-Bus API: 13 действий
+- Граница 2 (polkit по операции) реализована для D-Bus API: 14 действий
   `org.niti.v1.*` (§3.1),
-  прочие чтения `ListLinks`/`GetLink`/`GetCapabilities`/`GetConnectionState`/`ListProfiles`/`GetProfile`/`GetPolicy` polkit не авторизует; `GetEntries` авторизуется `org.niti.v1.diagnostics.read`, `ObserveVpn` отдельно требует поставляемое администратором `org.niti.v1.profile.observe` (не входит в 13 поставляемых), live-тест fail-closed; демон
+  прочие чтения `ListLinks`/`GetLink`/`GetCapabilities`/`GetConnectionState`/`ListProfiles`/`GetProfile`/`GetPolicy` polkit не авторизует; `GetEntries` авторизуется `org.niti.v1.diagnostics.read`, `ObserveVpn` отдельно требует поставляемое администратором `org.niti.v1.profile.observe` (не входит в 14 поставляемых), live-тест fail-closed; демон
   непривилегирован (`User=niti`), агент — отдельная привилегированная граница
   (UID демона). Обход через другое звено запрещён и проверяемо для API-пути.
 - Граница 3 (daemon ↔ agent) реализована в M1-форме: `niti-system-agent`

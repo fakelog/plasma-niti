@@ -1,14 +1,10 @@
 """Polkit contracts: local policy XML and mocked networkd commands."""
 import json
-import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 from xml.etree import ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "package/contents/scripts"))
-import backend
 
 HELPER_XML = ROOT / "polkit" / "org.kde.niti.helper.policy"
 V1_XML = ROOT / "polkit" / "org.niti.v1.policy"
@@ -32,16 +28,6 @@ def _annotates(action):
 
 
 class Contract(unittest.TestCase):
-    @patch.object(backend, "run_cmd", return_value=(0, "", ""))
-    def test_networkd_unit_grants_match_service_commands(self, run):
-        service = ACTIONS["networkd"]
-        for verb in service["verbs"]:
-            with self.subTest(verb=verb):
-                self.assertTrue(backend.service_action(verb)["success"])
-                self.assertEqual(run.call_args.args[0], ["systemctl", verb, service["unit"].removesuffix(".service")])
-        self.assertTrue(backend.service_action("reload")["success"])
-        self.assertEqual(run.call_args.args[0], ["networkctl", "reload"])
-
     def test_helper(self):
         actions = _items(HELPER_XML)
         groups = ACTIONS["helper"]

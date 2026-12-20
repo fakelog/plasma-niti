@@ -104,16 +104,21 @@ class PlasmaCompatibility(unittest.TestCase):
         fixture = ("[Containments][4][General]\nplugin=org.kde.panel\nshownItems=org.kde.plasma.digitalclock\n")
         self.assertEqual(configure_tray(fixture, PLUGIN), fixture)
 
+    def test_local_overlay_requires_packaged_network_adapter(self):
+        installer = (ROOT / "install.sh").read_text()
+        self.assertIn("NETWORK_ADAPTER=/usr/lib/niti/niti-network", installer)
+        self.assertIn('[[ ! -f "$NETWORK_ADAPTER" || ! -x "$NETWORK_ADAPTER" ]]', installer)
+
     def test_package(self):
         package = (ROOT / "PKGBUILD").read_text()
         info = (ROOT / ".SRCINFO").read_text()
         self.assertIn("conflicts=('plasma-nm')", package)
         self.assertIn("provides=('plasma-nm' 'plasma-nm-networkd')", package)
-        self.assertIn("'python-dbus'", package)
-        self.assertIn("'python-gobject'", package)
+        self.assertIn("'python'", package)
         fields = [line.strip() for line in info.splitlines()]
-        self.assertIn("depends = python-dbus", fields)
-        self.assertIn("depends = python-gobject", fields)
+        self.assertIn("depends = python", fields)
+        binaries = package.split("binaries=(", 1)[1].split(")", 1)[0].split()
+        self.assertIn("niti-network", binaries)
         self.assertIn("conflicts = plasma-nm", fields)
         self.assertEqual({line for line in fields if line.startswith("provides = ")},
                          {"provides = plasma-nm", "provides = plasma-nm-networkd"})

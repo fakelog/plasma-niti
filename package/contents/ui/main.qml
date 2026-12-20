@@ -104,7 +104,7 @@ PlasmoidItem {
     function scanWifi() { client.scanWifi() }
     function connectWifi(ssid, password, iface) { client.connectWifi(ssid, password, iface) }
     function disconnectWifi(iface) { client.disconnectWifi(iface) }
-    function executeLinkAction(action, linkName) { client.executeLinkAction(action, linkName) }
+    function executeLinkAction(action, linkName, binding) { client.executeLinkAction(action, linkName, binding || "") }
     function setRadio(on) { client.setRadio(on) }
     function flushDns() { client.flushDns() }
     function openSettings() {

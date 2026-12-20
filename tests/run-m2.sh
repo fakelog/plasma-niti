@@ -31,7 +31,8 @@ qt="${QT_BIN:-/usr/lib/qt6}"
 g++ -fPIC -std=c++17 -Wall -I"$work" -Ikcm -Ipackage/plugin tests/m2_client.cpp \
     kcm/nitidbus.cpp package/plugin/niticlient.cpp "$work"/moc_*.cpp \
     $(pkg-config --cflags --libs Qt6Core Qt6DBus Qt6Test) -o "$work/client-test"
-"$work/client-test" profileActions injectedContract staleRecreatedProfileState staleDiagnostics wifiAssociationErrors
+"$work/client-test" profileActions injectedContract staleRecreatedProfileState staleDiagnostics wifiAssociationErrors \
+    networkAdapterRouting pythonAdapterRouting unknownAdapterCommandHasNoFallback
 if [[ ${1:-} == --private-bus ]]; then
     for test_case in absentServiceRecovery subscriptions vpnDiagnostics capabilitiesChanged vpnObservation; do
         bus_dir=$(mktemp -d "$work/bus.XXXXXXXX")

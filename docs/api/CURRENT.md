@@ -26,30 +26,38 @@
 
 ### 1.1. Команды (текущий набор)
 
-| Команда | Аргументы | Что делает | Источник |
-|:--|:--|:--|:--|
-| `status` / `get_status` / без аргумента | — | статус бэкенда + `vpn_summary` | `main()` |
-| `network_status` | — | состояние интерфейсов без запроса VPN | `Network.status` |
-| `wifi_scan` | `[iface]` | список сетей с именем интерфейса | `Network.scan` |
-| `wifi_connect` | `ssid [iface]` | для Plasma пароль в stdin при флаге `--stdin` после iface, запасной источник — Secret Service | `Network.connect` |
-| `wifi_disconnect` | `[iface]` | отключение от станции | `Network.disconnect` |
-| `wifi_radio` | `on/off [iface]` | глобально через NetworkManager; выбран другой провайдер — `radio_unavailable`, другой Wi-Fi-интерфейс вне управления NM — `owner_conflict`, неизвестен тип другого линка networkd (кроме `lo`) — `owner_unknown` | `Network.radio` |
-| `link_action` | `action link` | `up` / `down` / `reconfigure` / `renew`; для NetworkManager `renew` возвращает `renew_unsupported` | `Network.link_action` |
-| `service_action` | `start\|stop\|...` | `systemctl`/`networkctl reload` для `systemd-networkd` | `service_action` |
-| `vpn_status` | — | `vpn_status` (profiles/sas/service) | `vpn_status` |
-| `vpn_save` | stdin JSON | `run_helper("vpn","save")`; `NITI_SECRET_B64` и секретные поля запрещены | `vpn_save` |
-| `vpn_delete` | `profile_id` | удаление профиля | `vpn_delete` |
-| `vpn_connect` | `profile_id` | запуск соединения | `vpn_connect` |
-| `vpn_disconnect` | `profile_id` | завершение соединения | `vpn_disconnect` |
-| `vpn_diagnostics` | `profile_id` | последние записи журнала | `vpn_diagnostics` |
-| `open_settings` | `[kcm_id]` | запускает `systemsettings`/`kcmshell6` | `open_settings` |
-| `flush_dns` | — | `resolvectl flush-caches` / `systemd-resolve` | `flush_dns` |
+`NitiClient::adapterCommand` направляет восемь сетевых команд в
+`/usr/lib/niti/niti-network` без Python. Для совместимости `backend.py` передаёт
+те же команды через `os.execv` этому же бинарнику, сохраняя аргументы и stdin.
+Только для объединённого статуса он получает JSON от `network_status` через
+`subprocess.run` и добавляет `vpn_summary()` к успешному снимку. VPN и запуск
+настроек остаются на Python.
 
-Всё остальное — `{"error": "Unknown command ..."}` (ветка `else` в `main()`).
+| Команда | Аргументы | Что делает | Маршрут |
+|:--|:--|:--|:--|
+| `status` / `get_status` / без аргумента | — | `network_status` + `vpn_summary()` | Python и Rust |
+| `network_status` | — | снимок интерфейсов без обращения к VPN | Rust |
+| `wifi_scan` | `[iface]` | сети с указанием интерфейса | Rust |
+| `wifi_connect` | `ssid [iface [--stdin]]` | подключение к выбранной сети | Rust |
+| `wifi_disconnect` | `[iface]` | отключение от станции | Rust |
+| `wifi_radio` | `on/off [iface]` | глобальная настройка только при исключительном владении Wi-Fi со стороны NM | Rust |
+| `link_action` | `verb name binding` | `up`/`down`, `connect`/`disconnect`, `reconfigure`, `renew` (для NM — `renew_unsupported`) | Rust |
+| `service_action` | `start`, `stop`, `restart`, `enable`, `disable`, `reload` | управление `systemd-networkd.service` через systemd1; `reload` через network1 | Rust |
+| `flush_dns` | — | `org.freedesktop.resolve1.Manager.FlushCaches` | Rust |
+| `vpn_status` | — | `vpn_status` (profiles/sas/service) | Python `vpn_status` |
+| `vpn_save` | stdin JSON | `run_helper("vpn","save")`; `NITI_SECRET_B64` и секретные поля запрещены | Python → helper |
+| `vpn_delete` | `profile_id` | удаление профиля | Python → helper |
+| `vpn_connect` | `profile_id` | запуск соединения | Python → helper |
+| `vpn_disconnect` | `profile_id` | завершение соединения | Python → helper |
+| `vpn_diagnostics` | `profile_id` | последние записи журнала | Python → helper |
+| `open_settings` | `[kcm_id]` | запускает `systemsettings`/`kcmshell6` | Python `open_settings` |
+
+Всё прочее — `{"error": "Unknown command ..."}` (ветка `else` в `main()`).
+Бинарник отвечает `invalid_arg` вне своего набора (§1.2), а не текстом Python.
 
 **`wifi_connect` через iwd и networkd.** Пока [происхождение аренды](../development/TESTING.md#28-plasma-совместимость)
-нельзя подтвердить, этот маршрут не возвращает `success: true` и backend
-не сохраняет PSK в Secret Service. При готовом IPv4 непустой `DHCPv4Client.State`
+нельзя подтвердить, маршрут не возвращает `success: true`; PSK не сохраняется
+в Secret Service маршрутом. При готовом IPv4 непустой `DHCPv4Client.State`
 даёт `dhcp_unconfirmed`, отсутствие интерфейса, свойства или пригодного
 значения — `dhcp_status_unavailable`. Дедлайн опроса IPv4 — 30 с
 (`ip_configuration_timeout`); синхронные запросы к провайдерам могут
@@ -60,28 +68,25 @@
 
 ### 1.2. Границы диспетчера (факты из кода)
 
-- **Однократность.** Один вызов — одна команда — один JSON-ответ. Нет
-  сессии, подписки, потока событий. Реактивность UI на стороне клиента.
-- **Секреты.** `backend.py` отклоняет присутствие `NITI_SECRET_B64` для
-  сохранений Wi-Fi и VPN — до записи, пустое значение тоже. Пароль Wi-Fi
-  приходит через stdin (`wifi_connect --stdin`) или Secret Service
-  (`niti_secrets`); env-канал для сохранений не используется. `vpn_save` и
-  helper отклоняют секретные поля из [протокола](../../helper/PROTOCOL.md) до записи,
-  включая пустые; файлы секретов не пишутся, не читаются и не удаляются.
-  Переходный env-канал Certificates & Trust KCM снят вместе с KCM (в пакет
-  не входит); исключение A-1 закрыто. `run_helper`
-  фильтрует окружение перед вызовом helper,
-  который получает тело запроса как JSON через stdin.
-- **`service_action`.** Команда остаётся в диспетчере для
-  `systemctl`/`networkctl reload` переходного маршрута; клиенты M2 её не
-  вызывают, поэтому действий в UI для неё нет.
+- Один процесс обрабатывает одну команду и возвращает один JSON-объект в stdout.
+  Qt игнорирует stderr. Ошибка не вызывает повторного запуска через другой маршрут.
+- `niti-network` проверяет владельца по свежему снимку перед изменением. Для
+  `link_action` обязательна привязка из статуса. Конфликт — `owner_conflict`,
+  несовпадение привязки — `owner_changed`. В обоих случаях запись запрещена.
+- Адаптер использует D-Bus владельцев, Varlink networkd для `up`/`down` и
+  управляющий сокет самостоятельного wpa_supplicant без D-Bus. Для Ethernet
+  `reconfigure` вызывает `Ethernet.Reconfigure` демона. `service_action` — только CLI.
+- `wifi_connect` читает пароль через `--stdin` (до 4096 байт UTF-8, без CR, LF
+  и NUL). `NITI_SECRET_B64`, даже пустая, отклоняется до чтения. NM PSK проходит
+  через `Wifi.ConnectWifi` и `Secret.AuthorizeSecret`; при отсутствии ввода
+  клиент явно запрашивает сохранённый PSK у сеансового брокера
+  ([публичный API](PUBLIC_API.md), §9.6). Для подтверждения используется временная
+  подписка на `ConnectionStateChanged` и проверка состояния. Для iwd пароль
+  получает временный агент, привязанный к владельцу и выбранной сети.
 - **Идентификаторы.** Текущие правила валидации кода — `valid_profile_id`
   (`valid_profile_id` → `paths.check_id`) и `_CERT_ID_RE`; контрактные имена (`profile_id`,
   `credential_id`, `link_name`, `operation_id`) и их определения — один раз
   в [PUBLIC_API.md](PUBLIC_API.md) §3, на них ссылка из §5 (п.3), не повторяются.
-- **Владение интерфейсом.** `Snapshot.owner` в `niti/network.py` проверяет
-  ответы служб перед вызовом провайдера. Правила приведены в
-  [текущей архитектуре](../architecture/CURRENT.md) §4 (ADR 0008).
 - **Авторизация — вне процесса.** helper вызывается только через `pkexec`
   (группы `HELPER_GROUPS` — `vpn`/`vpn-read`; переходные `cert`/`cert-read`/`trust`/`trust-read`
   сняты вместе с обработчиками, MED-12); действие выбирается по `argv1` из
@@ -153,6 +158,7 @@ polkit на каждой чувствительной операции гран�
   (ADR 0002, ADR 0006).
 - Набор команд, форм ответов и кодов ошибок выше — снимок кода на дату
   раздела, не обещание совместимости.
+- CLI `niti-network` — внутренний контракт, а не расширение `org.niti.v1`.
 
 ## 4. Связь с целевыми контрактами
 
@@ -160,6 +166,7 @@ polkit на каждой чувствительной операции гран�
 |:--|:--|:--|
 | команды `vpn_*`/`cert_*`/`trust_*` | методы версионированных D-Bus-интерфейсов | [PUBLIC_API.md](PUBLIC_API.md) |
 | `status`/`wifi_scan`/`link_action` | методы + query-состояние State Manager | [PUBLIC_API.md](PUBLIC_API.md) |
+| `niti-network` | клиент `Ethernet.Reconfigure`, `Wifi.ConnectWifi` и `Secret.AuthorizeSecret` | [PUBLIC_API.md](PUBLIC_API.md) |
 | сигналы M1 и повторное чтение | сигналы `org.niti.v1.Connection`, replay/reconciliation | [EVENTS.md](EVENTS.md) |
 | действующие коды `helper` (каталог — только [`helper/PROTOCOL.md`](../../helper/PROTOCOL.md)) | стабильное пространство `org.niti.error.*`, маппинг — правило §3, не копия каталога | [ERRORS.md](ERRORS.md) §3 |
 | присутствие `NITI_SECRET_B64` отклоняется для сохранений Wi-Fi/VPN; пароль Wi-Fi — stdin или Secret Service | секрет не в ответах/событиях/журналах; файлы секретов не пишутся, `--load-creds` не вызывается | [PUBLIC_API.md](PUBLIC_API.md), ADR 0005 |

@@ -8,11 +8,16 @@ fi
 umask 077
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# An applet-only overlay cannot supply the Qt module used by both clients.
-# Stop before replacing a working applet if the package is missing.
+# An applet-only overlay cannot supply the Qt module or network adapter used
+# by both clients. Stop before replacing a working applet if the package is missing.
 QML_MODULE_DIR=/usr/lib/qt6/qml/org/niti/qml
 if [[ ! -r "$QML_MODULE_DIR/qmldir" || ! -r "$QML_MODULE_DIR/libnitiqmlplugin.so" ]]; then
     echo "The local overlay requires the packaged org.niti.qml module." >&2
+    exit 1
+fi
+NETWORK_ADAPTER=/usr/lib/niti/niti-network
+if [[ ! -f "$NETWORK_ADAPTER" || ! -x "$NETWORK_ADAPTER" ]]; then
+    echo "The local overlay requires the packaged niti-network adapter." >&2
     exit 1
 fi
 

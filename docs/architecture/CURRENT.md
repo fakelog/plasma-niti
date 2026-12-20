@@ -37,10 +37,13 @@ flowchart TD
   Q -->|"Запросы и операции профилей"| N["org.niti.v1"]
   N -->|"События"| Q
   N --> G["niti-system-agent"]
-  Q -->|"Переходные операции"| D["backend.py"]
+  Q -->|"VPN и настройки"| D["backend.py"]
+  Q -->|"Сетевые операции"| R["niti-network"]
   T["Sfera TrustPanel (SetTrust)"] --> N
-  D -->|"Сетевые операции"| F["NetworkManager или networkd с iwd / wpa_supplicant"]
+  R -->|"API владельца"| F["NetworkManager или networkd с iwd / wpa_supplicant"]
+  R -->|"Ethernet.Reconfigure и пользовательский PSK NetworkManager"| N
   N -->|"Наблюдение Ethernet по D-Bus, без записи"| F
+  G -->|"Повторная проверка и применение конфигурации Ethernet владельцем"| F
   D -->|"pkexec и JSON через stdin"| E["niti-helper"]
 ```
 
@@ -81,15 +84,20 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
 
 ### 2.1.2. niti-daemon: непривилегированный, `org.niti.v1` на `/org/niti/v1`
 
-- `crates/niti-daemon/src/network.rs`: при запуске демон регистрирует
-  [встроенные наблюдатели Ethernet](PROVIDER_CONTRACTS.md#72-первый-срез-владения-ethernet-med-23-только-чтение-и-допуск)
+- При запуске демон регистрирует
+  [встроенные провайдеры Ethernet](PROVIDER_CONTRACTS.md#ethernet-observation)
   и подписывается на сигналы до первого чтения `/etc/niti/providers.d/network.json`.
   Для настроенных интерфейсов он сверяет данные NetworkManager и
   systemd-networkd по D-Bus. Готовность наблюдателя в `GetCapabilities`
   не означает, что служба запущена, владеет интерфейсом или доступна запись.
   Подтверждённые владельцы перечислены отдельно в
   [`ethernet_ownership`](../api/PUBLIC_API.md#ethernet-ownership).
-  Встроенные провайдеры не объявляют операций управления и не вызывают агента.
+  `crates/niti-daemon/src/network.rs` принимает
+  [`Ethernet.Reconfigure`](../api/PUBLIC_API.md#ethernet-reconfigure).
+  Оба провайдера реализуют только `reconfigure` для `ether`. После авторизации
+  демон резервирует интерфейс и [проверяет владельца](PROVIDER_CONTRACTS.md#ethernet-transfer)
+  перед обращением к агенту. Драйвер восстановления конфигураций и публичный
+  метод передачи владения не подключены.
 - `crates/niti-daemon/src/lib.rs`: `WELL_KNOWN_NAME = "org.niti.v1"`,
   `OBJECT_PATH = "/org/niti/v1"`; системная шина (`Builder::system()`),
   имя запрашивается демоном; `systemd`-юнит `niti-daemon.service`
@@ -125,8 +133,9 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
   при таблице без допуска для операции — `InvalidArg`; не-Wi-Fi контуры — M4),
   `org.niti.v1.Policy` (`GetPolicy`/`SetPolicy` — `NotInstalled`, M7),
   `org.niti.v1.Diagnostics` (`GetEntries` — поставляется; polkit
-  `org.niti.v1.diagnostics.read` для исходного отправителя и точной операции;
-  13-е поставляемое действие).
+  `org.niti.v1.diagnostics.read` для исходного отправителя и точной операции),
+  `org.niti.v1.Ethernet` (`Reconfigure` — повторное применение конфигурации
+  подтверждённым владельцем).
 - Секреты на границе агента: `niti-system-agent` отклоняет payload с
   секретными полями (`eap_secret` и т.п.) **до** обработчика
   (`service.rs: secret_field`); демон не передаёт секрет агенту —
@@ -153,15 +162,16 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
   StartingProvider → Connecting → ApplyingNetworkPolicy → Connected`,
   cancel/error/rollback из промежуточных состояний).
 
-### 2.1.4. polkit по операции (13 действий `org.niti.v1.*`)
+### 2.1.4. polkit по операции (14 действий `org.niti.v1.*`)
 
-- `polkit/org.niti.v1.policy`: **13 действий** (12 действий M1 и
-  `diagnostics.read`), по одному на чувствительную операцию API (не по группе
+- `polkit/org.niti.v1.policy`: **14 действий** (12 действий M1,
+  `diagnostics.read` и `connection.reconfigure`), по одному на чувствительную операцию API (не по группе
   argv1): `connection.connect`, `connection.disconnect`, `connection.cancel`,
   `profile.save`, `profile.delete`, `profile.connect`, `profile.disconnect`,
   `credential.import`, `credential.delete`, `credential.trust`,
-  `secret.authorize`, `policy.set`, `diagnostics.read`. Все write-действия —
-  `allow_active=auth_admin_keep`, кроме `credential.trust` и
+  `secret.authorize`, `policy.set`, `diagnostics.read`, `connection.reconfigure`.
+  Все write-действия — `allow_active=auth_admin_keep`, кроме `credential.trust`,
+  `connection.reconfigure` и
   `diagnostics.read` — `auth_admin` (подтверждение администратора не
   сохраняется между вызовами); методы чтения (`ListLinks`, `GetLink`,
   `GetCapabilities`, `GetConnectionState`, `ListProfiles`, `GetProfile`,
@@ -175,7 +185,7 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
   (`org.niti.v1.profile.save` и т.д.); `MockAuthorization` для тестов.
   Live-проверка: `crates/niti-daemon/tests/polkit_live.rs`
   (1 тест; требует `bwrap`/`dbus-daemon`/`busctl`/`polkitd`,
-  вне чистого снапшота пропускается) регистрирует ровно 13 действий
+  вне чистого снапшота пропускается) регистрирует ровно 14 действий
   `org.niti.v1.*` и
   fail-closed для неизвестного действия.
   Для каждого из этих действий демон пишет в stderr одну JSON-строку
@@ -212,6 +222,10 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
   (M3) отклоняется **даже для UID демона** (`credential_and_trust_writes_are_refused_even_for_the_daemon`).
   Read-группы остаются read-only по правилу самого helper (`vpn-read delete`
   → `invalid_request`). Секретные поля отвергаются до обработчика.
+- [MED-22](https://linear.app/medusium/issue/MED-22): отдельный метод
+  `SystemAgent1.ReconfigureEthernet` не расширяет `Execute`. Агент проверяет
+  UID демона, назначение и данные обеих служб и направляет один запрос
+  подтверждённому владельцу. Адрес и метод не задаются публичным клиентом.
 - Тот же набор свойств helper (пути не от клиента, id-regex, секреты не в
   stdout/stderr/argv, `0600`+`O_EXCL`+rename) остаётся действующим через
   `helper/PROTOCOL.md` — это внутренний контракт переходной реализации и
@@ -384,42 +398,28 @@ VPN-движка. При изменении профилей,
   возвращает `NotInstalled`. Список кандидатов не подтверждает эффективное
   доверие приложений и не включает `SetTrust`.
 
-## 4. Backend: `package/contents/scripts/backend.py`
+## 4. Сетевой адаптер и переходный VPN
 
-Один запрос выполняется одним процессом. [Команды и формат данных](../api/CURRENT.md)
-включают отдельный `network_status` без VPN. В Qt-клиенте сигналы свойств и
-изменений объектов провайдеров объединяются перед повторным чтением состояния
-сети. В Python-адаптере сигналы нужны только для ожидания завершения скана:
-`ScanWatch` в `niti/network.py` подписывается на `PropertiesChanged` станции iwd
-и на `NameOwnerChanged` её владельца, а главный цикл GLib из `python-gobject`
-ограничен дедлайном. Данные M1 по таймеру не читаются; Python запускается
-периодически только для переходного `vpn_status` (30 с), пока панель апплета
-или страница KCM видимы.
+В [MED-23](https://linear.app/medusium/issue/MED-23) `NitiClient::adapterCommand`
+выбирает `/usr/lib/niti/niti-network` для [сетевых команд](../api/CURRENT.md).
+Это непривилегированный процесс на один запрос, а не служба. `network_status`
+не опрашивает VPN. Клиент объединяет сигналы провайдеров перед повторным чтением;
+таймер `vpn_status` (30 с) работает только при видимой панели или странице KCM.
 
-Наблюдение Ethernet в демоне (§2.1.2, [MED-23](https://linear.app/medusium/issue/MED-23))
-не заменяет переходный Python-адаптер: клиентские операции с физическими
-интерфейсами пока выполняются по прежнему маршруту.
+`Snapshot` в `crates/niti-daemon/src/bin/niti-network/snapshot.rs` определяет
+владельца отдельно для каждого интерфейса. Привязка `link_action` берётся из
+статуса. Перед изменением адаптер повторяет проверку. При конфликте NM и
+networkd, неподтверждённом владельце или смене привязки запись запрещена.
+При наличии iwd требуется подтверждение, что его собственная IP-конфигурация
+выключена. Ассоциация iwd и состояние IP у networkd не доказывают происхождение
+аренды DHCP: даже при готовом IPv4 возможен `dhcp_unconfirmed`.
 
-В `niti/network.py` проверка владельца выполняется отдельно для каждого
-интерфейса по `Device.Managed` NetworkManager и `Link.AdministrativeState`
-networkd. Перед записью адаптер сверяет решение и уникальные имена владельцев
-D-Bus по новому снимку. При конфликте или неясном владельце запись блокируется.
-Это не атомарная передача владения: адаптер его не меняет.
-Для пары iwd и networkd требуется подтверждение
-`NetworkConfigurationEnabled=false` от `Daemon.GetInfo`. При отсутствии
-этого свойства управление через эту пару блокируется.
-
-iwd сканирует и ассоциирует станцию, networkd настраивает IP. Снимок
-`network_status` показывает `Connected` при действующей ассоциации и готовом
-линке (`AdministrativeState`, `OperationalState`, `AddressState`). После
-отключения оставшийся адрес не удерживает этот статус. Команда `wifi_connect`
-дополнительно ждёт `IPv4AddressState=routable` и сверяет владельцев, путь
-линка и выбранную сеть до и после чтения `DHCPv4Client.State`. Это не доказывает
-принадлежность аренды ассоциации, поэтому [команда не сообщает об успехе](../api/CURRENT.md#11-команды-текущий-набор).
-Пути NetworkManager и wpa_supplicant сохраняют переходные обвязки.
-Поведение проверено на заглушках; реальная совместимость с провайдерами
-не проверялась. Условия удаления обвязок приведены
-в [условиях перехода](#transition) и ADR 0008.
+Адаптер обращается к API владельцев, а для `Ethernet.Reconfigure` и пользовательского
+PSK NetworkManager вызывает [демон Niti](../api/PUBLIC_API.md). Сохранённый пароль
+читает авторизованный сеансовый брокер. У адаптера нет собственного polkit-действия.
+`backend.py` передаёт сетевые команды тому же бинарнику, объединяет статус с VPN
+и обслуживает `vpn_*` и `open_settings`. Автоматического отката на Python нет.
+Явная передача владения (MED-21) и снятие VPN-маршрута (MED-59) — отдельные задачи.
 
 ## 5. Привилегированный helper: `helper/` (Rust)
 
@@ -479,7 +479,7 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
 Полный список — в [`helper/PROTOCOL.md`](../../helper/PROTOCOL.md) и
 [модели авторизации](../security/AUTHORIZATION.md). Это текущая, а не целевая
 модель авторизации **оставшегося переходного M0-пути**. Текущая (M1) граница
-для D-Bus API демона — polkit **по операции**, 13 действий `org.niti.v1.*`
+для D-Bus API демона — polkit **по операции**, 14 действий `org.niti.v1.*`
 (§2.1.4); привилегированный уровень M1 — отдельный `niti-system-agent`,
 авторизуемый UID демона, а не pkexec-группой (§2.1.5). `helper/PROTOCOL.md`
 остаётся внутренним контрактом переходной реализации и базой агента, не
@@ -491,19 +491,17 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
 
 Действуют две политики (см. [условия перехода](#transition)):
 
-- **M1 (текущая граница D-Bus API)**: `polkit/org.niti.v1.policy` — 13 действий
-
-  `org.niti.v1.{connection.{connect,disconnect,cancel},profile.{save,delete,connect,disconnect},credential.{import,delete,trust},secret.authorize,policy.set,diagnostics.read}`,
-  по одному на чувствительную операцию демона (не по группе);
-  `credential.trust` и `diagnostics.read` — `auth_admin` (подтверждение
+- **Текущая граница D-Bus API**: `polkit/org.niti.v1.policy` — 14 действий
+  (§2.1.4), по одному на чувствительную операцию демона (не по группе);
+  `credential.trust`, `connection.reconfigure` и `diagnostics.read` — `auth_admin` (подтверждение
   администратора не сохраняется между вызовами), остальные write —
   `auth_admin_keep`; прочие чтения (`ListLinks`/`GetLink`/`GetCapabilities`/`GetConnectionState`/`ListProfiles`/`GetProfile`/`GetPolicy`) polkit не авторизует; `GetEntries`
   авторизуется `org.niti.v1.diagnostics.read` (исходный отправитель и точная
   операция); `ObserveVpn` отдельно требует поставляемое администратором
-  `org.niti.v1.profile.observe` (не в 13); `owner`-аннотация `unix-user:niti`.
+  `org.niti.v1.profile.observe` (не в 14); `owner`-аннотация `unix-user:niti`.
   Демон — непривилегированный пользователь `niti` (systemd-юнит), проверка —
   `zbus_polkit` в `crates/niti-daemon/src/authorization.rs`. Live-проверка:
-  `crates/niti-daemon/tests/polkit_live.rs` (13 действий, fail-closed).
+  `crates/niti-daemon/tests/polkit_live.rs` (14 действий, fail-closed).
 - **M0 (переходная граница helper-пути)**: одна политика `polkit/org.kde.niti.helper.policy` →
   `/usr/share/polkit-1/actions/org.kde.niti.helper.policy` (3 действия по argv1-группе):
   `org.kde.niti.vpn` `auth_admin_keep`, `org.kde.niti.vpn.read` `allow_active yes`,
@@ -530,18 +528,19 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
 
 ### 7.2. Остаётся отсутствующим (целевое: M2+/M3+/M4/M5/M6/M7/M9/M10)
 
-- **Нет полного переноса в демон**. Физические интерфейсы остаются за
-  адаптером §4.
+- **Нет полного переноса в демон**. Восемь сетевых команд идут переходным
+  маршрутом `niti-network` (непривилегированный бинарник вне демона, не контракт
+  провайдера); операции, оставшиеся за адаптером §4 (`vpn_*`/`open_settings` на
+  Python, нативные API владельца), не переносятся в демон этим маршрутом.
   У клиента M2 нет канала для сохранения пароля VPN.
 - **Нет внешней регистрации и запуска движков**: в [реестре](PROVIDER_CONTRACTS.md#7-версионирование-и-реестр)
-  штатного демона есть только встроенные наблюдатели Ethernet.
+  штатного демона есть только встроенные провайдеры Ethernet.
   `Policy.*` возвращают `NotInstalled` (декларативная
   политика — целевая); `Diagnostics.GetEntries` поставляется и авторизуется
-  `org.niti.v1.diagnostics.read` (13-е поставляемое действие).
-- **Границы Secret Framework**: `backend.py` отклоняет присутствие `NITI_SECRET_B64`
-  для сохранений Wi-Fi и VPN — до записи, пустое значение тоже; пароль Wi-Fi
-  приходит через stdin (`wifi_connect --stdin`) или Secret Service
-  (`niti_secrets`); env-канал для сохранений не используется.
+  `org.niti.v1.diagnostics.read`.
+- **Границы Secret Framework**: `niti-network` для `wifi_connect` и `backend.py`
+  для `vpn_save` отклоняют `NITI_SECRET_B64`, включая пустое значение. Ввод PSK
+  из UI передаётся через stdin, запрос сохранённого PSK — через авторизованный FD.
   В штатном демоне таблица допусков подключена: после polkit вымышленный
   `operation_id` даёт `InvalidArg`. `NotInstalled` относится к регистрации
   интерфейса без таблицы. Для
@@ -671,7 +670,7 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
 | 1 | Апплет Plasma | Подписки и метаданные совместимости подтверждены на фикстурах. |
 | 2 | Network & VPN KCM | На D-Bus переводят только доступные операции. После смены владельца имени клиент перечитывает состояние, игнорируя устаревшие ответы. |
 | 3 | Certificates & Trust KCM | Каталоги принадлежат Sfera, запись доверия — авторизованному Trust Store Niti. Импорт не включает доверие. Старые писатели отключаются до включения нового. |
-| 4 | `backend.py` | Независимо заменяют сертификатные, VPN и сетевые операции. При конфликте владельцев интерфейса запись запрещена. |
+| 4 | `backend.py` / `niti-network` | Сетевые операции перенесены на Rust (§4). Снятие совместимого CLI требует явной передачи владения (MED-21); VPN сохраняется до MED-59. |
 | 5 | `NITI_SECRET_B64`, `*.secrets.conf` | Приём отключён. Для [MED-46](https://linear.app/medusium/issue/MED-46) требуется подтвердить подключение и откат без прежних файлов после переноса или повторного ввода. Не удалять неперенесённые данные. |
 | 6 | `pkexec niti-helper` | Оставшаяся переходная группа — `vpn`/`vpn-read` (VPN). Переходные `cert`/`cert-read`/`trust`/`trust-read` и их polkit-действия сняты (MED-12); запись доверия в Arch-сборке `--features trust-arch` — разовый `pkexec niti-helper trust-dispatch` (ADR 0013) после авторизации `org.niti.v1.credential.trust`; без feature писателя доверия нет. |
 | 7 | Внутренний [протокол helper](../../helper/PROTOCOL.md) | Версионированные контракты провайдеров не возвращают снятые полномочия. Протокол helper не является публичным API. |
@@ -733,13 +732,10 @@ sequenceDiagram
 - `package/metadata.json` — Plasma id `org.kde.plasma.networkmanagement`.
 - `package/contents/ui/*.qml`, `kcm/ui/*.qml`, `package/plugin/niticlient.cpp`,
   `kcm/nitidbus.cpp` — клиенты M2 и адаптер D-Bus.
-- `package/contents/scripts/backend.py`, `niti/network.py` — оставшиеся
-  переходные операции сети и VPN (обработчики `cert`/`trust` сняты, MED-12);
-  `backend.py` отклоняет присутствие `NITI_SECRET_B64` для сохранений
-  Wi-Fi/VPN; пароль Wi-Fi — stdin или Secret Service.
-- `package/contents/scripts/niti/{paths,secrets}.py` — id-валидация, Secret
-  Service для Wi-Fi PSK; env-канал для сохранений не используется
-  (звено 9 закрыто для Wi-Fi/VPN-сохранений).
+- `crates/niti-daemon/src/bin/niti-network/` — непривилегированный сетевой адаптер.
+- `package/contents/scripts/backend.py` — переходные операции VPN, настройки и совместимость CLI.
+- `package/contents/scripts/niti/tray.py` — переходный трей (M0), остаётся до
+  звена 8 перехода.
 - `kcm_certificates/` — исходник старого Certificates & Trust KCM сохранён
   для справки; в пакет не входит (MED-12).
 - `sfera/client.cpp` (TrustPanel) — вызов `org.niti.v1.Credential.SetTrust`.
@@ -757,8 +753,8 @@ sequenceDiagram
   (SQLite `state.sqlite3`, `schema_migrations` v4), `DaemonApi` (профили,
   lifecycle, cancel, recovery), `AgentClient`/`SystemAgentClient`,
   `ApiError::NotInstalled`, `CommittedEvent`.
-- `crates/niti-daemon/src/{lib,api,connection,profile,events,authorization,other,agent}.rs` —
-  `org.niti.v1` на `/org/niti/v1`, 12 polkit-действий `org.niti.v1.*`,
+- `crates/niti-daemon/src/{lib,api,connection,network,profile,events,authorization,other,agent}.rs` —
+  `org.niti.v1` на `/org/niti/v1`, 14 polkit-действий `org.niti.v1.*`,
   `EventPublisher`, lifecycle `Validating → … → Connected`, cancel,
   disconnect no-op, компенсация.
 - `crates/niti-system-agent/src/{main,lib,service}.rs` — `org.niti.SystemAgent1`

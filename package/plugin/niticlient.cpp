@@ -161,6 +161,22 @@ void NitiClient::reconcile()
     });
 }
 
+NitiClient::AdapterCommand NitiClient::adapterCommand(const QStringList &args, const QString &script)
+{
+    const auto command = args.value(0);
+    if (command == "network_status" || command == "wifi_scan" || command == "wifi_connect"
+            || command == "wifi_disconnect" || command == "wifi_radio" || command == "link_action"
+            || command == "flush_dns" || command == "service_action")
+        return {"/usr/lib/niti/niti-network", args};
+
+    if (!script.isEmpty() && (command == "vpn_status" || command == "vpn_save"
+            || command == "vpn_delete" || command == "vpn_connect" || command == "vpn_disconnect"
+            || command == "vpn_diagnostics" || command == "open_settings"))
+        return {"python3", QStringList{script} + args};
+
+    return {};
+}
+
 // No shell, no string commands. Ignore process stderr and never reflect user
 // input on a failed call. Only the transitional operations go through here.
 void NitiClient::run(const QStringList &args, Reply done, QByteArray input)
@@ -169,7 +185,8 @@ void NitiClient::run(const QStringList &args, Reply done, QByteArray input)
         m_adapter(args, std::move(done), input);
         return;
     }
-    if (m_script.isEmpty()) {
+    const auto route = adapterCommand(args, m_script);
+    if (route.program.isEmpty()) {
         done({}, tr("Network adapter unavailable"));
         return;
     }
@@ -205,7 +222,7 @@ void NitiClient::run(const QStringList &args, Reply done, QByteArray input)
         }
         done(result, {});
     });
-    proc->start("python3", QStringList{m_script} + args);
+    proc->start(route.program, route.arguments);
     if (!input.isEmpty()) {
         proc->write(input);
         input.fill(0);
@@ -406,11 +423,13 @@ void NitiClient::setRadio(bool on)
     action({"wifi_radio", on ? "on" : "off", wifiInterface()}, {}, true);
 }
 
-void NitiClient::executeLinkAction(const QString &verb, const QString &name)
+void NitiClient::executeLinkAction(const QString &verb, const QString &name,
+                                   const QString &binding)
 {
     if (QStringList{"connect", "disconnect", "renew", "reconfigure"}.contains(verb))
-        action({"link_action", verb, name});
+        action({"link_action", verb, name, binding});
 }
+
 
 void NitiClient::flushDns()
 {

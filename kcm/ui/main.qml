@@ -89,6 +89,7 @@ Kirigami.Page {
                 targetList.push({
                     key: "conn_" + l.name,
                     provider: l.provider_id || "",
+                    binding: l.binding || "",
                     section: i18n("Connected"),
                     type: l.type === "wlan" ? "wifi" : "ethernet",
                     scanSsid: "",
@@ -141,6 +142,7 @@ Kirigami.Page {
                 targetList.push({
                     key: "wire_" + l.name,
                     provider: l.provider_id || "",
+                    binding: l.binding || "",
                     section: i18n("Other Connections"),
                     type: "ethernet",
                     scanSsid: "",
@@ -542,7 +544,8 @@ Kirigami.Page {
                                         if (!rightPanel.selectedItem) return;
                                         if (rightPanel.selectedItem.isConnected) {
                                             if (rightPanel.selectedItem.type === "wifi") client.disconnectWifi(rightPanel.selectedItem.name);
-                                            else client.executeLinkAction("disconnect", rightPanel.selectedItem.name);
+                                            else client.executeLinkAction("disconnect", rightPanel.selectedItem.name,
+                                                rightPanel.selectedItem.binding || "");
                                         } else if (rightPanel.selectedItem.type === "wifi") {
                                             const item = rightPanel.selectedItem
                                             if (item.known || item.security === "open" || item.security === "none") {
@@ -551,7 +554,8 @@ Kirigami.Page {
                                                 wifiPrompt.openForNetwork(item)
                                             }
                                         } else {
-                                            client.executeLinkAction("connect", rightPanel.selectedItem.name);
+                                            client.executeLinkAction("connect", rightPanel.selectedItem.name,
+                                                rightPanel.selectedItem.binding || "");
                                         }
                                     }
                                 }
@@ -568,7 +572,8 @@ Kirigami.Page {
                                     visible: rightPanel.selectedItem && rightPanel.selectedItem.isConnected && rightPanel.selectedItem.type === "ethernet"
                                     onClicked: {
                                         if (rightPanel.selectedItem) {
-                                            client.executeLinkAction("reconfigure", rightPanel.selectedItem.name);
+                                            client.executeLinkAction("reconfigure", rightPanel.selectedItem.name,
+                                                rightPanel.selectedItem.binding || "");
                                         }
                                     }
                                 }
@@ -579,7 +584,8 @@ Kirigami.Page {
                                     visible: Boolean(rightPanel.selectedItem && rightPanel.selectedItem.canRenew)
                                     onClicked: {
                                         if (rightPanel.selectedItem) {
-                                            client.executeLinkAction("renew", rightPanel.selectedItem.name);
+                                            client.executeLinkAction("renew", rightPanel.selectedItem.name,
+                                                rightPanel.selectedItem.binding || "");
                                         }
                                     }
                                 }

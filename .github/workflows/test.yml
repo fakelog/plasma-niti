@@ -54,6 +54,7 @@ jobs:
       - name: Run package staging tests
         run: |
           set -euo pipefail
+          python3 -B -m unittest discover -s tests -p test_plasma.py
           python3 -B -m unittest discover -s tests -p test_trust_package.py
           python3 -B -m unittest discover -s tests -p test_machine_package.py
 

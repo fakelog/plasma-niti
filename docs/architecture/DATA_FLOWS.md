@@ -59,16 +59,22 @@ flowchart TD
 Правила потока и текущие ограничения
 
 1. **D-Bus API** (ADR 0001, 0002). Сетевые клиенты M2 используют API M1.
-   Для операций §5 остаётся запуск `backend.py`.
+   Для операций §5 переходный маршрут `niti-network` диспетчеризует восемь
+   сетевых команд (`network_status`, `wifi_*`, `link_action`, `flush_dns`,
+   `service_action`) из `NitiClient::adapterCommand` напрямую в
+   непривилегированный `/usr/lib/niti/niti-network` (тот же JSON); `backend.py`
+   сохраняет диспетчер совместимости (`os.execv` того же бинарника) и
+   объединённые `status`/`get_status` (`network_status` + `vpn_summary`);
+   `vpn_*`/`open_settings` остаются на Python (звено 8 перехода).
 2. **Авторизация по операции**, не по группе argv1 (целевой принцип, ADR 0004).
    **M1 — текущее**: демон авторизует `org.niti.v1.*` действие на каждый метод
-   (`zbus_polkit` в `crates/niti-daemon/src/authorization.rs`); 13 действий
- в `polkit/org.niti.v1.policy`,
+   (`zbus_polkit` в `crates/niti-daemon/src/authorization.rs`); 14 действий
+   в `polkit/org.niti.v1.policy`,
    прочие методы чтения (`ListLinks`/`GetLink`/`GetCapabilities`/
    `GetConnectionState`/`ListProfiles`/`GetProfile`/`GetPolicy`) polkit не
    авторизует; `GetEntries` авторизуется `org.niti.v1.diagnostics.read`
    (исходный отправитель и точная операция); `ObserveVpn` отдельно требует
-   поставляемое администратором `org.niti.v1.profile.observe` (не входит в 13
+   поставляемое администратором `org.niti.v1.profile.observe` (не входит в 14
    поставляемых действий). Групповая гранулярность
    pkexec остаётся переходной для M0 helper-пути (CURRENT.md#transition звено 6).
 3. **Секрет не проходит через daemon**. Брокер возвращает результат
@@ -198,6 +204,12 @@ sequenceDiagram
 Например, при запросе диагностики VPN применяются права группы `vpn`.
 Загрузка профиля через API M1 не даёт права читать диагностику.
 
+Для [сетевых команд](../api/CURRENT.md) Qt запускает `niti-network` напрямую.
+Адаптер читает снимок, проверяет привязку и передаёт запрос владельцу. Для
+`Ethernet.Reconfigure` и пользовательского PSK NetworkManager он вызывает
+демон Niti. В совместимом CLI `backend.py` передаёт управление тому же бинарнику;
+для объединённого статуса добавляет к `network_status` результат `vpn_summary()`.
+
 ```mermaid
 sequenceDiagram
   participant Q as NitiClient
@@ -250,8 +262,8 @@ flowchart TD
   KEY --> SS
 ```
 
-Контуры изолированы; в текущем устройстве пользовательский контур — `niti_secrets`
-(KWallet/Secret Service) для Wi-Fi PSK (stdin или Secret Service). Присутствие
+Пользовательский брокер `niti-user-session` работает с Secret Service для Wi-Fi PSK
+NetworkManager. Машинный контур не используется как запасной. Присутствие
 `NITI_SECRET_B64` для сохранений Wi-Fi/VPN отклоняется до записи; файлы
 секретов не пишутся, не читаются и не удаляются, `swanctl --load-conns`
 вызывается без `--load-creds`. M1 добавляет объявление `Secret.AuthorizeSecret`
@@ -268,11 +280,16 @@ flowchart TD
 **Текущее в объёме M1** (факт кода — `CURRENT.md` §2.1):
 - D-Bus-поток раздела 1 реализован в объёме M1 для профильных/connection-операций:
   клиент → `org.niti.v1` на `/org/niti/v1` → polkit по операции
-  (`org.niti.v1.*`, 13 действий: ) → `StateManager` (SQLite: профиль, состояние
+  (`org.niti.v1.*`, 14 действий) → `StateManager` (SQLite: профиль, состояние
   линка, журнал `CommittedEvent`) → `niti-system-agent` (`vpn` connect/disconnect).
   Апплет и Network & VPN KCM подписаны на реализованные события (M2).
+- [MED-22](https://linear.app/medusium/issue/MED-22):
+  [Ethernet.Reconfigure](../api/PUBLIC_API.md#ethernet-reconfigure) →
+  polkit → резервирование в `StateManager` → `SystemAgent1.ReconfigureEthernet`.
+  Агент проверяет UID демона, назначение и данные обеих служб, затем вызывает
+  у владельца `Device.Reapply` или `Link.Reconfigure`, без перехода на второй бэкенд.
 - SQLite-состояние: `/var/lib/niti/state/state.sqlite3` (WAL, `schema_migrations`
-  v3), journal drains → сигналы `org.niti.v1.Connection` (§2.1.3 CURRENT.md).
+  v4), journal drains → сигналы `org.niti.v1.Connection` (§2.1.3 CURRENT.md).
 
 **Остаётся целевым** (не реализовано):
 - D-Bus-потоки разделов 1–4 в полном целевом виде: Credential Framework

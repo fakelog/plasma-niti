@@ -79,6 +79,15 @@ Item {
 
     property bool modelReady: false
 
+    function linkBinding(name) {
+        const links = network.links;
+        for (let i = 0; i < links.length; i++) {
+            if (links[i] && links[i].name === name)
+                return links[i].binding || "";
+        }
+        return "";
+    }
+
     function updateConnectionsModel() {
         if (!modelReady) return;
         const search = toolbar.searchText.toLowerCase().trim();
@@ -442,7 +451,7 @@ Item {
                         } else if (type === "wifi") {
                             root.plasmoidItem.connectWifi(name, password, model.iface || "");
                         } else {
-                            root.plasmoidItem.executeLinkAction("connect", name);
+                            root.plasmoidItem.executeLinkAction("connect", name, root.linkBinding(name));
                         }
                     }
                     onDisconnectRequested: (type, name) => {
@@ -454,11 +463,11 @@ Item {
                         } else if (type === "wifi") {
                             root.plasmoidItem.disconnectWifi(name);
                         } else {
-                            root.plasmoidItem.executeLinkAction("disconnect", name);
+                            root.plasmoidItem.executeLinkAction("disconnect", name, root.linkBinding(name));
                         }
                     }
                     onActionRequested: (action, name) => {
-                        if (root.plasmoidItem) root.plasmoidItem.executeLinkAction(action, name);
+                        if (root.plasmoidItem) root.plasmoidItem.executeLinkAction(action, name, root.linkBinding(name));
                     }
                     onConfigureRequested: {
                         if (root.plasmoidItem) root.plasmoidItem.openSettings();

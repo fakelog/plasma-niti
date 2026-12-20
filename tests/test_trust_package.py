@@ -26,7 +26,8 @@ class TrustPackage(unittest.TestCase):
         work = Path(tempfile.mkdtemp(prefix="trust-stage-"))
         release = work / "target/release"
         release.mkdir(parents=True)
-        common = {"niti-helper", "niti-trust-store", "niti-system-agent", "niti-daemon", "niti-machine-secret"}
+        common = {"niti-helper", "niti-trust-store", "niti-system-agent", "niti-daemon",
+                  "niti-network", "niti-machine-secret"}
         for binary in common | {"niti-trust-session", "niti-user-session"}:
             (release / binary).write_text(binary)
         stage = work / "arch"

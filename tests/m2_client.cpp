@@ -212,6 +212,53 @@ class ClientTest : public QObject
     }
 
 private Q_SLOTS:
+    void networkAdapterRouting()
+    {
+        const QList<QStringList> requests{
+            {"network_status"},
+            {"wifi_scan", "test-wlan"},
+            {"wifi_connect", "Lab guest", "test-wlan", "--stdin"},
+            {"wifi_disconnect", "test-wlan"},
+            {"wifi_radio", "off", ""},
+            {"link_action", "renew", "test-eth", R"({"iface":"test-eth","owner":"networkd"})"},
+            {"flush_dns"},
+            {"service_action", "reload"},
+        };
+        for (const auto &args : requests) {
+            for (const auto &script : QStringList{"", "backend.py"}) {
+                const auto route = NitiClient::adapterCommand(args, script);
+                QCOMPARE(route.program, QString("/usr/lib/niti/niti-network"));
+                QCOMPARE(route.arguments, args);
+            }
+        }
+    }
+
+    void pythonAdapterRouting()
+    {
+        const QList<QStringList> requests{
+            {"vpn_status"},
+            {"vpn_save"},
+            {"vpn_delete", "office"},
+            {"vpn_connect", "office"},
+            {"vpn_disconnect", "office"},
+            {"vpn_diagnostics", "office"},
+            {"open_settings", "kcm_networkmanagement"},
+        };
+        for (const auto &args : requests) {
+            const auto route = NitiClient::adapterCommand(args, "backend.py");
+            QCOMPARE(route.program, QString("python3"));
+            QCOMPARE(route.arguments, QStringList{"backend.py"} + args);
+            QVERIFY(NitiClient::adapterCommand(args, {}).program.isEmpty());
+        }
+    }
+
+    void unknownAdapterCommandHasNoFallback()
+    {
+        QVERIFY(NitiClient::adapterCommand({}, "backend.py").program.isEmpty());
+        QVERIFY(NitiClient::adapterCommand({"wifi_unknown"}, "backend.py").program.isEmpty());
+        QVERIFY(NitiClient::adapterCommand({"vpn_unknown"}, "backend.py").program.isEmpty());
+    }
+
     void wifiAssociationErrors()
     {
         NitiClient client(new Stub, {});

@@ -9,10 +9,15 @@
 
 Источники истины действующего поведения: `helper/src/cert.rs`,
 `helper/src/vpn.rs`, `helper/src/profile.rs`, `helper/src/paths.rs`,
-`helper/src/trust.rs`, `package/contents/scripts/backend.py`,
-`package/contents/scripts/niti/secrets.py`, `kcm/kcm.cpp`,
-`kcm_certificates/kcm_certificates.cpp`, `package/plugin/niticlient.cpp`,
+`helper/src/trust.rs`, `crates/niti-daemon/src/bin/niti-network/main.rs`
+(восемь нативных сетевых команд: argv/stdin/PSK/fd и отказ `NITI_SECRET_B64`),
+`crates/niti-secrets` (пользовательский и машинный брокеры секретов),
+`package/contents/scripts/backend.py` (переходный VPN-маршрут: `pkexec niti-helper`,
+группы `vpn`/`vpn-read`; `open_settings` без helper и без доступа к Secret Service),
+`kcm/kcm.cpp`, `kcm_certificates/kcm_certificates.cpp`, `package/plugin/niticlient.cpp`
+(`adapterCommand` — восемь команд в `/usr/lib/niti/niti-network`, без Python),
 `polkit/org.kde.niti.helper.policy`, `10-plasma-niti.rules`.
+
 `helper/PROTOCOL.md` — действующий внутренний контракт helper; его таблица
 прав соответствует действующей polkit-политике. Описание передачи секретов
 через stdin там соответствует коду.
@@ -24,7 +29,7 @@
 | EAP-секрет прежней версии | секрет | `/etc/swanctl/conf.d/niti-<id>.secrets.conf` | прежний helper | ранее `0600` | Сохранение и удаление профиля больше не меняют этот файл. См. K-1 |
 | Закрытый ключ (софт) | секрет | `/etc/swanctl/private/*.pem` (импорт PKCS#12/PEM) | `niti-helper` (root) | `0600`, temp+rename без замены | приходит внутри `content_b64` stdin; распаковка `openssl pkcs12 -passin stdin` |
 | PKCS#12 при новом импорте | секрет | анонимный `memfd` на время извлечения (§2.3) | `niti-helper` (root), OpenSSL | без постоянной копии | stdin `content_b64`; пароль — отдельно через stdin OpenSSL |
-| Пароль Wi-Fi для `backend.py` | секрет в пути | память процесса, при активации через `nmcli` также memfd | Клиент и Python | UID сессии | stdin или Secret Service |
+| Пароль Wi-Fi (PSK) | секрет в пути | ввод через stdin; сохранённый PSK — в Secret Service | `niti-network` (только введённый пароль), `niti-user-session` (NM) | UID сессии | авторизованный FD (NM) или временный агент iwd |
 | Пользовательский Wi-Fi PSK | секрет | Secret Service (`ksecretd`, `org.freedesktop.secrets`), схема `org.kde.niti.Secret`, атрибуты `application/profile/key` | сессия пользователя | хранилище Secret Service | D-Bus Secret Service API (не argv) |
 | Клиентские/CA сертификаты | публичные | `/etc/swanctl/x509`, `/etc/swanctl/x509ca`, якоря `/etc/ca-certificates/trust-source/anchors` | `niti-helper` (root) | `0644` (якоря `0644`), `update-ca-trust extract` | метаданные в stdout листинга, без секретов |
 | Отпечатки `cert_id`/`ca_id` в профиле | ссылка (не материал) | внутри `niti-<id>.conf` (`connections.<id>`, `local { certs = ... }`) | `niti-helper` | `0644` | публичный идентификатор `sha256:<64hex>` |
@@ -47,11 +52,11 @@
 | Поверхность | Действующее состояние | Проверено |
 |:--|:--|:--|
 | argv helper | тело — только stdin, секретные поля в `vpn save` запрещены | `helper/src/main.rs`, `helper/src/profile.rs` |
-| argv дочерних процессов | stdin для `iwctl`, `passwd-file /proc/self/fd/N` для `nmcli` | `niti/network.py`, `backend.py` |
+| argv/stdin нативного клиента | Wi-Fi PSK поступает через `--stdin`, не попадает в argv или файлы. NM получает его от сеансового брокера, iwd — через временный агент. | `crates/niti-daemon/src/bin/niti-network/` |
 | env helper | `run_helper` фильтрует `NITI_SECRET_B64` | `backend.py` |
-| env Python | `wifi_connect` и `vpn_save` отклоняют присутствие `NITI_SECRET_B64`; прежний KCM импорта не поставляется | `backend.py` |
-| Сетевой клиент M2 | Прямой запуск Python, удаление `NITI_SECRET_B64` из окружения, Wi-Fi через stdin, запрет передачи пароля VPN | `niticlient.cpp` |
-| stdout/stderr helper | модель профиля не содержит `eap_secret`; при передаче PSK вывод `nmcli` и `iwctl` не возвращается клиенту | `vpn.rs`, `backend.py` |
+| env Python / нативный клиент | `wifi_connect` и `vpn_save` отклоняют присутствие `NITI_SECRET_B64` (прежний KCM импорта не поставляется); `niti-network` отклоняет `NITI_SECRET_B64` для `wifi_connect` | `backend.py`, `crates/niti-daemon/src/bin/niti-network/main.rs` |
+| Сетевой клиент M2 | Qt `adapterCommand` ведёт восемь сетевых команд в непривилегированный `/usr/lib/niti/niti-network` (UID сессии, один процесс на запрос, без `pkexec`, без Python); `python3 backend.py` остаётся только для VPN-операций и `open_settings` (без helper, без доступа к Secret Service); нативный маршрут несёт PSK по stdin/fd и не полагается на вычищение `NITI_SECRET_B64` из окружения — для `wifi_connect` присутствие env-переменной отклоняется до провайдера; передача пароля VPN запрещена | `niticlient.cpp`, `crates/niti-daemon/src/bin/niti-network/main.rs` |
+| stdout/stderr | Модель профиля не содержит `eap_secret`; `niti-network` не возвращает клиенту сырой вывод провайдеров. | `vpn.rs`, `crates/niti-daemon/src/bin/niti-network/` |
 | журналы | Секреты исключены из сообщений сетевого клиента. Полнота очистки памяти Qt не подтверждена | `niticlient.cpp` |
 | diagnostics | `journalctl -u strongswan.service -n N -o json --no-pager`, `lines` 1..2000 | `vpn.rs` |
 
@@ -166,9 +171,8 @@ stdin (`-passin stdin`); NUL, CR и LF в нём отклоняются до в�
 
 - **Пользовательский контур**: Wi-Fi PSK и пароли ключей — Secret Service
   (`ksecretd`), схема `org.kde.niti.Secret`, атрибуты `application/profile/key`,
-  методы `get/store/delete`. Никакого собственного хранилища секретов Niti не
-  создаётся (комментарий в `secrets.py`). Это контур **сессии пользователя**,
-  зависит от входа и от доступности Secret Service.
+  доступ через сеансовый брокер `niti-user-session`. Отдельного хранилища
+  секретов Niti нет; доступ зависит от сессии и доступности Secret Service.
 - Адаптер `niti-secrets` с опцией `secret-service` использует `libsecret`
   и те же атрибуты `wifi:<SSID>` / `psk`. Он требует шифрованной сессии
   `dh-ietf1024-sha256-aes128-cbc-pkcs7` и разблокированной постоянной коллекции
@@ -427,14 +431,12 @@ stderr/событиях), записывается санитизированн�
 - `helper/src/paths.rs`: пути строятся внутри helper; клиент передаёт только
   id (`check_id`: `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, `check_cert_id`:
   `sha256:`+64 hex).
-- `backend.py`: `run_helper` фильтрует `NITI_SECRET_B64` из env; PSK для `nmcli` —
-  анонимный memfd через `/proc/self/fd/N`, наследуемый только при активации (без
-  именованного файла). Ответ об активации с PSK не содержит вывода `nmcli`.
-- `niticlient.cpp` передаёт пароль Wi-Fi в stdin и обнуляет локальный
-  буфер.
-  Полное затирание копий в памяти Qt не гарантируется.
-- `niti/secrets.py`: Secret Service (`org.freedesktop.secrets`, `ksecretd`),
-  схема `org.kde.niti.Secret`; нет собственного хранилища и доступа к системным секретам.
+- `niticlient.cpp` передаёт введённый пароль Wi-Fi в stdin и обнуляет локальный
+  буфер. Полное затирание копий в памяти Qt не гарантируется.
+- `niti-network` отклоняет `NITI_SECRET_B64` при подключении. Для NM сохранённый
+  PSK запрашивается у `niti-user-session` только через авторизованный канал
+  ([публичный API](../api/PUBLIC_API.md), §9.6). Пароль не возвращается клиенту.
+- `backend.py` фильтрует `NITI_SECRET_B64` из окружения VPN-helper.
 - `sfera/machine_pkcs11.cpp`: машинная подпись через PKCS#11 без извлечения
   ключа проверена с тестовым модулем. Это не хранилище паролей.
 - Не подтверждены: работа с физическим токеном,

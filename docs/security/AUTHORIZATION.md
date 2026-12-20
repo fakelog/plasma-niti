@@ -6,7 +6,9 @@
 `10-plasma-niti.rules`, `helper/src/main.rs`, `helper/src/vpn.rs`,
 `crates/niti-daemon/src/authorization.rs`,
 `crates/niti-system-agent/src/service.rs`,
-`package/contents/scripts/backend.py`).
+`package/contents/scripts/backend.py`,
+`crates/niti-daemon/src/bin/niti-network/main.rs`,
+`package/plugin/niticlient.cpp` (`adapterCommand`)).
 
 Действующих границ авторизации три, и они не взаимозаменяемы:
 
@@ -67,19 +69,39 @@ flowchart TD
   UI["Апплет и Network & VPN KCM"] -->|"org.niti.v1"| D["niti-daemon"]
   D -->|"Проверка операции"| PK["polkit"]
   D -->|"UID демона"| A["niti-system-agent"]
-  UI -->|"Переходные операции"| BE["backend.py"]
+  UI -->|"Восемь сетевых команд"| NN["/usr/lib/niti/niti-network"]
+  NN -->|"Ethernet.Reconfigure и пользовательский PSK NetworkManager"| D
+  NN -->|"D-Bus и Unix-сокет, без pkexec"| N["Сетевые службы"]
+  N -->|"системные polkit-действия §1.4"| PK
+  UI -->|"VPN / open_settings"| BE["backend.py"]
   C["Sfera TrustPanel"] -->|"SetTrust"| D
   D -->|"Launch"| L["niti-trust-session"]
   L -->|"trust-dispatch"| H
   BE -->|"Группа argv1"| H["pkexec niti-helper"]
-  BE -->|"Права пользователя"| N["Сетевые службы"]
 ```
+
+Сохранённый PSK из Secret Service читает сеансовый брокер `niti-user-session`,
+а не сетевой адаптер или `backend.py`.
+
+Маршрут восьми сетевых команд (`network_status`, `wifi_scan`, `wifi_connect`,
+`wifi_disconnect`, `wifi_radio`, `link_action`, `flush_dns`, `service_action`)
+в M2 разбирает Qt-клиент (`NitiClient::adapterCommand`) и запускает
+непривилегированный Rust-бинарник `/usr/lib/niti/niti-network`
+(`crates/niti-daemon/src/bin/niti-network/main.rs`, один процесс на запрос,
+UID сессии, без `pkexec` и без root). Провайдерные вызовы (D-Bus NM/systemd/iwd,
+Unix-сокет `io.systemd.Network`) идут внутри него; возникающие при этом
+системные polkit-действия из §1.4 по-прежнему матчит `10-plasma-niti.rules`.
+`backend.py` вызывает `pkexec niti-helper` только для VPN (группы `vpn`/`vpn-read`).
+Команда `open_settings` не требует helper. Совместимый CLI передаёт сетевые
+команды `niti-network`. Для `status`/`get_status` он добавляет к снимку интерфейсов
+результат `vpn_summary()`; сам `network_status` к VPN не обращается.
 
 ### 1.2 Действующая polkit-политика API
 
-В `polkit/org.niti.v1.policy` 13 поставляемых действий: 12 действий M1 и
-`org.niti.v1.diagnostics.read`. У одиннадцати `allow_active=auth_admin_keep`,
-у `org.niti.v1.credential.trust` и `org.niti.v1.diagnostics.read` —
+В `polkit/org.niti.v1.policy` 14 поставляемых действий: 12 действий M1,
+`org.niti.v1.diagnostics.read` и `org.niti.v1.connection.reconfigure`. У одиннадцати
+`allow_active=auth_admin_keep`, у `org.niti.v1.credential.trust`,
+`org.niti.v1.connection.reconfigure` и `org.niti.v1.diagnostics.read` —
 `auth_admin` (подтверждение администратора на каждый вызов, не сохраняется
 между вызовами); `allow_any=no`, `allow_inactive=no`.
 Клиент M2 вызывает действия `profile.save`, `profile.delete`,
@@ -91,9 +113,14 @@ flowchart TD
 выполняется единственным писателем `pkexec niti-helper trust-dispatch`
 (ADR 0013); без feature метод остаётся `NotInstalled`.
 
+Для [Ethernet.Reconfigure](../api/PUBLIC_API.md#ethernet-reconfigure) демон
+проверяет `org.niti.v1.connection.reconfigure` по отправителю каждого вызова.
+Разрешение не передаётся конкурентному запросу и не заменяет проверку
+владельца интерфейса.
+
 Для [Profile.ObserveVpn](../api/PUBLIC_API.md#vpn-observation) в рабочем дереве
 демон отдельно проверяет `org.niti.v1.profile.observe` для отправителя и
-фиксирует итог в аудите. Это действие не входит в 13 действий поставляемой
+фиксирует итог в аудите. Это действие не входит в 14 действий поставляемой
 политики. Без отдельной политики администратора, разрешающей демону запрашивать
 это решение, операция закрыта. Права на подключение и переходные группы
 helper не используются. Независимо от решения polkit агент требует UID демона
@@ -144,28 +171,34 @@ polkit. То же для `org.kde.niti.vpn.read` (`list`/`status`) и
 - `10-plasma-niti.rules` возвращает `YES` только для членов `wheel` или
   `sudo` и только при точном совпадении с таблицей ниже ([MED-20](https://linear.app/medusium/issue/MED-20)).
   Правило проверяет группу, а не приложение, активность сессии или выбранный
-  интерфейс. Например, переключение Wi-Fi действует глобально.
+  интерфейс. Например, переключение Wi-Fi действует глобально. Восемь сетевых
+  команд клиент (`NitiClient::adapterCommand`) выполняет нативным
+  непривилегированным `/usr/lib/niti/niti-network` (UID сессии, один процесс
+  на запрос, без `pkexec`); правило матчит возникающие при этом системные
+  polkit-действия, а не бинарник клиента. `backend.py` остаётся только для
+  VPN-операций и `open_settings` (группы `vpn`/`vpn-read`/`trust-dispatch`
+  `pkexec niti-helper`).
 
 | Операция клиента (код) | Вызов | Действие polkit | Решение (wheel/sudo) |
 |:--|:--|:--|:--|
-| линк up/down networkd (`netd_link_action`) | `networkctl up/down` | `org.freedesktop.network1.manage-links` | YES |
-| Повторное применение настроек | `networkctl reconfigure` | `org.freedesktop.network1.reconfigure` | YES |
-| Обновление адреса | `networkctl renew` | `org.freedesktop.network1.renew` | YES |
-| Перечитывание конфигурации | `networkctl reload` | `org.freedesktop.network1.reload` | YES |
-| flush DNS (`flush_dns`) | `resolvectl flush-caches` / `systemd-resolve --flush-caches` | `org.freedesktop.resolve1.flush-caches` | YES |
-| Wi-Fi scan (`nm_wifi_scan`) | `nmcli device wifi list` | `org.freedesktop.NetworkManager.wifi.scan` | YES |
-| Wi-Fi radio (`wifi_radio`) | `nmcli radio wifi on/off` | `org.freedesktop.NetworkManager.enable-disable-wifi` | YES |
-| NM линк (`nm_link_action`) | `nmcli device connect/disconnect/reapply` | `org.freedesktop.NetworkManager.network-control` | YES |
-| NM профиль add/delete (`wifi_connect` с PSK) | `nmcli connection add/delete` | действия настроек NM (в правиле отсутствуют) | `NOT_HANDLED` → политика провайдера |
-| systemd-networkd start/stop/restart (`service_action`) | `systemctl start/stop/restart systemd-networkd` | `org.freedesktop.systemd1.manage-units` (`unit`=`systemd-networkd.service`, `verb`=`start`/`stop`/`restart`; обе детали обязательны) | YES только при обеих деталях; иначе `NOT_HANDLED` |
-| Автозагрузка службы | `systemctl enable/disable` | `org.freedesktop.systemd1.manage-unit-files` | `NOT_HANDLED` |
+| линк up/down networkd (`link_action up/down`) | `niti-network link_action up/down <имя> <привязка>` (привязка владения из текущего статуса обязательна и перепроверяется до мутации; NM: D-Bus `ActivateConnection`/`Disconnect`; networkd: Unix-сокет `io.systemd.Network`) | `org.freedesktop.network1.manage-links` | YES |
+| Повторное применение настроек networkd | `niti-network link_action reconfigure <имя> <привязка>` (`Link.Reconfigure`; для Ethernet сначала авторизация `Ethernet.Reconfigure` у Niti) | `org.freedesktop.network1.reconfigure` | YES |
+| Обновление адреса | `niti-network link_action renew <имя> <привязка>` (networkd `org.freedesktop.network1.Link.Renew`, D-Bus) | `org.freedesktop.network1.renew` | YES |
+| Перечитывание конфигурации | `niti-network service_action reload` (networkd `org.freedesktop.network1.Manager.Reload`, D-Bus) | `org.freedesktop.network1.reload` | YES |
+| flush DNS (`flush_dns`) | `niti-network flush_dns` (`org.freedesktop.resolve1.Manager.FlushCaches`, D-Bus) | `org.freedesktop.resolve1.flush-caches` | YES |
+| Wi-Fi scan (`wifi_scan`) | `niti-network wifi_scan [iface]` (NM/iwd scan, D-Bus) | `org.freedesktop.NetworkManager.wifi.scan` (только NM-скан; iwd-скан не матчит NM-действие → `NOT_HANDLED`) | YES (NM) |
+| Wi-Fi radio (`wifi_radio`) | `niti-network wifi_radio on/off [iface]` (NM radio, D-Bus) | `org.freedesktop.NetworkManager.enable-disable-wifi` | YES |
+| NM линк (`link_action` на NM) | `niti-network link_action connect/disconnect/reconfigure <имя> <привязка>` (D-Bus `ActivateConnection`/`Disconnect`/`Reapply`; для Ethernet `reconfigure` через демон Niti) | `org.freedesktop.NetworkManager.network-control` | YES |
+| Wi-Fi подключение (`wifi_connect`) | `niti-network wifi_connect <ssid> <iface> [--stdin]`: открытая сеть NM — совместимый профиль или `AddAndActivateConnection2` с временным профилем; PSK NM — авторизованный FD и сеансовый брокер; iwd — временный агент | `org.freedesktop.NetworkManager.network-control` при активации NM; iwd не использует это действие | YES (NM) / `NOT_HANDLED` (iwd) → политика провайдера |
+| systemd-networkd start/stop/restart (`service_action start/stop/restart`) | `niti-network service_action start/stop/restart` (поддержка только в диспетчере `niti-network`, вызывающего из UI M2 нет; systemd `org.freedesktop.systemd1.Manager.StartUnit`/`StopUnit`/`RestartUnit`, D-Bus) | `org.freedesktop.systemd1.manage-units` (`unit`=`systemd-networkd.service`, `verb`=`start`/`stop`/`restart`; обе детали обязательны) | YES только при обеих деталях; иначе `NOT_HANDLED` |
+| Автозагрузка службы (`service_action enable/disable`) | `niti-network service_action enable/disable` (поддержка только в диспетчере, вызывающего из UI M2 нет; systemd `EnableUnitFiles`/`DisableUnitFiles`, D-Bus) | `org.freedesktop.systemd1.manage-unit-files` | `NOT_HANDLED` |
 
 Имена действий сверены с политиками systemd v262.2
 ([network1](https://github.com/systemd/systemd/blob/v262.2/src/network/org.freedesktop.network1.policy),
 [resolve1](https://github.com/systemd/systemd/blob/v262.2/src/resolve/org.freedesktop.resolve1.policy),
 [systemd1](https://github.com/systemd/systemd/blob/v262.2/src/core/org.freedesktop.systemd1.policy.in))
 и [NetworkManager 1.58.0](https://github.com/NetworkManager/NetworkManager/blob/1.58.0/data/org.freedesktop.NetworkManager.policy.in).
-Команда `service_action` остаётся в [диспетчере](../api/CURRENT.md), но не в UI M2.
+Диспетчер Qt поддерживает `service_action`, но UI M2 её не вызывает.
 
 В остальных случаях, включая iwd и отсутствие `unit` или `verb` для
 `manage-units`, правило возвращает `NOT_HANDLED`. Это не системный отказ:
@@ -177,10 +210,16 @@ polkit. То же для `org.kde.niti.vpn.read` (`list`/`status`) и
 |:--|:--|:--|:--|
 | Plasmoid / KCM / CLI | UID сессии | API M1 и переходные операции | Каналы секретов описаны в [KEY_MANAGEMENT.md](KEY_MANAGEMENT.md) |
 | `niti-daemon` | UID `niti` (systemd `User=niti`) | состояние (SQLite), события, polkit по операции, делегирование агенту | единственный путь к агенту; секрет не принимает и не переносит |
-| `niti-system-agent` | root (systemd-юнит) | обработчики `niti_helper` и отдельное наблюдение VPN (§1.2) по D-Bus | только UID демона; группы — маршрутизация; секретные поля отклоняются; запись `cert`/`trust` (M3) отсутствует |
-| `backend.py` | UID сессии | Сеть, Secret Service, запуск helper | Удаляет `NITI_SECRET_B64` из окружения helper |
+| `niti-system-agent` | root (systemd-юнит) | обработчики `niti_helper`, наблюдение VPN и повторное применение конфигурации Ethernet (§1.2) по D-Bus | только UID демона; группы — маршрутизация; секретные поля отклоняются; запись `cert`/`trust` (M3) отсутствует |
+| `niti-network` | UID сессии (один процесс на запрос), без `pkexec`, не root | восемь сетевых команд через D-Bus NM/systemd/iwd и Unix-сокет networkd; PSK Wi-Fi — stdin/fd, `NITI_SECRET_B64` отклоняется | непривилегированный процесс клиента; системные polkit-действия §1.4 возникают из его D-Bus/socket-вызовов и матчатся `10-plasma-niti.rules`; не путь к `niti-helper` и не источник секретов |
+| `backend.py` | UID сессии | VPN-операции через `run_helper` (`pkexec niti-helper`, группы `vpn`/`vpn-read`) и `open_settings` (без helper) | единственный путь к helper — `pkexec` (группы `vpn`/`vpn-read`); `trust-dispatch` — группа `niti-helper`, не маршрута `backend.py`; доступа к Secret Service и к `niti-helper` группе trust в оставшемся маршруте нет; сетевые команды M2 клиент ведёт в `niti-network`, не сюда |
 | `niti-helper` | root (pkexec) | strongSwan; разовый писатель доверия в `trust-arch` | Фиксированная группа argv1 (`vpn`, `vpn-read`; `trust-dispatch` только в `trust-arch`) и проверенные идентификаторы |
 | Сетевые службы | системные службы | Управление сетью по §1.4 | Отдельное правило polkit, не часть helper |
+
+`org.niti.SystemAgent1.ReconfigureEthernet` — отдельный метод, не группа
+`Execute`. Проверив UID демона, агент независимо сверяет назначение и
+[владение интерфейсом](../architecture/PROVIDER_CONTRACTS.md#ethernet-transfer)
+у обеих служб. Клиент не задаёт путь объекта или произвольную команду.
 
 Переходный root-helper обслуживает VPN и (только в Arch-сборке `--features
 trust-arch`) разовую передачу доверия демона через `trust-dispatch`;
@@ -197,7 +236,7 @@ trust-arch`) разовую передачу доверия демона чер�
   чтения `ListLinks`/`GetLink`/`GetCapabilities`/`GetConnectionState`/
   `ListProfiles`/`GetProfile`/`GetVersion` не авторизуются осознанно (это
   решение по операции, ADR 0002 §5), а не забытая проверка.
-- **Аудит границы авторизации демона.** `niti-daemon` проверяет каждую из 12
+- **Аудит границы авторизации демона.** `niti-daemon` проверяет каждую из 14
   операций `polkit/org.niti.v1.policy` через `Authorizer::begin`. На каждый
   завершившийся вызов защищённого метода демон пытается записать одну JSON-строку
   в stderr. Само разрешение polkit не создаёт отдельной записи. Чтения без
@@ -271,8 +310,9 @@ trust-arch`) разовую передачу доверия демона чер�
 
 ## 5. Проверяемые ожидания (что подтверждается из репозитория)
 
-- `polkit/org.niti.v1.policy` содержит 13 действий `org.niti.v1.*` с уровнями
-  из §1.2 (12 из M1 и `org.niti.v1.diagnostics.read`; состав — в §1.2). У них
+- `polkit/org.niti.v1.policy` содержит 14 действий `org.niti.v1.*` с уровнями
+  из §1.2 (12 из M1, `org.niti.v1.diagnostics.read` и
+  `org.niti.v1.connection.reconfigure`; состав — в §1.2). У них
   нет `exec.path` или `exec.argv1`.
 - `polkit/org.kde.niti.helper.policy`: ровно шесть действий; у двух write
   (`vpn`, `cert`) — `auth_admin_keep`, у `trust` — `auth_admin`; у трёх read —
@@ -280,8 +320,10 @@ trust-arch`) разовую передачу доверия демона чер�
   несёт `exec.path` и `argv1`; записей `network`/`network-read`/`vpn-diagnostics`
   нет.
 - `tests/polkit.test.mjs` исполняет `10-plasma-niti.rules` на фикстурах
-  ролей и действий. `tests/test_polkit.py` сверяет команды `service_action`
-  на заглушке с юнитом и операциями из общей фикстуры `tests/polkit-actions.json`.
+  ролей и действий. `tests/test_polkit.py` проверяет XML политик. Вызовы
+  `service_action` и `flush_dns` на отдельной шине проверяет
+  `crates/niti-daemon/src/bin/niti-network/actions/tests.rs`; юнит и операции
+  берутся из общей фикстуры `tests/polkit-actions.json`.
 - `helper/src/main.rs` принимает две переходные группы argv1 (`vpn`,
   `vpn-read`) в обычной сборке и `trust-dispatch` (действие `trust_dispatch`)
   только при `--features trust-arch`; снятые группы `cert`/`cert-read`/`trust`/
@@ -295,7 +337,7 @@ trust-arch`) разовую передачу доверия демона чер�
   `ListTrustAnchors` через агентский `cert-read list`/`trust-read list`;
   `Credential.SetTrust` при наличии исполнителя (только `trust-arch`) передаёт
   разовый запрос писателю `trust-dispatch`, иначе `NotInstalled`.
-- `crates/niti-daemon/tests/polkit_live.rs` перечисляет 13 действий
+- `crates/niti-daemon/tests/polkit_live.rs` перечисляет 14 действий
   `org.niti.v1.*` и fail-closed для неизвестного; без `bwrap`/`dbus-daemon`
   /`busctl`/`polkitd` он делает capability-skip — такой прогон **не** является
   живым подтверждением политики. Несетевых действий M2 в нём нет: M2 вызывает
