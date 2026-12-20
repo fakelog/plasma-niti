@@ -259,6 +259,8 @@ disconnect no-op на `Disconnected`) в `niti-daemon` (`CURRENT.md` §2.1.6);
 - NetworkManager и systemd-networkd **не должны одновременно изменять
   конфигурацию одного интерфейса** (исключительное владение интерфейсом — ADR 0008 (per-interface ownership state, в отличие от текущего per-call выбора)).
 - Поддержка обоих backends не требует смены сетевой подсистемы дистрибутива.
+- [ADR 0023](../adr/0023-ethernet-ownership-transactions.md) задаёт границы
+  обратимой передачи подготовленного Ethernet и восстановления после аварии.
 
 ## 7. Policy Engine
 
