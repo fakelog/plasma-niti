@@ -27,7 +27,7 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
 
 ### 1.1 Идентификация и метаданные
 
-- `pkgname=plasma-niti`, `pkgver=0.1.0`, `pkgrel=2`, `GPL-3.0-or-later`,
+- `pkgname=plasma-niti`, `pkgver=0.1.0`, `pkgrel=3`, `GPL-3.0-or-later`,
   архитектуры `x86_64` и `aarch64`.
 - `pkgdesc` называет проект drop-in заменой `plasma-nm` поверх
   `systemd-networkd` & `NetworkManager`.
