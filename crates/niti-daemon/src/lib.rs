@@ -12,6 +12,7 @@ pub mod wifi;
 
 use std::{env, error::Error, sync::Arc};
 
+use futures::StreamExt;
 use authorization::Authorizer;
 use connection::ConnectionApi;
 use events::EventPublisher;
@@ -50,7 +51,22 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
     let machine: Arc<dyn Broker> = Arc::new(wifi::UnavailableMachine);
     let operations = Some(Operations::new(user, machine));
     let provider = Arc::new(wifi::nm::NetworkManager::new(connection.clone()));
-    network::register_ethernet(
+    let dbus = zbus::fdo::DBusProxy::new(&connection).await?;
+    let mut agent_changes = dbus
+        .receive_name_owner_changed_with_args(&[(0, niti_core::SYSTEM_AGENT_SERVICE)])
+        .await?;
+    let mut monitor = ownership.start_monitor().await?;
+    let recover = || async {
+        match ownership.recover_transfer(agent.as_ref()).await {
+            Ok(()) => false,
+            Err(error) => {
+                eprintln!("Ethernet transfer recovery unavailable: {error}");
+                matches!(error, niti_core::ApiError::ServiceUnavailable)
+            }
+        }
+    };
+    let mut retry = recover().await;
+    network::register_system_ethernet(
         &connection,
         ownership.clone(),
         agent.clone(),
@@ -58,9 +74,9 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
     )
     .await?;
     register_interfaces_with_wifi(
-        connection,
+        connection.clone(),
         api,
-        agent,
+        agent.clone(),
         authorizer,
         "M1".to_string(),
         operations,
@@ -71,15 +87,34 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         }),
     )
     .await?;
-    let mut monitor = ownership.start_monitor().await?;
     tokio::select! {
         stopped = &mut monitor => stopped?,
-        result = ownership.reload_config() => {
-            if let Err(error) = result {
-                eprintln!("Ethernet ownership configuration unavailable: {error}");
+        _ = async {
+            let mut needs_config = true;
+            let mut delay = 1;
+            loop {
+                if needs_config {
+                    match ownership.reload_config().await {
+                        Ok(_) => needs_config = false,
+                        Err(error) => eprintln!("Ethernet ownership configuration unavailable: {error}"),
+                    }
+                }
+                tokio::select! {
+                    change = agent_changes.next() => {
+                        if change.is_none() {
+                            break;
+                        }
+                        delay = 1;
+                    }
+                    _ = ownership.transfer_recovery_requested() => delay = 1,
+                    // A lost Finish reply need not cause a name-owner change.
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(delay)), if retry => {
+                        delay = (delay * 2).min(60);
+                    }
+                }
+                retry = recover().await;
             }
-            monitor.await?;
-        }
+        } => return Err("Ethernet agent monitor stopped".into()),
     }
     Err("Ethernet ownership monitor stopped".into())
 }

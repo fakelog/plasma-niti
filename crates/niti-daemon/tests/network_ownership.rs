@@ -721,7 +721,7 @@ async fn ethernet_observation_preserves_same_named_wifi_and_vpn_links() {
 }
 
 #[tokio::test]
-async fn builtins_verify_both_interfaces_and_only_advertise_reconfigure() {
+async fn builtins_verify_both_interfaces_without_advertising_connect() {
     let fixture = Fixture::pair().await;
     let _builtins = register_builtin_providers(&fixture.api).unwrap();
     let snapshot = fixture.ownership.reload_config().await.unwrap();
@@ -759,7 +759,7 @@ async fn builtins_verify_both_interfaces_and_only_advertise_reconfigure() {
         );
         assert_eq!(
             providers[id].declared["ether"].operations,
-            ["reconfigure".to_owned()].into()
+            ["reconfigure".to_owned(), "transfer".to_owned()].into()
         );
         assert_eq!(providers[id].implemented, providers[id].declared);
         assert!(providers[id].implemented["ether"].lifecycle.is_empty());

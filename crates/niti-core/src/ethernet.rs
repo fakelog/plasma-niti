@@ -28,7 +28,7 @@ use zbus::{
 };
 
 mod execution;
-pub use execution::{EthernetDriver, EthernetWriter, OwnershipWatch};
+pub use execution::{EthernetDriver, EthernetWriter, OwnershipWatch, Pair};
 
 pub const NM: &str = "org.freedesktop.NetworkManager";
 const NM_PATH: &str = "/org/freedesktop/NetworkManager";
@@ -79,7 +79,7 @@ pub fn register_builtin_providers(api: &DaemonApi) -> Result<BuiltinProviders, A
         let id = builtin_provider_id(backend);
         let identity = builtin_provider_identity(backend);
         let capabilities = LinkCapabilities {
-            operations: ["reconfigure".to_owned()].into(),
+            operations: ["reconfigure".to_owned(), "transfer".to_owned()].into(),
             lifecycle: Default::default(),
         };
         let routes = [(ETHER_LINK_KIND.to_owned(), capabilities)];
@@ -694,6 +694,7 @@ pub struct EthernetOwnership {
     observer: NetworkObserver,
     config: NetworkProviderConfig,
     policy: std::sync::Arc<tokio::sync::RwLock<()>>,
+    recovery: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl EthernetOwnership {
@@ -707,6 +708,7 @@ impl EthernetOwnership {
             observer: NetworkObserver::new(bus),
             config,
             policy: Default::default(),
+            recovery: Default::default(),
         }
     }
 
@@ -721,6 +723,7 @@ impl EthernetOwnership {
             observer: NetworkObserver::fixture(bus, sysfs_net),
             config,
             policy: Default::default(),
+            recovery: Default::default(),
         }
     }
 
@@ -742,7 +745,18 @@ impl EthernetOwnership {
     /// ownership rows and blocks refreshes until valid input is loaded.
     pub async fn reload_config(&self) -> Result<Vec<InterfaceOwnership>, ApiError> {
         let _exclusive = self.policy.write().await;
-        let entries = self.load_policy().await?;
+        let mut entries = self.load_policy().await?;
+        let state = self.api.state();
+        let pending = state.pending_ethernet_transfer().await?;
+        if let Some((_, _, interface, _)) = &pending {
+            let row = state.interface_ownership(interface).await?;
+            entries.retain(|entry| entry.interface != *interface);
+            entries.push(ConfiguredInterface {
+                interface: interface.clone(),
+                provider_id: row.configured_provider_id.ok_or(ApiError::Conflict)?,
+                backend: row.configured_backend.ok_or(ApiError::Conflict)?,
+            });
+        }
         let (rows, mut observe) = self
             .api
             .state()
@@ -762,7 +776,11 @@ impl EthernetOwnership {
                 Err(error) => return Err(error),
             }
         }
-        self.api.state().network_ownership_snapshot().await
+        // Other interfaces are ready, but the quarantined assignment still needs a reload.
+        if pending.is_some() {
+            return Err(ApiError::Conflict);
+        }
+        state.network_ownership_snapshot().await
     }
 
     pub async fn refresh(&self, interface: &str) -> Result<InterfaceOwnership, ApiError> {
@@ -1112,7 +1130,7 @@ impl DaemonApi {
             || !valid_provider_id(provider_id)
             || !matches!(
                 operation,
-                "connect" | "disconnect" | "reconfigure" | "renew"
+                "connect" | "disconnect" | "reconfigure" | "renew" | "transfer"
             )
             || token.is_empty()
             || token.len() > 128

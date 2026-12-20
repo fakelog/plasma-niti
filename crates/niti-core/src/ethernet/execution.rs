@@ -1,5 +1,8 @@
 use super::*;
 
+mod dispatch;
+use dispatch::{Dispatch, Local, Plan, System};
+
 pub trait EthernetWriter: Send + 'static {
     fn apply(
         &mut self,
@@ -62,10 +65,10 @@ async fn withdraw(state: &crate::StateManager, claim: &InterfaceClaim) -> Result
 }
 
 #[derive(PartialEq)]
-struct Pair {
-    source: ObservedIdentity,
-    target: ObservedIdentity,
-    managed: Option<EthernetBackend>,
+pub struct Pair {
+    pub source: ObservedIdentity,
+    pub target: ObservedIdentity,
+    pub managed: Option<EthernetBackend>,
 }
 
 pub struct OwnershipWatch {
@@ -117,10 +120,12 @@ impl OwnershipWatch {
         Ok(result)
     }
 
-    async fn changed(&mut self) {
-        while let Ok(Change::Property(object)) = next_change(&mut self.stream, &self.owners).await {
-            if !self.unrelated.contains(&object) {
-                break;
+    pub async fn changed(&mut self) -> Result<(), ApiError> {
+        loop {
+            match next_change(&mut self.stream, &self.owners).await? {
+                Change::Property(object) if self.unrelated.contains(&object) => continue,
+                Change::Property(_) => return Ok(()),
+                _ => return Err(ApiError::Conflict),
             }
         }
     }
@@ -172,7 +177,7 @@ impl NetworkObserver {
         Ok((nm, netd, watch))
     }
 
-    async fn watch_pair(
+    pub async fn watch_pair(
         &self,
         interface: &str,
         source: EthernetBackend,
@@ -213,6 +218,9 @@ impl EthernetOwnership {
         token: &str,
         mut driver: impl EthernetWriter,
     ) -> Result<(), ApiError> {
+        if operation == "transfer" {
+            return Err(ApiError::InvalidArg);
+        }
         let this = self.clone();
         let expected = expected.clone();
         let interface = expected.owner.interface.clone();
@@ -312,7 +320,7 @@ impl EthernetOwnership {
         token: &str,
         driver: impl EthernetDriver,
     ) -> Result<InterfaceOwnership, ApiError> {
-        self.transfer_inner(interface, None, authorization, token, driver)
+        self.transfer_inner(interface, None, authorization, token, Local::new(driver))
             .await
     }
 
@@ -331,7 +339,26 @@ impl EthernetOwnership {
             Some((expected.clone(), source, target)),
             authorization,
             token,
-            driver,
+            Local::new(driver),
+        )
+        .await
+    }
+
+    pub async fn transfer_via_agent(
+        &self,
+        interface: &str,
+        expected: &WriteCandidate,
+        source: EthernetBackend,
+        target: EthernetBackend,
+        authorization: AdmissionAuthorization,
+        agent: std::sync::Arc<dyn crate::AgentClient>,
+    ) -> Result<InterfaceOwnership, ApiError> {
+        self.transfer_inner(
+            interface,
+            Some((expected.clone(), source, target)),
+            authorization,
+            crate::OperationId::new().as_str(),
+            System::new(agent),
         )
         .await
     }
@@ -342,7 +369,7 @@ impl EthernetOwnership {
         expected: Option<(WriteCandidate, EthernetBackend, EthernetBackend)>,
         authorization: AdmissionAuthorization,
         token: &str,
-        mut driver: impl EthernetDriver,
+        mut driver: impl Dispatch,
     ) -> Result<InterfaceOwnership, ApiError> {
         if authorization != AdmissionAuthorization::Authorized {
             return Err(ApiError::AuthRequired);
@@ -377,7 +404,7 @@ impl EthernetOwnership {
                     &interface,
                     builtin_provider_id(source),
                     source,
-                    "disconnect",
+                    driver.release_operation(),
                     authorization,
                     &token,
                 )
@@ -409,38 +436,24 @@ impl EthernetOwnership {
         row: &InterfaceOwnership,
         claim: &InterfaceClaim,
         target: EthernetBackend,
-        driver: &mut impl EthernetDriver,
+        driver: &mut impl Dispatch,
     ) -> Result<InterfaceOwnership, ApiError> {
         let interface = &row.interface;
         let source = claim.backend;
         let state = self.api.state();
-        let routes = [
-            route(target, "connect", &self.api)?,
-            route(target, "disconnect", &self.api)?,
-            route(source, "connect", &self.api)?,
-            route(source, "disconnect", &self.api)?,
-        ];
-        let check = || {
-            if self.config.desired(interface)? != target
-                || routes[3].epoch != claim.provider_epoch
-                || !routes.iter().all(|v| self.api.providers().is_current(v))
-            {
-                return Err(ApiError::Conflict);
-            }
-            Ok(())
-        };
-        let mut pair = self.observer.pair(interface, source).await?;
+        let routes = driver.routes(source, target, &self.api)?;
+        let pair = self.observer.pair(interface, source).await?;
         if pair.managed != Some(source) || !matches_row(&pair.source, row) {
             return Err(ApiError::Conflict);
         }
-        let old = driver.snapshot(interface, &pair.source).await?;
-        let standby = driver.snapshot(interface, &pair.target).await?;
+        let plan = Plan { ownership: self, claim, pair: &pair, routes: &routes };
+        driver.prepare(&plan).await?;
         let (before, mut watch) = self.observer.watch_pair(interface, source).await?;
         if before != pair {
             return Err(ApiError::Conflict);
         }
         let fence = state.begin_network_execution(claim).await?;
-        check()?;
+        plan.check()?;
         tokio::select! {
             biased;
             _ = watch.changed() => return Err(ApiError::Conflict),
@@ -448,23 +461,12 @@ impl EthernetOwnership {
                 interface, claim.observation_generation, source, "transfer",
             ) => result?,
         }
-        let mut acquired = false;
         let result = async {
-            driver.apply(interface, &pair.source, "release").await?;
-            pair.managed = None;
-            if self.observer.pair(interface, source).await? != pair {
-                return Err(ApiError::Conflict);
-            }
-            check()?;
-            acquired = true;
-            driver.apply(interface, &pair.target, "acquire").await?;
+            driver.stage(&plan, &fence).await?;
             let generation = state.interface_ownership(interface).await?.generation;
-            pair.managed = Some(target);
             let (after, mut watch) = self.observer.watch_pair(interface, source).await?;
-            if after != pair {
-                return Err(ApiError::Conflict);
-            }
-            check()?;
+            plan.confirm(&after, Some(target))?;
+            plan.check()?;
             let outcome = NetworkObservationOutcome::Verified {
                 provider_id: routes[0].provider_id.clone(),
                 backend: target,
@@ -479,38 +481,15 @@ impl EthernetOwnership {
             }
         }
         .await;
+        let settled = driver.finish(&plan, result.is_ok()).await;
+        if settled.is_err() && driver.durable() {
+            self.recovery.notify_one();
+        }
         if result.is_err() {
-            let rollback = async {
-                if acquired {
-                    let current = self.observer.pair(interface, source).await?;
-                    if current.target != pair.target || current.managed == Some(source) {
-                        return Err(ApiError::Failed);
-                    }
-                    driver.restore(interface, &pair.target, &standby).await?;
-                    if driver.snapshot(interface, &pair.target).await? != standby {
-                        return Err(ApiError::Failed);
-                    }
+            if settled.is_err() {
+                if !driver.durable() {
+                    fence.quarantine();
                 }
-                let current = self.observer.pair(interface, source).await?;
-                if current.source != pair.source
-                    || current.target != pair.target
-                    || current.managed == Some(target)
-                {
-                    return Err(ApiError::Failed);
-                }
-                driver.restore(interface, &pair.source, &old).await?;
-                if driver.snapshot(interface, &pair.source).await? != old {
-                    return Err(ApiError::Failed);
-                }
-                pair.managed = Some(source);
-                if self.observer.pair(interface, source).await? != pair {
-                    return Err(ApiError::Failed);
-                }
-                Ok(())
-            }
-            .await;
-            if rollback.is_err() {
-                fence.quarantine();
                 return Err(ApiError::Failed);
             }
             drop(fence);

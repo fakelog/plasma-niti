@@ -61,6 +61,30 @@ impl<D: EthernetDriver, F: Fn() -> D + Send + Sync> Transfer for F {
 
 struct AgentWriter(Arc<dyn AgentClient>);
 
+#[async_trait::async_trait]
+impl Transfer for AgentWriter {
+    async fn run(
+        &self,
+        ownership: &EthernetOwnership,
+        interface: &str,
+        expected: &niti_core::ethernet::WriteCandidate,
+        source: EthernetBackend,
+        target: EthernetBackend,
+    ) -> Result<(), ApiError> {
+        ownership
+            .transfer_via_agent(
+                interface,
+                expected,
+                source,
+                target,
+                AdmissionAuthorization::Authorized,
+                self.0.clone(),
+            )
+            .await?;
+        Ok(())
+    }
+}
+
 impl EthernetWriter for AgentWriter {
     async fn apply(
         &mut self,
@@ -152,6 +176,16 @@ pub async fn register_ethernet(
     authorizer: Authorizer,
 ) -> zbus::Result<()> {
     register(connection, ownership, agent, authorizer, None).await
+}
+
+pub async fn register_system_ethernet(
+    connection: &Connection,
+    ownership: EthernetOwnership,
+    agent: Arc<dyn AgentClient>,
+    authorizer: Authorizer,
+) -> zbus::Result<()> {
+    let transfer = AgentWriter(agent.clone());
+    register(connection, ownership, agent, authorizer, Some(Box::new(transfer))).await
 }
 
 pub async fn register_ethernet_with_driver<D: EthernetDriver>(

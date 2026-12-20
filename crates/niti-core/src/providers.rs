@@ -322,6 +322,7 @@ impl ProviderRegistry {
                 !valid_name(kind)
                     || caps.operations.iter().any(|op| {
                         !matches!(op.as_str(), "connect" | "disconnect" | "reconfigure" | "renew")
+                            && !(kind == "ether" && op == "transfer")
                     })
                     || caps.lifecycle.iter().any(|s| s.parse::<ConnectionState>().is_err())
             })

@@ -42,6 +42,25 @@ impl Driver {
             ),
         }
     }
+
+    fn config(&self) -> [(bool, u32); 2] {
+        *self.configs.lock().unwrap()
+    }
+
+    fn force(&self, owner: EthernetBackend, config: (bool, u32)) {
+        let mut configs = self.configs.lock().unwrap();
+        configs[usize::from(owner == Networkd)] = config;
+        drop(configs);
+        match owner {
+            NetworkManager => self.nm.replace(NM_DEVICE, "eth0", 1, config.0),
+            Networkd => self.netd.replace(
+                11,
+                "eth0",
+                OTHER_LINK,
+                if config.0 { "configured" } else { "unmanaged" },
+            ),
+        }
+    }
 }
 
 impl EthernetWriter for Driver {
@@ -636,4 +655,137 @@ async fn unrelated_property_during_transfer_does_not_block_handoff() {
     let transfer = f.ownership.transfer("eth0", Authorized, "move", driver);
     let (result, ()) = tokio::join!(transfer, change);
     assert_eq!(result.unwrap().verified_backend, Some(Networkd));
+}
+
+#[tokio::test]
+async fn lost_finish_reply_after_commit_recovers_same_decision_without_restaging_or_duplicate_event() {
+    struct Agent {
+        nm: Arc<NmFixture>,
+        netd: Arc<NetdFixture>,
+        stages: Mutex<Vec<(u64, String)>>,
+        finishes: Mutex<Vec<(u64, String, bool)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl niti_core::AgentClient for Agent {
+        async fn stage_ethernet_transfer(
+            &self,
+            serial: u64,
+            token: &str,
+            interface: &str,
+            source: &ObservedIdentity,
+            target: &ObservedIdentity,
+        ) -> niti_core::Result<()> {
+            assert!(serial > 0);
+            assert!(!token.is_empty());
+            assert_eq!(interface, "eth0");
+            assert_eq!(source.backend, NetworkManager);
+            assert_eq!(target.backend, Networkd);
+            self.stages.lock().unwrap().push((serial, token.to_owned()));
+            self.nm.replace(NM_DEVICE, "eth0", 1, false);
+            self.netd.replace(11, "eth0", OTHER_LINK, "configured");
+            Ok(())
+        }
+
+        async fn finish_ethernet_transfer(
+            &self,
+            serial: u64,
+            token: &str,
+            committed: bool,
+        ) -> niti_core::Result<()> {
+            let mut finishes = self.finishes.lock().unwrap();
+            finishes.push((serial, token.to_owned(), committed));
+            if finishes.len() == 1 {
+                return Err(ApiError::ServiceUnavailable);
+            }
+            assert_eq!(finishes.len(), 2);
+            assert_eq!(finishes[0], finishes[1]);
+            Ok(())
+        }
+
+        async fn execute(
+            &self,
+            _: &str,
+            _: &str,
+            _: serde_json::Value,
+        ) -> niti_core::Result<serde_json::Value> {
+            panic!("Ethernet transfer called the generic agent route");
+        }
+    }
+
+    let f = Fixture::pair().await;
+    let _builtins = register_builtin_providers(&f.api).unwrap();
+    f.netd.serve_link(&f.netd_conn, OTHER_LINK).await;
+    f.netd.add(11, "eth0", OTHER_LINK, "unmanaged");
+    let agent = Arc::new(Agent {
+        nm: f.nm.clone(),
+        netd: f.netd.clone(),
+        stages: Mutex::new(Vec::new()),
+        finishes: Mutex::new(Vec::new()),
+    });
+    let client: Arc<dyn niti_core::AgentClient> = agent.clone();
+    let proxy = f.public_api().await;
+    let mut events = proxy.receive_signal("OwnershipChanged").await.unwrap();
+    f.ownership.reload_config().await.unwrap();
+    expect_owner(&mut events, "eth0", Some("networkmanager")).await;
+    expect_owner(&mut events, "eth1", Some("networkd")).await;
+    let expected = f.ownership.current("eth0").await.unwrap();
+    stage(&f, Networkd);
+
+    let row = f
+        .ownership
+        .transfer_via_agent(
+            "eth0",
+            &expected,
+            NetworkManager,
+            Networkd,
+            Authorized,
+            client.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.verified_backend, Some(Networkd));
+    assert_eq!(row.configured_backend, Some(Networkd));
+    expect_owner(&mut events, "eth0", None).await;
+    expect_owner(&mut events, "eth0", Some("networkd")).await;
+
+    let (serial, token, interface, committed) = f
+        .api
+        .state()
+        .pending_ethernet_transfer()
+        .await
+        .unwrap()
+        .expect("lost finish reply must keep the committed decision pending");
+    assert_eq!(interface, "eth0");
+    assert!(committed);
+    assert_eq!(
+        agent.stages.lock().unwrap().as_slice(),
+        &[(serial, token.clone())]
+    );
+    assert_eq!(
+        agent.finishes.lock().unwrap().as_slice(),
+        &[(serial, token.clone(), true)]
+    );
+
+    timeout(WAIT, f.ownership.transfer_recovery_requested())
+        .await
+        .expect("transfer recovery notification must survive an unobserved loss");
+    f.ownership.recover_transfer(client.as_ref()).await.unwrap();
+    assert_eq!(f.api.state().pending_ethernet_transfer().await.unwrap(), None);
+    assert_eq!(
+        agent.stages.lock().unwrap().as_slice(),
+        &[(serial, token.clone())]
+    );
+    assert_eq!(
+        agent.finishes.lock().unwrap().as_slice(),
+        &[(serial, token.clone(), true), (serial, token, true)]
+    );
+    assert_eq!(f.row("eth0").await, row);
+    assert_eq!(public_owners(&proxy).await["eth0"], "networkd");
+    assert!(
+        timeout(Duration::from_millis(200), events.next())
+            .await
+            .is_err(),
+        "recovery emitted a duplicate ownership event"
+    );
 }
