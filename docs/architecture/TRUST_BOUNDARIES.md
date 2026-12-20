@@ -2,7 +2,7 @@
 
 Статус: **Целевое** (границы целевой платформы) с явно помеченными **Переходным**
 слоем (текущая граница M0-пути — `pkexec` по группе argv1) и **Текущим M1**
-(граница D-Bus API: polkit по операции, 14 действий `org.niti.v1.*`; агент —
+(граница D-Bus API: polkit по операции, 15 действий `org.niti.v1.*`; агент —
 UID-авторизация). Диаграммы валидны для Mermaid (flowchart; метки в кавычках,
 без неэкранированных `|` внутри узлов). Нормативные требования авторизации — в
 [`../security/AUTHORIZATION.md`](../security/AUTHORIZATION.md)
@@ -76,10 +76,10 @@ flowchart TD
    M1: API `org.niti.v1` на `/org/niti/v1` существует (тесты, не UI-клиенты).
 2. **Public API ↔ daemon**: polkit-авторизация каждой чувствительной операции
    (не по группе argv1). Обход границы через другое звено запрещён. **M1 —
-   текущее**: в `polkit/org.niti.v1.policy` 14 действий `org.niti.v1.*`
+   текущее**: в `polkit/org.niti.v1.policy` 15 действий `org.niti.v1.*`
    ([состав и уровни прав](../security/AUTHORIZATION.md#12-действующая-polkit-политика-api)).
    `ObserveVpn` отдельно требует поставляемое администратором
-   `org.niti.v1.profile.observe` (не входит в 14 поставляемых).
+   `org.niti.v1.profile.observe` (не входит в 15 поставляемых).
    Проверка `zbus_polkit` — в `crates/niti-daemon/src/authorization.rs`;
    отказ проверяется изолированно, без реального `polkitd`
    ([TESTING.md](../development/TESTING.md#23-d-bus-контрактные-тесты)).
@@ -202,17 +202,19 @@ flowchart TD
   метод `org.niti.v1.*` авторизуется действием `org.niti.v1.<ресурс>.<операция>`
   через `zbus_polkit` (`crates/niti-daemon/src/authorization.rs`,
   `Authorizer::system` + `MockAuthorization` для тестов).
-  `polkit/org.niti.v1.policy` — 14 действий `org.niti.v1.*` по операции
-  (`connection.{connect,disconnect,cancel,reconfigure}`, `profile.{save,delete,connect,disconnect}`,
+  `polkit/org.niti.v1.policy` — 15 действий `org.niti.v1.*` по операции
+  (`connection.{connect,disconnect,cancel,reconfigure,transfer-ownership}`,
+  `profile.{save,delete,connect,disconnect}`,
   `credential.{import,delete,trust}`, `secret.authorize`, `policy.set`,
-  `diagnostics.read`). `credential.trust`, `connection.reconfigure` и
+  `diagnostics.read`). `credential.trust`, `connection.reconfigure`,
+  `connection.transfer-ownership` и
   `diagnostics.read` — `allow_active=auth_admin` (подтверждение администратора не
   сохраняется между вызовами), остальные записи — `auth_admin_keep`, чтения
   (`ListLinks/GetLink/GetCapabilities/GetConnectionState/ListProfiles/
   GetProfile/GetPolicy`) polkit не проверяет; `GetEntries` авторизуется
   `org.niti.v1.diagnostics.read`. `owner`-аннотация `unix-user:niti`
   позволяет непривилегированному демону спрашивать polkit о вызывающих.
-  Live-проверка: `crates/niti-daemon/tests/polkit_live.rs` — ровно 14
+  Live-проверка: `crates/niti-daemon/tests/polkit_live.rs` — ровно 15
   действий, fail-closed
   для `org.niti.v1.unknown`.
 - **Демон → агент**: отдельная привилегированная граница — не по polkit, а по
@@ -255,9 +257,9 @@ flowchart TD
 ## 5. Чего нет (защита от «planned as implemented») — и что появилось в M1
 
 **Текущее в объёме M1** (факт кода — `CURRENT.md` §2.1; ревью M1 закрыто (финальный approve, open findings нет)):
-- Граница 2 (polkit по операции) реализована для D-Bus API: 14 действий
+- Граница 2 (polkit по операции) реализована для D-Bus API: 15 действий
   `org.niti.v1.*` (§3.1),
-  прочие чтения `ListLinks`/`GetLink`/`GetCapabilities`/`GetConnectionState`/`ListProfiles`/`GetProfile`/`GetPolicy` polkit не авторизует; `GetEntries` авторизуется `org.niti.v1.diagnostics.read`, `ObserveVpn` отдельно требует поставляемое администратором `org.niti.v1.profile.observe` (не входит в 14 поставляемых), live-тест fail-closed; демон
+  прочие чтения `ListLinks`/`GetLink`/`GetCapabilities`/`GetConnectionState`/`ListProfiles`/`GetProfile`/`GetPolicy` polkit не авторизует; `GetEntries` авторизуется `org.niti.v1.diagnostics.read`, `ObserveVpn` отдельно требует поставляемое администратором `org.niti.v1.profile.observe` (не входит в 15 поставляемых), live-тест fail-closed; демон
   непривилегирован (`User=niti`), агент — отдельная привилегированная граница
   (UID демона). Обход через другое звено запрещён и проверяемо для API-пути.
 - Граница 3 (daemon ↔ agent) реализована в M1-форме: `niti-system-agent`

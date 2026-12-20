@@ -240,6 +240,13 @@ async fn invalid_policy_seen_only_by_agent_revokes_all_owners_without_quarantine
     .unwrap();
     f.ownership.reload_config().await.unwrap();
     assert_eq!(public_owners(&connection).await.len(), 2);
+    let unavailable: zbus::Result<()> = ethernet
+        .call("TransferOwnership", &("eth0", "networkmanager", "networkd"))
+        .await;
+    assert!(
+        matches!(unavailable, Err(zbus::Error::MethodError(name, ..))
+        if name.as_str() == "org.niti.error.ServiceUnavailable")
+    );
     let result: zbus::Result<()> = ethernet
         .call("Reconfigure", &("eth0", "networkmanager"))
         .await;
@@ -513,35 +520,68 @@ async fn transfer_checks_authorization_and_target_capabilities_before_release() 
 #[tokio::test]
 async fn failed_acquisition_restores_both_configs_before_successful_round_trip() {
     let f = Fixture::pair().await;
-    let mut driver = Driver::new(&f).await;
+    let driver = Driver::new(&f).await;
+    let injected = Arc::new(Mutex::new(driver.clone()));
+    let factory = injected.clone();
+    let bus_proxy = niti_core::SystemAgentBusProxy::new(&f.observer_conn)
+        .await
+        .unwrap();
+    niti_daemon::network::register_ethernet_with_driver(
+        &f.observer_conn,
+        f.ownership.clone(),
+        Arc::new(niti_core::SystemAgentClient::new(
+            Default::default(),
+            Arc::new(bus_proxy),
+        )),
+        Authorizer::mock(true),
+        move || factory.lock().unwrap().clone(),
+    )
+    .await
+    .unwrap();
     f.register_routes();
     let proxy = f.public_api().await;
+    let ethernet = zbus::Proxy::new(
+        proxy.connection(),
+        f.observer_conn.unique_name().unwrap(),
+        niti_daemon::OBJECT_PATH,
+        "org.niti.v1.Ethernet",
+    )
+    .await
+    .unwrap();
     let mut events = proxy.receive_signal("OwnershipChanged").await.unwrap();
     f.ownership.reload_config().await.unwrap();
     expect_owner(&mut events, "eth0", Some("networkmanager")).await;
     expect_owner(&mut events, "eth1", Some("networkd")).await;
 
+    let request = ("eth0", "networkmanager", "networkd");
+    let mismatch: zbus::Result<()> = ethernet.call("TransferOwnership", &request).await;
+    assert!(matches!(mismatch, Err(zbus::Error::MethodError(name, ..))
+        if name.as_str() == "org.niti.error.Conflict"));
     stage(&f, Networkd);
-    driver.fail_acquire = true;
-    assert_eq!(
-        f.ownership
-            .transfer("eth0", Authorized, "move", driver.clone())
-            .await,
-        Err(ApiError::ServiceUnavailable)
-    );
+    injected.lock().unwrap().fail_acquire = true;
+    let failed: zbus::Result<()> = ethernet.call("TransferOwnership", &request).await;
+    assert!(matches!(failed, Err(zbus::Error::MethodError(name, ..))
+        if name.as_str() == "org.niti.error.ServiceUnavailable"));
     expect_owner(&mut events, "eth0", None).await;
     expect_owner(&mut events, "eth0", Some("networkmanager")).await;
     assert_eq!(*driver.configs.lock().unwrap(), [(true, 10), (false, 20)]);
     assert_eq!(public_owners(&proxy).await["eth0"], "networkmanager");
 
-    driver.fail_acquire = false;
-    for target in [Networkd, NetworkManager] {
+    injected.lock().unwrap().fail_acquire = false;
+    for (source, target) in [(NetworkManager, Networkd), (Networkd, NetworkManager)] {
         stage(&f, target);
-        let row = f
-            .ownership
-            .transfer("eth0", Authorized, "move", driver.clone())
+        let _: () = ethernet
+            .call(
+                "TransferOwnership",
+                &(
+                    "eth0",
+                    builtin_provider_id(source),
+                    builtin_provider_id(target),
+                ),
+            )
             .await
             .unwrap();
+        let row = f.row("eth0").await;
         assert_eq!(row.verified_backend, Some(target));
         assert_eq!(row.configured_backend, Some(target));
         expect_owner(&mut events, "eth0", None).await;

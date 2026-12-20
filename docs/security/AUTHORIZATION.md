@@ -98,10 +98,12 @@ Unix-сокет `io.systemd.Network`) идут внутри него; возни
 
 ### 1.2 Действующая polkit-политика API
 
-В `polkit/org.niti.v1.policy` 14 поставляемых действий: 12 действий M1,
-`org.niti.v1.diagnostics.read` и `org.niti.v1.connection.reconfigure`. У одиннадцати
+В `polkit/org.niti.v1.policy` 15 поставляемых действий: 12 действий M1,
+`org.niti.v1.diagnostics.read`, `org.niti.v1.connection.reconfigure` и
+`org.niti.v1.connection.transfer-ownership`. У одиннадцати
 `allow_active=auth_admin_keep`, у `org.niti.v1.credential.trust`,
-`org.niti.v1.connection.reconfigure` и `org.niti.v1.diagnostics.read` —
+`org.niti.v1.connection.reconfigure`, `org.niti.v1.connection.transfer-ownership`
+и `org.niti.v1.diagnostics.read` —
 `auth_admin` (подтверждение администратора на каждый вызов, не сохраняется
 между вызовами); `allow_any=no`, `allow_inactive=no`.
 Клиент M2 вызывает действия `profile.save`, `profile.delete`,
@@ -118,9 +120,18 @@ Unix-сокет `io.systemd.Network`) идут внутри него; возни
 Разрешение не передаётся конкурентному запросу и не заменяет проверку
 владельца интерфейса.
 
+Для [Ethernet.TransferOwnership](../api/PUBLIC_API.md#ethernet-transfer) демон
+отдельно проверяет `org.niti.v1.connection.transfer-ownership` по отправителю
+каждого вызова, без сохранения подтверждения между вызовами. Исходный и целевой
+провайдеры должны быть разными значениями; исходный сверяется с подтверждённым
+владельцем до и после авторизации, целевой — с назначением администратора.
+Разрешение не заменяет проверку владельца. В штатной регистрации драйвер
+передачи не подключён, поэтому после авторизации метод возвращает
+`ServiceUnavailable`.
+
 Для [Profile.ObserveVpn](../api/PUBLIC_API.md#vpn-observation) в рабочем дереве
 демон отдельно проверяет `org.niti.v1.profile.observe` для отправителя и
-фиксирует итог в аудите. Это действие не входит в 14 действий поставляемой
+фиксирует итог в аудите. Это действие не входит в 15 действий поставляемой
 политики. Без отдельной политики администратора, разрешающей демону запрашивать
 это решение, операция закрыта. Права на подключение и переходные группы
 helper не используются. Независимо от решения polkit агент требует UID демона
@@ -236,7 +247,7 @@ trust-arch`) разовую передачу доверия демона чер�
   чтения `ListLinks`/`GetLink`/`GetCapabilities`/`GetConnectionState`/
   `ListProfiles`/`GetProfile`/`GetVersion` не авторизуются осознанно (это
   решение по операции, ADR 0002 §5), а не забытая проверка.
-- **Аудит границы авторизации демона.** `niti-daemon` проверяет каждую из 14
+- **Аудит границы авторизации демона.** `niti-daemon` проверяет каждую из 15
   операций `polkit/org.niti.v1.policy` через `Authorizer::begin`. На каждый
   завершившийся вызов защищённого метода демон пытается записать одну JSON-строку
   в stderr. Само разрешение polkit не создаёт отдельной записи. Чтения без
@@ -310,9 +321,10 @@ trust-arch`) разовую передачу доверия демона чер�
 
 ## 5. Проверяемые ожидания (что подтверждается из репозитория)
 
-- `polkit/org.niti.v1.policy` содержит 14 действий `org.niti.v1.*` с уровнями
-  из §1.2 (12 из M1, `org.niti.v1.diagnostics.read` и
-  `org.niti.v1.connection.reconfigure`; состав — в §1.2). У них
+- `polkit/org.niti.v1.policy` содержит 15 действий `org.niti.v1.*` с уровнями
+  из §1.2 (12 из M1, `org.niti.v1.diagnostics.read`,
+  `org.niti.v1.connection.reconfigure` и
+  `org.niti.v1.connection.transfer-ownership`; состав — в §1.2). У них
   нет `exec.path` или `exec.argv1`.
 - `polkit/org.kde.niti.helper.policy`: ровно шесть действий; у двух write
   (`vpn`, `cert`) — `auth_admin_keep`, у `trust` — `auth_admin`; у трёх read —
@@ -337,7 +349,7 @@ trust-arch`) разовую передачу доверия демона чер�
   `ListTrustAnchors` через агентский `cert-read list`/`trust-read list`;
   `Credential.SetTrust` при наличии исполнителя (только `trust-arch`) передаёт
   разовый запрос писателю `trust-dispatch`, иначе `NotInstalled`.
-- `crates/niti-daemon/tests/polkit_live.rs` перечисляет 14 действий
+- `crates/niti-daemon/tests/polkit_live.rs` перечисляет 15 действий
   `org.niti.v1.*` и fail-closed для неизвестного; без `bwrap`/`dbus-daemon`
   /`busctl`/`polkitd` он делает capability-skip — такой прогон **не** является
   живым подтверждением политики. Несетевых действий M2 в нём нет: M2 вызывает

@@ -46,6 +46,7 @@ class Contract(unittest.TestCase):
         for action in actions:
             active = "auth_admin" if action.get("id") in {
                 "org.niti.v1.connection.reconfigure",
+                "org.niti.v1.connection.transfer-ownership",
                 "org.niti.v1.credential.trust",
                 "org.niti.v1.diagnostics.read",
             } else "auth_admin_keep"

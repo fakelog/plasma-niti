@@ -22,10 +22,11 @@
   `Policy` → `org.niti.error.NotInstalled` (`Diagnostics.GetEntries` поставляется,
   авторизуется `org.niti.v1.diagnostics.read`), события
   (`EventPublisher` + журнал `CommittedEvent` в `crates/niti-core/src/state.rs`,
-  сигналы `org.niti.v1.Connection`), polkit по операции (14 действий
+  сигналы `org.niti.v1.Connection`), polkit по операции (15 действий
   `org.niti.v1.*` в `polkit/org.niti.v1.policy`)).
   [Ethernet.Reconfigure](PUBLIC_API.md#ethernet-reconfigure) — расширение M6,
-  не часть исторической приёмки M1.
+  не часть исторической приёмки M1; [Ethernet.TransferOwnership](PUBLIC_API.md#ethernet-transfer)
+  добавлен отдельно (MED-21) и в приёмку M1 не входил.
 - **[PUBLIC_API.md](PUBLIC_API.md)**, **[EVENTS.md](EVENTS.md)**,
   **[ERRORS.md](ERRORS.md)** — целевые контракты публичного D-Bus API; в объёме
   M1 реализованы демоном и исторически приняты по локальным проверкам.

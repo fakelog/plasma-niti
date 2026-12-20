@@ -56,10 +56,10 @@ M1-слой (текущий; принятый по локальным прове
 Rust workspace — корневой `Cargo.toml` (`helper` lib `niti_helper` + bin,
 `crates/niti-core` с SQLite-состоянием, `crates/niti-daemon`, `crates/niti-system-agent`);
 `niti-daemon` обслуживает версионированный D-Bus API `org.niti.v1` на `/org/niti/v1`
-(события, polkit по операции — 14 действий `org.niti.v1.*`; состав и уровни
+(события, polkit по операции — 15 действий `org.niti.v1.*`; состав и уровни
 прав — в [AUTHORIZATION.md](../security/AUTHORIZATION.md#12-действующая-polkit-политика-api),
 `ObserveVpn` отдельно требует поставляемое администратором `org.niti.v1.profile.observe`
-(не входит в 14 поставляемых));
+(не входит в 15 поставляемых));
 `niti-system-agent` (`org.niti.SystemAgent1`, UID-авторизация, группы
 `vpn`/`vpn-read`/`cert-read`/`trust-read`; запись `cert`/`trust` и секретные
 поля отклоняются); systemd-юниты, D-Bus conf/services, `polkit/org.niti.v1.policy`
@@ -189,7 +189,7 @@ SHA-1 цели из имени патча. Изменения между дер�
   установки или удаления; манифест `~/.local/state/plasma-niti/overlay-v1.json`).
 - Пакет `plasma-niti` через `makepkg`: polkit-файлы `polkit/*.policy`
   (M0 `org.kde.niti.helper.policy` 6 действий argv1 + M1 `org.niti.v1.policy`
-  14 действий по операции) и systemd/dbus-юниты (`systemd/`, `dbus/`).
+  15 действий по операции) и systemd/dbus-юниты (`systemd/`, `dbus/`).
   `makepkg` получает коммит из `source`, а не локальные изменения. Для сборки
   выпуска используйте `plasma-niti-v${VERSION}.tar.gz` из вложений релиза
   или стабильный AUR-пакет, а не checkout тега ([проверка ревизии](PACKAGING.md) §1.4).
@@ -210,7 +210,7 @@ SHA-1 цели из имени патча. Изменения между дер�
   `/usr/share/niti`, `tests/{unit,integration,compatibility,e2e}/` как целевая
   карта (есть `crates/*/tests/*`), QEMU/namespace-стенды, clippy/fmt/матрицы CI
   (`cargo clippy`/`cargo fmt --check` не настроены), polkit-авторизация как
-  полный контракт (14 действий сформулированы в политике M1; остальное целевое),
+  полный контракт (15 действий сформулированы в политике M1; остальное целевое),
   проверки утечки секретов как автоматический слой, persistence/migrations/
   rollback (M10). Критерии — `TESTING.md` §2 как целевые требования, не отчёты.
 
@@ -244,7 +244,8 @@ SHA-1 цели из имени патча. Изменения между дер�
   `sha256:` + 64 hex. Это проверяется и в `paths.rs`, и в `profile.rs`.
 - **Права polkit.** Для API демона см.
   [AUTHORIZATION.md](../security/AUTHORIZATION.md#12-действующая-polkit-политика-api)
-  (14 действий, `credential.trust`, `connection.reconfigure` и `diagnostics.read` —
+  (15 действий, `credential.trust`, `connection.reconfigure`,
+  `connection.transfer-ownership` и `diagnostics.read` —
   `auth_admin` на каждый вызов, `allow_any`/`allow_inactive` = `no`,
   `owner` `unix-user:niti`). Проверка — в `crates/niti-daemon/src/authorization.rs`;
   `polkit_live.rs` не входит в обычный прогон. M0-контур (переходный):
@@ -277,7 +278,7 @@ tokio 1.53, zbus 6.6). `Cargo.lock` версионируется в корне (
   `org.niti.v1.{Connection,Profile,Credential,Secret,Policy,Diagnostics}`;
   `GetVersion` (`api: "org.niti.v1"`, `milestone: "M1"`,
   `provider_contract: "org.niti.provider.v1"`), события `EventPublisher` (журнал →
-  сигналы), polkit по операции (`crates/niti-daemon/src/authorization.rs`, 14
+  сигналы), polkit по операции (`crates/niti-daemon/src/authorization.rs`, 15
   действий `polkit/org.niti.v1.policy`), `MockAuthorization` для тестов, cancel/
   disconnect no-op/компенсация/lifecycle/восстановление после перезапуска (B3).
   Та же crate даёт нативную команду `niti-network`

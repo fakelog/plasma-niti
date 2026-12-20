@@ -68,13 +68,13 @@ flowchart TD
    `vpn_*`/`open_settings` остаются на Python (звено 8 перехода).
 2. **Авторизация по операции**, не по группе argv1 (целевой принцип, ADR 0004).
    **M1 — текущее**: демон авторизует `org.niti.v1.*` действие на каждый метод
-   (`zbus_polkit` в `crates/niti-daemon/src/authorization.rs`); 14 действий
+   (`zbus_polkit` в `crates/niti-daemon/src/authorization.rs`); 15 действий
    в `polkit/org.niti.v1.policy`,
    прочие методы чтения (`ListLinks`/`GetLink`/`GetCapabilities`/
    `GetConnectionState`/`ListProfiles`/`GetProfile`/`GetPolicy`) polkit не
    авторизует; `GetEntries` авторизуется `org.niti.v1.diagnostics.read`
    (исходный отправитель и точная операция); `ObserveVpn` отдельно требует
-   поставляемое администратором `org.niti.v1.profile.observe` (не входит в 14
+   поставляемое администратором `org.niti.v1.profile.observe` (не входит в 15
    поставляемых действий). Групповая гранулярность
    pkexec остаётся переходной для M0 helper-пути (CURRENT.md#transition звено 6).
 3. **Секрет не проходит через daemon**. Брокер возвращает результат
@@ -280,7 +280,7 @@ NetworkManager. Машинный контур не используется ка
 **Текущее в объёме M1** (факт кода — `CURRENT.md` §2.1):
 - D-Bus-поток раздела 1 реализован в объёме M1 для профильных/connection-операций:
   клиент → `org.niti.v1` на `/org/niti/v1` → polkit по операции
-  (`org.niti.v1.*`, 14 действий) → `StateManager` (SQLite: профиль, состояние
+  (`org.niti.v1.*`, 15 действий) → `StateManager` (SQLite: профиль, состояние
   линка, журнал `CommittedEvent`) → `niti-system-agent` (`vpn` connect/disconnect).
   Апплет и Network & VPN KCM подписаны на реализованные события (M2).
 - [MED-22](https://linear.app/medusium/issue/MED-22):
@@ -288,6 +288,12 @@ NetworkManager. Машинный контур не используется ка
   polkit → резервирование в `StateManager` → `SystemAgent1.ReconfigureEthernet`.
   Агент проверяет UID демона, назначение и данные обеих служб, затем вызывает
   у владельца `Device.Reapply` или `Link.Reconfigure`, без перехода на второй бэкенд.
+- [MED-21](https://linear.app/medusium/issue/MED-21):
+  [Ethernet.TransferOwnership](../api/PUBLIC_API.md#ethernet-transfer) →
+  отдельная авторизация `org.niti.v1.connection.transfer-ownership` → проверка
+  исходного и целевого провайдера. В штатной регистрации драйвер передачи не
+  подключён, поэтому запрос возвращает `ServiceUnavailable`; откат доставлен
+  тестовым драйвером в изолированных тестах.
 - SQLite-состояние: `/var/lib/niti/state/state.sqlite3` (WAL, `schema_migrations`
   v4), journal drains → сигналы `org.niti.v1.Connection` (§2.1.3 CURRENT.md).
 

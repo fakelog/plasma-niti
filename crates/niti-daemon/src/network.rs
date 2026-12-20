@@ -13,6 +13,51 @@ pub use niti_core::ethernet::{
 };
 
 const RECONFIGURE: &str = "org.niti.v1.connection.reconfigure";
+const TRANSFER: &str = "org.niti.v1.connection.transfer-ownership";
+
+fn ethernet_error(cause: ApiError) -> NitiError {
+    match cause {
+        ApiError::NotInstalled => error(ApiError::ServiceUnavailable),
+        other => error(other),
+    }
+}
+
+#[async_trait::async_trait]
+trait Transfer: Send + Sync {
+    async fn run(
+        &self,
+        ownership: &EthernetOwnership,
+        interface: &str,
+        expected: &niti_core::ethernet::WriteCandidate,
+        source: EthernetBackend,
+        target: EthernetBackend,
+    ) -> Result<(), ApiError>;
+}
+
+#[async_trait::async_trait]
+impl<D: EthernetDriver, F: Fn() -> D + Send + Sync> Transfer for F {
+    async fn run(
+        &self,
+        ownership: &EthernetOwnership,
+        interface: &str,
+        expected: &niti_core::ethernet::WriteCandidate,
+        source: EthernetBackend,
+        target: EthernetBackend,
+    ) -> Result<(), ApiError> {
+        ownership
+            .transfer_checked(
+                interface,
+                expected,
+                source,
+                target,
+                AdmissionAuthorization::Authorized,
+                &OperationId::new().to_string(),
+                self(),
+            )
+            .await?;
+        Ok(())
+    }
+}
 
 struct AgentWriter(Arc<dyn AgentClient>);
 
@@ -31,6 +76,7 @@ impl EthernetWriter for AgentWriter {
 }
 
 struct EthernetApi {
+    transfer: Option<Box<dyn Transfer>>,
     ownership: EthernetOwnership,
     agent: Arc<dyn AgentClient>,
     authorizer: Authorizer,
@@ -38,6 +84,35 @@ struct EthernetApi {
 
 #[zbus::interface(name = "org.niti.v1.Ethernet")]
 impl EthernetApi {
+    async fn transfer_ownership(
+        &self,
+        link_name: &str,
+        expected_provider: &str,
+        target_provider: &str,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<(), NitiError> {
+        let expected = self.ownership.current(link_name).await;
+        let attempt = self
+            .authorizer
+            .begin(connection, &header, TRANSFER, None)
+            .await?;
+        let result = async {
+            let source = EthernetBackend::parse(expected_provider).ok_or(ApiError::InvalidArg)?;
+            let target = EthernetBackend::parse(target_provider).ok_or(ApiError::InvalidArg)?;
+            if source == target {
+                return Err(ApiError::InvalidArg);
+            }
+            let transfer = self.transfer.as_ref().ok_or(ApiError::ServiceUnavailable)?;
+            transfer
+                .run(&self.ownership, link_name, &expected?, source, target)
+                .await
+        }
+        .await
+        .map_err(ethernet_error);
+        attempt.finish(result, "Transferred")
+    }
+
     async fn reconfigure(
         &self,
         link_name: &str,
@@ -65,10 +140,7 @@ impl EthernetApi {
                 .await
         }
         .await
-        .map_err(|cause| match cause {
-            ApiError::NotInstalled => error(ApiError::ServiceUnavailable),
-            other => error(other),
-        });
+        .map_err(ethernet_error);
         attempt.finish(result, "Accepted")
     }
 }
@@ -79,11 +151,39 @@ pub async fn register_ethernet(
     agent: Arc<dyn AgentClient>,
     authorizer: Authorizer,
 ) -> zbus::Result<()> {
+    register(connection, ownership, agent, authorizer, None).await
+}
+
+pub async fn register_ethernet_with_driver<D: EthernetDriver>(
+    connection: &Connection,
+    ownership: EthernetOwnership,
+    agent: Arc<dyn AgentClient>,
+    authorizer: Authorizer,
+    driver: impl Fn() -> D + Send + Sync + 'static,
+) -> zbus::Result<()> {
+    register(
+        connection,
+        ownership,
+        agent,
+        authorizer,
+        Some(Box::new(driver)),
+    )
+    .await
+}
+
+async fn register(
+    connection: &Connection,
+    ownership: EthernetOwnership,
+    agent: Arc<dyn AgentClient>,
+    authorizer: Authorizer,
+    transfer: Option<Box<dyn Transfer>>,
+) -> zbus::Result<()> {
     connection
         .object_server()
         .at(
             crate::OBJECT_PATH,
             EthernetApi {
+                transfer,
                 ownership,
                 agent,
                 authorizer,

@@ -406,6 +406,19 @@ async fn denied_protected_methods_answer_auth_required_and_audit_one_denial_each
         None,
         "Denied",
     );
+    denied(
+        &ethernet,
+        "TransferOwnership",
+        &(ABSENT_LINK, "networkd", "networkmanager"),
+    )
+    .await;
+    fixture.expect_one(
+        &identity,
+        "org.niti.v1.connection.transfer-ownership",
+        None,
+        None,
+        "Denied",
+    );
 
     let saved = dictionary([
         ("profile_id", text(ABSENT_PROFILE_ID)),

@@ -67,6 +67,20 @@
     <annotate key="org.freedesktop.policykit.owner">unix-user:niti</annotate>
   </action>
 
+  <action id="org.niti.v1.connection.transfer-ownership">
+    <description>Transfer Ethernet ownership</description>
+    <description xml:lang="ru">Передача владения Ethernet</description>
+    <message>Authentication is required to transfer Ethernet ownership</message>
+    <message xml:lang="ru">Требуется авторизация для передачи владения Ethernet</message>
+    <icon_name>network-workgroup</icon_name>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:niti</annotate>
+  </action>
+
   <action id="org.niti.v1.profile.save">
     <description>Create or change a network profile</description>
     <description xml:lang="ru">Создание или изменение сетевого профиля</description>

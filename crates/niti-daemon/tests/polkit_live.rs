@@ -5,6 +5,7 @@ const ACTIONS: &[&str] = &[
     "org.niti.v1.connection.disconnect",
     "org.niti.v1.connection.cancel",
     "org.niti.v1.connection.reconfigure",
+    "org.niti.v1.connection.transfer-ownership",
     "org.niti.v1.profile.save",
     "org.niti.v1.profile.delete",
     "org.niti.v1.profile.connect",

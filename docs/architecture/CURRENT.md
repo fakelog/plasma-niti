@@ -96,8 +96,10 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
   [`Ethernet.Reconfigure`](../api/PUBLIC_API.md#ethernet-reconfigure).
   Оба провайдера реализуют только `reconfigure` для `ether`. После авторизации
   демон резервирует интерфейс и [проверяет владельца](PROVIDER_CONTRACTS.md#ethernet-transfer)
-  перед обращением к агенту. Драйвер восстановления конфигураций и публичный
-  метод передачи владения не подключены.
+  перед обращением к агенту. `Ethernet.TransferOwnership` объявлен и проверяет
+  `org.niti.v1.connection.transfer-ownership`, но драйвер передачи и его
+  производственная регистрация не подключены: без отдельно переданного
+  драйвера метод возвращает `ServiceUnavailable`.
 - `crates/niti-daemon/src/lib.rs`: `WELL_KNOWN_NAME = "org.niti.v1"`,
   `OBJECT_PATH = "/org/niti/v1"`; системная шина (`Builder::system()`),
   имя запрашивается демоном; `systemd`-юнит `niti-daemon.service`
@@ -162,16 +164,18 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
   StartingProvider → Connecting → ApplyingNetworkPolicy → Connected`,
   cancel/error/rollback из промежуточных состояний).
 
-### 2.1.4. polkit по операции (14 действий `org.niti.v1.*`)
+### 2.1.4. polkit по операции (15 действий `org.niti.v1.*`)
 
-- `polkit/org.niti.v1.policy`: **14 действий** (12 действий M1,
-  `diagnostics.read` и `connection.reconfigure`), по одному на чувствительную операцию API (не по группе
+- `polkit/org.niti.v1.policy`: **15 действий** (12 действий M1,
+  `diagnostics.read`, `connection.reconfigure` и `connection.transfer-ownership`),
+  по одному на чувствительную операцию API (не по группе
   argv1): `connection.connect`, `connection.disconnect`, `connection.cancel`,
   `profile.save`, `profile.delete`, `profile.connect`, `profile.disconnect`,
   `credential.import`, `credential.delete`, `credential.trust`,
-  `secret.authorize`, `policy.set`, `diagnostics.read`, `connection.reconfigure`.
+  `secret.authorize`, `policy.set`, `diagnostics.read`, `connection.reconfigure`,
+  `connection.transfer-ownership`.
   Все write-действия — `allow_active=auth_admin_keep`, кроме `credential.trust`,
-  `connection.reconfigure` и
+  `connection.reconfigure`, `connection.transfer-ownership` и
   `diagnostics.read` — `auth_admin` (подтверждение администратора не
   сохраняется между вызовами); методы чтения (`ListLinks`, `GetLink`,
   `GetCapabilities`, `GetConnectionState`, `ListProfiles`, `GetProfile`,
@@ -185,7 +189,7 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
   (`org.niti.v1.profile.save` и т.д.); `MockAuthorization` для тестов.
   Live-проверка: `crates/niti-daemon/tests/polkit_live.rs`
   (1 тест; требует `bwrap`/`dbus-daemon`/`busctl`/`polkitd`,
-  вне чистого снапшота пропускается) регистрирует ровно 14 действий
+  вне чистого снапшота пропускается) регистрирует ровно 15 действий
   `org.niti.v1.*` и
   fail-closed для неизвестного действия.
   Для каждого из этих действий демон пишет в stderr одну JSON-строку
@@ -479,7 +483,7 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
 Полный список — в [`helper/PROTOCOL.md`](../../helper/PROTOCOL.md) и
 [модели авторизации](../security/AUTHORIZATION.md). Это текущая, а не целевая
 модель авторизации **оставшегося переходного M0-пути**. Текущая (M1) граница
-для D-Bus API демона — polkit **по операции**, 14 действий `org.niti.v1.*`
+для D-Bus API демона — polkit **по операции**, 15 действий `org.niti.v1.*`
 (§2.1.4); привилегированный уровень M1 — отдельный `niti-system-agent`,
 авторизуемый UID демона, а не pkexec-группой (§2.1.5). `helper/PROTOCOL.md`
 остаётся внутренним контрактом переходной реализации и базой агента, не
@@ -491,17 +495,18 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
 
 Действуют две политики (см. [условия перехода](#transition)):
 
-- **Текущая граница D-Bus API**: `polkit/org.niti.v1.policy` — 14 действий
+- **Текущая граница D-Bus API**: `polkit/org.niti.v1.policy` — 15 действий
   (§2.1.4), по одному на чувствительную операцию демона (не по группе);
-  `credential.trust`, `connection.reconfigure` и `diagnostics.read` — `auth_admin` (подтверждение
+  `credential.trust`, `connection.reconfigure`, `connection.transfer-ownership` и
+  `diagnostics.read` — `auth_admin` (подтверждение
   администратора не сохраняется между вызовами), остальные write —
   `auth_admin_keep`; прочие чтения (`ListLinks`/`GetLink`/`GetCapabilities`/`GetConnectionState`/`ListProfiles`/`GetProfile`/`GetPolicy`) polkit не авторизует; `GetEntries`
   авторизуется `org.niti.v1.diagnostics.read` (исходный отправитель и точная
   операция); `ObserveVpn` отдельно требует поставляемое администратором
-  `org.niti.v1.profile.observe` (не в 14); `owner`-аннотация `unix-user:niti`.
+  `org.niti.v1.profile.observe` (не в 15); `owner`-аннотация `unix-user:niti`.
   Демон — непривилегированный пользователь `niti` (systemd-юнит), проверка —
   `zbus_polkit` в `crates/niti-daemon/src/authorization.rs`. Live-проверка:
-  `crates/niti-daemon/tests/polkit_live.rs` (14 действий, fail-closed).
+  `crates/niti-daemon/tests/polkit_live.rs` (15 действий, fail-closed).
 - **M0 (переходная граница helper-пути)**: одна политика `polkit/org.kde.niti.helper.policy` →
   `/usr/share/polkit-1/actions/org.kde.niti.helper.policy` (3 действия по argv1-группе):
   `org.kde.niti.vpn` `auth_admin_keep`, `org.kde.niti.vpn.read` `allow_active yes`,
@@ -754,7 +759,7 @@ sequenceDiagram
   lifecycle, cancel, recovery), `AgentClient`/`SystemAgentClient`,
   `ApiError::NotInstalled`, `CommittedEvent`.
 - `crates/niti-daemon/src/{lib,api,connection,network,profile,events,authorization,other,agent}.rs` —
-  `org.niti.v1` на `/org/niti/v1`, 14 polkit-действий `org.niti.v1.*`,
+  `org.niti.v1` на `/org/niti/v1`, 15 polkit-действий `org.niti.v1.*`,
   `EventPublisher`, lifecycle `Validating → … → Connected`, cancel,
   disconnect no-op, компенсация.
 - `crates/niti-system-agent/src/{main,lib,service}.rs` — `org.niti.SystemAgent1`

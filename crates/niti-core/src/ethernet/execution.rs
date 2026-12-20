@@ -310,6 +310,38 @@ impl EthernetOwnership {
         interface: &str,
         authorization: AdmissionAuthorization,
         token: &str,
+        driver: impl EthernetDriver,
+    ) -> Result<InterfaceOwnership, ApiError> {
+        self.transfer_inner(interface, None, authorization, token, driver)
+            .await
+    }
+
+    pub async fn transfer_checked(
+        &self,
+        interface: &str,
+        expected: &WriteCandidate,
+        source: EthernetBackend,
+        target: EthernetBackend,
+        authorization: AdmissionAuthorization,
+        token: &str,
+        driver: impl EthernetDriver,
+    ) -> Result<InterfaceOwnership, ApiError> {
+        self.transfer_inner(
+            interface,
+            Some((expected.clone(), source, target)),
+            authorization,
+            token,
+            driver,
+        )
+        .await
+    }
+
+    async fn transfer_inner(
+        &self,
+        interface: &str,
+        expected: Option<(WriteCandidate, EthernetBackend, EthernetBackend)>,
+        authorization: AdmissionAuthorization,
+        token: &str,
         mut driver: impl EthernetDriver,
     ) -> Result<InterfaceOwnership, ApiError> {
         if authorization != AdmissionAuthorization::Authorized {
@@ -322,8 +354,20 @@ impl EthernetOwnership {
             let _policy = this.policy.read().await;
             let state = this.api.state();
             let row = state.interface_ownership(&interface).await?;
-            let source = row.verified_backend.ok_or(ApiError::Conflict)?;
-            let target = this.config.desired(&interface)?;
+            let (source, target) = if let Some((expected, source, target)) = &expected {
+                if expected.owner.interface != interface
+                    || row != expected.owner
+                    || row.verified_backend != Some(*source)
+                    || this.config.desired(&interface)? != *target
+                {
+                    return Err(ApiError::Conflict);
+                }
+                (*source, *target)
+            } else {
+                let source = row.verified_backend.ok_or(ApiError::Conflict)?;
+                let target = this.config.desired(&interface)?;
+                (source, target)
+            };
             if source == target {
                 return Err(ApiError::Conflict);
             }
@@ -338,7 +382,19 @@ impl EthernetOwnership {
                     &token,
                 )
                 .await?;
-            let result = this.handoff(&row, &claim, target, &mut driver).await;
+            let result = async {
+                if let Some((expected, _, _)) = &expected {
+                    let row = state.interface_ownership(&interface).await?;
+                    if row != expected.owner
+                        || claim.observation_generation != expected.owner.generation
+                        || state.last_network_write(&interface)? != expected.last_write
+                    {
+                        return Err(ApiError::Conflict);
+                    }
+                }
+                this.handoff(&row, &claim, target, &mut driver).await
+            }
+            .await;
             if result.is_err() {
                 state.release_network_claim(&claim).await?;
             }

@@ -151,6 +151,7 @@ ADR 0008). Дополнительные объекты не вводятся б�
 | `Connection` | `CancelOperation(operation_id)` | запись | cancel | `{accepted: bool}` (§6.3) — `operation_id` живой операции; неизвестный/завершённый → `{accepted:false}`, не ошибка |
 | `Connection` | `GetConnectionState(link_name)` | чтение | нет | текущее состояние lifecycle (§EVENTS) |
 | `Ethernet` | `Reconfigure(link_name, expected_provider)` (`ss` → `()`) | запись | [reconfigure](#ethernet-reconfigure) | подтверждение вызова у владельца, не состояние соединения |
+| `Ethernet` | `TransferOwnership(link_name, expected_provider, target_provider)` (`sss` → `()`) | запись | [передача владения](#ethernet-transfer) | подтверждённая смена владельца |
 | `Profile` | `ListProfiles()` | чтение | нет | `[{profile_id, name, enabled, ...}]` |
 | `Profile` | `GetProfile(profile_id)` | чтение | нет | профиль без секретов |
 | `Profile` | `ObserveVpn(profile_id)` (`s` → `s`) | чтение с авторизацией | [наблюдение административной конфигурации](#vpn-observation) | `Absent` или `Installed`, не состояние lifecycle |
@@ -681,6 +682,22 @@ KCM запрашивает снимок только по явному дейс�
 Каждый новый вызов — отдельный запрос; при [ошибке](ERRORS.md#ethernet-reconfigure)
 клиент не повторяет его автоматически. Старые клиенты продолжают использовать
 прежние интерфейсы; отсутствие расширения не меняет смысл `ConnectLink`.
+
+<a id="ethernet-transfer"></a>
+
+`org.niti.v1.Ethernet.TransferOwnership` на том же объекте — отдельный
+синхронный запрос [MED-21](https://linear.app/medusium/issue/MED-21).
+Исходный и целевой провайдеры — разные значения из `networkmanager` и
+`networkd`. Первое должно совпасть с подтверждённым владельцем до и после
+авторизации `org.niti.v1.connection.transfer-ownership`, второе — с подготовленным
+назначением администратора. Запрос не меняет политику. До вызова не следует
+перезагружать новое назначение в демоне.
+
+Пустой ответ означает подтверждение нового владельца. Событие
+[`OwnershipChanged`](EVENTS.md#ethernet-ownership) сообщает о состоянии,
+не об успехе вызова. После [ошибки](ERRORS.md#ethernet-reconfigure) клиент
+заново читает снимок, не повторяет запрос автоматически. Встроенные провайдеры
+пока не поддерживают [передачу с откатом](../architecture/PROVIDER_CONTRACTS.md#ethernet-transfer).
 
 ## 6. Запрос состояния vs событие; отмена
 

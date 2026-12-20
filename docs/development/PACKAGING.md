@@ -57,7 +57,7 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
 | Системный брокер (MED-134) | `/usr/lib/niti/niti-machine-secret` (0755); `/usr/lib/systemd/system/niti-secret.service`; `/usr/lib/sysusers.d/niti-secret.conf`; `/usr/share/dbus-1/system.d/org.niti.MachineSecret1.conf`; `/usr/share/dbus-1/system-services/org.niti.MachineSecret1.service` | Отдельная учётная запись `niti-secret`, политика с отказом по умолчанию. Без привязок, секретов и сетевого потребителя машинного PSK. |
 | Перевод `tr` `.mo` | `/usr/share/locale/tr/LC_MESSAGES/plasma_applet_org.kde.plasma.networkmanagement.mo` | имя пакета `networkmanagement`; `plasma_applet_org.kde.plasma.networkd.mo` — только alias перевода, не ID установки/удаления |
 | Политика polkit M0 (переходная) | `/usr/share/polkit-1/actions/org.kde.niti.helper.policy` | actions `vpn`, `vpn.read`, `cert`, `cert.read`, `trust`, `trust.read` (argv1-группы helper) |
-| Политика polkit M1 (текущая граница API) | `/usr/share/polkit-1/actions/org.niti.v1.policy` | 14 действий `org.niti.v1.*` по операции; `credential.trust`, `connection.reconfigure` и `diagnostics.read` — `auth_admin`, остальные записи — `auth_admin_keep`, прочие чтения `ListLinks`/`GetLink`/`GetCapabilities`/`GetConnectionState`/`ListProfiles`/`GetProfile`/`GetPolicy` polkit не авторизует; `GetEntries` авторизуется `org.niti.v1.diagnostics.read`, `ObserveVpn` отдельно требует поставляемое администратором `org.niti.v1.profile.observe` (не входит в 14 поставляемых), `owner` `unix-user:niti`; проверка `crates/niti-daemon/tests/polkit_live.rs` (14 действий, `#[ignore]`, без песочницы пропускается) |
+| Политика polkit M1 (текущая граница API) | `/usr/share/polkit-1/actions/org.niti.v1.policy` | 15 действий `org.niti.v1.*` по операции; `credential.trust`, `connection.reconfigure`, `connection.transfer-ownership` и `diagnostics.read` — `auth_admin`, остальные записи — `auth_admin_keep`, прочие чтения `ListLinks`/`GetLink`/`GetCapabilities`/`GetConnectionState`/`ListProfiles`/`GetProfile`/`GetPolicy` polkit не авторизует; `GetEntries` авторизуется `org.niti.v1.diagnostics.read`, `ObserveVpn` отдельно требует поставляемое администратором `org.niti.v1.profile.observe` (не входит в 15 поставляемых), `owner` `unix-user:niti`; проверка `crates/niti-daemon/tests/polkit_live.rs` (15 действий, `#[ignore]`, без песочницы пропускается) |
 | Правила polkit | `/usr/share/polkit-1/rules.d/10-plasma-niti.rules` | беспарольный доступ `wheel`/`sudo` к отдельным действиям systemd и NetworkManager (не действия helper/демона) |
 | systemd-юниты M1 | `/usr/lib/systemd/system/niti-daemon.service`, `/usr/lib/systemd/system/niti-system-agent.service` | `Type=dbus`, `BusName=org.niti.v1` / `org.niti.SystemAgent`, `User=niti` (демон), `StateDirectory=niti/state`; `sysusers.d/niti.conf` (пользователь/группа `niti`) |
 | D-Bus M1 | `/usr/share/dbus-1/system.d/org.niti.v1.conf`, `org.niti.SystemAgent.conf`; `/usr/share/dbus-1/system-services/org.niti.v1.service`, `org.niti.SystemAgent.service` | политика: daemon владеет `org.niti.v1`, клиенты могут вызывать; агент владеет `org.niti.SystemAgent` |
@@ -83,7 +83,7 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
   (`systemd/`, `dbus/`, `polkit/org.niti.v1.policy`) обязаны совпадать с
   установленными файлами; расхождение — молчаливый отказ на шине. Авторизация на
   приватной шине проверяется заглушкой (`Authorizer::mock`), не `polkitd`;
-  тест `crates/niti-daemon/tests/polkit_live.rs` (14 действий, fail-closed) помечен
+  тест `crates/niti-daemon/tests/polkit_live.rs` (15 действий, fail-closed) помечен
   `#[ignore]` и в обычном прогоне не выполняется. Совпадение файлов пакета
   тестом не проверяется — целевая проверка в §9.
 - **Trust Store (M3)**: для `org.niti.TrustStore1` задана активация через
@@ -404,7 +404,7 @@ root и без установки собранного пакета. `build()` �
 `/usr/lib/niti/{niti-daemon,niti-system-agent,niti-network}` (bin workspace), systemd-юниты
 `niti-daemon.service`/`niti-system-agent.service` + sysusers `niti.conf`,
 `dbus/org.niti.v1.conf`, `org.niti.v1.service`, `org.niti.SystemAgent.conf`/`.service`,
-`polkit/org.niti.v1.policy` (14 действий) + переходная `polkit/org.kde.niti.helper.policy`,
+`polkit/org.niti.v1.policy` (15 действий) + переходная `polkit/org.kde.niti.helper.policy`,
 `crates/*/Cargo.toml` workspace (сборка `cargo build --release --locked --workspace`,
 тесты `cargo test --workspace --locked` 188/0 — исторический локальный прогон,
 live-polkit — отдельный `#[ignore]`-тест; проверка Sfera в `DESTDIR` не
@@ -458,9 +458,10 @@ Polkit, tracing/journald, Qt6/QML/Kirigami для Plasma.
   `org.niti.v1` на `/org/niti/v1` (`crates/niti-daemon`, `GetVersion`:
   `api: "org.niti.v1"`, `milestone: "M1"`, `provider_contract: "org.niti.provider.v1"`),
   события (журнал `CommittedEvent` → сигналы `org.niti.v1.Connection`), polkit по
-  операции (14 поставляемых действий; `ObserveVpn` отдельно требует политики
+  операции (15 поставляемых действий; `ObserveVpn` отдельно требует политики
   администратора). Для [Ethernet.Reconfigure](../api/PUBLIC_API.md#ethernet-reconfigure)
-  не нужны новое имя на шине или отдельный юнит. Маршрут Plasma для физических
+  не нужны новое имя на шине или отдельный юнит; [Ethernet.TransferOwnership](../api/PUBLIC_API.md#ethernet-transfer)
+  использует тот же объект и не добавляет отдельный юнит. Маршрут Plasma для физических
   интерфейсов остаётся [переходным](../architecture/CURRENT.md#transition).
 - Переходный M0-контур: helper-протокол stdin/stdout JSON (`helper/PROTOCOL.md`),
   не D-Bus. D-Bus contract tests: M1 поверхность покрыта
@@ -491,7 +492,7 @@ Polkit, tracing/journald, Qt6/QML/Kirigami для Plasma.
    `/usr/lib/niti/{niti-daemon,niti-system-agent,niti-network}` ставит текущий `PKGBUILD`,
    `systemd/{niti-daemon,niti-system-agent}.service` + `niti.conf`,
    `dbus/org.niti.v1.{conf,service}`, `dbus/org.nifi.SystemAgent.conf` +
-   `.service`, `polkit/org.niti.v1.policy` (14 действий) + переходная
+   `.service`, `polkit/org.niti.v1.policy` (15 действий) + переходная
    `polkit/org.kde.niti.helper.policy`. Задание `package` в `release.yml`
    требует сборку, но не проверяет установку юнитов, служб и конфигурации.
    Результат `test.yml` в [MED-73](https://linear.app/medusium/issue/MED-73)
@@ -528,20 +529,20 @@ Polkit, tracing/journald, Qt6/QML/Kirigami для Plasma.
   Изменение профилей NetworkManager и включение юнитов в автозагрузку
   остаются за штатной политикой. VPN-группы helper сохраняются до выполнения
   [условий перехода](../architecture/CURRENT.md#transition) после 1.0.
-- **Авторизация M1 (текущая для API)**: polkit по операции — 14 действий
+- **Авторизация M1 (текущая для API)**: polkit по операции — 15 действий
   `org.niti.v1.*` (`polkit/org.niti.v1.policy`: `credential.trust`,
-  `connection.reconfigure` и `diagnostics.read` —
+  `connection.reconfigure`, `connection.transfer-ownership` и `diagnostics.read` —
   `auth_admin` на каждый вызов, остальные записи — `auth_admin_keep`,
   `allow_any`/`allow_inactive` = `no`, `owner` `unix-user:niti`); прочие чтения
   `ListLinks`/`GetLink`/`GetCapabilities`/`GetConnectionState`/`ListProfiles`/`GetProfile`/`GetPolicy`
   polkit не авторизует; `GetEntries` авторизуется `org.niti.v1.diagnostics.read`,
   `ObserveVpn` отдельно требует поставляемое администратором
-  `org.niti.v1.profile.observe` (не входит в 14 поставляемых). Демон авторизует
+  `org.niti.v1.profile.observe` (не входит в 15 поставляемых). Демон авторизует
   вызовы как `User=niti` из `systemd/niti-daemon.service`. Агент проверяет
   UID демона на шине. Метод `Execute` допускает только `vpn`, `vpn-read`,
   `cert-read`, `trust-read`; запись `cert`/`trust` и секретные поля
   отвергаются до обработчика.
-  Live-проверка `crates/niti-daemon/tests/polkit_live.rs` (14 действий, fail-closed)
+  Live-проверка `crates/niti-daemon/tests/polkit_live.rs` (15 действий, fail-closed)
   помечена `#[ignore]` и в обычном прогоне не выполняется; вне чистого снапшота
   делает capability-skip — такой прогон **не** живое подтверждение политики.
 - **Секреты**: VPN-профиль хранит ссылки `cert_id`/`ca_id` (sha256), не
