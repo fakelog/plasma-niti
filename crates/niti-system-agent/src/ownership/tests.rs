@@ -9,7 +9,7 @@ use niti_core::ApiError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::journal::Journal;
+use super::journal::{tests::state_dir, Journal};
 use super::transaction::{OwnershipManager, Platform, Position};
 
 const TOKEN_A: &str = "00000000-0000-0000-0000-000000000001";
@@ -274,7 +274,7 @@ fn assert_settled(journal: &Journal, serial: u64, token: &str, committed: bool) 
 
 #[tokio::test]
 async fn stage_and_finish_commit_in_both_directions() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = state_dir();
     let journal = Journal::fixture(dir.path()).unwrap();
     let first = snapshot("networkmanager", "networkd", 1);
     let state = state_for(&first, Some(&first.source));
@@ -334,7 +334,7 @@ async fn stage_and_finish_commit_in_both_directions() {
 
 #[tokio::test]
 async fn stage_and_rollback_never_overlap_providers() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = state_dir();
     let journal = Journal::fixture(dir.path()).unwrap();
     let before = snapshot("networkmanager", "networkd", 1);
     let state = state_for(&before, Some(&before.source));
@@ -371,7 +371,7 @@ async fn stage_and_rollback_never_overlap_providers() {
 
 #[tokio::test]
 async fn stage_requires_confirmed_source_state() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = state_dir();
     let journal = Journal::fixture(dir.path()).unwrap();
     let before = snapshot("networkmanager", "networkd", 1);
     for initial in [None, Some("networkd")] {
@@ -391,7 +391,7 @@ async fn stage_requires_confirmed_source_state() {
 
 #[tokio::test]
 async fn stage_and_finish_validate_serial_and_token() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = state_dir();
     let journal = Journal::fixture(dir.path()).unwrap();
     let before = snapshot("networkmanager", "networkd", 1);
     let state = state_for(&before, Some(&before.source));
@@ -416,7 +416,7 @@ async fn stage_and_finish_validate_serial_and_token() {
 
 #[tokio::test]
 async fn lost_release_reply_quarantines_and_rolls_back_after_reopen() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = state_dir();
     let before = snapshot("networkmanager", "networkd", 1);
     {
         let journal = Journal::fixture(dir.path()).unwrap();
@@ -479,7 +479,7 @@ async fn lost_release_reply_quarantines_and_rolls_back_after_reopen() {
 
 #[tokio::test]
 async fn lost_acquire_reply_rolls_back_after_reopen() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = state_dir();
     let before = snapshot("networkmanager", "networkd", 1);
     {
         let journal = Journal::fixture(dir.path()).unwrap();
@@ -527,7 +527,7 @@ async fn lost_acquire_reply_rolls_back_after_reopen() {
 
 #[tokio::test]
 async fn final_commit_reply_replays_idempotently_after_reopen() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = state_dir();
     let before = snapshot("networkmanager", "networkd", 1);
     {
         let journal = Journal::fixture(dir.path()).unwrap();
@@ -561,7 +561,7 @@ async fn final_commit_reply_replays_idempotently_after_reopen() {
 
 #[tokio::test]
 async fn rollback_reply_replays_without_second_rollback() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = state_dir();
     let before = snapshot("networkmanager", "networkd", 1);
     {
         let journal = Journal::fixture(dir.path()).unwrap();
@@ -588,7 +588,7 @@ async fn rollback_reply_replays_without_second_rollback() {
 
 #[tokio::test]
 async fn definitive_refusal_at_release_keeps_source_and_settles_rollback() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = state_dir();
     let journal = Journal::fixture(dir.path()).unwrap();
     let before = snapshot("networkmanager", "networkd", 1);
     let state = state_for(&before, Some(&before.source));
@@ -619,7 +619,7 @@ async fn definitive_refusal_at_release_keeps_source_and_settles_rollback() {
 
 #[tokio::test]
 async fn definitive_refusal_at_acquire_uses_released_phase_and_restores_source() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = state_dir();
     let journal = Journal::fixture(dir.path()).unwrap();
     let before = snapshot("networkmanager", "networkd", 1);
     let state = state_for(&before, Some(&before.source));
@@ -659,7 +659,7 @@ async fn definitive_refusal_at_acquire_uses_released_phase_and_restores_source()
 
 #[tokio::test]
 async fn finish_before_stage_fences_delayed_stage() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = state_dir();
     let journal = Journal::fixture(dir.path()).unwrap();
     let before = snapshot("networkmanager", "networkd", 1);
     let state = state_for(&before, Some(&before.source));
@@ -703,7 +703,7 @@ async fn finish_before_stage_fences_delayed_stage() {
 
 #[tokio::test]
 async fn finish_without_stage_after_settled_advances_fence() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = state_dir();
     let journal = Journal::fixture(dir.path()).unwrap();
     let before = snapshot("networkmanager", "networkd", 1);
     let state = state_for(&before, Some(&before.source));
@@ -732,7 +732,7 @@ async fn finish_without_stage_after_settled_advances_fence() {
 
 #[tokio::test]
 async fn stale_serial_token_and_decision_are_rejected() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = state_dir();
     let journal = Journal::fixture(dir.path()).unwrap();
     let before = snapshot("networkmanager", "networkd", 1);
     let state = state_for(&before, Some(&before.source));
@@ -798,7 +798,7 @@ async fn stale_serial_token_and_decision_are_rejected() {
 
 #[tokio::test]
 async fn pending_quarantine_blocks_until_matching_finish() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = state_dir();
     let journal = Journal::fixture(dir.path()).unwrap();
     let before = snapshot("networkmanager", "networkd", 1);
     let state = state_for(&before, Some(&before.source));
@@ -842,7 +842,7 @@ async fn pending_quarantine_blocks_until_matching_finish() {
 
 #[tokio::test]
 async fn configuration_change_blocks_stage_and_pending_recovery() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = state_dir();
     let journal = Journal::fixture(dir.path()).unwrap();
     let before = snapshot("networkmanager", "networkd", 1);
     let state = state_for(&before, Some(&before.source));
@@ -886,7 +886,7 @@ async fn configuration_change_blocks_stage_and_pending_recovery() {
 
 #[tokio::test]
 async fn recovery_during_undo_after_lost_untarget_reply() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = state_dir();
     let before = snapshot("networkmanager", "networkd", 1);
     {
         let journal = Journal::fixture(dir.path()).unwrap();
@@ -927,7 +927,7 @@ async fn recovery_during_undo_after_lost_untarget_reply() {
 
 #[tokio::test]
 async fn recovery_during_undo_after_lost_source_restore_reply() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = state_dir();
     let before = snapshot("networkmanager", "networkd", 1);
     {
         let journal = Journal::fixture(dir.path()).unwrap();
@@ -965,7 +965,7 @@ async fn recovery_during_undo_after_lost_source_restore_reply() {
 
 #[tokio::test]
 async fn unknown_undo_reply_retains_quarantine_until_delayed_effect() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = state_dir();
     let journal = Journal::fixture(dir.path()).unwrap();
     let before = snapshot("networkmanager", "networkd", 1);
     let state = state_for(&before, Some(&before.source));
@@ -1009,7 +1009,7 @@ async fn unknown_undo_reply_retains_quarantine_until_delayed_effect() {
 
 #[tokio::test]
 async fn unknown_acquire_reply_quarantines_until_effect_is_visible() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = state_dir();
     let journal = Journal::fixture(dir.path()).unwrap();
     let before = snapshot("networkmanager", "networkd", 1);
     let state = state_for(&before, Some(&before.source));
@@ -1061,7 +1061,7 @@ async fn invalid_journal_records_fail_closed() {
         (1, 0, TOKEN_A),
         (1, 1, "not-a-token"),
     ] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = state_dir();
         let journal = Journal::fixture(dir.path()).unwrap();
         journal
             .store(&json!({
@@ -1093,10 +1093,12 @@ async fn invalid_journal_records_fail_closed() {
 async fn subprocess_exit_without_drop_recovers_on_a_new_journal_handle() {
     let before = snapshot("networkmanager", "networkd", 1);
     for (mode, initial_owner, pending_phase) in [
+        ("release", None, "Releasing"),
         ("acquire", Some("networkd"), "Acquiring"),
         ("undo", None, "UndoTarget"),
+        ("restore", Some("networkmanager"), "UndoSource"),
     ] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = state_dir();
         let output = Command::new(std::env::current_exe().unwrap())
             .arg("ownership::tests::subprocess_crash_helper")
             .arg("--exact")
@@ -1144,8 +1146,10 @@ async fn subprocess_crash_helper() {
     let token = std::env::var("NITI_OWNERSHIP_CHILD_TOKEN").unwrap();
     let journal = Journal::fixture(&dir).unwrap();
     let exit_after = match mode.as_str() {
+        "release" => (Position::Source, Position::Free),
         "acquire" => (Position::Free, Position::Target),
         "undo" => (Position::Target, Position::Free),
+        "restore" => (Position::Free, Position::Source),
         _ => panic!("unknown child mode"),
     };
     let state = state_for(&before, Some(&before.source));
@@ -1158,10 +1162,10 @@ async fn subprocess_crash_helper() {
         platform,
     };
     match mode.as_str() {
-        "acquire" => {
+        "release" | "acquire" => {
             let _ = manager.stage(serial, &token, &before).await;
         }
-        "undo" => {
+        "undo" | "restore" => {
             manager.stage(serial, &token, &before).await.unwrap();
             let _ = manager.finish(serial, &token, false).await;
         }

@@ -426,7 +426,7 @@ fn sync_dir(dir: &File) -> Result<(), ApiError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use serde::Deserialize;
     use std::fs;
@@ -453,7 +453,7 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    fn state_dir() -> tempfile::TempDir {
+    pub(in crate::ownership) fn state_dir() -> tempfile::TempDir {
         let tmp = tempfile::tempdir().unwrap();
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
         tmp
