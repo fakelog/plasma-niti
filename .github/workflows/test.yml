@@ -67,6 +67,26 @@ jobs:
       - name: Run daemon secret-service feature tests
         run: cargo test --locked -p niti-daemon --features secret-service
 
+  session-policy:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Check session policies on a private dbus-broker
+        shell: bash
+        run: |
+          set -euo pipefail
+          pacman -Syu --noconfirm --needed git dbus dbus-broker systemd glib2 python-dbus
+          repo=$(mktemp -d /tmp/niti-source.XXXXXXXX)
+          work=$(mktemp -d /tmp/niti-bus.XXXXXXXX)
+          git init --object-format=sha256 "$repo"
+          git -C "$repo" fetch --no-tags --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "${{ github.sha }}"
+          git -C "$repo" archive FETCH_HEAD dbus tests/test_session_bus_policy.py | tar -x -C "$work"
+          mkdir -p /run/systemd "$work/journal"
+          ln -sT "$work/journal" /run/systemd/journal
+          chown nobody "$work" "$work/journal"
+          cd "$work"
+          runuser -u nobody -- env HOME="$work" TMPDIR="$work" python3 -B -m unittest discover -s tests -p test_session_bus_policy.py
+
   sfera:
     runs-on: ubuntu-latest
     container: archlinux:base-devel

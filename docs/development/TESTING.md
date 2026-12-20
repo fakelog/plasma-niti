@@ -387,6 +387,25 @@ Node.js исполняет `10-plasma-niti.rules` с синтетическим�
 с командами `service_action` на заглушке. Это не проверка доступности
 деталей запроса в установленной версии systemd.
 
+Для [MED-168](https://linear.app/medusium/issue/MED-168) в выделенной KVM
+от непривилегированного пользователя с `bubblewrap`, `dbus-broker`,
+`systemd-socket-activate`, `python-dbus`, `dbus-test-tool` и `gdbus`:
+
+```sh
+export TMPDIR=$(mktemp -d /tmp/niti-bus.XXXXXXXX)
+mkdir "$TMPDIR/journal"
+bwrap --unshare-all --die-with-parent --ro-bind / / --proc /proc --dev /dev \
+  --tmpfs /run --bind "$TMPDIR" "$TMPDIR" --bind "$TMPDIR/journal" /run/systemd/journal \
+  python3 -B -m unittest discover -s tests -p test_session_bus_policy.py
+```
+
+Частный `dbus-broker` использует тестовый сокет журнала и копии политик
+`TrustLauncher1` и `UserSecret1` по отдельности и вместе. До и после
+`ReloadConfig` проверяются вызовы драйвера, посторонней службы и точные методы
+на уникальных именах получателей. Перед перечитыванием роль `niti` переносится
+с UID теста на другую учётную запись или наоборот; допуск должен измениться
+на уже открытом соединении. Это не проверка системных служб или сеансов.
+
 Helper проверяет источник CA и сохранность якорей во временном дереве.
 Для [MED-7](https://linear.app/medusium/issue/MED-7) файловая фикстура
 моделирует два производных файла одного якоря. После удаления первого
