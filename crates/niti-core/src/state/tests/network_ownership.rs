@@ -101,6 +101,7 @@ async fn claim(
 fn transfer_caps() -> crate::providers::Capabilities {
     let mut caps = crate::providers::LinkCapabilities::default();
     caps.operations.insert("connect".into());
+    caps.operations.insert("transfer".into());
     [("ether".to_owned(), caps)].into()
 }
 
@@ -1375,4 +1376,299 @@ async fn transfer_commit_requires_unchanged_configured_assignment_and_verified_o
             .as_deref(),
         Some(target_id)
     );
+}
+
+async fn transfer_ready_fence(
+    manager: &StateManager,
+    source_backend: EthernetBackend,
+    claim_id: &str,
+) -> (InterfaceClaim, NetworkWriteFence) {
+    let owner = verify(
+        manager,
+        "eth0",
+        source_backend.as_str(),
+        source_backend,
+        ":1.10",
+        "nm:/Devices/1",
+    )
+    .await;
+    let claim = manager
+        .claim_network_execution(
+            "eth0",
+            claim_id,
+            owner.verified_provider_id.as_deref().unwrap(),
+            source_backend,
+            owner.generation,
+            "transfer",
+            owner.verified_provider_epoch.unwrap(),
+        )
+        .await
+        .unwrap();
+    let fence = manager.begin_network_execution(&claim).await.unwrap();
+    manager
+        .invalidate_network_observation_token("eth0", owner.generation, source_backend, "transfer")
+        .await
+        .unwrap();
+    (claim, fence)
+}
+
+#[tokio::test]
+async fn transfer_decision_survives_restart_blocks_observation_and_rejects_stale_acks() {
+    let backend = EthernetBackend::NetworkManager;
+    let (manager, dir) = manager_with_config(&[config("eth0", "networkmanager", backend)]).await;
+    register_transfer_provider(&manager, backend);
+    let (claim, fence) = transfer_ready_fence(&manager, backend, "durable-transfer").await;
+    let invalidated = manager.interface_ownership("eth0").await.unwrap();
+    assert_eq!(invalidated.state, OwnershipState::Invalidated);
+    assert_eq!(invalidated.reason.as_deref(), Some("transfer"));
+    assert_eq!(
+        manager.validate_network_claim(&claim).await,
+        Err(ApiError::NotFound)
+    );
+
+    let serial = manager.begin_ethernet_transfer(&fence).await.unwrap();
+    assert!(serial > 0);
+    assert_eq!(
+        manager.pending_ethernet_transfer().await.unwrap(),
+        Some((serial, "durable-transfer".to_owned(), "eth0".to_owned(), false))
+    );
+    assert_eq!(manager.begin_network_observation("eth0").await, Err(ApiError::Conflict));
+    assert_eq!(
+        manager
+            .replace_configured_interfaces(&[config("eth0", "networkd", EthernetBackend::Networkd)])
+            .await,
+        Err(ApiError::Conflict)
+    );
+
+    drop(fence);
+    drop(manager);
+    let reopened = StateManager::new(Some(get_temp_path(&dir))).await.unwrap();
+    assert_eq!(
+        reopened.pending_ethernet_transfer().await.unwrap(),
+        Some((serial, "durable-transfer".to_owned(), "eth0".to_owned(), false))
+    );
+    assert_eq!(
+        reopened.begin_network_observation("eth0").await,
+        Err(ApiError::Conflict)
+    );
+    let unchanged = reopened
+        .replace_configured_interfaces(&[config("eth0", "networkmanager", backend)])
+        .await
+        .unwrap();
+    assert_eq!(unchanged[0].state, OwnershipState::Unresolved);
+    assert_eq!(
+        reopened
+            .replace_configured_interfaces(&[config("eth0", "networkd", EthernetBackend::Networkd)])
+            .await,
+        Err(ApiError::Conflict)
+    );
+    let wifi = OperationId::new();
+    assert!(matches!(
+        reopened.start_wifi_connect("eth0", "Cafe", &wifi).await,
+        Err(ApiError::Conflict)
+    ));
+    assert!(reopened.operation_record(&wifi).await.unwrap().is_none());
+
+    for (serial, token, committed) in [
+        (serial + 1, "durable-transfer", false),
+        (serial, "other-transfer", false),
+        (serial, "durable-transfer", true),
+    ] {
+        assert_eq!(
+            reopened
+                .acknowledge_ethernet_transfer(serial, token, committed)
+                .await,
+            Err(ApiError::Conflict)
+        );
+        assert!(reopened.pending_ethernet_transfer().await.unwrap().is_some());
+    }
+    reopened
+        .acknowledge_ethernet_transfer(serial, "durable-transfer", false)
+        .await
+        .unwrap();
+    assert_eq!(reopened.pending_ethernet_transfer().await.unwrap(), None);
+    assert_eq!(
+        reopened
+            .acknowledge_ethernet_transfer(serial, "durable-transfer", false)
+            .await,
+        Err(ApiError::Conflict)
+    );
+    assert!(reopened.begin_network_observation("eth0").await.unwrap() > invalidated.generation);
+}
+
+#[tokio::test]
+async fn transfer_commit_flips_pending_decisions_and_serial_stays_monotonic() {
+    let source_backend = EthernetBackend::NetworkManager;
+    let target_backend = EthernetBackend::Networkd;
+    let target_id = target_backend.as_str();
+    let (manager, _dir) = manager_with_config(&[config("eth0", "networkmanager", source_backend)])
+        .await;
+    let (_, _) = register_transfer_provider(&manager, source_backend);
+    let (_, target_epoch) = register_transfer_provider(&manager, target_backend);
+    let (_claim, fence) =
+        transfer_ready_fence(&manager, source_backend, "committed-transfer").await;
+    let serial = manager.begin_ethernet_transfer(&fence).await.unwrap();
+    let invalidated = manager.interface_ownership("eth0").await.unwrap();
+    let updated = manager
+        .commit_network_transfer(
+            &fence,
+            invalidated.generation,
+            verified_outcome(
+                target_id,
+                target_backend,
+                target_epoch,
+                ":1.20",
+                "netd:2:/link/_32",
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.verified_backend, Some(target_backend));
+    assert_eq!(
+        manager.pending_ethernet_transfer().await.unwrap(),
+        Some((serial, "committed-transfer".to_owned(), "eth0".to_owned(), true))
+    );
+    assert_eq!(
+        manager
+            .acknowledge_ethernet_transfer(serial, "committed-transfer", false)
+            .await,
+        Err(ApiError::Conflict)
+    );
+    assert_eq!(
+        manager
+            .acknowledge_ethernet_transfer(serial, "other-token", true)
+            .await,
+        Err(ApiError::Conflict)
+    );
+    assert!(manager.pending_ethernet_transfer().await.unwrap().is_some());
+    manager
+        .acknowledge_ethernet_transfer(serial, "committed-transfer", true)
+        .await
+        .unwrap();
+    assert_eq!(manager.pending_ethernet_transfer().await.unwrap(), None);
+    drop(fence);
+
+    // A later decision gets a strictly larger AUTOINCREMENT serial.
+    let next_claim = manager
+        .claim_network_execution(
+            "eth0",
+            "second-transfer",
+            target_id,
+            target_backend,
+            updated.generation,
+            "transfer",
+            target_epoch,
+        )
+        .await
+        .unwrap();
+    assert_eq!(next_claim.interface, "eth0");
+    let next_fence = manager.begin_network_execution(&next_claim).await.unwrap();
+    manager
+        .invalidate_network_observation_token(
+            "eth0",
+            updated.generation,
+            target_backend,
+            "transfer",
+        )
+        .await
+        .unwrap();
+    let next_serial = manager.begin_ethernet_transfer(&next_fence).await.unwrap();
+    assert!(next_serial > serial);
+    assert_eq!(
+        manager
+            .acknowledge_ethernet_transfer(serial, "committed-transfer", true)
+            .await,
+        Err(ApiError::Conflict)
+    );
+    assert_eq!(
+        manager.pending_ethernet_transfer().await.unwrap(),
+        Some((next_serial, "second-transfer".to_owned(), "eth0".to_owned(), false))
+    );
+    manager
+        .acknowledge_ethernet_transfer(next_serial, "second-transfer", false)
+        .await
+        .unwrap();
+    assert_eq!(manager.pending_ethernet_transfer().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn active_vpn_state_prevents_starting_a_durable_transfer() {
+    let backend = EthernetBackend::NetworkManager;
+    let (manager, _dir) = manager_with_config(&[config("eth0", "networkmanager", backend)]).await;
+    register_transfer_provider(&manager, backend);
+    let profile = ProfileId::new("test-vpn".to_string()).unwrap();
+    save_test_profile(&manager, &profile).await;
+    let vpn = OperationId::new();
+    manager.start_connect("tun0", &profile, &vpn).await.unwrap();
+    let (_, fence) = transfer_ready_fence(&manager, backend, "vpn-blocked").await;
+    assert_eq!(manager.begin_ethernet_transfer(&fence).await, Err(ApiError::Conflict));
+    assert_eq!(manager.pending_ethernet_transfer().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn committed_transfer_still_records_monitor_withdrawal_before_ack() {
+    let source_backend = EthernetBackend::NetworkManager;
+    let target_backend = EthernetBackend::Networkd;
+    let target_id = target_backend.as_str();
+    let (manager, _dir) = manager_with_config(&[config("eth0", "networkmanager", source_backend)])
+        .await;
+    let (_, _) = register_transfer_provider(&manager, source_backend);
+    let (_, target_epoch) = register_transfer_provider(&manager, target_backend);
+    let (claim, fence) =
+        transfer_ready_fence(&manager, source_backend, "withdrawn-transfer").await;
+    let serial = manager.begin_ethernet_transfer(&fence).await.unwrap();
+    let invalidated = manager.interface_ownership("eth0").await.unwrap();
+
+    assert!(manager
+        .begin_network_rechecks(source_backend, None, false)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        manager.interface_ownership("eth0").await.unwrap(),
+        invalidated
+    );
+
+    let updated = manager
+        .commit_network_transfer(
+            &fence,
+            invalidated.generation,
+            verified_outcome(
+                target_id,
+                target_backend,
+                target_epoch,
+                ":1.20",
+                "netd:2:/link/_32",
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.state, OwnershipState::Verified);
+    assert_eq!(
+        manager.pending_ethernet_transfer().await.unwrap(),
+        Some((serial, "withdrawn-transfer".to_owned(), "eth0".to_owned(), true))
+    );
+
+    assert!(manager
+        .begin_network_rechecks(target_backend, None, false)
+        .await
+        .unwrap()
+        .is_empty());
+    let withdrawn = manager.interface_ownership("eth0").await.unwrap();
+    assert_eq!(withdrawn.generation, updated.generation + 1);
+    assert_eq!(withdrawn.state, OwnershipState::Invalidated);
+    assert_eq!(withdrawn.reason.as_deref(), Some("owner_changed"));
+    assert_eq!(withdrawn.configured_provider_id.as_deref(), Some(target_id));
+    assert_eq!(withdrawn.verified_provider_id, None);
+    assert_eq!(
+        manager.pending_ethernet_transfer().await.unwrap(),
+        Some((serial, "withdrawn-transfer".to_owned(), "eth0".to_owned(), true))
+    );
+    manager
+        .acknowledge_ethernet_transfer(serial, "withdrawn-transfer", true)
+        .await
+        .unwrap();
+    assert_eq!(manager.pending_ethernet_transfer().await.unwrap(), None);
+    drop(fence);
+    let _ = claim;
 }

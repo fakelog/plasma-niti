@@ -236,7 +236,7 @@ fn valid_unique_owner(value: &str) -> bool {
 }
 
 fn valid_operation(value: &str) -> bool {
-    matches!(value, "connect" | "disconnect" | "reconfigure" | "renew")
+    matches!(value, "connect" | "disconnect" | "reconfigure" | "renew" | "transfer")
 }
 
 fn valid_reason(value: &str) -> bool {
@@ -378,6 +378,119 @@ pub(super) fn has_execution_claim(tx: &Connection, interface: &str) -> Result<bo
     .map_err(|_| ApiError::Failed)
 }
 
+pub(super) fn pending_transfer_blocks_interface(tx: &Connection, interface: &str) -> Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM network_transfer_decisions WHERE interface = ?)",
+        params![interface],
+        |row| row.get(0),
+    )
+    .map_err(|_| ApiError::Failed)
+}
+
+fn uncommitted_transfer_blocks_interface(tx: &Connection, interface: &str) -> Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM network_transfer_decisions
+            WHERE interface = ? AND committed = 0
+         )",
+        params![interface],
+        |row| row.get(0),
+    )
+    .map_err(|_| ApiError::Failed)
+}
+
+pub(super) fn has_pending_transfer(tx: &Connection) -> Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM network_transfer_decisions)",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|_| ApiError::Failed)
+}
+
+fn load_pending_transfer(conn: &Connection) -> Result<Option<(u64, String, String, bool)>> {
+    conn.query_row(
+        "SELECT serial, claim_id, interface, committed
+         FROM network_transfer_decisions ORDER BY serial LIMIT 1",
+        [],
+        |row| {
+            let serial: i64 = row.get(0)?;
+            let serial = u64::try_from(serial).map_err(|_| {
+                rusqlite::Error::InvalidColumnType(
+                    0,
+                    "serial".into(),
+                    rusqlite::types::Type::Integer,
+                )
+            })?;
+            let committed: i64 = row.get(3)?;
+            Ok((serial, row.get(1)?, row.get(2)?, committed != 0))
+        },
+    )
+    .optional()
+    .map_err(|_| ApiError::Failed)
+}
+
+/// Refuse a durable transfer while a VPN is active, starting or unresolved in
+/// daemon state. The agent still verifies the host snapshot; this closes the
+/// gap for Niti-owned VPN work that can be seen in SQLite.
+fn vpn_transfer_blocked(tx: &Connection) -> Result<bool> {
+    let active: bool = tx
+        .query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM links l
+                LEFT JOIN connection_states c ON c.link_name = l.name
+                WHERE l.link_type = 'vpn-profile'
+                  AND COALESCE(c.state, l.state) <> 'Disconnected'
+             ) OR EXISTS (
+                SELECT 1 FROM vpn_domain_claims c
+                JOIN operations o ON o.id = c.owner_operation_id
+                WHERE o.status = 'running'
+             )",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| ApiError::Failed)?;
+    if active {
+        return Ok(true);
+    }
+    let mut stmt = tx
+        .prepare(
+            "SELECT o.operation_kind, o.payload, COALESCE(l.link_type, '')
+             FROM operations o
+             LEFT JOIN links l ON l.name = o.target_id
+             WHERE o.target_type = 'link' AND o.status = 'running'",
+        )
+        .map_err(|_| ApiError::Failed)?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|_| ApiError::Failed)?;
+    for row in rows {
+        let (kind, payload, link_type) = row.map_err(|_| ApiError::Failed)?;
+        if link_type == "vpn-profile" {
+            return Ok(true);
+        }
+        if kind == "connect" {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&payload) {
+                if value.get("ssid").is_none()
+                    && value
+                        .get("profile_id")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some()
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 impl StateManager {
     pub(super) fn has_active_write_fence(&self, interface: &str) -> Result<bool> {
         Ok(self
@@ -438,6 +551,136 @@ impl StateManager {
         })
     }
 
+    /// Persist the single pending Ethernet transfer decision before the
+    /// privileged stage (ADR 0023). The fence must still own the exact
+    /// interface; the SQL execution claim is already gone because the caller
+    /// invalidated the verified generation under that fence.
+    pub async fn begin_ethernet_transfer(&self, fence: &NetworkWriteFence) -> Result<u64> {
+        let claim = &fence.claim;
+        if fence.quarantined
+            || !Arc::ptr_eq(&self.network_write_fences, &fence.fences)
+            || claim.operation != "transfer"
+            || !valid_interface_name(&claim.interface)
+            || !valid_claim_id(&claim.claim_id)
+            || !valid_provider_id(&claim.provider_id)
+        {
+            return Err(ApiError::Conflict);
+        }
+        {
+            let fences = self
+                .network_write_fences
+                .lock()
+                .map_err(|_| ApiError::ServiceUnavailable)?;
+            if !fences.active.contains(&claim.interface)
+                || fences.last_write.get(&claim.interface) != Some(&claim.reservation_id)
+            {
+                return Err(ApiError::Conflict);
+            }
+        }
+        let mut conn = self.conn.lock().await;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ApiError::Failed)?;
+        let row = load_ownership(&tx, &claim.interface)?.ok_or(ApiError::NotFound)?;
+        let expected_generation = claim
+            .observation_generation
+            .checked_add(1)
+            .ok_or(ApiError::Conflict)?;
+        if row.generation != expected_generation
+            || row.state != OwnershipState::Invalidated
+            || row.reason.as_deref() != Some("transfer")
+            || row.configured_provider_id.as_deref() != Some(claim.provider_id.as_str())
+            || row.configured_backend != Some(claim.backend)
+            || row.verified_provider_id.is_some()
+            || row.verified_backend.is_some()
+            || row.verified_provider_epoch.is_some()
+            || row.service_owner.is_some()
+            || row.link_identity.is_some()
+        {
+            return Err(ApiError::Conflict);
+        }
+        let running: bool = tx
+            .query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM operations
+                    WHERE target_type = 'link' AND target_id = ? AND status = 'running'
+                 )",
+                params![claim.interface.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|_| ApiError::Failed)?;
+        if running || vpn_transfer_blocked(&tx)? || has_pending_transfer(&tx)? {
+            return Err(ApiError::Conflict);
+        }
+        let inserted = tx
+            .execute(
+                "INSERT INTO network_transfer_decisions (claim_id, interface, committed)
+                 VALUES (?, ?, 0)",
+                params![claim.claim_id.as_str(), claim.interface.as_str()],
+            )
+            .map_err(|_| ApiError::Failed)?;
+        if inserted != 1 {
+            return Err(ApiError::Conflict);
+        }
+        let serial = u64::try_from(tx.last_insert_rowid()).map_err(|_| ApiError::Failed)?;
+        if serial == 0 {
+            return Err(ApiError::Failed);
+        }
+        tx.commit().map_err(|_| ApiError::Failed)?;
+        Ok(serial)
+    }
+
+    pub async fn pending_ethernet_transfer(&self) -> Result<Option<(u64, String, String, bool)>> {
+        let conn = self.conn.lock().await;
+        load_pending_transfer(&conn)
+    }
+
+    /// Remove the exactly matching durable decision only after the agent
+    /// confirmed its side of the resolution.
+    pub async fn acknowledge_ethernet_transfer(
+        &self,
+        serial: u64,
+        token: &str,
+        committed: bool,
+    ) -> Result<()> {
+        if serial == 0 || !valid_claim_id(token) {
+            return Err(ApiError::InvalidArg);
+        }
+        let serial = i64::try_from(serial).map_err(|_| ApiError::InvalidArg)?;
+        let mut conn = self.conn.lock().await;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ApiError::Failed)?;
+        let stored: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT claim_id, committed FROM network_transfer_decisions WHERE serial = ?",
+                params![serial],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+        match stored {
+            Some((claim_id, stored_committed)) => {
+                if claim_id != token || (stored_committed != 0) != committed {
+                    return Err(ApiError::Conflict);
+                }
+                let committed_flag = if committed { 1_i64 } else { 0_i64 };
+                let changed = tx
+                    .execute(
+                        "DELETE FROM network_transfer_decisions
+                         WHERE serial = ? AND claim_id = ? AND committed = ?",
+                        params![serial, token, committed_flag],
+                    )
+                    .map_err(|_| ApiError::Failed)?;
+                if changed != 1 {
+                    return Err(ApiError::Conflict);
+                }
+            }
+            None => return Err(ApiError::Conflict),
+        }
+        tx.commit().map_err(|_| ApiError::Failed)
+    }
+
     /// Atomically record a successful ownership transfer under the exact live
     /// write fence. Only this interface's configured and verified assignment
     /// changes, and only if the old configured assignment is still present and
@@ -468,10 +711,11 @@ impl StateManager {
         {
             return Err(ApiError::Conflict);
         }
+        let is_transfer = fence.claim.operation == "transfer";
         if !Arc::ptr_eq(&self.network_write_fences, &fence.fences)
             || backend == fence.claim.backend
             || provider_id != backend.as_str()
-            || fence.claim.operation != "disconnect"
+            || !(fence.claim.operation == "disconnect" || is_transfer)
             || fence.observation_generation().checked_add(1) != Some(generation)
         {
             return Err(ApiError::Conflict);
@@ -480,6 +724,27 @@ impl StateManager {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| ApiError::Failed)?;
+        let transfer_serial = if is_transfer {
+            let serial: i64 = tx
+                .query_row(
+                    "SELECT serial FROM network_transfer_decisions
+                     WHERE claim_id = ? AND interface = ? AND committed = 0",
+                    params![fence.claim.claim_id.as_str(), fence.interface()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| ApiError::Failed)?
+                .ok_or(ApiError::Conflict)?;
+            if vpn_transfer_blocked(&tx)? {
+                return Err(ApiError::Conflict);
+            }
+            Some(serial)
+        } else {
+            if pending_transfer_blocks_interface(&tx, fence.interface())? {
+                return Err(ApiError::Conflict);
+            }
+            None
+        };
         let row = load_ownership(&tx, fence.interface())?.ok_or(ApiError::NotFound)?;
         if row.generation != generation
             || row.state != OwnershipState::Invalidated
@@ -514,14 +779,31 @@ impl StateManager {
         if changed != 1 {
             return Err(ApiError::Conflict);
         }
+        if let Some(serial) = transfer_serial {
+            let flipped = tx
+                .execute(
+                    "UPDATE network_transfer_decisions
+                     SET committed = 1, updated_at = datetime('now')
+                     WHERE serial = ? AND claim_id = ? AND interface = ? AND committed = 0",
+                    params![serial, fence.claim.claim_id.as_str(), fence.interface()],
+                )
+                .map_err(|_| ApiError::Failed)?;
+            if flipped != 1 {
+                return Err(ApiError::Conflict);
+            }
+        }
         let committed = load_ownership(&tx, fence.interface())?.ok_or(ApiError::Failed)?;
         let rows = confirmed_interfaces(&tx)?;
         let verification = crate::providers::ProviderVerification {
             provider_id,
             epoch: provider_epoch as u64,
             identity: backend.builtin_identity().to_owned(),
-            kind: "ether".into(),
-            operation: "connect".into(),
+            kind: "ether".to_owned(),
+            operation: if is_transfer {
+                "transfer".to_owned()
+            } else {
+                "connect".to_owned()
+            },
         };
         self.providers
             .commit_ownership_verified(&verification, rows, || {
@@ -617,6 +899,16 @@ impl StateManager {
             existing.iter().map(|row| row.interface.clone()).collect();
 
         for row in &existing {
+            if pending_transfer_blocks_interface(&tx, &row.interface)? {
+                let unchanged = desired.get(row.interface.as_str()).is_some_and(|entry| {
+                    row.configured_provider_id.as_deref() == Some(entry.provider_id.as_str())
+                        && row.configured_backend == Some(entry.backend)
+                });
+                if unchanged {
+                    continue;
+                }
+                return Err(ApiError::Conflict);
+            }
             match desired.get(row.interface.as_str()) {
                 None => {
                     if row.configured_provider_id.is_some() {
@@ -715,7 +1007,9 @@ impl StateManager {
         if row.configured_provider_id.is_none() || row.configured_backend.is_none() {
             return Err(ApiError::Conflict);
         }
-        if self.has_active_write_fence(interface)? {
+        if self.has_active_write_fence(interface)?
+            || pending_transfer_blocks_interface(&tx, interface)?
+        {
             return Err(ApiError::Conflict);
         }
         if let Some(previous) = interrupted {
@@ -755,6 +1049,9 @@ impl StateManager {
             .map_err(|_| ApiError::Failed)?;
         let row = load_ownership(&tx, interface)?.ok_or(ApiError::NotFound)?;
         if row.generation != generation || row.state != OwnershipState::Observing {
+            return Err(ApiError::Conflict);
+        }
+        if pending_transfer_blocks_interface(&tx, interface)? {
             return Err(ApiError::Conflict);
         }
         let configured_id = row
@@ -857,7 +1154,9 @@ impl StateManager {
         let rows = load_all_ownership(&tx)?;
         let mut affected = Vec::new();
         for row in rows {
-            if row.configured_provider_id.is_none() {
+            if row.configured_provider_id.is_none()
+                || pending_transfer_blocks_interface(&tx, &row.interface)?
+            {
                 continue;
             }
             if interface.is_some_and(|name| name != row.interface) {
@@ -911,6 +1210,7 @@ impl StateManager {
         for row in rows {
             if row.configured_provider_id.is_none()
                 || desired.get(row.interface.as_str()).copied() == row.configured_backend
+                || pending_transfer_blocks_interface(&tx, &row.interface)?
             {
                 continue;
             }
@@ -950,7 +1250,10 @@ impl StateManager {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| ApiError::Failed)?;
         let row = load_ownership(&tx, interface)?.ok_or(ApiError::NotFound)?;
-        if row.generation != generation || row.configured_backend != Some(backend) {
+        if row.generation != generation
+            || row.configured_backend != Some(backend)
+            || pending_transfer_blocks_interface(&tx, interface)?
+        {
             return Err(ApiError::Conflict);
         }
         update_invalidated(
@@ -1034,6 +1337,9 @@ impl StateManager {
             .map_err(|_| ApiError::Failed)?;
         }
         for row in load_all_ownership(&tx)? {
+            if uncommitted_transfer_blocks_interface(&tx, &row.interface)? {
+                continue;
+            }
             let matches = row.configured_backend == Some(backend)
                 && (path.is_none()
                     || (row.state == OwnershipState::Observing && !present)
@@ -1086,6 +1392,15 @@ impl StateManager {
         let Some((interface, generation)) = pending else {
             return Ok(());
         };
+        if uncommitted_transfer_blocks_interface(&tx, &interface)? {
+            tx.execute(
+                "DELETE FROM network_rechecks WHERE check_id = ?",
+                params![check],
+            )
+            .map_err(|_| ApiError::Failed)?;
+            tx.commit().map_err(|_| ApiError::Failed)?;
+            return Ok(());
+        }
         if confirmed {
             tx.execute(
                 "DELETE FROM network_rechecks WHERE check_id = ?",
@@ -1127,7 +1442,9 @@ impl StateManager {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| ApiError::Failed)?;
-        if self.has_active_write_fence(interface)? {
+        if self.has_active_write_fence(interface)?
+            || pending_transfer_blocks_interface(&tx, interface)?
+        {
             return Err(ApiError::Conflict);
         }
         require_verified_owner(
@@ -1190,6 +1507,9 @@ impl StateManager {
         if !claim.is_reserved(&tx)? {
             return Err(ApiError::NotFound);
         }
+        if pending_transfer_blocks_interface(&tx, &claim.interface)? {
+            return Err(ApiError::Conflict);
+        }
         require_verified_owner(
             &tx,
             &claim.interface,
@@ -1231,6 +1551,7 @@ impl StateManager {
         let row = load_ownership(&conn, interface)?.ok_or(ApiError::NotFound)?;
         if self.has_active_write_fence(interface)?
             || has_execution_claim(&conn, interface)?
+            || pending_transfer_blocks_interface(&conn, interface)?
             || !confirmed(&conn, &row)?
         {
             return Err(ApiError::Conflict);

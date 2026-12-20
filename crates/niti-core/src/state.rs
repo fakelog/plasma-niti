@@ -48,7 +48,7 @@ const DEFAULT_STATE_DIR: &str = "/var/lib/niti/state";
 const DEFAULT_DB_NAME: &str = "state.sqlite3";
 
 /// Current schema version
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum WifiRequestError {
@@ -820,6 +820,9 @@ impl StateManager {
         if version < 4 {
             Self::migration_004_network_ownership(&tx)?;
         }
+        if version < 5 {
+            Self::migration_005_ethernet_transfer_decisions(&tx)?;
+        }
 
         // Record migration
         tx.execute(
@@ -1104,6 +1107,26 @@ impl StateManager {
                 provider_epoch INTEGER NOT NULL,
                 operation TEXT NOT NULL,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )",
+            [],
+        )
+        .map_err(|_| ApiError::Failed)?;
+        Ok(())
+    }
+
+    /// Migration 005: durable single Ethernet transfer decision (ADR 0023).
+    /// `serial` is never reused because AUTOINCREMENT keeps sqlite_sequence;
+    /// the singleton constraint keeps at most one unresolved decision globally.
+    fn migration_005_ethernet_transfer_decisions(tx: &Transaction) -> Result<()> {
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS network_transfer_decisions (
+                serial INTEGER PRIMARY KEY AUTOINCREMENT,
+                singleton INTEGER NOT NULL UNIQUE DEFAULT 1 CHECK (singleton = 1),
+                claim_id TEXT NOT NULL,
+                interface TEXT NOT NULL,
+                committed INTEGER NOT NULL DEFAULT 0 CHECK (committed IN (0, 1)),
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )",
             [],
         )
@@ -1718,7 +1741,9 @@ impl StateManager {
         if concurrent.is_some() {
             return Err(ApiError::Conflict);
         }
-        if vpn::profile_has_running_connect(&tx, profile_id.as_str(), operation_id.as_str())? {
+        if vpn::profile_has_running_connect(&tx, profile_id.as_str(), operation_id.as_str())?
+            || network::has_pending_transfer(&tx)?
+        {
             return Err(ApiError::Conflict);
         }
 
@@ -1761,6 +1786,7 @@ impl StateManager {
         if existing_kind.as_deref() == Some("wifi")
             || self.has_active_write_fence(link_name)?
             || network::has_execution_claim(&tx, link_name)?
+            || network::pending_transfer_blocks_interface(&tx, link_name)?
         {
             return Err(ApiError::Conflict);
         }
@@ -1932,6 +1958,7 @@ impl StateManager {
         if !replay {
             if self.has_active_write_fence(link_name)?
                 || network::has_execution_claim(tx, link_name)?
+                || network::pending_transfer_blocks_interface(tx, link_name)?
             {
                 return Err(WifiRequestError::Conflict(None));
             }
@@ -2507,6 +2534,10 @@ impl StateManager {
                 state: ConnectionState::Disconnected,
                 changed: false,
             });
+        }
+
+        if network::pending_transfer_blocks_interface(&tx, link_name)? {
+            return Err(ApiError::Conflict);
         }
 
         let concurrent: Option<String> = tx
