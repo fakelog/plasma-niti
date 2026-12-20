@@ -21,6 +21,7 @@ pub use service::{
 };
 
 mod ethernet;
+mod ownership;
 pub mod service;
 mod vici;
 

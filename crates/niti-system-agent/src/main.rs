@@ -14,9 +14,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Connection::system().await?
     };
 
-    connection.request_name(WELL_KNOWN_NAME).await?;
-    let service = SystemAgentService::new(config.daemon_uid);
+    let service = if config.use_session_bus {
+        SystemAgentService::new(config.daemon_uid)
+    } else {
+        SystemAgentService::new_system(config.daemon_uid)
+    };
     let _object_server = connection.object_server().at(OBJECT_PATH, service).await?;
+    connection.request_name(WELL_KNOWN_NAME).await?;
 
     println!(
         "niti-system-agent started on {} for daemon uid {}",

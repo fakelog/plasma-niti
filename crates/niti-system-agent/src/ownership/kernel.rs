@@ -23,9 +23,9 @@ pub(super) struct Link {
     pub(super) mac: String,
     pub(super) selected: bool,
     interface: String,
-    names: BTreeSet<String>,
+    pub(super) names: BTreeSet<String>,
     mtu: u32,
-    up: bool,
+    pub(super) up: bool,
 }
 
 type Result<T> = std::result::Result<T, ApiError>;

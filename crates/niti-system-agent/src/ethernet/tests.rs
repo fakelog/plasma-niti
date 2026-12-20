@@ -125,6 +125,14 @@ struct Harness {
 
 impl Harness {
     async fn start(allowed: bool, daemon_uid: u32) -> Self {
+        Self::start_with_transfers(allowed, daemon_uid, None).await
+    }
+
+    async fn start_with_transfers(
+        allowed: bool,
+        daemon_uid: u32,
+        coordinator: Option<Arc<dyn TransferCoordinator>>,
+    ) -> Self {
         let bus = PrivateBus::start();
         let root = bus.dir().path();
         let config = root.join("providers.d");
@@ -173,7 +181,12 @@ impl Harness {
         netd.request_name("org.freedesktop.network1").await.unwrap();
         let server = connect(&bus).await;
         let mut service = SystemAgentService::new(daemon_uid);
-        service.ethernet = Ethernet::fixture(policy.clone(), net.clone());
+        service.ethernet = match coordinator {
+            Some(coordinator) => {
+                Ethernet::fixture_with_transfers(policy.clone(), net.clone(), coordinator)
+            }
+            None => Ethernet::fixture(policy.clone(), net.clone()),
+        };
         server
             .object_server()
             .at(crate::OBJECT_PATH, service)
@@ -344,4 +357,114 @@ async fn only_unknown_outcomes_quarantine_the_dispatched_link() {
         *f.calls.writes.lock().unwrap(),
         [DEVICE, DEVICE, DEVICE, LINK1]
     );
+}
+
+struct FixtureTransfers {
+    result: ApiError,
+    affected: String,
+    seen: Mutex<Vec<(String, String)>>,
+}
+
+#[async_trait::async_trait]
+impl TransferCoordinator for FixtureTransfers {
+    fn idle_for(
+        &self,
+        _bus: &zbus::Connection,
+        _config: &NetworkProviderConfig,
+        interface: &str,
+        link_identity: &str,
+    ) -> Result<(), ApiError> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((interface.to_owned(), link_identity.to_owned()));
+        if interface == self.affected {
+            Err(self.result)
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn stage(
+        &self,
+        _bus: &zbus::Connection,
+        _config: &NetworkProviderConfig,
+        _serial: u64,
+        _token: &str,
+        _binding: crate::ownership::Binding,
+    ) -> Result<(), ApiError> {
+        Err(ApiError::NotInstalled)
+    }
+
+    async fn finish(
+        &self,
+        _bus: &zbus::Connection,
+        _config: &NetworkProviderConfig,
+        _serial: u64,
+        _token: &str,
+        _committed: bool,
+    ) -> Result<(), ApiError> {
+        Err(ApiError::NotInstalled)
+    }
+}
+
+#[tokio::test]
+async fn pending_transfer_on_one_link_does_not_block_reconfigure_on_another() {
+    let transfers = Arc::new(FixtureTransfers {
+        result: ApiError::Conflict,
+        affected: "eth0".into(),
+        seen: Mutex::new(Vec::new()),
+    });
+    let coordinator: Arc<dyn TransferCoordinator> = transfers.clone();
+    let f = Harness::start_with_transfers(true, uid(), Some(coordinator)).await;
+    assert_eq!(
+        f.apply("eth0", "networkmanager").await,
+        Err("org.niti.error.Conflict".into())
+    );
+    f.apply("eth1", "networkd").await.unwrap();
+    assert_eq!(
+        transfers.seen.lock().unwrap().as_slice(),
+        [
+            ("eth0".to_owned(), format!("nm:{DEVICE}")),
+            (
+                "eth1".to_owned(),
+                "netd:22:/org/freedesktop/network1/link/_22".to_owned()
+            ),
+        ]
+    );
+    assert_eq!(*f.calls.writes.lock().unwrap(), [LINK1]);
+}
+
+#[tokio::test]
+async fn held_transfer_journal_does_not_block_reconfigure() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let coordinator: Arc<dyn TransferCoordinator> =
+        Arc::new(Transfers::fixture(dir.path()).unwrap());
+    let f = Harness::start_with_transfers(true, uid(), Some(coordinator)).await;
+    f.apply("eth0", "networkmanager").await.unwrap();
+    f.apply("eth1", "networkd").await.unwrap();
+    assert_eq!(*f.calls.writes.lock().unwrap(), [DEVICE, LINK1]);
+}
+
+#[tokio::test]
+async fn corrupt_transfer_journal_blocks_reconfigure_on_every_link() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let record = dir.path().join("journal.json");
+    fs::write(
+        &record,
+        br#"{"version":2,"serial":1,"token":"00000000-0000-0000-0000-000000000001","status":{"Settled":{"committed":false}}}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+    let coordinator: Arc<dyn TransferCoordinator> = Arc::new(Transfers::fixture(dir.path()).unwrap());
+    let f = Harness::start_with_transfers(true, uid(), Some(coordinator)).await;
+    for (interface, provider) in [("eth0", "networkmanager"), ("eth1", "networkd")] {
+        assert_eq!(
+            f.apply(interface, provider).await,
+            Err("org.niti.error.Failed".into())
+        );
+    }
+    assert!(f.calls.writes.lock().unwrap().is_empty());
 }

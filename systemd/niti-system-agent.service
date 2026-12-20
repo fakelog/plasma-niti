@@ -7,6 +7,8 @@ Type=dbus
 BusName=org.niti.SystemAgent
 Environment=NITI_DAEMON_USER=niti
 Environment=NITI_SESSION_BUS=0
+StateDirectory=niti-ownership
+StateDirectoryMode=0700
 ExecStart=/usr/lib/niti/niti-system-agent
 Restart=on-failure
 PrivateTmp=yes

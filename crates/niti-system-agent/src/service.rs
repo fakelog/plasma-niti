@@ -1,5 +1,8 @@
 use serde_json::Value;
+use zbus::names::BusName;
 use zbus::{interface, message::Header};
+
+const DAEMON_WELL_KNOWN_NAME: &str = "org.niti.v1";
 
 /// The wire contract lives next to the client that speaks it, so the daemon and
 /// the agent cannot drift apart.
@@ -14,16 +17,31 @@ pub use niti_core::{
 /// asks, this process performs. The daemon UID is verified on the bus.
 pub struct SystemAgentService {
     daemon_uid: u32,
+    system: bool,
     pub(crate) observer: crate::vici::Observer,
     pub(crate) ethernet: crate::ethernet::Ethernet,
 }
 
 impl SystemAgentService {
+    /// Unprivileged registration: ownership transfers are disabled and never
+    /// touch host system resources.
     pub fn new(daemon_uid: u32) -> Self {
         Self {
             daemon_uid,
+            system: false,
             observer: crate::vici::Observer::system(),
             ethernet: crate::ethernet::Ethernet::system(),
+        }
+    }
+
+    /// System-bus registration: ownership transfers are available to the
+    /// current `org.niti.v1` owner with the daemon UID.
+    pub fn new_system(daemon_uid: u32) -> Self {
+        Self {
+            daemon_uid,
+            system: true,
+            observer: crate::vici::Observer::system(),
+            ethernet: crate::ethernet::Ethernet::privileged(),
         }
     }
 
@@ -42,6 +60,34 @@ impl SystemAgentService {
     /// Deny by default: only the configured daemon UID may execute anything.
     pub async fn is_authorized(&self, connection: &zbus::Connection, header: &Header<'_>) -> bool {
         Self::sender_uid(connection, header).await == Some(self.daemon_uid)
+    }
+
+    /// Ownership transfer RPCs require the configured daemon UID and the
+    /// sender's unique name to own `org.niti.v1` on the same bus.
+    async fn is_transfer_authorized(
+        &self,
+        connection: &zbus::Connection,
+        header: &Header<'_>,
+    ) -> bool {
+        let Some(sender) = header.sender().map(|name| name.to_owned()) else {
+            return false;
+        };
+        let Ok(bus) = zbus::fdo::DBusProxy::new(connection).await else {
+            return false;
+        };
+        let Ok(uid) = bus.get_connection_unix_user(sender.clone().into()).await else {
+            return false;
+        };
+        if uid != self.daemon_uid {
+            return false;
+        }
+        let Ok(name) = BusName::try_from(DAEMON_WELL_KNOWN_NAME) else {
+            return false;
+        };
+        match bus.get_name_owner(name).await {
+            Ok(owner) => owner.as_str() == sender.as_str(),
+            Err(_) => false,
+        }
     }
 }
 
@@ -125,6 +171,69 @@ impl SystemAgentService {
         match self
             .ethernet
             .reconfigure(connection, interface, backend, service_owner, link_identity)
+            .await
+        {
+            Ok(()) => "Ok".to_owned(),
+            Err(error) => error.code().to_owned(),
+        }
+    }
+
+    async fn stage_ethernet_transfer(
+        &self,
+        serial: u64,
+        token: &str,
+        interface: &str,
+        source_backend: &str,
+        source_owner: &str,
+        source_identity: &str,
+        target_owner: &str,
+        target_identity: &str,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> String {
+        if !self.is_transfer_authorized(connection, &header).await {
+            return niti_core::ApiError::AuthRequired.code().to_owned();
+        }
+        if !self.system {
+            return niti_core::ApiError::NotInstalled.code().to_owned();
+        }
+        match self
+            .ethernet
+            .stage_transfer(
+                connection,
+                serial,
+                token,
+                interface,
+                source_backend,
+                source_owner,
+                source_identity,
+                target_owner,
+                target_identity,
+            )
+            .await
+        {
+            Ok(()) => "Ok".to_owned(),
+            Err(error) => error.code().to_owned(),
+        }
+    }
+
+    async fn finish_ethernet_transfer(
+        &self,
+        serial: u64,
+        token: &str,
+        committed: bool,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> String {
+        if !self.is_transfer_authorized(connection, &header).await {
+            return niti_core::ApiError::AuthRequired.code().to_owned();
+        }
+        if !self.system {
+            return niti_core::ApiError::NotInstalled.code().to_owned();
+        }
+        match self
+            .ethernet
+            .finish_transfer(connection, serial, token, committed)
             .await
         {
             Ok(()) => "Ok".to_owned(),
@@ -258,6 +367,125 @@ mod tests {
             assert!(refused);
             assert!(!reply.contains(marker));
         }
+    }
+
+    #[test]
+    fn only_system_registration_enables_transfers() {
+        assert!(!SystemAgentService::new(7).system);
+        assert!(SystemAgentService::new_system(7).system);
+    }
+
+    #[tokio::test]
+    async fn unprivileged_registration_denies_transfer_rpc_for_the_right_uid_and_name() {
+        let bus = crate::test_bus::PrivateBus::start();
+        let connection = zbus::connection::Builder::address(bus.address().as_str())
+            .build()
+            .await
+            .unwrap();
+        let server = zbus::connection::Builder::address(bus.address().as_str())
+            .build()
+            .await
+            .unwrap();
+        let uid = nix::unistd::getuid().as_raw();
+        server
+            .object_server()
+            .at(
+                OBJECT_PATH,
+                SystemAgentService::new(uid),
+            )
+            .await
+            .unwrap();
+        server.request_name(WELL_KNOWN_NAME).await.unwrap();
+        connection.request_name(DAEMON_WELL_KNOWN_NAME).await.unwrap();
+        let proxy = niti_core::SystemAgentBusProxy::new(&connection).await.unwrap();
+        let stage_reply = proxy
+            .stage_ethernet_transfer(
+                1,
+                "token",
+                "eth0",
+                "networkmanager",
+                ":1.1",
+                "nm:/org/freedesktop/NetworkManager/Devices/1",
+                ":1.2",
+                "netd:1:/org/freedesktop/network1/link/_1",
+            )
+            .await
+            .unwrap();
+        assert_eq!(stage_reply, niti_core::ApiError::NotInstalled.code());
+        let finish_reply = proxy
+            .finish_ethernet_transfer(1, "token", true)
+            .await
+            .unwrap();
+        assert_eq!(finish_reply, niti_core::ApiError::NotInstalled.code());
+    }
+
+    #[tokio::test]
+    async fn transfer_rpc_requires_the_daemon_to_own_org_niti_v1() {
+        let bus = crate::test_bus::PrivateBus::start();
+        let server = zbus::connection::Builder::address(bus.address().as_str())
+            .build()
+            .await
+            .unwrap();
+        let uid = nix::unistd::getuid().as_raw();
+        server
+            .object_server()
+            .at(OBJECT_PATH, SystemAgentService::new_system(uid))
+            .await
+            .unwrap();
+        server.request_name(WELL_KNOWN_NAME).await.unwrap();
+        let caller = zbus::connection::Builder::address(bus.address().as_str())
+            .build()
+            .await
+            .unwrap();
+        let proxy = niti_core::SystemAgentBusProxy::new(&caller).await.unwrap();
+        let reply = proxy
+            .finish_ethernet_transfer(1, "token", true)
+            .await
+            .unwrap();
+        assert_eq!(reply, niti_core::ApiError::AuthRequired.code());
+
+        let name_holder = zbus::connection::Builder::address(bus.address().as_str())
+            .build()
+            .await
+            .unwrap();
+        name_holder
+            .request_name(DAEMON_WELL_KNOWN_NAME)
+            .await
+            .unwrap();
+        let reply = proxy
+            .finish_ethernet_transfer(1, "token", true)
+            .await
+            .unwrap();
+        assert_eq!(reply, niti_core::ApiError::AuthRequired.code());
+
+        let wrong_uid_server = zbus::connection::Builder::address(bus.address().as_str())
+            .build()
+            .await
+            .unwrap();
+        wrong_uid_server
+            .object_server()
+            .at(OBJECT_PATH, SystemAgentService::new_system(uid ^ 1))
+            .await
+            .unwrap();
+        wrong_uid_server
+            .request_name("org.niti.WrongAgent")
+            .await
+            .unwrap();
+        name_holder.release_name(DAEMON_WELL_KNOWN_NAME).await.unwrap();
+        caller.request_name(DAEMON_WELL_KNOWN_NAME).await.unwrap();
+        let wrong_proxy = zbus::Proxy::new(
+            &caller,
+            "org.niti.WrongAgent",
+            OBJECT_PATH,
+            INTERFACE_NAME,
+        )
+        .await
+        .unwrap();
+        let reply: String = wrong_proxy
+            .call("FinishEthernetTransfer", &(1u64, "token", true))
+            .await
+            .unwrap();
+        assert_eq!(reply, niti_core::ApiError::AuthRequired.code());
     }
 
     #[test]

@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use crate::ownership::{Binding, TransferCoordinator, Transfers};
 use niti_core::ethernet::{NetworkObserver, NetworkProviderConfig};
 use niti_core::{ApiError, EthernetBackend};
 use zbus::names::OwnedUniqueName;
@@ -24,6 +25,12 @@ pub(crate) struct Ethernet {
     config: NetworkProviderConfig,
     sysfs_net: Option<PathBuf>,
     dispatch: Arc<Mutex<DispatchState>>,
+    transfers: Option<Arc<TransferCoordinatorLock>>,
+}
+
+struct TransferCoordinatorLock {
+    lease: Arc<tokio::sync::Mutex<()>>,
+    coordinator: Arc<dyn TransferCoordinator>,
 }
 
 #[derive(Default)]
@@ -66,6 +73,18 @@ impl Ethernet {
             config: NetworkProviderConfig::system(),
             sysfs_net: None,
             dispatch: Arc::new(Mutex::new(DispatchState::default())),
+            transfers: None,
+        }
+    }
+
+    pub(crate) fn privileged() -> Self {
+        let coordinator: Arc<dyn TransferCoordinator> = Arc::new(Transfers::system());
+        Self {
+            transfers: Some(Arc::new(TransferCoordinatorLock {
+                lease: Arc::new(tokio::sync::Mutex::new(())),
+                coordinator,
+            })),
+            ..Self::system()
         }
     }
 
@@ -75,6 +94,22 @@ impl Ethernet {
             config,
             sysfs_net: Some(sysfs_net),
             dispatch: Arc::new(Mutex::new(DispatchState::default())),
+            transfers: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_with_transfers(
+        config: NetworkProviderConfig,
+        sysfs_net: PathBuf,
+        coordinator: Arc<dyn TransferCoordinator>,
+    ) -> Self {
+        Self {
+            transfers: Some(Arc::new(TransferCoordinatorLock {
+                lease: Arc::new(tokio::sync::Mutex::new(())),
+                coordinator,
+            })),
+            ..Self::fixture(config, sysfs_net)
         }
     }
 
@@ -92,6 +127,68 @@ impl Ethernet {
             uncertain: false,
             resolved: false,
         })
+    }
+
+    pub(crate) async fn stage_transfer(
+        &self,
+        bus: &zbus::Connection,
+        serial: u64,
+        token: &str,
+        interface: &str,
+        source_backend: &str,
+        source_owner: &str,
+        source_identity: &str,
+        target_owner: &str,
+        target_identity: &str,
+    ) -> Result<(), ApiError> {
+        let lock = self.transfers.clone().ok_or(ApiError::NotInstalled)?;
+        let lease = Arc::clone(&lock.lease)
+            .try_lock_owned()
+            .map_err(|_| ApiError::Conflict)?;
+        let coordinator = Arc::clone(&lock.coordinator);
+        let mut guard = self.reserve(interface)?;
+        let binding = Binding {
+            interface: interface.to_owned(),
+            source_backend: source_backend.to_owned(),
+            source_owner: source_owner.to_owned(),
+            source_identity: source_identity.to_owned(),
+            target_owner: target_owner.to_owned(),
+            target_identity: target_identity.to_owned(),
+        };
+        let bus = bus.clone();
+        let token = token.to_owned();
+        let config = self.config.clone();
+        tokio::spawn(async move {
+            let _lease = lease;
+            let result = coordinator
+                .stage(&bus, &config, serial, &token, binding)
+                .await;
+            guard.resolve();
+            result
+        })
+        .await
+        .map_err(|_| ApiError::ServiceUnavailable)?
+    }
+
+    pub(crate) async fn finish_transfer(
+        &self,
+        bus: &zbus::Connection,
+        serial: u64,
+        token: &str,
+        committed: bool,
+    ) -> Result<(), ApiError> {
+        let lock = self.transfers.clone().ok_or(ApiError::NotInstalled)?;
+        let bus = bus.clone();
+        let token = token.to_owned();
+        let config = self.config.clone();
+        tokio::spawn(async move {
+            let _lease = Arc::clone(&lock.lease).lock_owned().await;
+            lock.coordinator
+                .finish(&bus, &config, serial, &token, committed)
+                .await
+        })
+        .await
+        .map_err(|_| ApiError::ServiceUnavailable)?
     }
 
     pub(crate) async fn reconfigure(
@@ -164,6 +261,10 @@ impl Ethernet {
         service_owner: &str,
         link_identity: &str,
     ) -> Result<(), ApiError> {
+        if let Some(lock) = &self.transfers {
+            lock.coordinator
+                .idle_for(bus, &self.config, interface, link_identity)?;
+        }
         self.desired(interface, backend)?;
         let observer = match &self.sysfs_net {
             Some(sysfs_net) => NetworkObserver::fixture(bus.clone(), sysfs_net.clone()),
