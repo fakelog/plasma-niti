@@ -463,6 +463,11 @@ Polkit, tracing/journald, Qt6/QML/Kirigami для Plasma.
   не нужны новое имя на шине или отдельный юнит; [Ethernet.TransferOwnership](../api/PUBLIC_API.md#ethernet-transfer)
   использует тот же объект и не добавляет отдельный юнит. Маршрут Plasma для физических
   интерфейсов остаётся [переходным](../architecture/CURRENT.md#transition).
+- `niti-system-agent.service` использует отдельный `StateDirectory=niti-ownership`
+  (`/var/lib/niti-ownership`, root, `0700`). Удаление незавершённого журнала,
+  загрузка профилей networkd и изменение правил NetworkManager не входят в
+  установку или обновление. Перед откатом пакета требуется завершить
+  [транзакцию владения](../adr/0023-ethernet-ownership-transactions.md).
 - Переходный M0-контур: helper-протокол stdin/stdout JSON (`helper/PROTOCOL.md`),
   не D-Bus. D-Bus contract tests: M1 поверхность покрыта
   `crates/niti-daemon/tests/{dbus_integration_tests,connect_regression,polkit_live}.rs`

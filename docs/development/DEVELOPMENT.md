@@ -270,7 +270,7 @@ tokio 1.53, zbus 6.6). `Cargo.lock` версионируется в корне (
   39 bin тестов, 115 исходных файлов фикстуры.
 - `crates/niti-core`: типы, `DaemonApi`, `AgentClient`/`SystemAgentClient`,
   `StateManager` (SQLite `/var/lib/niti/state/state.sqlite3`, WAL,
-  `schema_migrations` v4, журнал `CommittedEvent`), `ApiError::NotInstalled`;
+  `schema_migrations` v5, журнал `CommittedEvent`), `ApiError::NotInstalled`;
   зависимости rusqlite 0.43 bundled, zbus, zbus_polkit 7.1, uuid v4, thiserror 2,
   async-trait; dev tempfile.
 - `crates/niti-daemon`: `niti-daemon` (непривилегированный, `org.niti.v1` на

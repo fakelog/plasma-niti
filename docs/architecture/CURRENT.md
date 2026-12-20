@@ -94,12 +94,14 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
   [`ethernet_ownership`](../api/PUBLIC_API.md#ethernet-ownership).
   `crates/niti-daemon/src/network.rs` принимает
   [`Ethernet.Reconfigure`](../api/PUBLIC_API.md#ethernet-reconfigure).
-  Оба провайдера реализуют только `reconfigure` для `ether`. После авторизации
+  Оба провайдера объявляют `reconfigure` и `transfer` для `ether`. После авторизации
   демон резервирует интерфейс и [проверяет владельца](PROVIDER_CONTRACTS.md#ethernet-transfer)
-  перед обращением к агенту. `Ethernet.TransferOwnership` объявлен и проверяет
-  `org.niti.v1.connection.transfer-ownership`, но драйвер передачи и его
-  производственная регистрация не подключены: без отдельно переданного
-  драйвера метод возвращает `ServiceUnavailable`.
+  перед обращением к агенту. [`Ethernet.TransferOwnership`](../api/PUBLIC_API.md#ethernet-transfer)
+  требует отдельного решения polkit. [ADR 0023](../adr/0023-ethernet-ownership-transactions.md)
+  ограничивает передачу специально подготовленными интерфейсами. В рабочем
+  дереве решение о фиксации принимает демон, обратимые действия выполняет
+  `niti-system-agent`. Приёмка [MED-162](https://linear.app/medusium/issue/MED-162)
+  не подтверждена.
 - `crates/niti-daemon/src/lib.rs`: `WELL_KNOWN_NAME = "org.niti.v1"`,
   `OBJECT_PATH = "/org/niti/v1"`; системная шина (`Builder::system()`),
   имя запрашивается демоном; `systemd`-юнит `niti-daemon.service`
@@ -423,7 +425,7 @@ PSK NetworkManager вызывает [демон Niti](../api/PUBLIC_API.md). С�
 читает авторизованный сеансовый брокер. У адаптера нет собственного polkit-действия.
 `backend.py` передаёт сетевые команды тому же бинарнику, объединяет статус с VPN
 и обслуживает `vpn_*` и `open_settings`. Автоматического отката на Python нет.
-Явная передача владения (MED-21) и снятие VPN-маршрута (MED-59) — отдельные задачи.
+Передача владения (MED-21) не снимает переходный VPN-маршрут (MED-59).
 
 ## 5. Привилегированный helper: `helper/` (Rust)
 
@@ -755,7 +757,7 @@ sequenceDiagram
 - `helper/PROTOCOL.md` — нормативный протокол helper (ссылка, не копия);
   внутренний контракт переходной реализации и агента (ADR 0002, 0006).
 - `crates/niti-core/src/{lib,api,state,state/network,providers,types,error,client}.rs` — State Manager
-  (SQLite `state.sqlite3`, `schema_migrations` v4), `DaemonApi` (профили,
+  (SQLite `state.sqlite3`, `schema_migrations` v5), `DaemonApi` (профили,
   lifecycle, cancel, recovery), `AgentClient`/`SystemAgentClient`,
   `ApiError::NotInstalled`, `CommittedEvent`.
 - `crates/niti-daemon/src/{lib,api,connection,network,profile,events,authorization,other,agent}.rs` —

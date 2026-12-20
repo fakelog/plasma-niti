@@ -159,7 +159,7 @@ Rust-каталог, KCM и проверку `DESTDIR` ([MED-63](https://linear.
    fail-closed (§1.1, §2.5), но помечен `#[ignore]` и в обычном прогоне не
    выполняется. Проверки политик и приватной шины — §1.5, §2.5.
 8. **Персистентность: SQLite M1 есть** (`StateManager`, `state.sqlite3`,
-   `schema_migrations` v4, восстановление после перезапуска — B3 reconciliation в
+   `schema_migrations` v5, восстановление после перезапуска — B3 reconciliation в
    `niti-core/src/state.rs`); миграции с откатом (M10) — цель §2.7.
 
 ### 1.3 Что можно проверить локально без установки
@@ -461,10 +461,24 @@ cargo test --offline --locked -p niti-daemon --test connect_regression domain
 
 ### 1.8 Владение Ethernet (MED-23, MED-159, MED-22, MED-21)
 
+Для [MED-162](https://linear.app/medusium/issue/MED-162) все команды этого
+раздела выполняются **только в изолированной QEMU/KVM VM**. Используйте
+одноразовую копию образа без сетевых устройств (`-nic none`), без общей
+системной шины, перенаправления сокетов и доступа к каталогам хоста на
+запись. В госте нужны непривилегированный пользователь, исходники проверяемой
+ревизии, Rust, офлайн-кэш зависимостей по `Cargo.lock`, инструменты сборки,
+`dbus-daemon`, `systemd-detect-virt` и Python. Из корня рабочей копии
+в госте выполните `bash tests/ownership_vm.sh`. Каталог прогона сохраняется
+в гостевой `/tmp`; запишите путь и ревизию. Сценарий не загружает образ,
+не устанавливает пакеты и не настраивает сеть. Реальные службы не участвуют.
+
 Адресные проверки текущего кода из корня рабочей копии в изолированной ВМ:
 
 ```sh
 cargo test --offline --locked -p niti-core --lib network_ownership
+cargo test --offline --locked -p niti-core --lib client::tests
+cargo test --offline --locked -p niti-system-agent --lib service::tests
+cargo test --offline --locked -p niti-system-agent --lib ownership::
 cargo test --offline --locked -p niti-daemon --test network_ownership
 cargo test --offline --locked -p niti-daemon --lib network::startup_reconciles
 cargo test --offline --locked -p niti-daemon --bin niti-network
@@ -501,7 +515,12 @@ python3 -B -m unittest discover -s tests -p test_polkit.py
 вызов только `Device.Reapply` либо `Link.Reconfigure` на нужном объекте.
 Для [Ethernet.TransferOwnership](../api/PUBLIC_API.md#ethernet-transfer)
 отдельный тестовый драйвер проверяет откат конфигурации без публикации
-нового владельца при сбое. Его возможности не заявляются встроенными провайдерами.
+нового владельца при сбое. Отдельно требуется проверить штатный маршрут
+`transfer` через заглушку агента, устойчивое решение SQLite, разрыв до
+и после фиксации, блокировку неподтверждённого отката, восстановление журнала
+и защиту от повторного запуска старого запроса. Сверяйте результаты каждого
+набора, включая число запущенных тестов: отсутствие выбранных тестов
+не является приёмкой.
 Эти проверки не подтверждают физическую запись, передачу владения, решение
 реального polkit или совместимость с установленными службами.
 
@@ -707,7 +726,7 @@ SQLite и открытых каталогах.
 
 `StateManager` хранит профили (ссылки `cert_id`/`ca_id`), журнал `CommittedEvent`
 и резервирования VPN-контуров, а также состояние владения интерфейсами
-в `/var/lib/niti/state/state.sqlite3` (WAL, `schema_migrations` v4).
+в `/var/lib/niti/state/state.sqlite3` (WAL, `schema_migrations` v5).
 После перезапуска `reconcile_running_operations`
 сохраняет неопределённый исход без отключения по имени. Проверки на копиях
 и временных БД не подтверждают сетевой откат.

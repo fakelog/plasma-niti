@@ -291,11 +291,13 @@ NetworkManager. Машинный контур не используется ка
 - [MED-21](https://linear.app/medusium/issue/MED-21):
   [Ethernet.TransferOwnership](../api/PUBLIC_API.md#ethernet-transfer) →
   отдельная авторизация `org.niti.v1.connection.transfer-ownership` → проверка
-  исходного и целевого провайдера. В штатной регистрации драйвер передачи не
-  подключён, поэтому запрос возвращает `ServiceUnavailable`; откат доставлен
-  тестовым драйвером в изолированных тестах.
+  исходного и целевого провайдера → резервирование в SQLite → подготовка,
+  освобождение и захват в агенте → повторное наблюдение в демоне →
+  фиксация с событием или откат → подтверждение завершения агентом.
+  [Устойчивое решение](../adr/0023-ethernet-ownership-transactions.md)
+  сохраняется до подтверждения, включая перезапуск.
 - SQLite-состояние: `/var/lib/niti/state/state.sqlite3` (WAL, `schema_migrations`
-  v4), journal drains → сигналы `org.niti.v1.Connection` (§2.1.3 CURRENT.md).
+  v5), journal drains → сигналы `org.niti.v1.Connection` (§2.1.3 CURRENT.md).
 
 **Остаётся целевым** (не реализовано):
 - D-Bus-потоки разделов 1–4 в полном целевом виде: Credential Framework
