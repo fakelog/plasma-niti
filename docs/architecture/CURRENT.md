@@ -87,8 +87,9 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
   Для настроенных интерфейсов он сверяет данные NetworkManager и
   systemd-networkd по D-Bus. Готовность наблюдателя в `GetCapabilities`
   не означает, что служба запущена, владеет интерфейсом или доступна запись.
-  Встроенные провайдеры не объявляют операций управления. Новый публичный
-  метод и вызов системного агента для этого пути отсутствуют.
+  Подтверждённые владельцы перечислены отдельно в
+  [`ethernet_ownership`](../api/PUBLIC_API.md#ethernet-ownership).
+  Встроенные провайдеры не объявляют операций управления и не вызывают агента.
 - `crates/niti-daemon/src/lib.rs`: `WELL_KNOWN_NAME = "org.niti.v1"`,
   `OBJECT_PATH = "/org/niti/v1"`; системная шина (`Builder::system()`),
   имя запрашивается демоном; `systemd`-юнит `niti-daemon.service`
@@ -140,9 +141,10 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
   (идентификаторы, без секретов), `operation_id`, `created_at`; демон
   drains `drain_events(since_id)` и публикует ровно один сигнал на переход
   на интерфейсе `org.niti.v1.Connection` (`ConnectionStateChanged`/
-  `ProfileChanged`/`CredentialChanged`/`PolicyChanged`). Для `CapabilitiesChanged`
-  источник — очередь внутреннего реестра в памяти, состояние запрашивается
-  через `GetCapabilities`. Событие — факт изменения (ADR 0002).
+  `ProfileChanged`/`CredentialChanged`/`PolicyChanged`). `CapabilitiesChanged`
+  и [`OwnershipChanged`](../api/EVENTS.md#ethernet-ownership) поступают
+  из отдельных очередей реестра в памяти. Оба снимка читаются через
+  `GetCapabilities`. Событие — факт изменения (ADR 0002).
   Версия события — версия интерфейса
   `org.niti.v1` (имя/мажор, ADR 0002 §2); добавление поля совместимо только
   в `a{sv}`-хвосте. Диаграмма состояний и переходов — в

@@ -215,6 +215,7 @@ fn check_deadline(deadline: Option<Instant>, now: Instant) -> Result<()> {
 #[derive(Clone)]
 pub struct StateManager {
     conn: Arc<Mutex<Connection>>,
+    pub(crate) providers: Arc<crate::providers::ProviderRegistry>,
     state_dir: String,
     // Interrupted connects can only be retired, never resumed against a new epoch.
     epoch: Instant,
@@ -272,6 +273,7 @@ impl StateManager {
 
         let manager = Self {
             conn: Arc::new(Mutex::new(conn)),
+            providers: Arc::default(),
             state_dir,
             epoch: Instant::now(),
             vpn_domains: Arc::new(vpn_domains),

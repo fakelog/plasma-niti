@@ -144,7 +144,7 @@ ADR 0008). Дополнительные объекты не вводятся б�
 | `Connection` | `GetVersion()` | чтение | нет | `{api: "org.niti.v1", milestone: "M1"|"unstable", provider_contract: string}` |
 | `Connection` | `ListLinks()` | чтение | нет | `[{link_name, type, state, carrier, ...}]` |
 | `Connection` | `GetLink(link_name)` | чтение | нет | состояние линка (query, §6) |
-| `Connection` | `GetCapabilities()` | чтение | нет | `{declared: {...}, implemented: {...}}`; расширения `providers` и `vpn_observation` (§5); целевое для M6 — [владение Ethernet](#ethernet-ownership) |
+| `Connection` | `GetCapabilities()` | чтение | нет | `{declared: {...}, implemented: {...}}`; расширения `providers`, `vpn_observation` и [владение Ethernet](#ethernet-ownership) (§5) |
 | `Connection` | `ConnectLink(link_name, operation_id?)` | запись | connect | `{operation_id}` — клиентский токен (§3.4) обязателен для идемпотентности (§7), сервер создаёт его, если не передан |
 | `Connection` | `DisconnectLink(link_name, operation_id?)` | запись | disconnect | `{operation_id}` |
 | `Connection` | `CancelOperation(operation_id)` | запись | cancel | `{accepted: bool}` (§6.3) — `operation_id` живой операции; неизвестный/завершённый → `{accepted:false}`, не ошибка |
@@ -635,7 +635,7 @@ KCM запрашивает снимок только по явному дейс�
 
 <a id="ethernet-ownership"></a>
 
-5.8. **Подтверждённое владение Ethernet** — целевое расширение `v1`
+5.8. **Подтверждённое владение Ethernet** — реализованное расширение `v1`
 ([MED-159](https://linear.app/medusium/issue/MED-159), ADR 0008 §6).
 Необязательное поле `ethernet_ownership` верхнего уровня
 `Connection.GetCapabilities()` — словарь `a{ss}`: `link_name` → `provider_id`

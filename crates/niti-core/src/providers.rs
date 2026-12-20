@@ -1,4 +1,4 @@
-use crate::{ApiError, ConnectionState, Result};
+use crate::{ApiError, ConnectionState, InterfaceOwnership, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use tokio::sync::mpsc;
@@ -73,10 +73,48 @@ pub enum ProviderChange {
     Removed,
 }
 
+pub struct NetworkCapabilities {
+    pub providers: BTreeMap<String, ProviderSnapshot>,
+    pub ethernet_ownership: BTreeMap<String, String>,
+}
+
+#[derive(Default)]
+struct RegistryState {
+    entries: BTreeMap<String, Entry>,
+    owners: BTreeMap<String, String>,
+}
+
+impl RegistryState {
+    fn snapshot(&self) -> BTreeMap<String, ProviderSnapshot> {
+        self.entries
+            .iter()
+            .map(|(id, e)| (id.clone(), e.snapshot.clone()))
+            .collect()
+    }
+
+    fn visible(&self, rows: Vec<InterfaceOwnership>) -> BTreeMap<String, String> {
+        rows.into_iter()
+            .filter_map(|row| {
+                let id = row.verified_provider_id?;
+                let backend = row.verified_backend?;
+                let entry = self.entries.get(&id)?;
+                (id == backend.as_str()
+                    && entry.identity == backend.builtin_identity()
+                    && entry.token.is_some()
+                    && entry.snapshot.available
+                    && entry.snapshot.declared.contains_key("ether")
+                    && Some(entry.epoch) == row.verified_provider_epoch)
+                    .then_some((row.interface, id))
+            })
+            .collect()
+    }
+}
+
 #[derive(Default)]
 pub struct ProviderRegistry {
-    entries: Mutex<BTreeMap<String, Entry>>,
+    state: Mutex<RegistryState>,
     publisher: OnceLock<mpsc::UnboundedSender<(String, ProviderChange)>>,
+    ownership: OnceLock<mpsc::UnboundedSender<(String, Option<String>)>>,
 }
 
 fn valid_name(name: &str) -> bool {
@@ -84,8 +122,64 @@ fn valid_name(name: &str) -> bool {
 }
 
 impl ProviderRegistry {
-    fn entries(&self) -> Result<MutexGuard<'_, BTreeMap<String, Entry>>> {
-        self.entries.lock().map_err(|_| ApiError::ServiceUnavailable)
+    fn lock(&self) -> Result<MutexGuard<'_, RegistryState>> {
+        self.state.lock().map_err(|_| ApiError::ServiceUnavailable)
+    }
+
+    pub(crate) fn network_capabilities(
+        &self,
+        rows: Vec<InterfaceOwnership>,
+    ) -> Result<NetworkCapabilities> {
+        let state = self.lock()?;
+        Ok(NetworkCapabilities {
+            providers: state.snapshot(),
+            ethernet_ownership: state.visible(rows),
+        })
+    }
+
+    pub fn subscribe_ownership(&self) -> Result<mpsc::UnboundedReceiver<(String, Option<String>)>> {
+        let _state = self.lock()?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.ownership.set(tx).map_err(|_| ApiError::Conflict)?;
+        Ok(rx)
+    }
+
+    fn notify_owner(&self, interface: &str, owner: Option<String>) {
+        if let Some(tx) = self.ownership.get() {
+            let _ = tx.send((interface.to_owned(), owner));
+        }
+    }
+
+    fn revoke_epoch(&self, state: &mut RegistryState, id: &str) {
+        state.owners.retain(|name, owner| {
+            if owner == id {
+                self.notify_owner(name, None);
+            }
+            owner != id
+        });
+    }
+
+    pub(crate) fn commit_ownership(
+        &self,
+        rows: Vec<InterfaceOwnership>,
+        commit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        // Serialize the SQLite commit and its delta with provider epoch changes.
+        let mut state = self.lock()?;
+        let next = state.visible(rows);
+        commit()?;
+        for name in state.owners.keys() {
+            if !next.contains_key(name) {
+                self.notify_owner(name, None);
+            }
+        }
+        for (name, owner) in &next {
+            if state.owners.get(name) != Some(owner) {
+                self.notify_owner(name, Some(owner.clone()));
+            }
+        }
+        state.owners = next;
+        Ok(())
     }
 
     fn next_epoch() -> Result<u64> {
@@ -113,14 +207,14 @@ impl ProviderRegistry {
     }
 
     pub fn snapshot(&self) -> Result<BTreeMap<String, ProviderSnapshot>> {
-        Ok(self.entries()?.iter().map(|(id, e)| (id.clone(), e.snapshot.clone())).collect())
+        Ok(self.lock()?.snapshot())
     }
 
     /// Verify that the provider is registered with its trusted backend
     /// identity, has a bound instance and is ready for observation.
     pub fn verify_ready(&self, id: &str, expected_identity: &str) -> Result<ProviderVerification> {
-        let entries = self.entries()?;
-        let entry = entries.get(id).ok_or(ApiError::NotFound)?;
+        let state = self.lock()?;
+        let entry = state.entries.get(id).ok_or(ApiError::NotFound)?;
         if entry.identity != expected_identity {
             return Err(ApiError::AuthRequired);
         }
@@ -144,8 +238,8 @@ impl ProviderRegistry {
         kind: &str,
         operation: &str,
     ) -> Result<ProviderVerification> {
-        let entries = self.entries()?;
-        let entry = entries.get(id).ok_or(ApiError::NotFound)?;
+        let state = self.lock()?;
+        let entry = state.entries.get(id).ok_or(ApiError::NotFound)?;
         if entry.identity != expected_identity {
             return Err(ApiError::AuthRequired);
         }
@@ -171,10 +265,10 @@ impl ProviderRegistry {
 
     /// True only while the exact verified provider epoch and route remain live.
     pub fn is_current(&self, verification: &ProviderVerification) -> bool {
-        let Ok(entries) = self.entries() else {
+        let Ok(state) = self.lock() else {
             return false;
         };
-        let Some(entry) = entries.get(&verification.provider_id) else {
+        let Some(entry) = state.entries.get(&verification.provider_id) else {
             return false;
         };
         if entry.epoch != verification.epoch
@@ -209,8 +303,8 @@ impl ProviderRegistry {
         {
             return Err(ApiError::InvalidArg);
         }
-        let mut entries = self.entries()?;
-        if entries.contains_key(&manifest.id) {
+        let mut state = self.lock()?;
+        if state.entries.contains_key(&manifest.id) {
             return Err(ApiError::Conflict);
         }
         let snapshot = ProviderSnapshot {
@@ -219,7 +313,7 @@ impl ProviderRegistry {
             declared: manifest.declared,
             implemented: Capabilities::new(),
         };
-        entries.insert(
+        state.entries.insert(
             manifest.id.clone(),
             Entry {
                 identity: manifest.identity,
@@ -235,8 +329,8 @@ impl ProviderRegistry {
     }
 
     pub fn bind(&self, id: &str, verified_identity: &str) -> Result<Instance> {
-        let mut entries = self.entries()?;
-        let entry = entries.get_mut(id).ok_or(ApiError::NotFound)?;
+        let mut state = self.lock()?;
+        let entry = state.entries.get_mut(id).ok_or(ApiError::NotFound)?;
         if entry.identity != verified_identity {
             return Err(ApiError::AuthRequired);
         }
@@ -255,8 +349,11 @@ impl ProviderRegistry {
         revision: u64,
         confirmed: Capabilities,
     ) -> Result<()> {
-        let mut entries = self.entries()?;
-        let entry = entries.get_mut(&instance.id).ok_or(ApiError::NotFound)?;
+        let mut state = self.lock()?;
+        let entry = state
+            .entries
+            .get_mut(&instance.id)
+            .ok_or(ApiError::NotFound)?;
         entry.check_instance(instance)?;
         if minor != entry.snapshot.minor {
             return Err(ApiError::InvalidArg);
@@ -285,12 +382,16 @@ impl ProviderRegistry {
             entry.snapshot.implemented = implemented;
             self.notify(&instance.id, ProviderChange::Updated(entry.snapshot.clone()));
         }
+        self.revoke_epoch(&mut state, &instance.id);
         Ok(())
     }
 
     pub fn lost(&self, instance: &Instance) -> Result<()> {
-        let mut entries = self.entries()?;
-        let entry = entries.get_mut(&instance.id).ok_or(ApiError::NotFound)?;
+        let mut state = self.lock()?;
+        let entry = state
+            .entries
+            .get_mut(&instance.id)
+            .ok_or(ApiError::NotFound)?;
         entry.check_instance(instance)?;
         entry.token = None;
         entry.epoch = 0;
@@ -299,12 +400,14 @@ impl ProviderRegistry {
             entry.snapshot.implemented.clear();
             self.notify(&instance.id, ProviderChange::Updated(entry.snapshot.clone()));
         }
+        self.revoke_epoch(&mut state, &instance.id);
         Ok(())
     }
 
     pub fn remove(&self, id: &str) -> Result<()> {
-        let mut entries = self.entries()?;
-        entries.remove(id).ok_or(ApiError::NotFound)?;
+        let mut state = self.lock()?;
+        state.entries.remove(id).ok_or(ApiError::NotFound)?;
+        self.revoke_epoch(&mut state, id);
         self.notify(id, ProviderChange::Removed);
         Ok(())
     }

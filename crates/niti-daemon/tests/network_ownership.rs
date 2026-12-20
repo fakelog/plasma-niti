@@ -15,6 +15,7 @@ use niti_core::{
     StateManager, SYSTEM_AGENT_PATH, SYSTEM_AGENT_SERVICE,
 };
 use niti_daemon::{
+    api::Dictionary,
     authorization::Authorizer,
     network::{
         builtin_provider_id, register_builtin_providers, AdmissionAuthorization, EthernetAdmission,
@@ -26,6 +27,8 @@ use zbus::{interface, message::Type, Connection, MatchRule, MessageStream, Owned
 
 #[path = "common/private_bus.rs"]
 mod private_bus;
+#[path = "common/profile.rs"]
+mod profile;
 
 const NM_NAME: &str = "org.freedesktop.NetworkManager";
 const NETD_NAME: &str = "org.freedesktop.network1";
@@ -359,7 +362,32 @@ struct Fixture {
 }
 
 impl Fixture {
+    async fn public_api(&self) -> zbus::Proxy<'static> {
+        niti_daemon::register_interfaces(
+            self.observer_conn.clone(),
+            self.api.clone(),
+            Arc::new(private_bus::NoAgent),
+            Authorizer::mock(false),
+            "M1".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        zbus::Proxy::new_owned(
+            connect(&self.bus.address()).await,
+            self.observer_conn.unique_name().unwrap().clone(),
+            niti_daemon::OBJECT_PATH,
+            "org.niti.v1.Connection",
+        )
+        .await
+        .unwrap()
+    }
+
     async fn start() -> Self {
+        Self::with_state(private_bus::isolated_temp_dir().unwrap()).await
+    }
+
+    async fn with_state(state_dir: tempfile::TempDir) -> Self {
         let bus = private_bus::PrivateBus::start();
         let address = bus.address();
         let nm_conn = connect(&address).await;
@@ -378,7 +406,6 @@ impl Fixture {
             .await
             .unwrap();
         netd.serve(&netd_conn).await;
-        let state_dir = private_bus::isolated_temp_dir().unwrap();
         let config_dir = private_bus::isolated_temp_dir().unwrap();
         fs::set_permissions(config_dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
         let api = Arc::new(DaemonApi::new(Arc::new(
@@ -570,6 +597,124 @@ impl Fixture {
             release.send(()).unwrap();
         });
         result
+    }
+}
+
+async fn public_owners(proxy: &zbus::Proxy<'_>) -> HashMap<String, String> {
+    let caps: Dictionary = proxy.call("GetCapabilities", &()).await.unwrap();
+    let owners = &caps["ethernet_ownership"];
+    assert_eq!(owners.value_signature().to_string(), "a{ss}");
+    owners.clone().try_into().unwrap()
+}
+
+async fn expect_owner(
+    events: &mut (impl futures::Stream<Item = zbus::Message> + Unpin),
+    name: &str,
+    owner: Option<&str>,
+) {
+    let signal = timeout(WAIT, events.next()).await.unwrap().unwrap();
+    let body: Dictionary = signal.body().deserialize().unwrap();
+    let text = |key: &str| zbus::Str::try_from(body[key].clone()).unwrap();
+    assert_eq!(text("link_name").as_str(), name);
+    match owner {
+        Some(id) => {
+            assert_eq!(text("change").as_str(), "verified");
+            assert_eq!(text("provider_id").as_str(), id);
+        }
+        None => {
+            assert_eq!(text("change").as_str(), "withdrawn");
+            assert!(!body.contains_key("provider_id"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn public_ownership_tracks_commits_without_synthesizing_links() {
+    let fixture = Fixture::pair().await;
+    let _builtins = register_builtin_providers(&fixture.api).unwrap();
+    let proxy = fixture.public_api().await;
+    let mut events = proxy.receive_signal("OwnershipChanged").await.unwrap();
+    assert!(public_owners(&proxy).await.is_empty());
+    fixture.ownership.reload_config().await.unwrap();
+    let both = HashMap::from([
+        ("eth0".into(), "networkmanager".into()),
+        ("eth1".into(), "networkd".into()),
+    ]);
+    assert_eq!(public_owners(&proxy).await, both);
+    let links: Vec<Dictionary> = proxy.call("ListLinks", &()).await.unwrap();
+    assert!(links.is_empty());
+    expect_owner(&mut events, "eth0", Some("networkmanager")).await;
+    expect_owner(&mut events, "eth1", Some("networkd")).await;
+
+    fixture.ownership.reload_config().await.unwrap();
+    let state = fixture.api.state();
+    let checks = state
+        .begin_network_rechecks(EthernetBackend::Networkd, Some(OTHER_LINK), true)
+        .await
+        .unwrap();
+    assert_eq!(checks.len(), 2);
+    assert!(public_owners(&proxy).await.is_empty());
+    expect_owner(&mut events, "eth0", None).await;
+    expect_owner(&mut events, "eth1", None).await;
+    for (row, check) in checks {
+        state.finish_network_recheck(check, true).await.unwrap();
+        expect_owner(&mut events, &row.interface, Some(&both[&row.interface])).await;
+    }
+    assert_eq!(public_owners(&proxy).await, both);
+    fixture.api.providers().remove("networkmanager").unwrap();
+    fixture.register_route("networkmanager", "builtin:networkmanager", "ether");
+    assert!(!public_owners(&proxy).await.contains_key("eth0"));
+    fixture.ownership.refresh("eth0").await.unwrap();
+    assert_eq!(public_owners(&proxy).await, both);
+    expect_owner(&mut events, "eth0", None).await;
+    expect_owner(&mut events, "eth0", Some("networkmanager")).await;
+}
+
+#[tokio::test]
+async fn restarted_daemon_does_not_publish_persisted_ownership() {
+    let dir = {
+        let fixture = Fixture::pair().await;
+        let _builtins = register_builtin_providers(&fixture.api).unwrap();
+        fixture.ownership.reload_config().await.unwrap();
+        let proxy = fixture.public_api().await;
+        assert_eq!(public_owners(&proxy).await.len(), 2);
+        fixture.state_dir
+    };
+    let restarted = Fixture::with_state(dir).await;
+    let _providers = register_builtin_providers(&restarted.api).unwrap();
+    let proxy = restarted.public_api().await;
+    assert!(public_owners(&proxy).await.is_empty());
+}
+
+#[tokio::test]
+async fn ethernet_observation_preserves_same_named_wifi_and_vpn_links() {
+    let fixture = Fixture::pair().await;
+    let _builtins = register_builtin_providers(&fixture.api).unwrap();
+    let proxy = fixture.public_api().await;
+    let state = fixture.api.state();
+    let vpn = profile::make_test_profile("eth1", "VPN");
+    state
+        .save_profile(&vpn, &niti_core::OperationId::new())
+        .await
+        .unwrap();
+    state
+        .start_connect("eth1", &vpn.id, &niti_core::OperationId::new())
+        .await
+        .unwrap();
+    state
+        .start_wifi_connect("eth0", "fixture", &niti_core::OperationId::new())
+        .await
+        .unwrap();
+    let before: Vec<Dictionary> = proxy.call("ListLinks", &()).await.unwrap();
+    assert_eq!(before.len(), 2);
+    fixture.ownership.reload_config().await.unwrap();
+    assert_eq!(public_owners(&proxy).await.len(), 2);
+    let after: Vec<Dictionary> = proxy.call("ListLinks", &()).await.unwrap();
+    assert_eq!(before, after);
+    for row in before {
+        let name = zbus::Str::try_from(row["link_name"].clone()).unwrap();
+        let link: Dictionary = proxy.call("GetLink", &(name.as_str(),)).await.unwrap();
+        assert_eq!(link, row);
     }
 }
 
@@ -875,6 +1020,7 @@ async fn monitor_ignores_foreign_signals_and_revokes_only_the_changed_device() {
 async fn pending_competitor_probe_blocks_validation_and_new_admission_before_reply() {
     let fixture = Fixture::pair().await;
     fixture.register_routes();
+    let proxy = fixture.public_api().await;
     let (newcomer, netd) = fixture.competing_networkd().await;
     let monitor = fixture.ownership.start_monitor().await.unwrap();
     fixture.ownership.reload_config().await.unwrap();
@@ -892,6 +1038,7 @@ async fn pending_competitor_probe_blocks_validation_and_new_admission_before_rep
         .unwrap();
 
     let (validation, admission) = timeout(WAIT, async {
+        assert!(!public_owners(&proxy).await.contains_key("eth0"));
         let validation = fixture.claim(&claim).await;
         // An occupied slot alone must not account for the second denial.
         let released = fixture
@@ -917,6 +1064,7 @@ async fn pending_competitor_probe_blocks_validation_and_new_admission_before_rep
         admission.map(|_| ())
     );
     fixture.invalidated_after(&before).await;
+    assert!(!public_owners(&proxy).await.contains_key("eth0"));
     monitor.abort();
     assert!(monitor.await.unwrap_err().is_cancelled());
 }

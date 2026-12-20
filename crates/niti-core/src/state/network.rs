@@ -21,6 +21,13 @@ impl EthernetBackend {
         }
     }
 
+    pub fn builtin_identity(self) -> &'static str {
+        match self {
+            Self::NetworkManager => "builtin:networkmanager",
+            Self::Networkd => "builtin:networkd",
+        }
+    }
+
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             NM_BACKEND => Some(Self::NetworkManager),
@@ -277,28 +284,46 @@ fn require_verified_owner(
     provider_epoch: u64,
 ) -> Result<()> {
     let row = load_ownership(tx, interface)?.ok_or(ApiError::NotFound)?;
-    if row.state != OwnershipState::Verified
-        || row.generation != observation_generation
-        || row.configured_provider_id.as_deref() != Some(provider_id)
-        || row.configured_backend != Some(backend)
+    if row.generation != observation_generation
         || row.verified_provider_id.as_deref() != Some(provider_id)
         || row.verified_backend != Some(backend)
         || row.verified_provider_epoch != Some(provider_epoch)
-        || provider_epoch == 0
-        || row.service_owner.is_none()
-        || row.link_identity.is_none()
-        || tx
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM network_rechecks
-                                WHERE interface = ? AND generation = ?)",
-                params![interface, observation_generation as i64],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(|_| ApiError::Failed)?
+        || !confirmed(tx, &row)?
     {
         return Err(ApiError::Conflict);
     }
     Ok(())
+}
+
+fn confirmed(conn: &Connection, row: &InterfaceOwnership) -> Result<bool> {
+    if row.state != OwnershipState::Verified
+        || row.configured_provider_id.is_none()
+        || row.configured_provider_id != row.verified_provider_id
+        || row.configured_backend.is_none()
+        || row.configured_backend != row.verified_backend
+        || row.verified_provider_epoch.unwrap_or_default() == 0
+        || row.service_owner.is_none()
+        || row.link_identity.is_none()
+    {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM network_rechecks
+                            WHERE interface = ? AND generation = ?)",
+        params![row.interface, row.generation as i64],
+        |row| row.get(0),
+    )
+    .map_err(|_| ApiError::Failed)
+}
+
+fn confirmed_interfaces(conn: &Connection) -> Result<Vec<InterfaceOwnership>> {
+    let mut rows = Vec::new();
+    for row in load_all_ownership(conn)? {
+        if confirmed(conn, &row)? {
+            rows.push(row);
+        }
+    }
+    Ok(rows)
 }
 
 pub(super) fn has_execution_claim(tx: &Transaction<'_>, interface: &str) -> Result<bool> {
@@ -345,6 +370,18 @@ fn update_invalidated(
 }
 
 impl StateManager {
+    pub async fn network_capabilities(&self) -> Result<crate::providers::NetworkCapabilities> {
+        let conn = self.conn.lock().await;
+        self.providers
+            .network_capabilities(confirmed_interfaces(&conn)?)
+    }
+
+    fn commit_ownership(&self, tx: Transaction<'_>) -> Result<()> {
+        let rows = confirmed_interfaces(&tx)?;
+        self.providers
+            .commit_ownership(rows, || tx.commit().map_err(|_| ApiError::Failed))
+    }
+
     /// Atomically apply the trusted configured-owner snapshot. An unchanged entry
     /// keeps its verified state, generation and claims; added/changed entries and
     /// unchanged non-verified entries are reported for observation. Removed
@@ -449,7 +486,7 @@ impl StateManager {
         }
 
         let rows = load_all_ownership(&tx)?;
-        tx.commit().map_err(|_| ApiError::Failed)?;
+        self.commit_ownership(tx)?;
         Ok((rows, observe))
     }
 
@@ -500,7 +537,7 @@ impl StateManager {
             params![generation as i64, interface, row.generation as i64],
         )
         .map_err(|_| ApiError::Failed)?;
-        tx.commit().map_err(|_| ApiError::Failed)?;
+        self.commit_ownership(tx)?;
         Ok(generation)
     }
 
@@ -596,7 +633,7 @@ impl StateManager {
             }
         }
         let committed = load_ownership(&tx, interface)?.ok_or(ApiError::Failed)?;
-        tx.commit().map_err(|_| ApiError::Failed)?;
+        self.commit_ownership(tx)?;
         Ok(committed)
     }
 
@@ -643,7 +680,7 @@ impl StateManager {
             delete_claims(&tx, &row.interface)?;
             affected.push(row.interface);
         }
-        tx.commit().map_err(|_| ApiError::Failed)?;
+        self.commit_ownership(tx)?;
         Ok(affected)
     }
 
@@ -679,7 +716,7 @@ impl StateManager {
             delete_claims(&tx, &row.interface)?;
             affected.push(row.interface);
         }
-        tx.commit().map_err(|_| ApiError::Failed)?;
+        self.commit_ownership(tx)?;
         Ok(affected)
     }
 
@@ -711,7 +748,7 @@ impl StateManager {
             Some(reason),
         )?;
         delete_claims(&tx, interface)?;
-        tx.commit().map_err(|_| ApiError::Failed)
+        self.commit_ownership(tx)
     }
 
     pub async fn invalidate_network_object(
@@ -805,7 +842,7 @@ impl StateManager {
                 checks.push((row, tx.last_insert_rowid()));
             }
         }
-        tx.commit().map_err(|_| ApiError::Failed)?;
+        self.commit_ownership(tx)?;
         Ok((affected, checks))
     }
 
@@ -844,7 +881,7 @@ impl StateManager {
             )?;
             delete_claims(&tx, &interface)?;
         }
-        tx.commit().map_err(|_| ApiError::Failed)
+        self.commit_ownership(tx)
     }
 
     pub async fn claim_network_execution(

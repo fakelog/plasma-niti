@@ -8,7 +8,9 @@
 > `org.niti.v1.Connection` на `/org/niti/v1` — ровно один сигнал на переход
 > (ConnectionStateChanged/ProfileChanged/CredentialChanged/PolicyChanged).
 > После M1 `CapabilitiesChanged` с сигнатурой `a{sv}` публикуется отдельно
-> из внутреннего реестра, без записи в SQLite (§3.4). Реализация и локальные
+> из внутреннего реестра, без записи в SQLite (§3.4). `OwnershipChanged`
+> отражает изменения снимка владения и не входит в журнал M1 (§3.5).
+> Реализация и локальные
 > проверки M1 завершены; независимое ревью M1 закрыто (финальный approve, open
 > findings нет), `[stable]` не ставится. Клиенты M2
 > подписываются на публикуемые сигналы; изолированные сценарии проходят,
@@ -115,7 +117,7 @@ error=<имя из ERRORS.md §2>)` без секретов (§6). Никако�
 | `CredentialChanged` | `{credential_id, change, operation_id}` | да (import/delete/trust применено) |
 | `PolicyChanged` | `{scope, operation_id}` | да (policy применено) |
 | `CapabilitiesChanged` | `{provider_id, declared, implemented, change, available}` (§3.4) | после M1: изменения внутреннего реестра ([MED-16](https://linear.app/medusium/issue/MED-16), PUBLIC_API §5) |
-| `OwnershipChanged` | `{link_name, change, provider_id?}` (§3.5) | целевое для M6: изменение [подтверждённого владельца Ethernet](PUBLIC_API.md#ethernet-ownership) |
+| `OwnershipChanged` | `{link_name, change, provider_id?}` (§3.5) | да — изменение [подтверждённого владельца Ethernet](PUBLIC_API.md#ethernet-ownership) |
 | `Validating` / `PreparingCredentials` / `StartingProvider` / `Connecting` / `ApplyingNetworkPolicy` / `Connected` / `Disconnected` | — | **нет** — не сигналы. `Disconnected` — значение `state`; `cancelled`/`failed` — значения `reason` у `ConnectionStateChanged`. Именованные **фильтры подписки** клиента на `ConnectionStateChanged` (значение `state`/`reason`), публикуются как события никогда (§3.1/§7.3). |
 
 3.1. `state` в `ConnectionStateChanged` — одно из значений §2.1. `reason` —
@@ -165,7 +167,7 @@ payload). Именованные фильтры §3 не сигналы и не 
 
 <a id="ethernet-ownership"></a>
 
-3.5. **Изменение подтверждённого владельца Ethernet** — целевое расширение
+3.5. **Изменение подтверждённого владельца Ethernet** — реализованное расширение
 ([MED-159](https://linear.app/medusium/issue/MED-159), ADR 0008 §6).
 `OwnershipChanged` передаёт один словарь `a{sv}`. Обязательны `link_name`
 и `change` (оба `s`). При `change=verified` обязателен непустой `provider_id`

@@ -57,16 +57,11 @@ const ARPHRD_ETHER: u32 = 1;
 pub const NETWORKMANAGER_PROVIDER_ID: &str = "networkmanager";
 /// Built-in systemd-networkd provider id.
 pub const NETWORKD_PROVIDER_ID: &str = "networkd";
-const NM_PROVIDER_IDENTITY: &str = "builtin:networkmanager";
-const NETD_PROVIDER_IDENTITY: &str = "builtin:networkd";
 
 /// Trusted backend identity used for registry verification. Other providers,
 /// even available ones with `ether` operations, cannot impersonate a backend.
 pub fn builtin_provider_identity(backend: EthernetBackend) -> &'static str {
-    match backend {
-        EthernetBackend::NetworkManager => NM_PROVIDER_IDENTITY,
-        EthernetBackend::Networkd => NETD_PROVIDER_IDENTITY,
-    }
+    backend.builtin_identity()
 }
 
 pub fn builtin_provider_id(backend: EthernetBackend) -> &'static str {

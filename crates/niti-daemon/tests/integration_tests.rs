@@ -1,9 +1,7 @@
 use std::sync::Arc;
 use tempfile::tempdir;
 
-use niti_core::types::{
-    ConnectionState, CredentialId, DisconnectReason, OperationId, Profile, ProfileId,
-};
+use niti_core::types::{ConnectionState, DisconnectReason, OperationId, ProfileId};
 use niti_core::{ApiError, DaemonApi, StateManager};
 
 // Test helper to create a daemon with test state dir
@@ -15,29 +13,9 @@ async fn create_test_daemon() -> (Arc<DaemonApi>, tempfile::TempDir) {
     (api, dir)
 }
 
-fn make_test_profile(id: &str, name: &str) -> Profile {
-    let cert_id = CredentialId::new(format!("sha256:{}", "a".repeat(64))).unwrap();
-    let ca_id = CredentialId::new(format!("sha256:{}", "c".repeat(64))).unwrap();
-    Profile {
-        id: ProfileId::new(id.to_string()).unwrap(),
-        name: name.to_string(),
-        enabled: true,
-        gateway: "vpn.example.com".to_string(),
-        server_id: "vpn.example.com".to_string(),
-        auth: "cert".to_string(),
-        local_id: "user@example.com".to_string(),
-        cert_id: cert_id.clone(),
-        ca_id: ca_id.clone(),
-        eap_id: String::new(),
-        proposals_ike: "aes256-sha256-modp2048".to_string(),
-        proposals_esp: "aes256-sha256".to_string(),
-        mode: "full".to_string(),
-        remote_ts: vec![],
-        dns: vec![],
-        dpd_delay: "30s".to_string(),
-        always_on: false,
-    }
-}
+#[path = "common/profile.rs"]
+mod profile;
+use profile::make_test_profile;
 
 #[tokio::test]
 async fn test_profile_save_and_read() {

@@ -38,6 +38,24 @@ impl EventPublisher {
     pub async fn initialize(&self) -> Result<()> {
         let latest = self.api.latest_event_id().await.map_err(error)?;
         let mut changes = self.api.providers().subscribe().map_err(error)?;
+        let mut ownership = self.api.providers().subscribe_ownership().map_err(error)?;
+        let emitter = Arc::downgrade(&self.emitter);
+        tokio::spawn(async move {
+            while let Some((name, owner)) = ownership.recv().await {
+                let Some(emitter) = emitter.upgrade() else {
+                    break;
+                };
+                let mut change = dictionary([("link_name", text(name))]);
+                let kind = if let Some(id) = owner {
+                    change.insert("provider_id".into(), text(id));
+                    "verified"
+                } else {
+                    "withdrawn"
+                };
+                change.insert("change".into(), text(kind));
+                let _ = ConnectionApi::ownership_changed(&emitter, change).await;
+            }
+        });
         let emitter = Arc::downgrade(&self.emitter);
         tokio::spawn(async move {
             while let Some((id, change)) = changes.recv().await {

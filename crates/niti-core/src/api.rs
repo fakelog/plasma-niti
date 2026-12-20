@@ -13,15 +13,11 @@ use std::sync::Arc;
 /// This is the internal API used by niti-daemon (not the public D-Bus API)
 pub struct DaemonApi {
     state: Arc<StateManager>,
-    providers: ProviderRegistry,
 }
 
 impl DaemonApi {
     pub fn new(state: Arc<StateManager>) -> Self {
-        Self {
-            state,
-            providers: ProviderRegistry::default(),
-        }
+        Self { state }
     }
 
     /// Get reference to StateManager for direct access
@@ -31,7 +27,7 @@ impl DaemonApi {
 
     /// Get reference to ProviderRegistry
     pub fn providers(&self) -> &ProviderRegistry {
-        &self.providers
+        &self.state.providers
     }
 
     /// List all profiles

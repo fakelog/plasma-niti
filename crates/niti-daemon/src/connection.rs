@@ -685,16 +685,23 @@ impl ConnectionApi {
             ("profiles", implemented_profiles_owned),
             ("lifecycle", implemented_lifecycle_owned),
         ]);
-        let providers = self
+        let network = self
             .api
-            .providers()
-            .snapshot()
+            .state()
+            .network_capabilities()
+            .await
             .map_err(|_| error(ApiError::ServiceUnavailable))?;
+        let ownership: HashMap<_, _> = network.ethernet_ownership.into_iter().collect();
 
         Ok(dictionary([
             ("declared", OwnedVariant::try_from(declared).unwrap()),
             ("implemented", OwnedVariant::try_from(implemented).unwrap()),
-            ("providers", providers_dict(providers)?),
+            ("providers", providers_dict(network.providers)?),
+            (
+                "ethernet_ownership",
+                OwnedVariant::try_from(ownership)
+                    .map_err(|_| error(ApiError::ServiceUnavailable))?,
+            ),
             ("vpn_observation", crate::api::boolean(true)),
         ]))
     }
@@ -791,6 +798,12 @@ impl ConnectionApi {
 
     #[zbus(signal)]
     pub async fn capabilities_changed(
+        emitter: &SignalEmitter<'_>,
+        change: Dictionary,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    pub async fn ownership_changed(
         emitter: &SignalEmitter<'_>,
         change: Dictionary,
     ) -> zbus::Result<()>;
