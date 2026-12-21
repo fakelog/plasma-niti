@@ -1033,6 +1033,29 @@ async fn claim_requires_exact_provider_epoch_and_pending_observation_keeps_other
 }
 
 #[tokio::test]
+async fn blocked_policy_wakes_when_a_competing_claim_is_released() {
+    let backend = EthernetBackend::NetworkManager;
+    let (manager, _dir) = manager_with_config(&[config("eth0", "nm", backend)]).await;
+    let owner = verify(&manager, "eth0", "nm", backend, ":1.10", "nm:/Devices/1").await;
+    let first = claim(&manager, &owner, "inflight").await.unwrap();
+    let mut changes = manager.providers.watch_policy("eth0").unwrap();
+    assert_eq!(
+        manager.network_write_candidate("eth0").await,
+        Err(ApiError::Conflict)
+    );
+    assert!(manager.release_network_claim(&first).await.unwrap());
+    assert_eq!(changes.try_recv(), Ok(()));
+    let (candidate, _) = manager.network_write_candidate("eth0").await.unwrap();
+    let competing = claim(&manager, &candidate, "second").await.unwrap();
+    assert_eq!(
+        claim(&manager, &candidate, "policy").await,
+        Err(ApiError::Conflict)
+    );
+    assert!(manager.release_network_claim(&competing).await.unwrap());
+    assert_eq!(changes.try_recv(), Ok(()));
+}
+
+#[tokio::test]
 async fn exclusive_write_fence_survives_sql_deletion_until_guard_drops() {
     let backend = EthernetBackend::NetworkManager;
     let (manager, _dir) = manager_with_config(&[config("eth0", "nm", backend)]).await;

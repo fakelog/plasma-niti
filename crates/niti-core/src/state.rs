@@ -20,6 +20,7 @@ pub use network::{
     ConfiguredInterface, EthernetBackend, InterfaceClaim, InterfaceOwnership,
     NetworkObservationOutcome, NetworkWriteFence, OwnershipState,
 };
+mod policy;
 mod trust;
 pub use trust::{TrustAdmission, TrustOutcome, TrustRequest};
 mod vpn;
@@ -48,7 +49,7 @@ const DEFAULT_STATE_DIR: &str = "/var/lib/niti/state";
 const DEFAULT_DB_NAME: &str = "state.sqlite3";
 
 /// Current schema version
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum WifiRequestError {
@@ -823,6 +824,9 @@ impl StateManager {
         if version < 5 {
             Self::migration_005_ethernet_transfer_decisions(&tx)?;
         }
+        if version < 6 {
+            Self::migration_006_ethernet_policies(&tx)?;
+        }
 
         // Record migration
         tx.execute(
@@ -1126,6 +1130,24 @@ impl StateManager {
                 interface TEXT NOT NULL,
                 committed INTEGER NOT NULL DEFAULT 0 CHECK (committed IN (0, 1)),
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )",
+            [],
+        )
+        .map_err(|_| ApiError::Failed)?;
+        Ok(())
+    }
+
+    /// Migration 006: durable per-interface Ethernet desired policy
+    /// (MED-25). The desired backend is keyed by the interface, not by the
+    /// caller-visible scope. Receipts are stored in `operations` with the
+    /// global `policy` kind; target_id is the interface or an empty tombstone
+    /// after pruning.
+    fn migration_006_ethernet_policies(tx: &Transaction) -> Result<()> {
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS ethernet_policies (
+                interface TEXT PRIMARY KEY,
+                backend TEXT NOT NULL CHECK (backend IN ('networkmanager', 'networkd')),
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             )",
             [],
@@ -3735,6 +3757,7 @@ mod tests {
     use tempfile::tempdir;
 
     mod network_ownership;
+    mod policy;
     mod profile_admission;
     mod trust_journal;
     mod vpn_cancellation;

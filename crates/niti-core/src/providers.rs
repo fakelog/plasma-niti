@@ -82,6 +82,7 @@ pub struct NetworkCapabilities {
 struct RegistryState {
     entries: BTreeMap<String, Entry>,
     owners: BTreeMap<String, String>,
+    policy: BTreeMap<String, mpsc::Sender<()>>,
 }
 
 impl RegistryState {
@@ -144,7 +145,31 @@ impl ProviderRegistry {
         Ok(rx)
     }
 
-    fn notify_owner(&self, interface: &str, owner: Option<String>) {
+    pub(crate) fn watch_policy(&self, interface: &str) -> Result<mpsc::Receiver<()>> {
+        let mut state = self.lock()?;
+        state.policy.retain(|_, tx| !tx.is_closed());
+        if state.policy.contains_key(interface) {
+            return Err(ApiError::Conflict);
+        }
+        let (tx, rx) = mpsc::channel(1);
+        state.policy.insert(interface.to_owned(), tx);
+        Ok(rx)
+    }
+
+    pub(crate) fn policy_wakeup(&self, interface: &str) -> Result<Option<mpsc::Sender<()>>> {
+        Ok(self.lock()?.policy.get(interface).cloned())
+    }
+
+    fn notify_owner(
+        &self,
+        interface: &str,
+        owner: Option<String>,
+        policy: Option<&mpsc::Sender<()>>,
+    ) {
+        if let Some(tx) = policy {
+            // One wakeup covers all changes until the next authoritative snapshot.
+            let _ = tx.try_send(());
+        }
         if let Some(tx) = self.ownership.get() {
             let _ = tx.send((interface.to_owned(), owner));
         }
@@ -153,7 +178,7 @@ impl ProviderRegistry {
     fn revoke_epoch(&self, state: &mut RegistryState, id: &str) {
         state.owners.retain(|name, owner| {
             if owner == id {
-                self.notify_owner(name, None);
+                self.notify_owner(name, None, state.policy.get(name));
             }
             owner != id
         });
@@ -162,12 +187,12 @@ impl ProviderRegistry {
     fn finish_ownership_commit(&self, state: &mut RegistryState, next: BTreeMap<String, String>) {
         for name in state.owners.keys() {
             if !next.contains_key(name) {
-                self.notify_owner(name, None);
+                self.notify_owner(name, None, state.policy.get(name));
             }
         }
         for (name, owner) in &next {
             if state.owners.get(name) != Some(owner) {
-                self.notify_owner(name, Some(owner.clone()));
+                self.notify_owner(name, Some(owner.clone()), state.policy.get(name));
             }
         }
         state.owners = next;

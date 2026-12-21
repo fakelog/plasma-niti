@@ -28,7 +28,9 @@ use zbus::{
 };
 
 mod execution;
+mod policy;
 pub use execution::{EthernetDriver, EthernetWriter, OwnershipWatch, Pair};
+pub use policy::{OwnershipChange, OwnershipPolicy};
 
 pub const NM: &str = "org.freedesktop.NetworkManager";
 const NM_PATH: &str = "/org/freedesktop/NetworkManager";
@@ -695,6 +697,7 @@ pub struct EthernetOwnership {
     config: NetworkProviderConfig,
     policy: std::sync::Arc<tokio::sync::RwLock<()>>,
     recovery: std::sync::Arc<tokio::sync::Notify>,
+    policy_runtime: std::sync::Arc<policy::PolicyRuntime>,
 }
 
 impl EthernetOwnership {
@@ -709,6 +712,7 @@ impl EthernetOwnership {
             config,
             policy: Default::default(),
             recovery: Default::default(),
+            policy_runtime: Default::default(),
         }
     }
 
@@ -724,6 +728,7 @@ impl EthernetOwnership {
             config,
             policy: Default::default(),
             recovery: Default::default(),
+            policy_runtime: Default::default(),
         }
     }
 
@@ -757,6 +762,32 @@ impl EthernetOwnership {
                 backend: row.configured_backend.ok_or(ApiError::Conflict)?,
             });
         }
+        for policy in state.ethernet_policies().await? {
+            if pending
+                .as_ref()
+                .is_some_and(|(_, _, interface, _)| interface == &policy.interface)
+            {
+                continue;
+            }
+            let Some(index) = entries.iter().position(|entry| {
+                entry.interface == policy.interface && entry.backend == policy.backend
+            }) else {
+                continue;
+            };
+            let row = match state.interface_ownership(&policy.interface).await {
+                Ok(row) => row,
+                Err(ApiError::NotFound) => continue,
+                Err(error) => return Err(error),
+            };
+            let Some(previous) = row.configured_backend else {
+                continue;
+            };
+            if previous != entries[index].backend {
+                entries[index].provider_id =
+                    row.configured_provider_id.ok_or(ApiError::Conflict)?;
+                entries[index].backend = previous;
+            }
+        }
         let (rows, mut observe) = self
             .api
             .state()
@@ -776,6 +807,7 @@ impl EthernetOwnership {
                 Err(error) => return Err(error),
             }
         }
+        self.refresh_policy_proposals().await?;
         // Other interfaces are ready, but the quarantined assignment still needs a reload.
         if pending.is_some() {
             return Err(ApiError::Conflict);

@@ -181,6 +181,15 @@ impl InterfaceClaim {
 pub(super) struct NetworkWriteFenceState {
     active: BTreeSet<String>,
     last_write: BTreeMap<String, i64>,
+    waiting_policy: BTreeMap<String, tokio::sync::mpsc::Sender<()>>,
+}
+
+impl NetworkWriteFenceState {
+    fn wake_policy(&mut self, interface: &str) {
+        if let Some(tx) = self.waiting_policy.remove(interface) {
+            let _ = tx.try_send(());
+        }
+    }
 }
 
 /// Exclusive in-flight write ownership for one Ethernet interface. It is
@@ -215,6 +224,7 @@ impl Drop for NetworkWriteFence {
         }
         if let Ok(mut fences) = self.fences.lock() {
             fences.active.remove(self.interface());
+            fences.wake_policy(self.interface());
         }
     }
 }
@@ -651,16 +661,16 @@ impl StateManager {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| ApiError::Failed)?;
-        let stored: Option<(String, i64)> = tx
+        let stored: Option<(String, i64, String)> = tx
             .query_row(
-                "SELECT claim_id, committed FROM network_transfer_decisions WHERE serial = ?",
+                "SELECT claim_id, committed, interface FROM network_transfer_decisions WHERE serial = ?",
                 params![serial],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(|_| ApiError::Failed)?;
-        match stored {
-            Some((claim_id, stored_committed)) => {
+        let interface = match stored {
+            Some((claim_id, stored_committed, interface)) => {
                 if claim_id != token || (stored_committed != 0) != committed {
                     return Err(ApiError::Conflict);
                 }
@@ -675,10 +685,13 @@ impl StateManager {
                 if changed != 1 {
                     return Err(ApiError::Conflict);
                 }
+                interface
             }
             None => return Err(ApiError::Conflict),
-        }
-        tx.commit().map_err(|_| ApiError::Failed)
+        };
+        tx.commit().map_err(|_| ApiError::Failed)?;
+        self.wake_policy(&interface);
+        Ok(())
     }
 
     /// Atomically record a successful ownership transfer under the exact live
@@ -1442,11 +1455,7 @@ impl StateManager {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| ApiError::Failed)?;
-        if self.has_active_write_fence(interface)?
-            || pending_transfer_blocks_interface(&tx, interface)?
-        {
-            return Err(ApiError::Conflict);
-        }
+        self.require_idle_interface(&tx, interface)?;
         require_verified_owner(
             &tx,
             interface,
@@ -1537,7 +1546,33 @@ impl StateManager {
             )
             .map_err(|_| ApiError::Failed)?;
         tx.commit().map_err(|_| ApiError::Failed)?;
+        self.wake_policy(&claim.interface);
         Ok(changed == 1)
+    }
+
+    fn wake_policy(&self, interface: &str) {
+        if let Ok(mut fences) = self.network_write_fences.lock() {
+            fences.wake_policy(interface);
+        }
+    }
+
+    pub(super) fn require_idle_interface(&self, conn: &Connection, interface: &str) -> Result<()> {
+        let wake = self.providers.policy_wakeup(interface)?;
+        let mut fences = self
+            .network_write_fences
+            .lock()
+            .map_err(|_| ApiError::ServiceUnavailable)?;
+        if fences.active.contains(interface)
+            || has_execution_claim(conn, interface)?
+            || pending_transfer_blocks_interface(conn, interface)?
+        {
+            // Register under both locks so release cannot race the busy check.
+            if let Some(tx) = wake {
+                fences.waiting_policy.insert(interface.to_owned(), tx);
+            }
+            return Err(ApiError::Conflict);
+        }
+        Ok(())
     }
 
     pub(crate) async fn network_write_candidate(
@@ -1549,11 +1584,8 @@ impl StateManager {
         }
         let conn = self.conn.lock().await;
         let row = load_ownership(&conn, interface)?.ok_or(ApiError::NotFound)?;
-        if self.has_active_write_fence(interface)?
-            || has_execution_claim(&conn, interface)?
-            || pending_transfer_blocks_interface(&conn, interface)?
-            || !confirmed(&conn, &row)?
-        {
+        self.require_idle_interface(&conn, interface)?;
+        if !confirmed(&conn, &row)? {
             return Err(ApiError::Conflict);
         }
         Ok((row, self.last_network_write(interface)?))
