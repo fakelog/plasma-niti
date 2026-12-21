@@ -802,3 +802,79 @@ async fn policy_change_and_transfer_events_are_independent() {
         serde_json::json!({"provider": "networkd"})
     );
 }
+
+#[tokio::test]
+async fn set_policy_conflict_detail_echoes_explicit_running_token_and_hides_foreign_or_finished_ids() {
+    let fixture = Fixture::pair().await;
+    fixture.register_routes();
+    fixture.ownership.reload_config().await.unwrap();
+    fixture
+        .register_with_ethernet(Arc::new(private_bus::NoAgent), Authorizer::mock(true))
+        .await;
+    let (_client, _connection, policy) = api(&fixture).await;
+
+    let finished = "finished-policy";
+    let reply = set_policy(
+        &policy,
+        "ethernet:eth1",
+        "{\"provider\":\"networkd\"}",
+        finished,
+    )
+    .await
+    .unwrap();
+    assert_eq!(operation_id(reply), finished);
+
+    let running = "running-policy-owner";
+    fixture
+        .api
+        .state()
+        .start_wifi_connect(
+            "eth0",
+            "CafeNetwork",
+            &niti_core::OperationId::from_string(running.to_owned()),
+        )
+        .await
+        .unwrap();
+
+    let detail = expect_error(
+        set_policy(
+            &policy,
+            "ethernet:eth0",
+            "{\"provider\":\"networkmanager\"}",
+            running,
+        )
+        .await,
+        "org.niti.error.Conflict",
+    );
+    assert_eq!(detail, running);
+
+    let detail = expect_error(
+        set_policy(
+            &policy,
+            "ethernet:eth0",
+            "{\"provider\":\"networkmanager\"}",
+            "nonmatching-policy",
+        )
+        .await,
+        "org.niti.error.Conflict",
+    );
+    assert!(
+        !detail.contains(running),
+        "fresh token conflict must not reveal foreign operation id: {detail:?}"
+    );
+
+    let detail = expect_error(
+        set_policy(
+            &policy,
+            "ethernet:eth1",
+            "{\"provider\":\"networkmanager\"}",
+            finished,
+        )
+        .await,
+        "org.niti.error.Conflict",
+    );
+    assert!(
+        !detail.contains(finished),
+        "finished token conflict must not reveal operation id: {detail:?}"
+    );
+}

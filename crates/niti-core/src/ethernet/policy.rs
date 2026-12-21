@@ -1,5 +1,5 @@
 use super::*;
-use crate::OperationId;
+use crate::{OperationId, PolicySetError, PolicySetResult};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard, Weak},
@@ -249,10 +249,25 @@ impl EthernetOwnership {
         target: EthernetBackend,
         id: &OperationId,
     ) -> Result<(), ApiError> {
+        self.set_policy_checked(interface, target, id, true)
+            .await
+            .map_err(|failure| match failure {
+                PolicySetError::Conflict(_) => ApiError::Conflict,
+                PolicySetError::Api(error) => error,
+            })
+    }
+
+    pub async fn set_policy_checked(
+        &self,
+        interface: &str,
+        target: EthernetBackend,
+        id: &OperationId,
+        caller_token: bool,
+    ) -> PolicySetResult<()> {
         let changed = self
             .api
             .state()
-            .set_ethernet_policy(interface, target, id, &self.config)
+            .set_ethernet_policy_checked(interface, target, id, &self.config, caller_token)
             .await?;
         if changed {
             let _read = self.policy.read().await;

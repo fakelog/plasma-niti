@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
-use niti_core::{ApiError, DaemonApi, EthernetBackend};
+use niti_core::{ApiError, DaemonApi, EthernetBackend, PolicySetError};
 use serde::Deserialize;
 use zbus::{interface, message::Header};
 
 use crate::{
     api::{operation_result, parse_operation_id, Dictionary},
-    authorization::{error, Authorizer, NitiResult as Result},
+    authorization::{error, Authorizer, NitiError, NitiResult as Result},
     events::EventPublisher,
     network::EthernetOwnership,
 };
@@ -40,6 +40,16 @@ fn parse_policy(policy: &str) -> Result<EthernetBackend> {
 
 fn canonical_policy(backend: EthernetBackend) -> String {
     format!("{{\"provider\":\"{}\"}}", backend.as_str())
+}
+
+fn policy_error(failure: PolicySetError) -> NitiError {
+    match failure {
+        PolicySetError::Conflict(Some(operation)) => {
+            NitiError::Conflict(operation.as_str().to_owned())
+        }
+        PolicySetError::Conflict(None) => error(ApiError::Conflict),
+        PolicySetError::Api(failure) => error(failure),
+    }
 }
 
 #[derive(Clone)]
@@ -81,11 +91,12 @@ impl PolicyApi {
             };
             let interface = parse_scope(scope)?;
             let target = parse_policy(policy)?;
+            let caller_token = !operation_id.is_empty();
             let operation = parse_operation_id(operation_id).unwrap_or_default();
             ownership
-                .set_policy(interface, target, &operation)
+                .set_policy_checked(interface, target, &operation, caller_token)
                 .await
-                .map_err(error)?;
+                .map_err(policy_error)?;
             let _ = self.publisher.publish_new().await;
             operation_result(&operation).map_err(error)
         }

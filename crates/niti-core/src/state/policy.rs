@@ -65,8 +65,24 @@ impl StateManager {
         id: &OperationId,
         config: &crate::ethernet::NetworkProviderConfig,
     ) -> Result<bool> {
+        self.set_ethernet_policy_checked(interface, target, id, config, true)
+            .await
+            .map_err(|failure| match failure {
+                PolicySetError::Conflict(_) => ApiError::Conflict,
+                PolicySetError::Api(error) => error,
+            })
+    }
+
+    pub async fn set_ethernet_policy_checked(
+        &self,
+        interface: &str,
+        target: EthernetBackend,
+        id: &OperationId,
+        config: &crate::ethernet::NetworkProviderConfig,
+        caller_token: bool,
+    ) -> PolicySetResult<bool> {
         if !valid_interface_name(interface) {
-            return Err(ApiError::InvalidArg);
+            return Err(ApiError::InvalidArg.into());
         }
         let payload = policy_payload(target)?;
         let mut conn = self.conn.lock().await;
@@ -75,7 +91,7 @@ impl StateManager {
             .map_err(|_| ApiError::Failed)?;
 
         if Self::operation_is_pruned(&tx, id)? {
-            return Err(ApiError::Conflict);
+            return Err(PolicySetError::Conflict(None));
         }
         let existing: Option<(String, String, String, String, String)> = tx
             .query_row(
@@ -104,20 +120,23 @@ impl StateManager {
                 tx.commit().map_err(|_| ApiError::Failed)?;
                 return Ok(false);
             }
-            return Err(ApiError::Conflict);
+            let live = status == "running";
+            return Err(PolicySetError::Conflict(
+                (caller_token && live).then(|| id.clone()),
+            ));
         }
 
         let desired = match config.desired(interface) {
             Ok(desired) => desired,
-            Err(ApiError::InvalidArg) => return Err(ApiError::Conflict),
-            Err(error) => return Err(error),
+            Err(ApiError::InvalidArg) => return Err(PolicySetError::Conflict(None)),
+            Err(error) => return Err(PolicySetError::Api(error)),
         };
         if desired != target {
-            return Err(ApiError::Conflict);
+            return Err(PolicySetError::Conflict(None));
         }
         self.require_idle_interface(&tx, interface)?;
         if Self::running_link_operation(&tx, interface)?.is_some() {
-            return Err(ApiError::Conflict);
+            return Err(PolicySetError::Conflict(None));
         }
 
         let current: Option<String> = tx
@@ -141,7 +160,7 @@ impl StateManager {
                 )
                 .map_err(|_| ApiError::Failed)?;
             if written != 1 {
-                return Err(ApiError::Failed);
+                return Err(ApiError::Failed.into());
             }
         }
         tx.execute(

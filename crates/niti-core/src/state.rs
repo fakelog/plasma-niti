@@ -79,6 +79,23 @@ impl From<ApiError> for WifiRequestError {
 pub type WifiResult<T> = std::result::Result<T, WifiRequestError>;
 
 #[derive(Debug, PartialEq, Eq)]
+pub enum PolicySetError {
+    Conflict(Option<OperationId>),
+    Api(ApiError),
+}
+
+impl From<ApiError> for PolicySetError {
+    fn from(error: ApiError) -> Self {
+        match error {
+            ApiError::Conflict => Self::Conflict(None),
+            error => Self::Api(error),
+        }
+    }
+}
+
+pub type PolicySetResult<T> = std::result::Result<T, PolicySetError>;
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum WifiDisconnect {
     Replay(OperationId),
     Noop(OperationId),
