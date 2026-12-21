@@ -2,7 +2,7 @@
 
 Статус: **Целевое** — раскрывает «Versioned Provider API» из
 [`TARGET.md`](TARGET.md) (разделы 1, 5) и принятое решение
-[ADR 0003](../adr/0003-versioned-provider-contracts.md) (владелец — другой
+[ADR 0003](https://linear.app/medusium/document/adr-0003-versionirovannye-kontrakty-provajderov-9469931a774f) (владелец — другой
 писатель; ссылка, без копирования содержания). Контракты здесь описаны как
 **целевая форма**; реализована внутренняя граница реестра (§7.1), но не
 сами движки. Текущий одноразовый
@@ -84,7 +84,7 @@ system) реализует единый версионированный кон�
 Каталог сетевых провайдеров приведён в [TARGET.md](TARGET.md) §6.
 В M2 `Snapshot.owner` проверяет текущего владельца для каждого интерфейса
 ([CURRENT.md](CURRENT.md) §4). Этот выбор не регистрирует адаптер в реестре §7.1.
-Для критерия 6 M2 [ADR 0012](../adr/0012-association-dhcpv4-evidence.md)
+Для критерия 6 M2 [ADR 0012](https://linear.app/medusium/document/adr-0012-proishozhdenie-arendy-dhcpv4-podtverzhdayut-vladelcy-390e822655b2)
 определяет, кто подтверждает происхождение аренды. Конкретный
 [контракт iwd и networkd](../api/ASSOCIATION_DHCPV4.md) предложен, не реализован.
 
@@ -98,11 +98,11 @@ system) реализует единый версионированный кон�
 идентичности профиля, не подтверждение владения интерфейсом или подключения.
 Ссылка Secret Service по одному SSID не даёт разрешения на выдачу PSK.
 
-Для машинного Wi-Fi [ADR 0014](../adr/0014-machine-wifi-executor.md)
+Для машинного Wi-Fi [ADR 0014](https://linear.app/medusium/document/adr-0014-vydelennyj-ispolnitel-mashinnogo-wi-fi-dlya-networkmanager-88adfdb39267)
 требует отдельного исполнителя и только `psk-flags=2` (`NOT_SAVED`).
-Для будущего подключения после 1.0 по [ADR 0017](../adr/0017-machine-wifi-post-1.md)
+Для будущего подключения после 1.0 по [ADR 0017](https://linear.app/medusium/document/adr-0017-mashinnyj-wi-fi-psk-cherez-sistemnyj-broker-posle-10-cb8a5bbf29fa)
 сохраняется требование самостоятельного профиля из
-[ADR 0015](../adr/0015-standalone-machine-wifi.md); зависимые активации
+[ADR 0015](https://linear.app/medusium/document/adr-0015-tolko-samostoyatelnye-profili-mashinnogo-wi-fi-v-niti-10-fc34c4ceb405); зависимые активации
 отклоняются брокером с `UnsupportedProfile`, без изменения профиля.
 Это не разрешает подключение без системного допуска и не меняет
 пользовательскую проверку `psk-flags=1`.
@@ -240,7 +240,7 @@ capabilities формируют UI.
 
 ### 3.1. Управление готовой конфигурацией VPN
 
-По [ADR 0018](../adr/0018-vpn-engine-control.md) клиент выбирает разрешённую
+По [ADR 0018](https://linear.app/medusium/document/adr-0018-upravlenie-vpn-otdelno-ot-polnomochij-na-klyuch-1bc1b43fb532) клиент выбирает разрешённую
 ссылку. Привилегированный адаптер проверяет её и собеседника защищённого
 UNIX-сокета. Для наблюдения по VICI 6.0.5 достаточно `version`, `list-conns`
 и `list-sas` с подтверждением подписок `list-conn` и `list-sa`. На соединение
@@ -297,13 +297,13 @@ ID SA и результаты не сохраняются, не дают пра�
 регистрируют возможность подключения в реестре.
 
 Этот сокет не используется для управления. Условия допуска выделенного
-экземпляра определяет [ADR 0019](../adr/0019-vpn-dedicated-strongswan-vici.md).
+экземпляра определяет [ADR 0019](https://linear.app/medusium/document/adr-0019-setevoe-prostranstvo-imyon-na-tunnel-so-shtatnym-charon-3c8b615795ba).
 Целевые внутренние проверки до запуска, после остановки и при восстановлении
-описаны в [ADR 0020](../adr/0020-vpn-rollback-verification.md). Они не входят в `ObserveVpn`.
+описаны в [ADR 0020](https://linear.app/medusium/document/adr-0020-nezavisimaya-proverka-otkata-vydelennogo-vpn-kontura-e2a2247936fe). Они не входят в `ObserveVpn`.
 
 ### 3.2. Машинный IKEv2 с индивидуальной авторизацией внешнего ключа (после 1.0)
 
-По [ADR 0016](../adr/0016-vpn-native-key-provider.md) VICI служит для
+По [ADR 0016](https://linear.app/medusium/document/adr-0016-sfera-i-shtatnyj-dostup-vpn-dvizhka-k-vneshnemu-klyuchu-4cc3bde13254) VICI служит для
 управления VPN. Для подписи движок обращается через штатный модуль к
 внешнему провайдеру. В [MED-54](https://linear.app/medusium/issue/MED-54)
 подлежит проверке strongSwan с PKCS#11. Заявлять возможность можно только
@@ -336,7 +336,7 @@ ID SA и результаты не сохраняются, не дают пра�
 
 Sfera подключает провайдеры для каталога и операций брокера.
 [API Sfera](../api/SFERA.md#целевая-интеграция-с-niti) сохраняет правила
-[ADR 0010](../adr/0010-sfera-credential-service.md). Доступ движка в §3.1
+[ADR 0010](https://linear.app/medusium/document/adr-0010-sfera-vladeet-servisom-sertifikatov-i-klyuchej-3f24c3b8e804). Доступ движка в §3.1
 требует отдельного разрешения провайдера. Операции `MachineKeys1` из M4
 этого права не дают.
 
@@ -414,7 +414,7 @@ Ethernet (§7.2). Загрузчика внешних манифестов и п
 4. Удаление исключает запись целиком. Удаление и обновление неизвестного
    идентификатора отклоняются. Регистрация, потеря готовности и удаление
    сами по себе не передают управление интерфейсом другому провайдеру
-   ([ADR 0008](../adr/0008-exclusive-interface-ownership.md)).
+   ([ADR 0008](https://linear.app/medusium/document/adr-0008-isklyuchitelnoe-vladenie-interfejsom-6d2e8d775730)).
 
 Изменение фиксируется атомарно. Некорректный запрос не оставляет частичного
 результата. Перестановка элементов множества не меняет снимок. Клиентская
@@ -547,7 +547,7 @@ Ethernet (§7.2). Загрузчика внешних манифестов и п
 вызова `org.niti.SystemAgent1.StageEthernetTransfer(tsssssss) → s`.
 Агент принимает номер и токен, имя интерфейса, исходный бэкенд, уникальные
 имена служб и идентификаторы линков обеих сторон. Он сам повторяет
-наблюдение и проверяет [условия ADR 0023](../adr/0023-ethernet-ownership-transactions.md).
+наблюдение и проверяет [условия ADR 0023](https://linear.app/medusium/document/adr-0023-tranzakcionnaya-peredacha-podgotovlennogo-ethernet-3b3d09cd912e).
 Пути к файлам, настройки профиля или произвольные команды не передаются.
 Захват допускается только после подтверждения, что оба объекта не управляют
 интерфейсом. Для допуска нужен административно выключенный линк без адресов,
@@ -559,7 +559,7 @@ Ethernet (§7.2). Загрузчика внешних манифестов и п
 
 Для новой передачи обязателен доверенный каталог `/run/systemd/network`,
 подготовленный до запуска networkd. При его отсутствии агент отклоняет
-запрос до освобождения источника ([ADR 0025](../adr/0025-networkd-runtime-directory.md)).
+запрос до освобождения источника ([ADR 0025](https://linear.app/medusium/document/adr-0025-katalog-vremennyh-pravil-networkd-do-nachala-peredachi-a9d876d298df)).
 Явное участие задаёт файл `/etc/niti/providers.d/ownership/<интерфейс>`
 с постоянным MAC (12 строчных hex-цифр и LF). Для этого MAC агент сверяет
 `10-niti-<mac>.network` и `20-niti-<mac>-unmanaged.network` в `/etc/systemd/network/`
@@ -570,7 +570,7 @@ Ethernet (§7.2). Загрузчика внешних манифестов и п
 первое совпадение. Установка пакета эти файлы не создаёт.
 Подтверждение ядра не гарантирует, что networkd уже увидел имя. При
 запаздывании только селектора агент применяет загруженные правила на
-одном линке и проверяет результат по [ADR 0024](../adr/0024-networkd-selector-confirmation.md).
+одном линке и проверяет результат по [ADR 0024](https://linear.app/medusium/document/adr-0024-podtverzhdenie-selektora-networkd-pri-peredache-ethernet-3fc5926d4d47).
 Новое назначение и проверенный владелец фиксируются вместе после повторного
 наблюдения. При сбое сначала восстанавливается затронутая цель, затем источник;
 снимки сверяются повторно. Демон не переписывает политику администратора.
@@ -597,11 +597,11 @@ Ethernet (§7.2). Загрузчика внешних манифестов и п
 - [`CURRENT.md#transition`](CURRENT.md#transition) — как текущий helper/backend становятся
   провайдерами этой формы (переход, не целевое описание).
 - Принятые ADR:
-  [0003](../adr/0003-versioned-provider-contracts.md),
-  [0002](../adr/0002-dbus-versioned-api-and-events.md),
-  [0007](../adr/0007-metadata-storage-and-filesystem-layout.md)
-  (layout манифестов и баз версионирования), [0008](../adr/0008-exclusive-interface-ownership.md)
-  (один владелец интерфейса), [0019](../adr/0019-vpn-dedicated-strongswan-vici.md)
+  [0003](https://linear.app/medusium/document/adr-0003-versionirovannye-kontrakty-provajderov-9469931a774f),
+  [0002](https://linear.app/medusium/document/adr-0002-d-bus-versionirovannyj-api-i-sobytiya-ebce395522f9),
+  [0007](https://linear.app/medusium/document/adr-0007-hranilishe-metadannyh-i-fajlovaya-sistema-2902bfaa204e)
+  (layout манифестов и баз версионирования), [0008](https://linear.app/medusium/document/adr-0008-isklyuchitelnoe-vladenie-interfejsom-6d2e8d775730)
+  (один владелец интерфейса), [0019](https://linear.app/medusium/document/adr-0019-setevoe-prostranstvo-imyon-na-tunnel-so-shtatnym-charon-3c8b615795ba)
   (изоляция экземпляров strongSwan).
 
 ## 9. Чего нет (защита от «planned as implemented»)

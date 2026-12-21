@@ -12,10 +12,10 @@
 
 ## 0. Ссылки (не дублируются)
 
-- Версионирование и стабильность (в т.ч. ошибок): **ADR 0002** [`../adr/0002-dbus-versioned-api-and-events.md`](../adr/0002-dbus-versioned-api-and-events.md).
-- Контракты провайдеров версионированы так же, как публичная поверхность (ошибки не знают имён движка, изоляция): **ADR 0003** [`../adr/0003-versioned-provider-contracts.md`](../adr/0003-versioned-provider-contracts.md).
-- Разделение credentials/секретов; запрет секретов в ошибках/журналах: **ADR 0005** [`../adr/0005-credential-and-secret-separation.md`](../adr/0005-credential-and-secret-separation.md).
-- Разделение привилегий, polkit на границе API: **ADR 0004** [`../adr/0004-privilege-separation.md`](../adr/0004-privilege-separation.md).
+- Версионирование и стабильность (в т.ч. ошибок): [ADR 0002](https://linear.app/medusium/document/adr-0002-d-bus-versionirovannyj-api-i-sobytiya-ebce395522f9).
+- Контракты провайдеров версионированы так же, как публичная поверхность (ошибки не знают имён движка, изоляция): [ADR 0003](https://linear.app/medusium/document/adr-0003-versionirovannye-kontrakty-provajderov-9469931a774f).
+- Разделение credentials/секретов; запрет секретов в ошибках/журналах: [ADR 0005](https://linear.app/medusium/document/adr-0005-razdelenie-uchyotnyh-dannyh-i-sekretov-9d37850c6000).
+- Разделение привилегий, polkit на границе API: [ADR 0004](https://linear.app/medusium/document/adr-0004-razdelenie-privilegij-7da879145b95).
 - Действующие коды текущей реализации — единственный источник маппинга: [`../../helper/PROTOCOL.md`](../../helper/PROTOCOL.md), [CURRENT.md](CURRENT.md) §1.3.
 - Целевые события, несущие ошибку: единственный сигнал `ConnectionStateChanged` с `reason=failed` и полем `error` (имя §2), не отдельный сигнал (EVENTS.md §3).
 

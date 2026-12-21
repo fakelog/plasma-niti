@@ -177,7 +177,7 @@ polkit на каждой чувствительной операции гран�
 
 ## 5. Внутренняя граница машинных секретов
 
-Внутренний контракт, не публичный метод `Secret`. По [ADR 0017](../adr/0017-machine-wifi-post-1.md)
+Внутренний контракт, не публичный метод `Secret`. По [ADR 0017](https://linear.app/medusium/document/adr-0017-mashinnyj-wi-fi-psk-cherez-sistemnyj-broker-posle-10-cb8a5bbf29fa)
 `niti-machine-secret` через `Broker::register` публикует только `MachineSecret1.Apply`.
 Нет загрузки привязок Wi-Fi или объекта `/org/niti/MachineWifi1`. Прямой вызов
 `Prepare` по этому пути на приватной шине даёт `org.freedesktop.DBus.Error.UnknownObject`,
@@ -221,7 +221,7 @@ NetworkManager); выбор по операции отсутствует. Это
 Весь §5.1 описывает библиотеку, а не способ подключения в 1.0. Реальный
 потребитель машинного PSK отложен в [MED-126](https://linear.app/medusium/issue/MED-126).
 
-Если библиотека выявляет неподдерживаемую топологию по [ADR 0015](../adr/0015-standalone-machine-wifi.md),
+Если библиотека выявляет неподдерживаемую топологию по [ADR 0015](https://linear.app/medusium/document/adr-0015-tolko-samostoyatelnye-profili-mashinnogo-wi-fi-v-niti-10-fc34c4ceb405),
 `Prepare` возвращает `org.niti.MachineWifi1.Error.UnsupportedProfile` без слота,
 а `Apply` — `org.niti.MachineSecret1.Error.UnsupportedProfile` с расходованием
 слота. Отзыв по сигналу изменения профиля по-прежнему даёт `Denied`.

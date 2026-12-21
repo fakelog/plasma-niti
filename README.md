@@ -52,7 +52,7 @@ See [Current architecture](docs/architecture/CURRENT.md), [Target architecture](
 The normative documentation index is [docs/README.md](docs/README.md). It covers:
 
 - [Architecture](docs/README.md#разделы), components, provider contracts, data flows and trust boundaries;
-- [Architecture Decision Records](docs/adr/README.md);
+- [Реестр архитектурных решений Niti и Sfera в Linear](https://linear.app/medusium/document/reestr-adr-niti-i-sfera-6b2bcbbbda70);
 - [Security model, authorization, keys and secrets](docs/security/THREAT_MODEL.md);
 - [Milestones, acceptance criteria and migration in Linear](docs/README.md#linear);
 - [Current internal and target public APIs](docs/api/README.md);

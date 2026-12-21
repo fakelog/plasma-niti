@@ -11,9 +11,8 @@
   конструкция — не «выполнение» целевого требования, а зафиксированное
   отклонение от него с известным сроком жизни.
 - **Целевое (ТРЕБОВАНИЕ)** — принятое направление из
-  [целевой архитектуры](../architecture/TARGET.md), ADR 0004
-  ([`adr/0004-privilege-separation.md`](../adr/0004-privilege-separation.md)) и
-  ADR 0005 ([`adr/0005-credential-and-secret-separation.md`](../adr/0005-credential-and-secret-separation.md)).
+  [целевой архитектуры](../architecture/TARGET.md), [ADR 0004](https://linear.app/medusium/document/adr-0004-razdelenie-privilegij-7da879145b95) и
+  [ADR 0005](https://linear.app/medusium/document/adr-0005-razdelenie-uchyotnyh-dannyh-i-sekretov-9d37850c6000).
   Требует реализации по roadmap; наличие в этом документе не является отчётом
   о выполнении.
 
@@ -45,7 +44,7 @@
 пользователя (`systemd credentials`, защищённое системное хранилище),
 разрешения на использование ключей через брокер Sfera и отдельные
 разрешения внешнего провайдера для машинного IKEv2 по
-[ADR 0016](../adr/0016-vpn-native-key-provider.md).
+[ADR 0016](https://linear.app/medusium/document/adr-0016-sfera-i-shtatnyj-dostup-vpn-dvizhka-k-vneshnemu-klyuchu-4cc3bde13254).
 
 ## 2. Акторы и границы доверия
 
@@ -122,7 +121,7 @@ graph LR
 могут привести к управлению чужим туннелем. При недоказанном владении
 запрещены изменяющие команды; таймаут не означает отмену.
 
-**Проверка отката (цель, [ADR 0020](../adr/0020-vpn-rollback-verification.md)).**
+**Проверка отката (цель, [ADR 0020](https://linear.app/medusium/document/adr-0020-nezavisimaya-proverka-otkata-vydelennogo-vpn-kontura-e2a2247936fe)).**
 Замена netns, повтор старого подтверждения, переданный другому процессу
 сокет и смена маршрута между проверками могут скрыть незавершённую работу
 или утечку трафика. Проверка привязана к поколению контура, запуску и фазе.

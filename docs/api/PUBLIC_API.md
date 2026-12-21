@@ -14,11 +14,11 @@
 
 ## 0. Нормативные ссылки (не дублируются)
 
-- Версионирование, равноправие клиентов, «событие — факт изменения, состояние — запрос к State Manager», полиси polkit на границе: **ADR 0002** [`../adr/0002-dbus-versioned-api-and-events.md`](../adr/0002-dbus-versioned-api-and-events.md).
-- Версионированные контракты провайдеров, lifecycle, capabilities, «объявлено vs реализовано», изоляция: **ADR 0003** [`../adr/0003-versioned-provider-contracts.md`](../adr/0003-versioned-provider-contracts.md).
-- Разделение credentials/секретов; путь секрета не смешивается с публичным API; события не переносят секреты: **ADR 0005** [`../adr/0005-credential-and-secret-separation.md`](../adr/0005-credential-and-secret-separation.md).
-- Разделение привилегий, polkit на каждой чувствительной операции, Credential Broker: **ADR 0004** [`../adr/0004-privilege-separation.md`](../adr/0004-privilege-separation.md).
-- Исключительное владение интерфейсом и данными: **ADR 0008** [`../adr/0008-exclusive-interface-ownership.md`](../adr/0008-exclusive-interface-ownership.md).
+- Версионирование, равноправие клиентов, «событие — факт изменения, состояние — запрос к State Manager», полиси polkit на границе: [ADR 0002](https://linear.app/medusium/document/adr-0002-d-bus-versionirovannyj-api-i-sobytiya-ebce395522f9).
+- Версионированные контракты провайдеров, lifecycle, capabilities, «объявлено vs реализовано», изоляция: [ADR 0003](https://linear.app/medusium/document/adr-0003-versionirovannye-kontrakty-provajderov-9469931a774f).
+- Разделение credentials/секретов; путь секрета не смешивается с публичным API; события не переносят секреты: [ADR 0005](https://linear.app/medusium/document/adr-0005-razdelenie-uchyotnyh-dannyh-i-sekretov-9d37850c6000).
+- Разделение привилегий, polkit на каждой чувствительной операции, Credential Broker: [ADR 0004](https://linear.app/medusium/document/adr-0004-razdelenie-privilegij-7da879145b95).
+- Исключительное владение интерфейсом и данными: [ADR 0008](https://linear.app/medusium/document/adr-0008-isklyuchitelnoe-vladenie-interfejsom-6d2e8d775730).
 - Действующий протокол текущей реализации — единственный источник его схем: [`../../helper/PROTOCOL.md`](../../helper/PROTOCOL.md).
 - Полная карта подсистем и провайдеров: [`../architecture/TARGET.md`](../architecture/TARGET.md).
 - Связь этапов с приёмкой: [Linear](../README.md#linear).
@@ -208,7 +208,7 @@ VPN-профилем, не подбирает его из чужих событ�
 Unix, `level` и `message` — только разрешённые значения по состоянию и
 типизированной причине, без исходного текста провайдера.
 Замена проверяется без расширения полномочий **до** снятия старого маршрута
-и его polkit-действия [после 1.0](../adr/0022-vpn-dedicated-strongswan-management-post-1.0.md).
+и его polkit-действия [после 1.0](https://linear.app/medusium/document/adr-0022-upravlenie-vydelennym-strongswan-posle-10-177afef84342).
 Квалификация релиза — M10. Привязка к UID и уникальному имени отправителя
 не восстанавливается после перезапуска демона. При смене владельца службы
 клиент отбрасывает подтверждённые идентификаторы операций.
@@ -254,7 +254,7 @@ polkit `org.niti.v1.profile.observe` для отправителя и допус
 `org.freedesktop.DBus.Error.UnknownMethod`.
 
 **Управляемые якоря Niti (M3; запись целевая).** Граница провайдера определена в
-[ADR 0009](../adr/0009-system-trust-store-provider.md). `ListManagedTrustCandidates()`
+[ADR 0009](https://linear.app/medusium/document/adr-0009-provajder-sistemnogo-hranilisha-doveriya-eb16c0c1e2d0). `ListManagedTrustCandidates()`
 возвращает отдельный от `ListTrustAnchors()` снимок. У каждой строки есть
 `credential_id: s` (§3.2, строчные hex), `subject: s`, `issuer: s`,
 `source_available: b` и `managed_anchor: b`. `source_available` означает,
@@ -358,7 +358,7 @@ CA и направления может запросить восстановл�
 чтения. В поставке `niti-trust-store` поддерживает только
 `ListManagedTrustCandidates`, `IsReady` и `GetTrustOutcome` ([MED-7](https://linear.app/medusium/issue/MED-7)).
 `ApplyTrust` и `ResolveTrust` доступны только в фикстуре. По
-[ADR 0013](../adr/0013-one-shot-trust-writer.md) эта фикстура проверяет
+[ADR 0013](https://linear.app/medusium/document/adr-0013-razovoe-povyshenie-prav-dlya-zapisi-sistemnogo-doveriya-4465e76500ae) эта фикстура проверяет
 координацию и восстановление, а не транспорт разового повышения прав.
 Новые методы не входят в публичный `org.niti.v1`. До вывода переходного
 писателя новый не включается (ADR 0009, пп. 5, 8). Перед каждым обращением
@@ -617,10 +617,10 @@ lifecycle, которые провайдер реально реализует (
 
 5.6. **Машинный IKEv2 с индивидуальным разрешением внешнего ключа ([после 1.0](https://linear.app/medusium/issue/MED-54)).**
 В 1.0 новый адаптер VICI предоставляет только наблюдение (§5.7).
-Управление выделенным strongSwan [после выпуска](../adr/0022-vpn-dedicated-strongswan-management-post-1.0.md)
-само по себе не предоставляет доступ к внешнему ключу по [ADR 0018](../adr/0018-vpn-engine-control.md);
+Управление выделенным strongSwan [после выпуска](https://linear.app/medusium/document/adr-0022-upravlenie-vydelennym-strongswan-posle-10-177afef84342)
+само по себе не предоставляет доступ к внешнему ключу по [ADR 0018](https://linear.app/medusium/document/adr-0018-upravlenie-vpn-otdelno-ot-polnomochij-na-klyuch-1bc1b43fb532);
 клиент не передаёт ни параметры VICI, ни данные доступа движка.
-По [ADR 0016](../adr/0016-vpn-native-key-provider.md) возможность относится
+По [ADR 0016](https://linear.app/medusium/document/adr-0016-sfera-i-shtatnyj-dostup-vpn-dvizhka-k-vneshnemu-klyuchu-4cc3bde13254) возможность относится
 к проверенной связке VPN-движка, его штатного модуля и провайдера ключа.
 Она не выводится из наличия VICI, каталога или поддержки `MachineKeys1`.
 Без подтверждённых изоляции, отзыва и аудита связка недоступна. До реализации
@@ -725,7 +725,7 @@ KCM запрашивает снимок только по явному дейс�
 не об успехе вызова. После [ошибки](ERRORS.md#ethernet-reconfigure) клиент
 заново читает снимок, не повторяет запрос автоматически. Маршрут `transfer`
 для `ether` у обеих сторон означает поддержку протокола, не готовность линка.
-Он не подразумевает `connect` и `disconnect`. [ADR 0023](../adr/0023-ethernet-ownership-transactions.md)
+Он не подразумевает `connect` и `disconnect`. [ADR 0023](https://linear.app/medusium/document/adr-0023-tranzakcionnaya-peredacha-podgotovlennogo-ethernet-3b3d09cd912e)
 ограничивает передачу подготовленными интерфейсами без активной конфигурации.
 
 <a id="med-25"></a>
@@ -796,7 +796,7 @@ KCM запрашивает снимок только по явному дейс�
   для устаревших клиентов: `TransferOwnership` без `SetPolicy` допустим при
   подтверждённых назначении и владении.
 - **ADR 0023 не меняется**: передача владения остаётся ограниченной
-  подготовленными интерфейсами без активной конфигурации; [ADR 0024](../adr/0024-networkd-selector-confirmation.md)
+  подготовленными интерфейсами без активной конфигурации; [ADR 0024](https://linear.app/medusium/document/adr-0024-podtverzhdenie-selektora-networkd-pri-peredache-ethernet-3fc5926d4d47)
   допускает внутренний `Link.Reconfigure` только для подтверждения записи
   селектора или её компенсации на проверенном объекте networkd. Контракт не
   добавляет клиенту путь исполнения, методов, полей или polkit-действий:
@@ -1066,7 +1066,7 @@ NetworkManager; networkd, iwd, wpa_supplicant и ModemManager владельце
 `NotFound`, несколько допустимых — `Conflict`. Неверный интерфейс или SSID —
 `InvalidArg`, конфликт владения или занятый линк — `Conflict` (детали по
 токену инициатора — ERRORS §2). Профили не создаются и не изменяются.
-По [ADR 0017](../adr/0017-machine-wifi-post-1.md) подключение без сеанса через
+По [ADR 0017](https://linear.app/medusium/document/adr-0017-mashinnyj-wi-fi-psk-cherez-sistemnyj-broker-posle-10-cb8a5bbf29fa) подключение без сеанса через
 системный брокер недоступно; `UnsupportedProfile` не является публичной ошибкой.
 `cert`/`eap-tls` и иные назначения PSK не запрашивают.
 

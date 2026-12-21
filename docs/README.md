@@ -16,7 +16,7 @@
 | Раздел | Содержимое |
 |:--|:--|
 | Архитектура | [Текущее устройство](architecture/CURRENT.md), [условия перехода](architecture/CURRENT.md#transition), [целевая архитектура](architecture/TARGET.md), [контракты провайдеров](architecture/PROVIDER_CONTRACTS.md), [потоки данных](architecture/DATA_FLOWS.md), [границы доверия](architecture/TRUST_BOUNDARIES.md) |
-| [ADR](adr/README.md) | Принятые архитектурные решения, их последствия и статус |
+| [Реестр ADR в Linear](https://linear.app/medusium/document/reestr-adr-niti-i-sfera-6b2bcbbbda70) | Архитектурные решения и предложения Niti и Sfera, их последствия и статус |
 | [Безопасность](security/THREAT_MODEL.md) | [Модель угроз](security/THREAT_MODEL.md), [авторизация](security/AUTHORIZATION.md), [ключи и секреты](security/KEY_MANAGEMENT.md) |
 | [Linear](#linear) | Проекты, этапы, приёмка, план миграции и процессы разработки |
 | [API](api/README.md) | [Текущие внутренние интерфейсы](api/CURRENT.md), [целевой публичный API](api/PUBLIC_API.md), [события](api/EVENTS.md), [ошибки](api/ERRORS.md) |
@@ -28,8 +28,9 @@
 
 В [Niti](https://linear.app/medusium/project/niti-e18ea9163a95) и
 [Sfera](https://linear.app/medusium/project/sfera-645abf03c7d9) ведём задачи,
-ошибки, планы и приёмку этапов. Для технических решений используйте ADR,
-контракты и [условия перехода](architecture/CURRENT.md#transition) из той же ревизии кода.
+ошибки, планы, ADR и приёмку этапов. Единственный нормативный источник ADR —
+Linear Documents. Сверяйте решения с контрактами и
+[условиями перехода](architecture/CURRENT.md#transition) из проверяемой ревизии кода.
 
 Планирование: [дорожная карта и критерии M0–M11](https://linear.app/medusium/document/dorozhnaya-karta-i-priyomka-m0-m11-7e5f3cdccf66)
 и [стратегия миграции](https://linear.app/medusium/document/strategiya-migracii-niti-15eff2e3bd1c).
@@ -48,7 +49,7 @@
 [M3 Sfera](https://linear.app/medusium/issue/MED-30) и [M3 Niti](https://linear.app/medusium/issue/MED-3),
 [M4](https://linear.app/medusium/issue/MED-5),
 [M5 для 1.0](https://linear.app/medusium/issue/MED-158)
-([полная приёмка после выпуска](https://linear.app/medusium/issue/MED-4) по [ADR 0022](adr/0022-vpn-dedicated-strongswan-management-post-1.0.md)),
+([полная приёмка после выпуска](https://linear.app/medusium/issue/MED-4) по [ADR 0022](https://linear.app/medusium/document/adr-0022-upravlenie-vydelennym-strongswan-posle-10-177afef84342)),
 [M6](https://linear.app/medusium/issue/MED-18), [M7](https://linear.app/medusium/issue/MED-24),
 [M8](https://linear.app/medusium/issue/MED-31), [M9](https://linear.app/medusium/issue/MED-41),
 [M10](https://linear.app/medusium/issue/MED-48). [M11](https://linear.app/medusium/issue/MED-55) — исследование.

@@ -46,10 +46,10 @@
 
 Отдельный пользовательский интерфейс [Sfera Credentials v1](SFERA.md) относится к первому срезу M3 и не меняет методы или статус системного `org.niti.v1`.
 [Целевую интеграцию Niti с Sfera](SFERA.md#целевая-интеграция-с-niti)
-определяет [ADR 0010](../adr/0010-sfera-credential-service.md).
+определяет [ADR 0010](https://linear.app/medusium/document/adr-0010-sfera-vladeet-servisom-sertifikatov-i-klyuchej-3f24c3b8e804).
 Для машинного IKEv2 с внешним ключом действует
-[ADR 0016](../adr/0016-vpn-native-key-provider.md) после 1.0.
-Для управления готовым движком действует [ADR 0018](../adr/0018-vpn-engine-control.md).
+[ADR 0016](https://linear.app/medusium/document/adr-0016-sfera-i-shtatnyj-dostup-vpn-dvizhka-k-vneshnemu-klyuchu-4cc3bde13254) после 1.0.
+Для управления готовым движком действует [ADR 0018](https://linear.app/medusium/document/adr-0018-upravlenie-vpn-otdelno-ot-polnomochij-na-klyuch-1bc1b43fb532).
 
 Полная статусная модель — в [docs/README.md](../README.md). Обязательное
 правило для всех файлов раздела:
@@ -83,17 +83,17 @@ helper), не повторяя схемы `Profile`/`Sa`/`Cert`.
 
 - Версионирование API и событий; равноправие клиентов; правило «событие —
   факт изменения, состояние — по запросу к State Manager»:
-  [ADR 0002](../adr/0002-dbus-versioned-api-and-events.md).
+  [ADR 0002](https://linear.app/medusium/document/adr-0002-d-bus-versionirovannyj-api-i-sobytiya-ebce395522f9).
 - Версионированные контракты провайдеров; lifecycle; capabilities;
   «объявлено vs реализовано» обязано быть видимым; изоляция провайдеров:
-  [ADR 0003](../adr/0003-versioned-provider-contracts.md).
+  [ADR 0003](https://linear.app/medusium/document/adr-0003-versionirovannye-kontrakty-provajderov-9469931a774f).
 - Разделение учётных данных и секретов; путь секрета не смешивается с
   публичным API; события не переносят секреты:
-  [ADR 0005](../adr/0005-credential-and-secret-separation.md).
+  [ADR 0005](https://linear.app/medusium/document/adr-0005-razdelenie-uchyotnyh-dannyh-i-sekretov-9d37850c6000).
 - Разделение привилегий, polkit на границе API, Credential Broker:
-  [ADR 0004](../adr/0004-privilege-separation.md).
+  [ADR 0004](https://linear.app/medusium/document/adr-0004-razdelenie-privilegij-7da879145b95).
 - Исключительное владение интерфейсом (один контракт, один владелец данных):
-  [ADR 0008](../adr/0008-exclusive-interface-ownership.md).
+  [ADR 0008](https://linear.app/medusium/document/adr-0008-isklyuchitelnoe-vladenie-interfejsom-6d2e8d775730).
 - Полная целевая архитектура, карта подсистем и провайдеров:
   [architecture/TARGET.md](../architecture/TARGET.md).
 - Планирование и приёмка этапов M0–M11: [Linear](../README.md#linear).

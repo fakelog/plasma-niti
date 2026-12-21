@@ -103,7 +103,7 @@ Sfera ведёт каталог и управляет сертификатами
 версионированный API Sfera для выбора и проверки открытого сертификата.
 Брокер Sfera обслуживает операции с ключами по ADR 0010, включая
 машинную подпись M4. Для машинного IKEv2 с явно разрешённым внешним
-ключом действует [ADR 0016](../adr/0016-vpn-native-key-provider.md)
+ключом действует [ADR 0016](https://linear.app/medusium/document/adr-0016-sfera-i-shtatnyj-dostup-vpn-dvizhka-k-vneshnemu-klyuchu-4cc3bde13254)
 и описанный в §3.6 порядок доступа.
 Системный сервис Sfera работает отдельно от пользовательской сессии.
 Системное доверие обслуживает выделенный провайдер Trust Store.
@@ -114,10 +114,10 @@ Sfera. Для машинного каталога SQLite-индекс и отк�
 (§9), личный каталог — в Secret Service. Прямого читателя этих подкаталогов
 нет; Niti хранит состояние Niti и ссылки `cert_id`/`ca_id`, а не авторитетный
 каталог и не материал ключей. Политики доверия и запись системных якорей
-остаются в границе [ADR 0009](../adr/0009-system-trust-store-provider.md).
+остаются в границе [ADR 0009](https://linear.app/medusium/document/adr-0009-provajder-sistemnogo-hranilisha-doveriya-eb16c0c1e2d0).
 
-[ADR 0010](../adr/0010-sfera-credential-service.md) ·
-[ADR 0011](../adr/0011-sfera-credential-metadata.md) ·
+[ADR 0010](https://linear.app/medusium/document/adr-0010-sfera-vladeet-servisom-sertifikatov-i-klyuchej-3f24c3b8e804) ·
+[ADR 0011](https://linear.app/medusium/document/adr-0011-vladelec-metadannyh-sertifikatov-i-klyuchej-sfera-ab502a678cf2) ·
 [Граница API](../api/SFERA.md#целевая-интеграция-с-niti) ·
 [Машинный каталог](../api/SFERA_MACHINE_CERTIFICATES.md)
 
@@ -141,7 +141,7 @@ p11-kit (system trust), SoftHSM2 (software keys), TPM (hardware keys), NSS
 (cryptoki interface for keys and certificates).
 
 Для записи системного доверия провайдер Trust Store использует разовый
-процесс `niti-helper` по [ADR 0013](../adr/0013-one-shot-trust-writer.md),
+процесс `niti-helper` по [ADR 0013](https://linear.app/medusium/document/adr-0013-razovoe-povyshenie-prav-dlya-zapisi-sistemnogo-doveriya-4465e76500ae),
 не сетевой агент и не брокер ключей. [M3](https://linear.app/medusium/issue/MED-3)
 определяет приёмку этого контура.
 
@@ -166,8 +166,8 @@ VPN-профиль хранит **ссылку на идентификатор �
 извлекаясь из защищённого хранилища (см. раздел 5 и ADR 0005).
 
 Управление готовым движком
-отделено от его полномочий на ключ по [ADR 0018](../adr/0018-vpn-engine-control.md).
-По [ADR 0022](../adr/0022-vpn-dedicated-strongswan-management-post-1.0.md)
+отделено от его полномочий на ключ по [ADR 0018](https://linear.app/medusium/document/adr-0018-upravlenie-vpn-otdelno-ot-polnomochij-na-klyuch-1bc1b43fb532).
+По [ADR 0022](https://linear.app/medusium/document/adr-0022-upravlenie-vydelennym-strongswan-posle-10-177afef84342)
 в 1.0 новый адаптер VICI поддерживает только наблюдение. Управление выделенным
 strongSwan отложено до выхода 1.0.
 После 1.0 при каждом новом подключении
@@ -195,7 +195,7 @@ strongSwan отложено до выхода 1.0.
 Текущие пути Wi-Fi PSK, отключение `NITI_SECRET_B64` и границы реализации
 брокеров описаны в [CURRENT.md](CURRENT.md) §7. Наличие библиотеки машинного
 брокера не означает, что в 1.0 он подключает Wi-Fi без сеанса:
-по [ADR 0017](../adr/0017-machine-wifi-post-1.md) эта возможность отложена.
+по [ADR 0017](https://linear.app/medusium/document/adr-0017-mashinnyj-wi-fi-psk-cherez-sistemnyj-broker-posle-10-cb8a5bbf29fa) эта возможность отложена.
 Пользовательский Wi-Fi, изоляция System Secrets и машинные операции Sfera
 остаются в M4. Для Device Tunnel в M7 нужна уже доступная до входа сеть,
 например Ethernet.
@@ -237,7 +237,7 @@ Connecting → ApplyingNetworkPolicy → Connected`, cancel/rollback на шаг
 disconnect no-op на `Disconnected`) в `niti-daemon` (`CURRENT.md` §2.1.6);
 провайдеры по контракту (capabilities/lifecycle для движков) — целевые (M5).
 
-Для управления через VICI [ADR 0019](../adr/0019-vpn-dedicated-strongswan-vici.md)
+Для управления через VICI [ADR 0019](https://linear.app/medusium/document/adr-0019-setevoe-prostranstvo-imyon-na-tunnel-so-shtatnym-charon-3c8b615795ba)
 требует отдельного сетевого пространства имён и `charon-systemd` на туннель.
 
 ## 6. Network Framework
@@ -259,7 +259,7 @@ disconnect no-op на `Disconnected`) в `niti-daemon` (`CURRENT.md` §2.1.6);
 - NetworkManager и systemd-networkd **не должны одновременно изменять
   конфигурацию одного интерфейса** (исключительное владение интерфейсом — ADR 0008 (per-interface ownership state, в отличие от текущего per-call выбора)).
 - Поддержка обоих backends не требует смены сетевой подсистемы дистрибутива.
-- [ADR 0023](../adr/0023-ethernet-ownership-transactions.md) задаёт границы
+- [ADR 0023](https://linear.app/medusium/document/adr-0023-tranzakcionnaya-peredacha-podgotovlennogo-ethernet-3b3d09cd912e) задаёт границы
   обратимой передачи подготовленного Ethernet и восстановления после аварии.
 
 ## 7. Policy Engine
@@ -347,7 +347,7 @@ ADR 0018 повторную аутентификацию контролируе�
 ADR 0005, 0007). `credentials/metadata/` и `credentials/certificates/` —
 целевые каталоги сервиса Sfera: в них живут его подкаталоги с SQLite-схемой
 метаданных и отдельным открытым DER, прямого читателя у них нет
-([ADR 0011](../adr/0011-sfera-credential-metadata.md)). Состояние Niti
+([ADR 0011](https://linear.app/medusium/document/adr-0011-vladelec-metadannyh-sertifikatov-i-klyuchej-sfera-ab502a678cf2)). Состояние Niti
 (`state/`, `profiles/`, `migrations/`) и ссылки `cert_id`/`ca_id` остаются за
 Niti. Эта карта — целевые границы (ADR 0007), не описание текущих файлов
 репозитория.
@@ -420,7 +420,7 @@ plasma-niti/
 Из текущего `plasma-niti` развиваются два проекта.
 
 - **Niti** (`ru.medusa.niti`) управляет сетью. В его область входят сетевые и VPN-провайдеры, сетевые политики и API для клиентов.
-- **Sfera** (`ru.medusa.sfera`) управляет личными и машинными сертификатами и доверием. Владеет сервисом сертификатов и ключей и метаданными обслуживаемых объектов по [ADR 0010](../adr/0010-sfera-credential-service.md) и [ADR 0011](../adr/0011-sfera-credential-metadata.md). Это первый приоритет после M1. Начальная реализация входит в M3 и ведётся в текущем репозитории. После неё Sfera выделяется в отдельный репозиторий.
+- **Sfera** (`ru.medusa.sfera`) управляет личными и машинными сертификатами и доверием. Владеет сервисом сертификатов и ключей и метаданными обслуживаемых объектов по [ADR 0010](https://linear.app/medusium/document/adr-0010-sfera-vladeet-servisom-sertifikatov-i-klyuchej-3f24c3b8e804) и [ADR 0011](https://linear.app/medusium/document/adr-0011-vladelec-metadannyh-sertifikatov-i-klyuchej-sfera-ab502a678cf2). Это первый приоритет после M1. Начальная реализация входит в M3 и ведётся в текущем репозитории. После неё Sfera выделяется в отдельный репозиторий.
 
 Выделение Sfera — свойство сборки и проверок, а не работающая автономия
 доверия: чистая копия только будущего репозитория Sfera собирает её KCM и
@@ -428,7 +428,7 @@ plasma-niti/
 пакетный артефакт проверяется без установки. Зависимость управления системным
 доверием от Niti проверяется через заглушку его API, а не через файлы соседней
 рабочей копии. Сама запись системного доверия остаётся за границей
-[ADR 0009](../adr/0009-system-trust-store-provider.md), поэтому готовность к
+[ADR 0009](https://linear.app/medusium/document/adr-0009-provajder-sistemnogo-hranilisha-doveriya-eb16c0c1e2d0), поэтому готовность к
 выделению не означает, что Sfera пишет системные якоря без Niti.
 
 Принципы: Rust-first без Python в основном runtime; event-driven вместо
@@ -441,20 +441,20 @@ security by design вместо избыточных root privileges; desktop-in
 
 Целевые решения приняты в ADR (ссылки, без копирования содержания):
 
-- [`0001-independent-framework-and-clients.md`](../adr/0001-independent-framework-and-clients.md) — независимый framework и клиенты (Plasma — клиент, не ядро).
-- [`0002-dbus-versioned-api-and-events.md`](../adr/0002-dbus-versioned-api-and-events.md) — версионированный D-Bus API и события.
-- [`0003-versioned-provider-contracts.md`](../adr/0003-versioned-provider-contracts.md) — версионированные контракты провайдеров.
-- [`0004-privilege-separation.md`](../adr/0004-privilege-separation.md) — разделение привилегий (daemon/agent/broker).
-- [`0005-credential-and-secret-separation.md`](../adr/0005-credential-and-secret-separation.md) — разделение credentials и секретов, хранилища.
-- [`0006-rust-first-incremental-migration.md`](../adr/0006-rust-first-incremental-migration.md) — Rust-first инкрементальная миграция.
-- [`0007-metadata-storage-and-filesystem-layout.md`](../adr/0007-metadata-storage-and-filesystem-layout.md) — метаданные, файловая система, границы репозитория.
-- [`0008-exclusive-interface-ownership.md`](../adr/0008-exclusive-interface-ownership.md) — исключительное владение интерфейсом (один управляющий провайдер на интерфейс).
-- [`0009-system-trust-store-provider.md`](../adr/0009-system-trust-store-provider.md) — отдельная граница записи системного доверия.
+- [ADR 0001](https://linear.app/medusium/document/adr-0001-nezavisimyj-frejmvork-i-klienty-340416ef8f23) — независимый framework и клиенты (Plasma — клиент, не ядро).
+- [ADR 0002](https://linear.app/medusium/document/adr-0002-d-bus-versionirovannyj-api-i-sobytiya-ebce395522f9) — версионированный D-Bus API и события.
+- [ADR 0003](https://linear.app/medusium/document/adr-0003-versionirovannye-kontrakty-provajderov-9469931a774f) — версионированные контракты провайдеров.
+- [ADR 0004](https://linear.app/medusium/document/adr-0004-razdelenie-privilegij-7da879145b95) — разделение привилегий (daemon/agent/broker).
+- [ADR 0005](https://linear.app/medusium/document/adr-0005-razdelenie-uchyotnyh-dannyh-i-sekretov-9d37850c6000) — разделение credentials и секретов, хранилища.
+- [ADR 0006](https://linear.app/medusium/document/adr-0006-rust-first-inkrementalnaya-migraciya-7219ae01d858) — Rust-first инкрементальная миграция.
+- [ADR 0007](https://linear.app/medusium/document/adr-0007-hranilishe-metadannyh-i-fajlovaya-sistema-2902bfaa204e) — метаданные, файловая система, границы репозитория.
+- [ADR 0008](https://linear.app/medusium/document/adr-0008-isklyuchitelnoe-vladenie-interfejsom-6d2e8d775730) — исключительное владение интерфейсом (один управляющий провайдер на интерфейс).
+- [ADR 0009](https://linear.app/medusium/document/adr-0009-provajder-sistemnogo-hranilisha-doveriya-eb16c0c1e2d0) — отдельная граница записи системного доверия.
 
-- [`0010-sfera-credential-service.md`](../adr/0010-sfera-credential-service.md) — Sfera владеет сервисом сертификатов и ключей.
-- [`0011-sfera-credential-metadata.md`](../adr/0011-sfera-credential-metadata.md) — метаданные сертификатов и ключей Sfera принадлежат Sfera (заменяет пункт 1 ADR 0007 в этой части).
-- [`0016-vpn-native-key-provider.md`](../adr/0016-vpn-native-key-provider.md) — штатный доступ VPN-движка к внешнему ключу для машинного IKEv2, исключение из обязательного посредничества брокера.
-- [`0019-vpn-dedicated-strongswan-vici.md`](../adr/0019-vpn-dedicated-strongswan-vici.md) — изоляция экземпляров strongSwan и условия отката.
+- [ADR 0010](https://linear.app/medusium/document/adr-0010-sfera-vladeet-servisom-sertifikatov-i-klyuchej-3f24c3b8e804) — Sfera владеет сервисом сертификатов и ключей.
+- [ADR 0011](https://linear.app/medusium/document/adr-0011-vladelec-metadannyh-sertifikatov-i-klyuchej-sfera-ab502a678cf2) — метаданные сертификатов и ключей Sfera принадлежат Sfera (заменяет пункт 1 ADR 0007 в этой части).
+- [ADR 0016](https://linear.app/medusium/document/adr-0016-sfera-i-shtatnyj-dostup-vpn-dvizhka-k-vneshnemu-klyuchu-4cc3bde13254) — штатный доступ VPN-движка к внешнему ключу для машинного IKEv2, исключение из обязательного посредничества брокера.
+- [ADR 0019](https://linear.app/medusium/document/adr-0019-setevoe-prostranstvo-imyon-na-tunnel-so-shtatnym-charon-3c8b615795ba) — изоляция экземпляров strongSwan и условия отката.
 
 Эти ADR — основание целевых границ этого документа. Любое изменение решения —
 новый ADR, не переписывание существующего (правило согласованности docs/README).

@@ -567,7 +567,7 @@ staged-цели и побудка при освобождении конкури
 каталога, неизменный каталог при изменении родителя и отказ при признаках
 удаления загруженных правил. Это фикстуры временного дерева, а не изменение
 гостевого `/run`. Условие подготовки реальных провайдеров описано в
-[ADR 0025](../adr/0025-networkd-runtime-directory.md).
+[ADR 0025](https://linear.app/medusium/document/adr-0025-katalog-vremennyh-pravil-networkd-do-nachala-peredachi-a9d876d298df).
 Эти проверки не подтверждают физическую запись, передачу владения, решение
 реального polkit или совместимость с установленными службами.
 
@@ -879,7 +879,7 @@ bash tests/run-m2.sh
   исполнителя Trust Store; исполнитель сверяет UID отправителя с UID демона,
   поэтому проверка «демон = `niti`» не заменяет проверку прав исполнителя
   ([приёмка M3](../README.md#linear),
-  [ADR 0009](../adr/0009-system-trust-store-provider.md)).
+  [ADR 0009](https://linear.app/medusium/document/adr-0009-provajder-sistemnogo-hranilisha-doveriya-eb16c0c1e2d0)).
 - **M4 — перенос секретов и машинная подпись.** (а) После переноса или
   согласованного повторного ввода прежний прямой `vpn_save` не может
   записать `*.secrets.conf`. Поддерживаемые профили продолжают работать из
@@ -899,13 +899,13 @@ bash tests/run-m2.sh
   автоматического перехода на helper и сохранность явного VPN-маршрута.
   Каталог Sfera проверять независимо: чтение DER без подписи, отказ,
   удаление и повторный импорт.
-- **После 1.0 — [управление готовым движком](../adr/0018-vpn-engine-control.md).**
+- **После 1.0 — [управление готовым движком](https://linear.app/medusium/document/adr-0018-upravlenie-vpn-otdelno-ot-polnomochij-na-klyuch-1bc1b43fb532).**
   На приватной шине с фикстурой VICI проверить авторизацию, выбор цели,
   запуск, состояние, отмену и отключение через штатный API. Отдельно
   проверить чужую SA, неоднозначность, разрыв, замену конфигурации, reauth,
   повтор ID, потерю ответа, откат и запрет обхода. Одного наблюдения
   недостаточно для приёмки управления.
-- **После 1.0 — индивидуальный доступ по [ADR 0016](../adr/0016-vpn-native-key-provider.md).**
+- **После 1.0 — индивидуальный доступ по [ADR 0016](https://linear.app/medusium/document/adr-0016-sfera-i-shtatnyj-dostup-vpn-dvizhka-k-vneshnemu-klyuchu-4cc3bde13254).**
   Для документированной связки движка, модуля и провайдера
   в [MED-54](https://linear.app/medusium/issue/MED-54) на приватной шине
   с фикстурами проверить следующие сценарии.
@@ -938,7 +938,7 @@ bash tests/run-m2.sh
   минимальная редактированная авторизованная диагностика VPN заменяет
   legacy-канал и не несёт секретов (§2.4, §2.6). В 1.0 миграция проверяется
   на копиях; передача управления и вывод старого маршрута — после выпуска
-  ([ADR 0022](../adr/0022-vpn-dedicated-strongswan-management-post-1.0.md)).
+  ([ADR 0022](https://linear.app/medusium/document/adr-0022-upravlenie-vydelennym-strongswan-posle-10-177afef84342)).
 - **M6 — handoff без двух писателей.** Успешный и неуспешный перенос владельца
   интерфейса. Допустим короткий интервал без писателя, но ни в один момент
   писателей не два; при неуспехе прежний владелец восстановлен (rollback),
@@ -989,11 +989,11 @@ bash tests/run-m2.sh
 парсер/загрузчик привязок `Bindings` для `/etc/niti/machine-wifi.conf`,
 `Broker::register_wifi`, D-Bus-объект `/org/niti/MachineWifi1` (интерфейс
 `org.niti.MachineWifi1`, `Prepare`/`Cancel`) и существующий `/org/niti/MachineSecret1`
-(`Apply`), фиксированное назначение `wifi-psk`/NetworkManager через регистрацию. Библиотечные положительные пути — приватные фикстуры на приватной шине (не production, не раздельные исполняемые файлы). Передача машинного Wi-Fi PSK через системный брокер в 1.0 не поставляется (post-1.0, [ADR 0017](../adr/0017-machine-wifi-post-1.md)); production `machine_main` (MED-134) регистрирует только общий `Broker::register` — `MachineWifi1` не регистрируется (ранний отказ M4 в production). M6: Python-проверки — только после эквивалентного покрытия; M7: Device Tunnel на существующей prelogin-сети (например Ethernet); M10: ограничение/пакет/миграция/откат.
+(`Apply`), фиксированное назначение `wifi-psk`/NetworkManager через регистрацию. Библиотечные положительные пути — приватные фикстуры на приватной шине (не production, не раздельные исполняемые файлы). Передача машинного Wi-Fi PSK через системный брокер в 1.0 не поставляется (post-1.0, [ADR 0017](https://linear.app/medusium/document/adr-0017-mashinnyj-wi-fi-psk-cherez-sistemnyj-broker-posle-10-cb8a5bbf29fa)); production `machine_main` (MED-134) регистрирует только общий `Broker::register` — `MachineWifi1` не регистрируется (ранний отказ M4 в production). M6: Python-проверки — только после эквивалентного покрытия; M7: Device Tunnel на существующей prelogin-сети (например Ethernet); M10: ограничение/пакет/миграция/откат.
 
 **Проверки библиотеки** (`cargo test --offline --locked -p niti-secrets`):
 
-- `machine_wifi.rs` — [самостоятельные профили](../adr/0015-standalone-machine-wifi.md):
+- `machine_wifi.rs` — [самостоятельные профили](https://linear.app/medusium/document/adr-0015-tolko-samostoyatelnye-profili-mashinnogo-wi-fi-v-niti-10-fc34c4ceb405):
   принимать штатные значения без зависимостей, проверять устаревшие имена
   D-Bus и типы значений. При неподдерживаемой топологии — `UnsupportedProfile`
   без слота на `Prepare`; при её обнаружении в начале `Apply` — без чтения

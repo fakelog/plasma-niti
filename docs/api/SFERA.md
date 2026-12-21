@@ -136,7 +136,7 @@ polkit), `uid` (подтверждённый UID или `null`, если неи�
 `Credential.SetTrust` на `org.niti.v1` (`/org/niti/v1`). Сигнатуры,
 авторизация, идемпотентность и имена ошибок определены в
 [PUBLIC_API.md §4.3](PUBLIC_API.md#4-объекты-и-интерфейсы) и
-[ADR 0009](../adr/0009-system-trust-store-provider.md) и здесь не повторяются.
+[ADR 0009](https://linear.app/medusium/document/adr-0009-provajder-sistemnogo-hranilisha-doveriya-eb16c0c1e2d0) и здесь не повторяются.
 Ни один вызов не идёт через брокер Sfera, её личный или машинный сервис,
 переходный helper или `pkexec`. До переключения штатной сборки Niti
 авторизованный запрос записи получает `NotInstalled`.
@@ -200,7 +200,7 @@ polkit), `uid` (подтверждённый UID или `null`, если неи�
 удаление из каталога не трогает управляемые якоря. Проверенный CA
 предоставляется администратором вне API Niti и Sfera; правила происхождения —
 в [PUBLIC_API.md §4.3](PUBLIC_API.md#4-объекты-и-интерфейсы) (ADR 0009 п. 4,
-[ADR 0011](../adr/0011-sfera-credential-metadata.md) п. 6).
+[ADR 0011](https://linear.app/medusium/document/adr-0011-vladelec-metadannyh-sertifikatov-i-klyuchej-sfera-ab502a678cf2) п. 6).
 
 ## Машинные сертификаты
 
@@ -226,7 +226,7 @@ polkit), `uid` (подтверждённый UID или `null`, если неи�
 
 ## Целевая интеграция с Niti
 
-[ADR 0010](../adr/0010-sfera-credential-service.md) задаёт семантику
+[ADR 0010](https://linear.app/medusium/document/adr-0010-sfera-vladeet-servisom-sertifikatov-i-klyuchej-3f24c3b8e804) задаёт семантику
 будущего версионированного API сервиса Sfera. Машинные учётные данные
 доступны по системной шине независимо от пользовательской сессии.
 Существующий сессионный `ru.medusa.sfera.Credentials1` описан выше.
@@ -242,7 +242,7 @@ polkit), `uid` (подтверждённый UID или `null`, если неи�
   или провайдера должны различаться. Niti завершает подготовку учётных
   данных ошибкой без смены выбранного способа доступа или контура.
 - Запись системных якорей остаётся отдельным контрактом
-  [системного API Niti](PUBLIC_API.md) по [ADR 0009](../adr/0009-system-trust-store-provider.md).
+  [системного API Niti](PUBLIC_API.md) по [ADR 0009](https://linear.app/medusium/document/adr-0009-provajder-sistemnogo-hranilisha-doveriya-eb16c0c1e2d0).
 
 В M3 [машинный каталог](SFERA_MACHINE_CERTIFICATES.md) обслуживает только
 открытые сертификаты. Импорт в каталог
@@ -262,7 +262,7 @@ polkit), `uid` (подтверждённый UID или `null`, если неи�
 записи. Конфигурация без ссылок Sfera не требует запроса к каталогу.
 
 **Индивидуальное разрешение внешнего ключа — после 1.0.**
-По [ADR 0016](../adr/0016-vpn-native-key-provider.md) Sfera остаётся
+По [ADR 0016](https://linear.app/medusium/document/adr-0016-sfera-i-shtatnyj-dostup-vpn-dvizhka-k-vneshnemu-klyuchu-4cc3bde13254) Sfera остаётся
 владельцем каталога. При каждом новом подключении Niti получает через
 `MachineCertificates1.GetCertificate` актуальный DER и сверяет его с
 `cert_id`. Смена владельца сервиса делает прежний снимок и запоздалые

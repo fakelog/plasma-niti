@@ -11,15 +11,15 @@ UID-авторизация). Диаграммы валидны для Mermaid (f
 ([`DATA_FLOWS.md`](DATA_FLOWS.md)), а не сами правила.
 
 Принятые ADR, задающие границы:
-[0004](../adr/0004-privilege-separation.md) (разделение привилегий),
-[0001](../adr/0001-independent-framework-and-clients.md) (клиенты вне ядра),
-[0002](../adr/0002-dbus-versioned-api-and-events.md) (публичный API — граница),
-[0005](../adr/0005-credential-and-secret-separation.md) (секреты/ключи),
-[0008](../adr/0008-exclusive-interface-ownership.md) (владение интерфейсом),
-[0009](../adr/0009-system-trust-store-provider.md) (запись системного доверия),
-[0010](../adr/0010-sfera-credential-service.md) (брокер Sfera),
-[0016](../adr/0016-vpn-native-key-provider.md) (машинный IKEv2 с внешним ключом),
-[0019](../adr/0019-vpn-dedicated-strongswan-vici.md) (изоляция экземпляров strongSwan).
+[0004](https://linear.app/medusium/document/adr-0004-razdelenie-privilegij-7da879145b95) (разделение привилегий),
+[0001](https://linear.app/medusium/document/adr-0001-nezavisimyj-frejmvork-i-klienty-340416ef8f23) (клиенты вне ядра),
+[0002](https://linear.app/medusium/document/adr-0002-d-bus-versionirovannyj-api-i-sobytiya-ebce395522f9) (публичный API — граница),
+[0005](https://linear.app/medusium/document/adr-0005-razdelenie-uchyotnyh-dannyh-i-sekretov-9d37850c6000) (секреты/ключи),
+[0008](https://linear.app/medusium/document/adr-0008-isklyuchitelnoe-vladenie-interfejsom-6d2e8d775730) (владение интерфейсом),
+[0009](https://linear.app/medusium/document/adr-0009-provajder-sistemnogo-hranilisha-doveriya-eb16c0c1e2d0) (запись системного доверия),
+[0010](https://linear.app/medusium/document/adr-0010-sfera-vladeet-servisom-sertifikatov-i-klyuchej-3f24c3b8e804) (брокер Sfera),
+[0016](https://linear.app/medusium/document/adr-0016-sfera-i-shtatnyj-dostup-vpn-dvizhka-k-vneshnemu-klyuchu-4cc3bde13254) (машинный IKEv2 с внешним ключом),
+[0019](https://linear.app/medusium/document/adr-0019-setevoe-prostranstvo-imyon-na-tunnel-so-shtatnym-charon-3c8b615795ba) (изоляция экземпляров strongSwan).
 
 ## 1. Целевая карта границ (диаграмма)
 
@@ -93,7 +93,7 @@ flowchart TD
    до обработчика). Личный Credential Broker обслуживает Sfera.
    Машинная операция через `MachineKeys1` и её проверка в Niti относятся к M4.
    Целевой писатель системного доверия (M3) — разовый процесс `niti-helper`
-   по [ADR 0013](../adr/0013-one-shot-trust-writer.md), не служба чтения.
+   по [ADR 0013](https://linear.app/medusium/document/adr-0013-razovoe-povyshenie-prav-dlya-zapisi-sistemnogo-doveriya-4465e76500ae), не служба чтения.
 4. **User/System secret contours**: изолированы друг от друга (TARGET.md §4).
    Пользовательский PSK NetworkManager обслуживает сеансовый брокер
    `niti-user-session`, без перехода к машинному контуру. `Secret.AuthorizeSecret`
@@ -103,17 +103,17 @@ flowchart TD
 5. **Сторонние провайдеры**: процессуальная изоляция (Lifecycle Manager,
    `/run/niti/providers`), без доступа к системному уровню и чужим секретам —
    целевое (M5). Доступ к VICI привилегирован даже при наблюдении:
-   проверку собеседника и ограничение команд задаёт [ADR 0018](../adr/0018-vpn-engine-control.md).
-   По [ADR 0019](../adr/0019-vpn-dedicated-strongswan-vici.md) администратор
+   проверку собеседника и ограничение команд задаёт [ADR 0018](https://linear.app/medusium/document/adr-0018-upravlenie-vpn-otdelno-ot-polnomochij-na-klyuch-1bc1b43fb532).
+   По [ADR 0019](https://linear.app/medusium/document/adr-0019-setevoe-prostranstvo-imyon-na-tunnel-so-shtatnym-charon-3c8b615795ba) администратор
    изолирует каждый управляемый туннель в отдельном сетевом пространстве имён.
    Niti не получает дополнительных прав на управление сетью или systemd.
-   По [ADR 0020](../adr/0020-vpn-rollback-verification.md) остановку юнита
+   По [ADR 0020](https://linear.app/medusium/document/adr-0020-nezavisimaya-proverka-otkata-vydelennogo-vpn-kontura-e2a2247936fe) остановку юнита
    запрашивает администратор, а системный агент независимо проверяет результат.
    Это целевое разделение ролей, не действующее право управления.
    Автоматический запуск и остановка через агента пока только
-   [предложены в ADR 0021](../adr/0021-vpn-unit-lifecycle.md).
+   [предложены в ADR 0021](https://linear.app/medusium/document/adr-0021-shtatnyj-zapusk-i-ostanovka-vydelennogo-vpn-yunita-be3b874987ea).
    В 1.0 новый адаптер VICI не меняет состояние движка
-   ([ADR 0022](../adr/0022-vpn-dedicated-strongswan-management-post-1.0.md)).
+   ([ADR 0022](https://linear.app/medusium/document/adr-0022-upravlenie-vydelennym-strongswan-posle-10-177afef84342)).
    Для машинного IKEv2 по ADR 0016 после 1.0 Niti проверяет сетевую
    операцию и обращается за открытым сертификатом к Sfera. Внешний
    провайдер отдельно проверяет идентичность движка, назначение и доступ
@@ -131,7 +131,7 @@ flowchart TD
 - Секреты остаются в защищённых хранилищах. Дерево `/var/lib/niti/credentials/`
   содержит несекретные метаданные и открытые сертификаты; Sfera владеет
   своим каталогом, Niti использует ссылки и API
-  ([ADR 0011](../adr/0011-sfera-credential-metadata.md)).
+  ([ADR 0011](https://linear.app/medusium/document/adr-0011-vladelec-metadannyh-sertifikatov-i-klyuchej-sfera-ab502a678cf2)).
 
 ## 3. Переходная граница M0 (фактическая для UI-пути, подтверждена кодом)
 

@@ -24,10 +24,10 @@
 
 ## 0. Ссылки (не дублируются)
 
-- События как реактивный механизм; «событие — факт изменения, состояние — запрос к State Manager»; секреты не в событиях: **ADR 0002** [`../adr/0002-dbus-versioned-api-and-events.md`](../adr/0002-dbus-versioned-api-and-events.md).
-- Версионированные контракты провайдеров, единый lifecycle, capabilities: **ADR 0003** [`../adr/0003-versioned-provider-contracts.md`](../adr/0003-versioned-provider-contracts.md).
-- Секреты не в полезной нагрузке сигналов/журналов; путь секрета вне API: **ADR 0005** [`../adr/0005-credential-and-secret-separation.md`](../adr/0005-credential-and-secret-separation.md).
-- Исключительное владение интерфейсом/состоянием (Event Dispatcher не второй источник правды): **ADR 0008** [`../adr/0008-exclusive-interface-ownership.md`](../adr/0008-exclusive-interface-ownership.md).
+- События как реактивный механизм; «событие — факт изменения, состояние — запрос к State Manager»; секреты не в событиях: [ADR 0002](https://linear.app/medusium/document/adr-0002-d-bus-versionirovannyj-api-i-sobytiya-ebce395522f9).
+- Версионированные контракты провайдеров, единый lifecycle, capabilities: [ADR 0003](https://linear.app/medusium/document/adr-0003-versionirovannye-kontrakty-provajderov-9469931a774f).
+- Секреты не в полезной нагрузке сигналов/журналов; путь секрета вне API: [ADR 0005](https://linear.app/medusium/document/adr-0005-razdelenie-uchyotnyh-dannyh-i-sekretov-9d37850c6000).
+- Исключительное владение интерфейсом/состоянием (Event Dispatcher не второй источник правды): [ADR 0008](https://linear.app/medusium/document/adr-0008-isklyuchitelnoe-vladenie-interfejsom-6d2e8d775730).
 - Целевая карта компонентов (Event Dispatcher, Connection Manager): [`../architecture/TARGET.md`](../architecture/TARGET.md).
 - Действующие коды ошибок текущей реализации (не события) — [ERRORS.md](ERRORS.md), [`../../helper/PROTOCOL.md`](../../helper/PROTOCOL.md).
 

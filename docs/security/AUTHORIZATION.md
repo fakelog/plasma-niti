@@ -50,7 +50,7 @@ systemd `User=niti-trust`, `Group=niti-trust`, `NoNewPrivileges=yes`, пусто
 `trust_dispatch`, polkit `org.kde.niti.trust` с `auth_admin`; без feature
 писателя доверия нет. Пропуск диалога в UI не меняет права процесса. Если
 уязвимость позволяет получить root, проверка UID от неё не защищает. Условия
-безопасного переключения на `SetTrust` — [ADR 0013](../adr/0013-one-shot-trust-writer.md).
+безопасного переключения на `SetTrust` — [ADR 0013](https://linear.app/medusium/document/adr-0013-razovoe-povyshenie-prav-dlya-zapisi-sistemnogo-doveriya-4465e76500ae).
 
 Статусы — как в [docs/README.md](../README.md): **Текущее** (проверено),
 **Переходное** (временное, с условием вывода), **Целевое** (требование,
@@ -144,8 +144,8 @@ Unix-сокет `io.systemd.Network`) идут внутри него; возни
 отправителем. Восстановление использует сохранённое решение и снимок
 агента, а не новые параметры от публичного клиента. Повторное применение
 настроек и передача не разрешают друг друга. Допустимые изменения
-ограничены [ADR 0023](../adr/0023-ethernet-ownership-transactions.md).
-В рамках этого решения [ADR 0024](../adr/0024-networkd-selector-confirmation.md)
+ограничены [ADR 0023](https://linear.app/medusium/document/adr-0023-tranzakcionnaya-peredacha-podgotovlennogo-ethernet-3b3d09cd912e).
+В рамках этого решения [ADR 0024](https://linear.app/medusium/document/adr-0024-podtverzhdenie-selektora-networkd-pri-peredache-ethernet-3fc5926d4d47)
 допускает внутренний `Link.Reconfigure` только для подтверждения записи
 селектора или её компенсации на проверенном объекте networkd. Это не
 разрешение клиенту вызвать `Ethernet.Reconfigure` или выбрать иной объект.
@@ -320,7 +320,7 @@ trust-arch`) разовую передачу доверия демона чер�
    (Netlink, маршруты, юниты). Не владеет ключами/секретами.
 3. **Полномочия на использование ключа** проверяет Credential Broker Sfera
    для операций `Credentials1` и `MachineKeys1`. Отдельный путь по
-   [ADR 0016](../adr/0016-vpn-native-key-provider.md) допускается только для
+   [ADR 0016](https://linear.app/medusium/document/adr-0016-sfera-i-shtatnyj-dostup-vpn-dvizhka-k-vneshnemu-klyuchu-4cc3bde13254) допускается только для
    машинного IKEv2 с явно разрешённым внешним неэкспортируемым ключом.
    При каждом новом подключении Niti авторизует инициатора, проверяет
    машинный контур, актуальность сертификата через API Sfera и совместимость

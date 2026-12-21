@@ -124,7 +124,7 @@ flowchart TD
 provider, Connecting, Applying network policy) возможны cancel, error и
 rollback. Провайдер сообщает capabilities; Niti формирует UI (TARGET.md §5.1).
 
-**Машинный IKEv2 с индивидуальным разрешением после 1.0** ([ADR 0016](../adr/0016-vpn-native-key-provider.md),
+**Машинный IKEv2 с индивидуальным разрешением после 1.0** ([ADR 0016](https://linear.app/medusium/document/adr-0016-sfera-i-shtatnyj-dostup-vpn-dvizhka-k-vneshnemu-klyuchu-4cc3bde13254),
 [MED-54](https://linear.app/medusium/issue/MED-54)). В `Preparing credentials`
 Niti проверяет доступность и актуальность выбранного сертификата через
 каталог Sfera. Отказ завершает подготовку до запуска движка. В `Connecting`
@@ -192,7 +192,7 @@ sequenceDiagram
 Импорт в Sfera не создаёт якорь или кандидата автоматически. Новый
 исполнитель — единственный писатель после отключения старых путей записи;
 при неподтверждённом восстановлении новые записи блокируются
-([ADR 0009](../adr/0009-system-trust-store-provider.md)).
+([ADR 0009](https://linear.app/medusium/document/adr-0009-provajder-sistemnogo-hranilisha-doveriya-eb16c0c1e2d0)).
 
 ## 5. Переходные операции клиентов
 
@@ -294,7 +294,7 @@ NetworkManager. Машинный контур не используется ка
   исходного и целевого провайдера → резервирование в SQLite → подготовка,
   освобождение и захват в агенте → повторное наблюдение в демоне →
   фиксация с событием или откат → подтверждение завершения агентом.
-  [Устойчивое решение](../adr/0023-ethernet-ownership-transactions.md)
+  [Устойчивое решение](https://linear.app/medusium/document/adr-0023-tranzakcionnaya-peredacha-podgotovlennogo-ethernet-3b3d09cd912e)
   сохраняется до подтверждения, включая перезапуск.
 - SQLite-состояние: `/var/lib/niti/state/state.sqlite3` (WAL, `schema_migrations`
   v5), journal drains → сигналы `org.niti.v1.Connection` (§2.1.3 CURRENT.md).

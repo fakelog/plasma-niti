@@ -7,7 +7,7 @@
 D-Bus и не предоставляет операций с закрытыми ключами.
 Привязка машинного ключа и его использование без пользовательской сессии
 описаны в [контракте M4](#machine-keys-v1). Управление системными якорями остаётся в границе
-[ADR 0009](../adr/0009-system-trust-store-provider.md).
+[ADR 0009](https://linear.app/medusium/document/adr-0009-provajder-sistemnogo-hranilisha-doveriya-eb16c0c1e2d0).
 
 ## Интерфейс
 
@@ -59,7 +59,7 @@ DER без хвоста или один блок `CERTIFICATE` в PEM с про�
 
 ## Полномочия, данные и ошибки
 
-По [ADR 0011](../adr/0011-sfera-credential-metadata.md)
+По [ADR 0011](https://linear.app/medusium/document/adr-0011-vladelec-metadannyh-sertifikatov-i-klyuchej-sfera-ab502a678cf2)
 версионированная SQLite-схема хранит идентификаторы и метаданные под
 `/var/lib/niti/credentials/metadata`, а открытый DER хранится отдельным
 файлом под `/var/lib/niti/credentials/certificates`. Сервис непривилегирован;
@@ -123,13 +123,13 @@ ID сеанса указываются как `null`, если их нельзя
 разрешённый запрос возвращает `NotBound`.
 [MED-32](https://linear.app/medusium/issue/MED-32) ·
 [Приёмка M4](../README.md#linear) ·
-[ADR 0005](../adr/0005-credential-and-secret-separation.md) ·
-[ADR 0010](../adr/0010-sfera-credential-service.md).
+[ADR 0005](https://linear.app/medusium/document/adr-0005-razdelenie-uchyotnyh-dannyh-i-sekretov-9d37850c6000) ·
+[ADR 0010](https://linear.app/medusium/document/adr-0010-sfera-vladeet-servisom-sertifikatov-i-klyuchej-3f24c3b8e804).
 
 Привязка и разрешения этого раздела действуют только для операций
 `MachineKeys1`. Ни чтение сертификата, ни успешный `GetBinding` или `Sign`
 не дают VPN-движку доступа к внешнему ключу. Для [сценария после 1.0](SFERA.md#целевая-интеграция-с-niti)
-по [ADR 0016](../adr/0016-vpn-native-key-provider.md) провайдер проверяет
+по [ADR 0016](https://linear.app/medusium/document/adr-0016-sfera-i-shtatnyj-dostup-vpn-dvizhka-k-vneshnemu-klyuchu-4cc3bde13254) провайдер проверяет
 отдельное разрешение. Внутренние файлы привязок Sfera движку недоступны.
 
 На системной шине тот же сервис `ru.medusa.sfera.MachineCertificates1`

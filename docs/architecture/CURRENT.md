@@ -97,7 +97,7 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
   Оба провайдера объявляют `reconfigure` и `transfer` для `ether`. После авторизации
   демон резервирует интерфейс и [проверяет владельца](PROVIDER_CONTRACTS.md#ethernet-transfer)
   перед обращением к агенту. [`Ethernet.TransferOwnership`](../api/PUBLIC_API.md#ethernet-transfer)
-  требует отдельного решения polkit. [ADR 0023](../adr/0023-ethernet-ownership-transactions.md)
+  требует отдельного решения polkit. [ADR 0023](https://linear.app/medusium/document/adr-0023-tranzakcionnaya-peredacha-podgotovlennogo-ethernet-3b3d09cd912e)
   ограничивает передачу специально подготовленными интерфейсами. В рабочем
   дереве решение о фиксации принимает демон, обратимые действия выполняет
   `niti-system-agent`. Приёмка [MED-162](https://linear.app/medusium/issue/MED-162)
@@ -285,7 +285,7 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
   в `crates/niti-system-agent/src/vici.rs` только читает. Без отдельного
   [административного допуска](../security/AUTHORIZATION.md#12-действующая-polkit-политика-api)
   операция недоступна. Реестр, запуск движков и существующий lifecycle
-  профилей не меняются. [ADR 0022](../adr/0022-vpn-dedicated-strongswan-management-post-1.0.md)
+  профилей не меняются. [ADR 0022](https://linear.app/medusium/document/adr-0022-upravlenie-vydelennym-strongswan-posle-10-177afef84342)
   переносит управление выделенным strongSwan на период после выпуска 1.0.
 
 ### 2.1.6. Профили: CRUD, connect/disconnect, lifecycle, cancel, восстановление
@@ -317,7 +317,7 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
     резервирует его в той же транзакции, что и операцию. Резервирование
     снимается при доказанном отсутствии запуска. После возможной отправки
     ни перезапуск, ни завершение операции, ни очистка истории сами по себе
-    не освобождают контур. Проверка отката по [ADR 0020](../adr/0020-vpn-rollback-verification.md)
+    не освобождают контур. Проверка отката по [ADR 0020](https://linear.app/medusium/document/adr-0020-nezavisimaya-proverka-otkata-vydelennogo-vpn-kontura-e2a2247936fe)
     пока не реализована. Привязки задаёт только изолированная фикстура:
     штатный демон не выводит их из профилей или данных наблюдения VICI;
   - `CancelOperation(operation_id)`: реестр операций
@@ -377,7 +377,7 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
 ### 2.2. Системный брокер и граница Wi-Fi в 1.0
 
 `niti-daemon` использует `UnavailableMachine` и допускает Wi-Fi PSK только
-для активного локального сеанса. По [ADR 0017](../adr/0017-machine-wifi-post-1.md)
+для активного локального сеанса. По [ADR 0017](https://linear.app/medusium/document/adr-0017-mashinnyj-wi-fi-psk-cherez-sistemnyj-broker-posle-10-cb8a5bbf29fa)
 сетевого потребителя машинного PSK в Niti 1.0 нет. Профили, которыми
 администратор управляет через NetworkManager, остаются без изменений.
 
@@ -646,7 +646,7 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
   записей не блокирует обновление ([MED-64](https://linear.app/medusium/issue/MED-64)).
 - **Хранилище открытых машинных сертификатов Sfera:** `sfera/machine_catalog.cpp`
   хранит индекс в SQLite, а DER — отдельными файлами в приватных каталогах
-  ([ADR 0011](../adr/0011-sfera-credential-metadata.md)).
+  ([ADR 0011](https://linear.app/medusium/document/adr-0011-vladelec-metadannyh-sertifikatov-i-klyuchej-sfera-ab502a678cf2)).
   [Машинный D-Bus API](../api/SFERA_MACHINE_CERTIFICATES.md) реализован
   отдельным бинарником `sfera-machine-certificates`. Рецепт пакета
   включает системную D-Bus-активацию и приватные каталоги `sfera-machine`;
@@ -661,8 +661,8 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
   [административными привязками](../api/SFERA_MACHINE_CERTIFICATES.md#профиль-постоянной-привязки-pkcs11-v1).
   Проверка с ключами фикстуры не подтверждает совместимость с токеном.
   Штатный доступ VPN-движка к внешнему ключу по
-  [ADR 0016](../adr/0016-vpn-native-key-provider.md) с индивидуальной
-  авторизацией перенесён за пределы 1.0 по [ADR 0018](../adr/0018-vpn-engine-control.md).
+  [ADR 0016](https://linear.app/medusium/document/adr-0016-sfera-i-shtatnyj-dostup-vpn-dvizhka-k-vneshnemu-klyuchu-4cc3bde13254) с индивидуальной
+  авторизацией перенесён за пределы 1.0 по [ADR 0018](https://linear.app/medusium/document/adr-0018-upravlenie-vpn-otdelno-ot-polnomochij-na-klyuch-1bc1b43fb532).
   **Переходное** ([MED-84](https://linear.app/medusium/issue/MED-84)):
   отдельная цель сборки подключает `sfera/catalog` (Rust staticlib, системная
   SQLite) через `sfera/machine_catalog_rust.cpp`. Разбор X.509 и вычисление ID
@@ -673,7 +673,7 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
 - **Чтение управляемого доверия:** `Credential.ListManagedTrustCandidates`
   читает метаданные переходных источников CA и управляемых якорей через
   отдельный непривилегированный `org.niti.TrustStore1` по
-  [ADR 0009](../adr/0009-system-trust-store-provider.md) (M3). Для
+  [ADR 0009](https://linear.app/medusium/document/adr-0009-provajder-sistemnogo-hranilisha-doveriya-eb16c0c1e2d0) (M3). Для
   [MED-7](https://linear.app/medusium/issue/MED-7) поставляемая служба
   также читает квитанции из [журнала Arch](../development/PACKAGING.md)
   через `GetTrustOutcome`, не создавая журнал. Без `trust-arch` `IsReady`
@@ -738,7 +738,7 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
 | 5 | `NITI_SECRET_B64`, `*.secrets.conf` | Приём отключён. Для [MED-46](https://linear.app/medusium/issue/MED-46) требуется подтвердить подключение и откат без прежних файлов после переноса или повторного ввода. Не удалять неперенесённые данные. |
 | 6 | `pkexec niti-helper` | Оставшаяся переходная группа — `vpn`/`vpn-read` (VPN). Переходные `cert`/`cert-read`/`trust`/`trust-read` и их polkit-действия сняты (MED-12); запись доверия в Arch-сборке `--features trust-arch` — разовый `pkexec niti-helper trust-dispatch` (ADR 0013) после авторизации `org.niti.v1.credential.trust`; без feature писателя доверия нет. |
 | 7 | Внутренний [протокол helper](../../helper/PROTOCOL.md) | Версионированные контракты провайдеров не возвращают снятые полномочия. Протокол helper не является публичным API. |
-| 8 | Файловые профили и `swanctl` | До снятия старых VPN-маршрутов доказать паритет поддерживаемых сценариев: [управление через VICI](../adr/0018-vpn-engine-control.md), перенос профилей без смены прав на ключ, откат и диагностика конкретной операции. Управление выделенным strongSwan — после 1.0 ([ADR 0022](../adr/0022-vpn-dedicated-strongswan-management-post-1.0.md)); срез M5 переходный VPN-маршрут не снимает. |
+| 8 | Файловые профили и `swanctl` | До снятия старых VPN-маршрутов доказать паритет поддерживаемых сценариев: [управление через VICI](https://linear.app/medusium/document/adr-0018-upravlenie-vpn-otdelno-ot-polnomochij-na-klyuch-1bc1b43fb532), перенос профилей без смены прав на ключ, откат и диагностика конкретной операции. Управление выделенным strongSwan — после 1.0 ([ADR 0022](https://linear.app/medusium/document/adr-0022-upravlenie-vydelennym-strongswan-posle-10-177afef84342)); срез M5 переходный VPN-маршрут не снимает. |
 | 9 | Пользовательское хранилище Wi-Fi | Разделить пользовательский и системный контуры. PSK и EAP обслуживает Secret API, операции с ключами — брокер без извлечения ключа. |
 | 10 | Опрос | Перейти на события и перечитывание данных у владельца. Таймер `vpn_status` снимается вместе с VPN-маршрутом; счётчики трафика не относятся к этому переходу. |
 | 11 | `org.kde.plasma.networkmanagement` | Сохранить Plasma ID при смене backend и проверить возврат к upstream на временном дереве. ID не подменяет версионированный API. |

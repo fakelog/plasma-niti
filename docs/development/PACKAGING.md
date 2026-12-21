@@ -93,11 +93,11 @@ systemd запускает `sfera-machine-certificates` от `sfera-machine` б�
   `IsReady` и `GetTrustOutcome` на `/org/niti/TrustStore1`, интерфейс `org.niti.TrustStore1`. Исполнитель
   отдельно сверяет UID отправителя с UID демона и отказывает при ошибке.
   Это [чтение снимка](../api/PUBLIC_API.md#4-объекты-и-интерфейсы), а не
-  право записи доверия по [ADR 0009](../adr/0009-system-trust-store-provider.md).
-  По [ADR 0013](../adr/0013-one-shot-trust-writer.md) повышать права
+  право записи доверия по [ADR 0009](https://linear.app/medusium/document/adr-0009-provajder-sistemnogo-hranilisha-doveriya-eb16c0c1e2d0).
+  По [ADR 0013](https://linear.app/medusium/document/adr-0013-razovoe-povyshenie-prav-dlya-zapisi-sistemnogo-doveriya-4465e76500ae) повышать права
   `niti-trust` для записи не требуется.
   `niti-trust-session` — непривилегированный получатель запуска для
-  [ADR 0013](../adr/0013-one-shot-trust-writer.md). В рецепте Arch
+  [ADR 0013](https://linear.app/medusium/document/adr-0013-razovoe-povyshenie-prav-dlya-zapisi-sistemnogo-doveriya-4465e76500ae). В рецепте Arch
   `_build_niti` собирает весь workspace с `trust-arch` (прямые `add` и
   `remove` отключены), `_package_niti` размещает в `pkgdir`
   также `/usr/lib/niti/niti-trust-session`, политику получателя, правило
@@ -446,7 +446,7 @@ Polkit, tracing/journald, Qt6/QML/Kirigami для Plasma.
   формой (непривилегированный `niti-daemon` + привилегированный
   `niti-system-agent` с UID-авторизацией, без pkexec). Брокеры Sfera
   остаются в поставке независимо от целевого пути VPN по
-  [ADR 0016](../adr/0016-vpn-native-key-provider.md). Целевые юниты за пределами M1 (`niti-daemon` как unit
+  [ADR 0016](https://linear.app/medusium/document/adr-0016-sfera-i-shtatnyj-dostup-vpn-dvizhka-k-vneshnemu-klyuchu-4cc3bde13254). Целевые юниты за пределами M1 (`niti-daemon` как unit
   уже есть; прочие — `/run/niti/providers`, пользовательские юниты M2+) — по
   воротам этапов. Предлагаемый машинный контур (MED-126) не входит в M1/M3 как принятая
   поставка: `niti-secret.service` + `sysusers.d/niti-secret.conf` — строка
@@ -472,7 +472,7 @@ Polkit, tracing/journald, Qt6/QML/Kirigami для Plasma.
   (`/var/lib/niti-ownership`, root, `0700`). Удаление незавершённого журнала,
   загрузка профилей networkd и изменение правил NetworkManager не входят в
   установку или обновление. Перед откатом пакета требуется завершить
-  [транзакцию владения](../adr/0023-ethernet-ownership-transactions.md).
+  [транзакцию владения](https://linear.app/medusium/document/adr-0023-tranzakcionnaya-peredacha-podgotovlennogo-ethernet-3b3d09cd912e).
 - Переходный M0-контур: helper-протокол stdin/stdout JSON (`helper/PROTOCOL.md`),
   не D-Bus. D-Bus contract tests: M1 поверхность покрыта
   `crates/niti-daemon/tests/{dbus_integration_tests,connect_regression,polkit_live}.rs`
@@ -564,7 +564,7 @@ Polkit, tracing/journald, Qt6/QML/Kirigami для Plasma.
   `sha256:`+64 hex; пути не от клиента — вычисляются из проверенного id
   (`helper/src/paths.rs`); M1: те же правила в `crates/niti-core/src/types.rs`
   (`Profile::validate`: `ProfileId`/`CredentialId`), валидация до вызова агента.
-- **Системный брокер.** По [ADR 0017](../adr/0017-machine-wifi-post-1.md)
+- **Системный брокер.** По [ADR 0017](https://linear.app/medusium/document/adr-0017-mashinnyj-wi-fi-psk-cherez-sistemnyj-broker-posle-10-cb8a5bbf29fa)
   `niti-machine-secret` регистрирует `MachineSecret1.Apply` без `MachineWifi1`
   и не загружает `/etc/niti/machine-wifi.conf`. Без `CREDENTIALS_DIRECTORY`
   от супервизора запуск отклоняется. Юнит не задаёт источник секретов;
@@ -717,14 +717,14 @@ python3 -B -m unittest discover -s tests -p test_package_removal.py
   предполагаются: `User=niti` в `systemd/niti-daemon.service` — идентичность
   демона, а не исполнителя, и проверкой исполнителя не является
   ([приёмка M3](../README.md#linear),
-  [ADR 0009](../adr/0009-system-trust-store-provider.md)).
+  [ADR 0009](https://linear.app/medusium/document/adr-0009-provajder-sistemnogo-hranilisha-doveriya-eb16c0c1e2d0)).
 - **M5 — наблюдение VPN.** Проверить отсутствие новых прав на сокет
   VICI у клиента, встроенных секретов и изменения конфигураций администратора.
   Сохранить старый путь до подтверждения функционального паритета.
 - **После 1.0 — внешний ключ машинного IKEv2.** В подготовленном дереве проверить
   состав и версии штатных модулей для заявленной возможности. Пакет не
   выдаёт движку доступ к каталогам Sfera или ко всему токену. Наличие модуля
-  не подтверждает ограничение прав, отзыв и аудит по [ADR 0016](../adr/0016-vpn-native-key-provider.md).
+  не подтверждает ограничение прав, отзыв и аудит по [ADR 0016](https://linear.app/medusium/document/adr-0016-sfera-i-shtatnyj-dostup-vpn-dvizhka-k-vneshnemu-klyuchu-4cc3bde13254).
 - **Снятие старых разрешений.** В дереве пакета не остаётся polkit-действий
   и точек входа для уже выведенных групп: сертификатов и доверия после M3,
   VPN после [MED-59](https://linear.app/medusium/issue/MED-59). Проверка состава пакета дополняет проверку операций на
