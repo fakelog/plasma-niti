@@ -589,6 +589,265 @@ async fn ownership_policy_requires_authorization_and_rechecks_staged_target() {
     assert_eq!(*driver.configs.lock().unwrap(), [(true, 10), (false, 20)]);
 }
 
+async fn persist_staged_networkd(fixture: &Fixture) {
+    stage(fixture, Networkd);
+    fixture
+        .ownership
+        .set_policy(
+            "eth0",
+            Networkd,
+            &niti_core::OperationId::from_string("staged-networkd".to_owned()),
+        )
+        .await
+        .unwrap();
+}
+
+async fn ambiguous_eth0_observation(fixture: &Fixture, conflict: bool) {
+    if conflict {
+        fixture
+            .netd
+            .serve_link(&fixture.netd_conn, OTHER_LINK)
+            .await;
+        fixture.netd.add(11, "eth0", OTHER_LINK, "configured");
+    } else {
+        fixture.nm.replace(NM_DEVICE, "eth0", 1, false);
+    }
+}
+
+async fn converge_eth0_to_networkd(fixture: &Fixture) {
+    fixture.nm.replace(NM_DEVICE, "eth0", 1, false);
+    fixture
+        .netd
+        .serve_link(&fixture.netd_conn, OTHER_LINK)
+        .await;
+    fixture.netd.add(11, "eth0", OTHER_LINK, "configured");
+}
+
+fn interface_row<'a>(rows: &'a [InterfaceOwnership], interface: &str) -> &'a InterfaceOwnership {
+    rows.iter().find(|row| row.interface == interface).unwrap()
+}
+
+struct Eth1Writer;
+
+impl EthernetWriter for Eth1Writer {
+    async fn apply(
+        &mut self,
+        interface: &str,
+        owner: &ObservedIdentity,
+        operation: &str,
+    ) -> Result<(), ApiError> {
+        assert_eq!(
+            (interface, owner.backend, operation),
+            ("eth1", Networkd, "connect")
+        );
+        Ok(())
+    }
+}
+
+async fn dispatch_eth1(fixture: &Fixture, token: &str) -> Result<(), ApiError> {
+    let expected = fixture.ownership.current("eth1").await?;
+    fixture
+        .ownership
+        .execute(
+            &expected, Networkd, "connect", Authorized, token, Eth1Writer,
+        )
+        .await
+}
+
+#[tokio::test]
+async fn staged_policy_reload_preserves_confirmed_source() {
+    let f = Fixture::pair().await;
+    f.register_routes();
+    f.ownership.reload_config().await.unwrap();
+    persist_staged_networkd(&f).await;
+
+    let rows = f.ownership.reload_config().await.unwrap();
+    let eth0 = interface_row(&rows, "eth0");
+    assert_eq!(eth0.state, OwnershipState::Verified);
+    assert_eq!(eth0.configured_backend, Some(NetworkManager));
+    assert_eq!(eth0.verified_backend, Some(NetworkManager));
+    let capabilities = f.api.state().network_capabilities().await.unwrap();
+    assert_eq!(
+        capabilities
+            .ethernet_ownership
+            .get("eth0")
+            .map(String::as_str),
+        Some("networkmanager")
+    );
+}
+
+#[tokio::test]
+async fn staged_policy_external_convergence_verifies_target_on_reload_and_restart() {
+    let state_dir = {
+        let f = Fixture::pair().await;
+        f.register_routes();
+        f.ownership.reload_config().await.unwrap();
+        persist_staged_networkd(&f).await;
+        converge_eth0_to_networkd(&f).await;
+
+        for _ in 0..2 {
+            let rows = f.ownership.reload_config().await.unwrap();
+            let eth0 = interface_row(&rows, "eth0");
+            assert_eq!(eth0.state, OwnershipState::Verified);
+            assert_eq!(eth0.configured_backend, Some(Networkd));
+            assert_eq!(eth0.verified_backend, Some(Networkd));
+            let capabilities = f.api.state().network_capabilities().await.unwrap();
+            assert_eq!(
+                capabilities
+                    .ethernet_ownership
+                    .get("eth0")
+                    .map(String::as_str),
+                Some("networkd")
+            );
+        }
+        f.state_dir
+    };
+
+    let restarted = Fixture::with_state(state_dir).await;
+    verify_converged_restart(&restarted).await;
+}
+
+async fn verify_converged_restart(restarted: &Fixture) {
+    restarted.register_routes();
+    restarted.configure(serde_json::json!([
+        {"interface": "eth0", "provider_id": "networkd", "backend": "networkd"}
+    ]));
+    restarted
+        .netd
+        .serve_link(&restarted.netd_conn, OTHER_LINK)
+        .await;
+    restarted.netd.add(11, "eth0", OTHER_LINK, "configured");
+
+    let rows = restarted.ownership.reload_config().await.unwrap();
+    let eth0 = interface_row(&rows, "eth0");
+    assert_eq!(eth0.state, OwnershipState::Verified);
+    assert_eq!(eth0.configured_backend, Some(Networkd));
+    assert_eq!(eth0.verified_backend, Some(Networkd));
+    let capabilities = restarted.api.state().network_capabilities().await.unwrap();
+    assert_eq!(
+        capabilities
+            .ethernet_ownership
+            .get("eth0")
+            .map(String::as_str),
+        Some("networkd")
+    );
+}
+
+#[tokio::test]
+async fn ambiguous_observation_reload_revokes_stale_verified_source() {
+    for (conflict, expected) in [
+        (false, OwnershipState::Unresolved),
+        (true, OwnershipState::Conflict),
+    ] {
+        let f = Fixture::pair().await;
+        f.register_routes();
+        f.ownership.reload_config().await.unwrap();
+        persist_staged_networkd(&f).await;
+        ambiguous_eth0_observation(&f, conflict).await;
+
+        let rows = f.ownership.reload_config().await.unwrap();
+        let eth0 = interface_row(&rows, "eth0");
+        assert_eq!(eth0.state, expected);
+        assert_eq!(eth0.verified_provider_id, None);
+        assert_eq!(eth0.verified_backend, None);
+        assert_eq!(eth0.configured_backend, Some(NetworkManager));
+        let capabilities = f.api.state().network_capabilities().await.unwrap();
+        assert!(!capabilities.ethernet_ownership.contains_key("eth0"));
+    }
+}
+
+#[tokio::test]
+async fn unrelated_dispatch_preserves_confirmed_source_with_staged_target() {
+    let f = Fixture::pair().await;
+    f.register_routes();
+    f.ownership.reload_config().await.unwrap();
+    persist_staged_networkd(&f).await;
+    let before = f.ownership.current("eth0").await.unwrap();
+    let eth0_before = f.row("eth0").await;
+    assert_eq!(eth0_before.state, OwnershipState::Verified);
+    assert_eq!(
+        eth0_before.configured_provider_id.as_deref(),
+        Some("networkmanager")
+    );
+    assert_eq!(eth0_before.configured_backend, Some(NetworkManager));
+    assert_eq!(eth0_before.verified_backend, Some(NetworkManager));
+
+    dispatch_eth1(&f, "confirmed-source").await.unwrap();
+
+    assert_eq!(f.row("eth0").await, eth0_before);
+    assert_eq!(
+        f.ownership
+            .transfer_candidate("eth0", NetworkManager, Networkd)
+            .await
+            .unwrap(),
+        before
+    );
+    let capabilities = f.api.state().network_capabilities().await.unwrap();
+    assert_eq!(
+        capabilities
+            .ethernet_ownership
+            .get("eth0")
+            .map(String::as_str),
+        Some("networkmanager")
+    );
+}
+
+#[tokio::test]
+async fn restart_before_reload_preserves_configured_source_after_external_convergence() {
+    let state_dir = {
+        let f = Fixture::pair().await;
+        f.register_routes();
+        f.ownership.reload_config().await.unwrap();
+        persist_staged_networkd(&f).await;
+        converge_eth0_to_networkd(&f).await;
+        f.state_dir
+    };
+
+    let restarted = Fixture::with_state(state_dir).await;
+    let eth0 = restarted.row("eth0").await;
+    assert_eq!(
+        eth0.configured_provider_id.as_deref(),
+        Some("networkmanager")
+    );
+    assert_eq!(eth0.configured_backend, Some(NetworkManager));
+    assert_eq!(eth0.verified_provider_id, None);
+    assert_eq!(eth0.verified_backend, None);
+    assert_eq!(eth0.reason.as_deref(), Some("restart"));
+    assert_eq!(
+        restarted.api.state().ethernet_policy("eth0").await.unwrap(),
+        Networkd
+    );
+    verify_converged_restart(&restarted).await;
+}
+
+#[tokio::test]
+async fn ambiguous_observation_unrelated_dispatch_revokes_stale_verified_source() {
+    for conflict in [false, true] {
+        let f = Fixture::pair().await;
+        f.register_routes();
+        f.ownership.reload_config().await.unwrap();
+        persist_staged_networkd(&f).await;
+        ambiguous_eth0_observation(&f, conflict).await;
+
+        dispatch_eth1(&f, "unrelated-eth1").await.unwrap();
+
+        let eth0 = f.row("eth0").await;
+        assert_eq!(eth0.state, OwnershipState::Invalidated);
+        assert_eq!(eth0.verified_provider_id, None);
+        assert_eq!(eth0.verified_backend, None);
+        assert_eq!(eth0.configured_backend, Some(NetworkManager));
+        let capabilities = f.api.state().network_capabilities().await.unwrap();
+        assert!(!capabilities.ethernet_ownership.contains_key("eth0"));
+        assert_eq!(
+            capabilities
+                .ethernet_ownership
+                .get("eth1")
+                .map(String::as_str),
+            Some("networkd")
+        );
+    }
+}
+
 #[tokio::test]
 async fn transfer_checks_authorization_and_target_capabilities_before_release() {
     let f = Fixture::pair().await;
