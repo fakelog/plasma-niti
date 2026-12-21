@@ -699,13 +699,19 @@ async fn restarted_daemon_does_not_publish_persisted_ownership() {
         let _builtins = register_builtin_providers(&fixture.api).unwrap();
         fixture.ownership.reload_config().await.unwrap();
         let proxy = fixture.public_api().await;
-        assert_eq!(public_owners(&proxy).await.len(), 2);
+        let before = timeout(WAIT, public_owners(&proxy))
+            .await
+            .expect("public_owners timed out before restart");
+        assert_eq!(before.len(), 2);
         fixture.state_dir
     };
     let restarted = Fixture::with_state(dir).await;
     let _providers = register_builtin_providers(&restarted.api).unwrap();
     let proxy = restarted.public_api().await;
-    assert!(public_owners(&proxy).await.is_empty());
+    let after = timeout(WAIT, public_owners(&proxy))
+        .await
+        .expect("public_owners timed out after restart");
+    assert!(after.is_empty());
 }
 
 #[tokio::test]
