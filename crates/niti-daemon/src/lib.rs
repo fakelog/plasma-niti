@@ -6,6 +6,7 @@ pub mod connection;
 pub mod events;
 pub mod network;
 pub mod other;
+pub mod policy;
 pub mod profile;
 pub mod sfera;
 pub mod wifi;
@@ -73,7 +74,7 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         authorizer.clone(),
     )
     .await?;
-    register_interfaces_with_wifi(
+    register_interfaces_with_config(
         connection.clone(),
         api,
         agent.clone(),
@@ -85,6 +86,7 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
             daemon_uid,
             provider,
         }),
+        Some(ownership.clone()),
     )
     .await?;
     tokio::select! {
@@ -139,8 +141,8 @@ pub async fn register_interfaces(
     milestone: String,
     operations: Option<other::secrets::Operations>,
 ) -> Result<(), Box<dyn Error>> {
-    register_interfaces_with_wifi(
-        connection, api, agent, authorizer, milestone, operations, None,
+    register_interfaces_with_config(
+        connection, api, agent, authorizer, milestone, operations, None, None,
     )
     .await
 }
@@ -153,6 +155,44 @@ pub async fn register_interfaces_with_wifi(
     milestone: String,
     operations: Option<other::secrets::Operations>,
     wifi: Option<wifi::WifiConfig>,
+) -> Result<(), Box<dyn Error>> {
+    register_interfaces_with_config(
+        connection, api, agent, authorizer, milestone, operations, wifi, None,
+    )
+    .await
+}
+
+pub async fn register_interfaces_with_ethernet(
+    connection: zbus::Connection,
+    api: Arc<DaemonApi>,
+    agent: Arc<dyn niti_core::AgentClient>,
+    authorizer: Authorizer,
+    milestone: String,
+    operations: Option<other::secrets::Operations>,
+    ownership: network::EthernetOwnership,
+) -> Result<(), Box<dyn Error>> {
+    register_interfaces_with_config(
+        connection,
+        api,
+        agent,
+        authorizer,
+        milestone,
+        operations,
+        None,
+        Some(ownership),
+    )
+    .await
+}
+
+async fn register_interfaces_with_config(
+    connection: zbus::Connection,
+    api: Arc<DaemonApi>,
+    agent: Arc<dyn niti_core::AgentClient>,
+    authorizer: Authorizer,
+    milestone: String,
+    operations: Option<other::secrets::Operations>,
+    wifi: Option<wifi::WifiConfig>,
+    ownership: Option<network::EthernetOwnership>,
 ) -> Result<(), Box<dyn Error>> {
     // MED-130: start the object-server dispatch task before startup
     // recovery/scan so incoming method calls are already dispatched when
@@ -254,14 +294,27 @@ pub async fn register_interfaces_with_wifi(
             .at(OBJECT_PATH, wifi.clone())
             .await?;
     }
+    let policy_ownership = ownership.clone();
     connection
         .object_server()
-        .at(OBJECT_PATH, PolicyApi { authorizer: authorizer.clone() })
+        .at(
+            OBJECT_PATH,
+            PolicyApi {
+                api: api.clone(),
+                authorizer: authorizer.clone(),
+                publisher: publisher.clone(),
+                ownership: policy_ownership,
+            },
+        )
         .await?;
     connection
         .object_server()
         .at(OBJECT_PATH, DiagnosticsApi { api, authorizer })
         .await?;
+
+    if let Some(ownership) = ownership {
+        ownership.start_policies().await?;
+    }
 
     // Start only after every interface admission succeeded: a failed startup
     // must not leave an observer detached from a daemon that never went live.

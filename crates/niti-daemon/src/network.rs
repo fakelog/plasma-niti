@@ -116,20 +116,31 @@ impl EthernetApi {
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
     ) -> Result<(), NitiError> {
-        let expected = self.ownership.current(link_name).await;
+        let request = match (
+            EthernetBackend::parse(expected_provider),
+            EthernetBackend::parse(target_provider),
+        ) {
+            (Some(source), Some(target)) if source != target => Ok((source, target)),
+            _ => Err(ApiError::InvalidArg),
+        };
+        let candidate = match request {
+            Ok((source, target)) => {
+                self.ownership
+                    .transfer_candidate(link_name, source, target)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
         let attempt = self
             .authorizer
             .begin(connection, &header, TRANSFER, None)
             .await?;
         let result = async {
-            let source = EthernetBackend::parse(expected_provider).ok_or(ApiError::InvalidArg)?;
-            let target = EthernetBackend::parse(target_provider).ok_or(ApiError::InvalidArg)?;
-            if source == target {
-                return Err(ApiError::InvalidArg);
-            }
+            let (source, target) = request?;
             let transfer = self.transfer.as_ref().ok_or(ApiError::ServiceUnavailable)?;
+            let expected = candidate?;
             transfer
-                .run(&self.ownership, link_name, &expected?, source, target)
+                .run(&self.ownership, link_name, &expected, source, target)
                 .await
         }
         .await

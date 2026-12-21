@@ -8,6 +8,7 @@ struct Driver {
     nm: Arc<NmFixture>,
     netd: Arc<NetdFixture>,
     configs: Arc<Mutex<[(bool, u32); 2]>>,
+    writes: Arc<Mutex<Vec<String>>>,
     fail_acquire: bool,
     fail_restore: bool,
 }
@@ -23,6 +24,7 @@ impl Driver {
             nm: fixture.nm.clone(),
             netd: fixture.netd.clone(),
             configs: Arc::new(Mutex::new([(true, 10), (false, 20)])),
+            writes: Arc::new(Mutex::new(Vec::new())),
             fail_acquire: false,
             fail_restore: false,
         }
@@ -71,6 +73,7 @@ impl EthernetWriter for Driver {
         operation: &str,
     ) -> Result<(), ApiError> {
         assert_eq!(interface, "eth0");
+        self.writes.lock().unwrap().push(operation.to_owned());
         match operation {
             "release" => self.set(owner.backend, (false, 0)),
             "acquire" => {
@@ -105,6 +108,7 @@ impl EthernetDriver for Driver {
         snapshot: &Self::Snapshot,
     ) -> Result<(), ApiError> {
         assert_eq!(interface, "eth0");
+        self.writes.lock().unwrap().push("restore".to_owned());
         if self.fail_restore {
             return Err(ApiError::Failed);
         }
@@ -513,6 +517,76 @@ async fn writes_require_the_exclusive_live_owner() {
     f.netd.replace(11, "eth0", OTHER_LINK, "configured");
     assert_eq!(write(NetworkManager).await, Err(ApiError::Conflict));
     assert_eq!(write(Networkd).await, Err(ApiError::Conflict));
+}
+
+#[tokio::test]
+async fn ownership_policy_reconciles_on_event_without_consuming_public_notifications() {
+    use futures::FutureExt;
+
+    let f = Fixture::pair().await;
+    let driver = Driver::new(&f).await;
+    f.register_routes();
+    let mut events = f.api.providers().subscribe_ownership().unwrap();
+    let mut policy = f.ownership.watch_policy("eth0").unwrap();
+    assert!(policy.next().await.unwrap().is_none());
+    assert!(policy.next().now_or_never().is_none());
+
+    f.ownership.reload_config().await.unwrap();
+    stage(&f, Networkd);
+    let change = timeout(std::time::Duration::from_secs(5), policy.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let owner = change.apply(Authorized, "move", driver).await.unwrap();
+    assert_eq!(owner.verified_backend, Some(Networkd));
+    let mut visible = Vec::new();
+    while let Ok((name, owner)) = events.try_recv() {
+        if name == "eth0" {
+            visible.push(owner);
+        }
+    }
+    assert_eq!(
+        visible,
+        [
+            Some("networkmanager".to_owned()),
+            None,
+            Some("networkd".to_owned()),
+        ]
+    );
+    assert!(timeout(std::time::Duration::from_secs(5), policy.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .is_none());
+    assert!(policy.next().now_or_never().is_none());
+}
+
+#[tokio::test]
+async fn ownership_policy_requires_authorization_and_rechecks_staged_target() {
+    let f = Fixture::pair().await;
+    let driver = Driver::new(&f).await;
+    f.register_routes();
+    f.ownership.reload_config().await.unwrap();
+    let mut policy = f.ownership.watch_policy("eth0").unwrap();
+    assert!(policy.next().await.unwrap().is_none());
+    stage(&f, Networkd);
+    policy.configuration_changed();
+    let change = policy.next().await.unwrap().unwrap();
+    assert_eq!(
+        change.apply(Denied, "denied", driver.clone()).await,
+        Err(ApiError::AuthRequired)
+    );
+    assert!(driver.writes.lock().unwrap().is_empty());
+    policy.configuration_changed();
+    let change = policy.next().await.unwrap().unwrap();
+    stage(&f, NetworkManager);
+    assert_eq!(
+        change.apply(Authorized, "stale", driver.clone()).await,
+        Err(ApiError::Conflict)
+    );
+    assert!(driver.writes.lock().unwrap().is_empty());
+    assert_eq!(*driver.configs.lock().unwrap(), [(true, 10), (false, 20)]);
 }
 
 #[tokio::test]

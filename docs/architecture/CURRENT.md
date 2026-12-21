@@ -135,7 +135,13 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
   диспетчеризует зарегистрированные допуски (Wi-Fi-контур через
   пользовательский сессионный брокер): без таблицы допусков — `NotInstalled`,
   при таблице без допуска для операции — `InvalidArg`; не-Wi-Fi контуры — M4),
-  `org.niti.v1.Policy` (`GetPolicy`/`SetPolicy` — `NotInstalled`, M7),
+  `org.niti.v1.Policy` (`GetPolicy`/`SetPolicy` для области `ethernet:<interface>`
+  реализованы демоном — `crates/niti-daemon/src/policy.rs`; `parse_scope` принимает только
+  `ethernet:<допустимое имя интерфейса>`, любая другая область — `InvalidArg` в обоих методах,
+  не `NotInstalled`; `GetPolicy` не зависит от контура владения и всегда читает сохранённое
+  желаемое — `NotFound` при отсутствии; `NotInstalled` только у `SetPolicy` без контура владения
+  (legacy harness); авторизация `org.niti.v1.policy.set` до валидации; нормативный контракт
+  [MED-25](https://linear.app/medusium/issue/MED-25) — [`../api/PUBLIC_API.md#med-25`](../api/PUBLIC_API.md#med-25); ядро в `niti-core` — §2.1.4),
   `org.niti.v1.Diagnostics` (`GetEntries` — поставляется; polkit
   `org.niti.v1.diagnostics.read` для исходного отправителя и точной операции),
   `org.niti.v1.Ethernet` (`Reconfigure` — повторное применение конфигурации
@@ -168,6 +174,42 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
 
 ### 2.1.4. polkit по операции (15 действий `org.niti.v1.*`)
 
+- [MED-25](https://linear.app/medusium/issue/MED-25): политика Ethernet — желаемый провайдер
+  хранится отдельно от наблюдаемого владения, квитанции транзакционные, `PolicyChanged`
+  только при фактически изменившемся сохранённом желаемом (нормативный контракт —
+  [`../api/PUBLIC_API.md#med-25`](../api/PUBLIC_API.md#med-25); шаги ниже подтверждены кодом,
+  не живая проверка). Миграция 6 (`SCHEMA_VERSION = 6` в `crates/niti-core/src/state.rs`):
+  `ethernet_policies` (`interface TEXT PRIMARY KEY`, `backend TEXT NOT NULL CHECK (backend IN
+  ('networkmanager', 'networkd'))`, `updated_at`) — сохраняемый желаемый провайдер отдельно
+  от наблюдаемых таблиц версии 4 (`network_interface_ownership`) и от квитанций передачи
+  версии 5 (`network_transfer_decisions`). `crates/niti-core/src/state/policy.rs`
+  `set_ethernet_policy` — одна транзакция `Immediate`: pruned operation → `Conflict`;
+  точный повтор завершённой операции `policy` для той же области/полезной нагрузки —
+  идемпотентный `commit` без события (`Ok(false)`); другая существующая операция → `Conflict`;
+  желаемое из доверенного `network.json` должно совпасть с целью (источник — администратор),
+  иначе `Conflict`; `require_idle_interface` и отсутствие запущенной link-операции, иначе
+  `Conflict`; upsert `ethernet_policies` только при отличающемся backend; строка операции
+  (`policy`, `interface`, интерфейс, payload, `completed`) пишется всегда; `PolicyChanged`
+  (`scope` `ethernet:<interface>`, `operation_id`) записывается в той же транзакции только
+  при `changed`; `commit`, затем побудка ожидающего. `compare_proposal`: цель — сохранённый
+  `ethernet_policy` (при `NotFound` — резервное `config.desired` подготовленной конфигурации),
+  наблюдаемый владелец — снимок State Manager; равенство → предложения нет; равный
+  сохранённый желаемый чистит предложение. `crates/niti-core/src/ethernet/policy.rs`:
+  `PolicyRuntime` (предложения, по одному `watch_scope`-задаче на интерфейс, слушатели),
+  `ensure_policy_watcher`/`start_policies` (при старте демона `start_policies` поднимает
+  задачи из сохранённых политик), `set_policy` (после фиксации — watcher + refresh + wake),
+  `transfer_candidate` — read-only сверка без потребления: сохранённое намерение (source/target)
+  и свежий живой владелец должны совпасть (`Conflict` иначе); привилегий не даёт — `apply`
+  (`OwnershipChange`) требует отдельного решения авторизации на вызов и свежий `transfer_checked`
+  с повторной проверкой и откатом, демон автоматическую передачу не запускает.
+  Демон: `crates/niti-daemon/src/policy.rs` — `parse_scope` (`ethernet:<interface>`,
+  иначе `InvalidArg`), `parse_policy` (строгий JSON-объект ровно с одним `provider` ∈
+  {`networkmanager`,`networkd`}); `GetPolicy` не зависит от контура владения — всегда читает
+  сохранённое желаемое (`NotFound` при отсутствии), канонический ответ `{"provider": ...}`;
+  `SetPolicy` проверяет `org.niti.v1.policy.set` до валидации (повтор тоже) и требует контур
+  владения — без него (legacy harness) `NotInstalled`. После `set_policy` — `publisher.publish_new()`.
+  Обработка `PolicyChanged` в `events.rs` (журнал → сигнал); порождение только на пути
+  изменённого сохранённого желаемого, не при отказе/`InvalidArg`/`Conflict`/no-op повторе.
 - `polkit/org.niti.v1.policy`: **15 действий** (12 действий M1,
   `diagnostics.read`, `connection.reconfigure` и `connection.transfer-ownership`),
   по одному на чувствительную операцию API (не по группе
@@ -306,13 +348,22 @@ trust-dispatch` (JSON `trust_dispatch`, polkit `org.kde.niti.trust`
 - `crates/niti-core/src/state.rs`: `StateManager` — единственный источник
   правды; БД `/var/lib/niti/state/state.sqlite3` (WAL, foreign keys),
   каталог из `NITI_STATE_DIR` (default; `StateDirectory=niti/state` в юните);
-  таблица `schema_migrations`, `SCHEMA_VERSION = 4`. В версии 3 добавлена
+  таблица `schema_migrations`, `SCHEMA_VERSION = 6`. В версии 3 добавлена
   таблица `vpn_domain_claims`; в версии 4 — `network_interface_ownership`
   (настроенный и проверенный провайдер, backend, экземпляр провайдера,
   владелец имени D-Bus, идентификатор линка, состояние, причина и поколение)
   и `network_execution_claims` (одно резервирование на интерфейс, привязанное
-  к экземпляру провайдера и поколению наблюдения). Перезапуск
-  сбрасывает проверенные идентичности и claims, сохраняя конфигурацию.
+  к экземпляру провайдера и поколению наблюдения); в версии 5 (ADR 0023) —
+  `network_transfer_decisions`: долговечное одиночное решение о передаче
+  Ethernet (`serial` не переиспользуется из-за AUTOINCREMENT/`sqlite_sequence`,
+  `singleton` держит не более одного незавершённого решения глобально,
+  `claim_id`, `interface`, `committed` 0/1 с метками времени); в версии 6 —
+  `ethernet_policies` (`interface TEXT PRIMARY KEY`, `backend TEXT NOT NULL CHECK
+  (backend IN ('networkmanager', 'networkd'))`, `updated_at`): сохраняемый желаемый
+  провайдер Ethernet отдельно от наблюдаемого владения версии 4. Решение версии 5
+  фиксируется одной транзакцией `Immediate` (повторная проверка по `serial` сверяет
+  `claim_id` и `committed` — `Conflict`); запись желаемого версии 6 и событие
+  `PolicyChanged` фиксируются в той же транзакции, только когда backend изменился.
   Состояние
   также включает профили (ссылки
   `cert_id`/`ca_id`, не пути к ключам и не секреты), линки/состояния
@@ -542,8 +593,14 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
   У клиента M2 нет канала для сохранения пароля VPN.
 - **Нет внешней регистрации и запуска движков**: в [реестре](PROVIDER_CONTRACTS.md#7-версионирование-и-реестр)
   штатного демона есть только встроенные провайдеры Ethernet.
-  `Policy.*` возвращают `NotInstalled` (декларативная
-  политика — целевая); `Diagnostics.GetEntries` поставляется и авторизуется
+  `Policy.GetPolicy`/`SetPolicy` реализованы для области `ethernet:<interface>`
+  (`crates/niti-daemon/src/policy.rs`: `parse_scope`/`parse_policy`, `org.niti.v1.policy.set`
+  до валидации; любая область кроме `ethernet:<допустимое имя>` — `InvalidArg` в обоих методах,
+  не `NotInstalled`; `GetPolicy` всегда читает сохранённое желаемое — контур владения не нужен,
+  отсутствие — `NotFound`); `NotInstalled` — только `SetPolicy` без контура владения (legacy
+  harness); сохраняемое желаемое — миграция 6 `ethernet_policies`, отдельно от наблюдаемого
+  владения; компонент полного Policy Engine и привилегия (автоматическая передача) отсутствуют.
+  `Diagnostics.GetEntries` поставляется и авторизуется
   `org.niti.v1.diagnostics.read`.
 - **Границы Secret Framework**: `niti-network` для `wifi_connect` и `backend.py`
   для `vpn_save` отклоняют `NITI_SECRET_B64`, включая пустое значение. Ввод PSK
@@ -756,8 +813,8 @@ sequenceDiagram
   для авторизованного агентского маршрута демона.
 - `helper/PROTOCOL.md` — нормативный протокол helper (ссылка, не копия);
   внутренний контракт переходной реализации и агента (ADR 0002, 0006).
-- `crates/niti-core/src/{lib,api,state,state/network,providers,types,error,client}.rs` — State Manager
-  (SQLite `state.sqlite3`, `schema_migrations` v5), `DaemonApi` (профили,
+- `crates/niti-core/src/{lib,api,state,state/policy,state/network,ethernet/policy,providers,types,error,client}.rs` — State Manager
+  (SQLite `state.sqlite3`, `schema_migrations` v6 (`ethernet_policies` миграции 6 — сохраняемый желаемый провайдер Ethernet отдельно от наблюдаемого владения; `network_transfer_decisions` миграции 5 — ADR 0023)), `DaemonApi` (профили,
   lifecycle, cancel, recovery), `AgentClient`/`SystemAgentClient`,
   `ApiError::NotInstalled`, `CommittedEvent`.
 - `crates/niti-daemon/src/{lib,api,connection,network,profile,events,authorization,other,agent}.rs` —

@@ -335,34 +335,7 @@ impl SecretApi {
     }
 }
 
-#[derive(Clone)]
-pub struct PolicyApi {
-    pub authorizer: Authorizer,
-}
-
-#[interface(name = "org.niti.v1.Policy")]
-impl PolicyApi {
-    async fn get_policy(&self, scope: &str) -> Result<String> {
-        let _ = scope;
-        Err(error(ApiError::NotInstalled))
-    }
-
-    async fn set_policy(
-        &self,
-        scope: &str,
-        policy: &str,
-        operation_id: String,
-        #[zbus(header)] header: Header<'_>,
-        #[zbus(connection)] connection: &zbus::Connection,
-    ) -> Result<Dictionary> {
-        let attempt = self
-            .authorizer
-            .begin(connection, &header, "org.niti.v1.policy.set", None)
-            .await?;
-        let _ = (scope, policy, operation_id);
-        attempt.finish(Err(error(ApiError::NotInstalled)), "Success")
-    }
-}
+pub use crate::policy::PolicyApi;
 
 #[derive(Clone)]
 pub struct DiagnosticsApi {

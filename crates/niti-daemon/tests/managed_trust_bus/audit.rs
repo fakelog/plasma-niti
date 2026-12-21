@@ -214,7 +214,7 @@ impl AuditFixture {
             )
             .await
             .unwrap();
-        let trust = Arc::new(TrustCoordinator::startup(api.clone(), publisher, executor).await);
+        let trust = Arc::new(TrustCoordinator::startup(api.clone(), publisher.clone(), executor).await);
         daemon
             .object_server()
             .at(
@@ -239,7 +239,15 @@ impl AuditFixture {
             .unwrap();
         daemon
             .object_server()
-            .at(OBJECT_PATH, PolicyApi { authorizer })
+            .at(
+                OBJECT_PATH,
+                PolicyApi {
+                    api: api.clone(),
+                    authorizer: authorizer.clone(),
+                    publisher,
+                    ownership: None,
+                },
+            )
             .await
             .unwrap();
         daemon.request_name("org.niti.v1").await.unwrap();

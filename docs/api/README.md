@@ -19,8 +19,16 @@
   `Connection.{GetVersion,ListLinks,GetLink,GetCapabilities,ConnectLink,DisconnectLink,CancelOperation,GetConnectionState}`,
   `Profile.{ListProfiles,GetProfile,SaveProfile,DeleteProfile,ConnectProfile,DisconnectProfile}`,
   `Credential.ListCredentials` + `NotInstalled` для import/delete/trust, `Secret`,
-  `Policy` → `org.niti.error.NotInstalled` (`Diagnostics.GetEntries` поставляется,
-  авторизуется `org.niti.v1.diagnostics.read`), события
+  `Policy.GetPolicy`/`SetPolicy` для области `ethernet:<interface>` (MED-25: демон
+  `crates/niti-daemon/src/policy.rs`; `parse_scope` принимает только `ethernet:<допустимое имя>` —
+  любая другая область, включая `ethernet:` с недопустимым именем, даёт `InvalidArg` в обоих
+  методах, не `NotInstalled`). `GetPolicy` не зависит от контура владения и всегда читает
+  сохранённое желаемое состояние (мигрировано 6 `ethernet_policies` в
+  `crates/niti-core/src/state/policy.rs`; отсутствующее — `NotFound`). `SetPolicy` требует контур
+  владения и проверяет `org.niti.v1.policy.set` до валидации (повтор тоже); без контура владения
+  (legacy harness) — `NotInstalled`. Демон подключает ядро `start_policies` при старте,
+  `PolicyChanged` только при изменившемся сохранённом желаемом; контракт —
+  [PUBLIC_API.md#med-25](PUBLIC_API.md#med-25)),
   (`EventPublisher` + журнал `CommittedEvent` в `crates/niti-core/src/state.rs`,
   сигналы `org.niti.v1.Connection`), polkit по операции (15 действий
   `org.niti.v1.*` в `polkit/org.niti.v1.policy`)).

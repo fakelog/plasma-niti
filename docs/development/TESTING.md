@@ -79,7 +79,7 @@ Rust-каталог, KCM и проверку `DESTDIR` ([MED-63](https://linear.
 
 | Файл | Что покрывает |
 |---|---|
-| `crates/niti-core/src/*` (lib) | Типы, `DaemonApi` (CRUD профилей, connect/disconnect/cancel/advance, reconcile), `StateManager` (SQLite `/var/lib/niti/state/state.sqlite3`, `schema_migrations` v3, журнал `CommittedEvent`, реестр операций и резервирование VPN-контуров), `ApiError::NotInstalled`, секретные поля вне ответов |
+| `crates/niti-core/src/*` (lib) | Типы, `DaemonApi` (CRUD профилей, connect/disconnect/cancel/advance, reconcile), `StateManager` (SQLite `/var/lib/niti/state/state.sqlite3`, `schema_migrations` v6, журнал `CommittedEvent`, реестр операций и резервирование VPN-контуров, `network_transfer_decisions` миграции 5 — ADR 0023, `ethernet_policies` миграции 6 — сохраняемый желаемый провайдер Ethernet отдельно от наблюдаемого владения), `ApiError::NotInstalled`, секретные поля вне ответов |
 | `crates/niti-daemon/tests/integration_tests.rs` | 16: демон на session/temporary bus — version/capabilities, CRUD профиля, lifecycle, cancel, disconnect no-op, конфликт, компенсация save/delete |
 | `crates/niti-daemon/tests/dbus_integration_tests.rs` | 9: D-Bus-контракт `org.niti.v1` на `/org/niti/v1` (интерфейсы/сигналы/коды, polkit-отказ) |
 | `crates/niti-daemon/tests/connect_regression.rs` | 5: отмена из промежуточных состояний → один `ConnectionStateChanged(state=Disconnected, reason=cancelled)`, повторная отмена идемпотентна, неизвестный/завершённый токен `{accepted:false}` без события |
@@ -159,7 +159,7 @@ Rust-каталог, KCM и проверку `DESTDIR` ([MED-63](https://linear.
    fail-closed (§1.1, §2.5), но помечен `#[ignore]` и в обычном прогоне не
    выполняется. Проверки политик и приватной шины — §1.5, §2.5.
 8. **Персистентность: SQLite M1 есть** (`StateManager`, `state.sqlite3`,
-   `schema_migrations` v5, восстановление после перезапуска — B3 reconciliation в
+   `schema_migrations` v6 (`ethernet_policies` миграции 6 — сохраняемый желаемый провайдер отдельно от наблюдаемого владения; `network_transfer_decisions` миграции 5 — ADR 0023), восстановление после перезапуска — B3 reconciliation в
    `niti-core/src/state.rs`); миграции с откатом (M10) — цель §2.7.
 
 ### 1.3 Что можно проверить локально без установки
@@ -532,14 +532,31 @@ python3 -B -m unittest discover -s tests -p test_polkit.py
 Проверки охватывают пересечение запросов во время авторизации, смену
 владельца до доставки сигнала, независимость соседнего интерфейса и
 вызов только `Device.Reapply` либо `Link.Reconfigure` на нужном объекте.
+Команды набора [MED-25](https://linear.app/medusium/issue/MED-25) (это команды запуска, не
+отчёт о прогоне; приватная шина и тестовый драйвер не подтверждают совместимость с реальными
+службами или приёмку M6; нормативный контракт —
+[`../api/PUBLIC_API.md#med-25`](../api/PUBLIC_API.md#med-25)):
+
+```
+cargo test --offline --locked -p niti-core --lib state::tests::policy
+cargo test --offline --locked -p niti-core --lib network_ownership::blocked_policy_wakes_when_a_competing_claim_is_released
+cargo test --offline --locked -p niti-daemon --test network_ownership
+```
+
+`state::tests::policy` — транзакционная квитанция `set_ethernet_policy` (pruned/занятая
+операция, точный повтор без события, конфликт желаемого из доверенного `network.json`,
+wake после commit, `PolicyChanged` только при `changed`, откат журнала атомарно),
+`ethernet_policies` миграции 6; `network_ownership` daemon — event-driven сверка без
+расхода публичных `OwnershipChanged`, отказ авторизации без записей, повторная проверка
+staged-цели и побудка при освобождении конкурирующей заявки.
 Для [Ethernet.TransferOwnership](../api/PUBLIC_API.md#ethernet-transfer)
 отдельный тестовый драйвер проверяет откат конфигурации без публикации
-нового владельца при сбое. Отдельно требуется проверить штатный маршрут
-`transfer` через заглушку агента, устойчивое решение SQLite, разрыв до
-и после фиксации, блокировку неподтверждённого отката, восстановление журнала
-и защиту от повторного запуска старого запроса. Сверяйте результаты каждого
-набора, включая число запущенных тестов: отсутствие выбранных тестов
-не является приёмкой.
+нового владельца при сбое; отдельно проверяются `transfer` через заглушку
+агента, устойчивое решение SQLite, разрыв до и после фиксации, блокировка
+неподтверждённого отката, восстановление журнала и защита от повторного
+запуска старого запроса, а также штатный маршрут `transfer`.
+Сверяйте результаты каждого набора, включая число запущенных тестов: отсутствие
+выбранных тестов не является приёмкой.
 Регрессия [MED-172](https://linear.app/medusium/issue/MED-172) в `ownership::`
 моделирует расхождение после записи селектора и повторное открытие журнала.
 Модель проверяет запрет восстановления при дрейфе и порядок компенсации,
@@ -756,7 +773,7 @@ SQLite и открытых каталогах.
 
 `StateManager` хранит профили (ссылки `cert_id`/`ca_id`), журнал `CommittedEvent`
 и резервирования VPN-контуров, а также состояние владения интерфейсами
-в `/var/lib/niti/state/state.sqlite3` (WAL, `schema_migrations` v5).
+в `/var/lib/niti/state/state.sqlite3` (WAL, `schema_migrations` v6, желаемый провайдер Ethernet — таблица `ethernet_policies` миграции 6).
 После перезапуска `reconcile_running_operations`
 сохраняет неопределённый исход без отключения по имени. Проверки на копиях
 и временных БД не подтверждают сетевой откат.

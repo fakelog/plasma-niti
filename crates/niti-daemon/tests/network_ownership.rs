@@ -27,6 +27,8 @@ use zbus::{interface, message::Type, Connection, MatchRule, MessageStream, Owned
 
 #[path = "network_ownership/execution.rs"]
 mod execution;
+#[path = "network_ownership/policy.rs"]
+mod policy;
 #[path = "common/private_bus.rs"]
 mod private_bus;
 #[path = "common/profile.rs"]
@@ -383,6 +385,24 @@ impl Fixture {
         )
         .await
         .unwrap()
+    }
+
+    async fn register_with_ethernet(
+        &self,
+        agent: Arc<dyn niti_core::AgentClient>,
+        authorizer: Authorizer,
+    ) {
+        niti_daemon::register_interfaces_with_ethernet(
+            self.observer_conn.clone(),
+            self.api.clone(),
+            agent,
+            authorizer,
+            "M1".into(),
+            None,
+            self.ownership.clone(),
+        )
+        .await
+        .unwrap();
     }
 
     async fn start() -> Self {

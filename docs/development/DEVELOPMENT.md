@@ -203,10 +203,14 @@ SHA-1 цели из имени патча. Изменения между дер�
 
 - **Целевое, а не факт реализации:** завершение приёмки DHCPv4 M2 и снятие
   оставшихся переходных операций по [дорожной карте](../README.md#linear), Provider
-  Registry/Lifecycle Manager/Policy Engine/Diagnostics как компоненты, контракты
-  провайдеров (методы Policy/Diagnostics/Secret/Credential import-trust →
-  `NotInstalled`), Credential/Secret/Routing/DNS Frameworks, `/etc/niti`,
-  `/var/lib/niti/{profiles,credentials,migrations}`, `/run/niti/providers`,
+  Registry/Lifecycle Manager/Policy Engine/Diagnostics как компоненты (сохраняемое желаемое
+  провайдера Ethernet и `GetPolicy`/`SetPolicy` области `ethernet:<interface>` реализованы —
+  миграция 6 `ethernet_policies`, `crates/niti-core/src/state/policy.rs`,
+  `crates/niti-daemon/src/policy.rs`, контур поднимается `start_policies` при старте демона —
+  полный Policy Engine как компонент и автоматическая передача остаются целевыми; `GetPolicy`
+  контур владения не использует и всегда читает сохранённое желаемое (`NotFound` при отсутствии);
+  любая область кроме `ethernet:<допустимое имя>` — `InvalidArg` в обоих методах (не `NotInstalled`);
+  `NotInstalled` — только `SetPolicy` без контура владения (legacy harness); контракты провайдеров (методы Policy/Diagnostics/Secret/Credential import-trust →
   `/usr/share/niti`, `tests/{unit,integration,compatibility,e2e}/` как целевая
   карта (есть `crates/*/tests/*`), QEMU/namespace-стенды, clippy/fmt/матрицы CI
   (`cargo clippy`/`cargo fmt --check` не настроены), polkit-авторизация как
@@ -269,10 +273,29 @@ tokio 1.53, zbus 6.6). `Cargo.lock` версионируется в корне (
   `niti-system-agent`) + `[[bin]] name="niti-helper" path="src/main.rs"`; 39 lib /
   39 bin тестов, 115 исходных файлов фикстуры.
 - `crates/niti-core`: типы, `DaemonApi`, `AgentClient`/`SystemAgentClient`,
-  `StateManager` (SQLite `/var/lib/niti/state/state.sqlite3`, WAL,
-  `schema_migrations` v5, журнал `CommittedEvent`), `ApiError::NotInstalled`;
-  зависимости rusqlite 0.43 bundled, zbus, zbus_polkit 7.1, uuid v4, thiserror 2,
-  async-trait; dev tempfile.
+  `StateManager` (SQLite `/var/lib/niti/state/state.sqlite3`, WAL, `schema_migrations` v6,
+  журнал `CommittedEvent`, долговечное одиночное решение передачи Ethernet
+  `network_transfer_decisions` миграции 5 — ADR 0023, сохраняемый желаемый провайдер
+  `ethernet_policies` миграции 6 — отдельно от наблюдаемого владения), `ApiError::NotInstalled`;
+  ядро политики Ethernet [MED-25](https://linear.app/medusium/issue/MED-25)
+  (`state/policy.rs`: транзакционная квитанция `set_ethernet_policy` — одна транзакция
+  `Immediate`, pruned/занятая операция → `Conflict`, точный повтор завершённой операции
+  `policy` — идемпотентный commit без события, желаемое из доверенного `network.json` должно
+  совпасть с целью, upsert `ethernet_policies` только при изменении, `PolicyChanged`
+  (`ethernet:<interface>`) в той же транзакции только при `changed`; `ethernet_policy` читает
+  сохранённое желаемое, `NotFound` при отсутствии; `ethernet/policy.rs`: `PolicyRuntime`,
+  `compare_proposal` — сохранённая политика, при `NotFound` резервное `config.desired`,
+  `transfer_candidate` — read-only сверка без потребления предложения (сохранённое намерение source/target
+  и свежий живой владелец должны совпасть, `Conflict` иначе; привилегий не даёт — передача требует
+  отдельного решения авторизации на вызов и свежий `transfer_checked`),
+  `start_policies` поднимает задачи из сохранённых политик) — демон подключает его
+  (`crates/niti-daemon/src/policy.rs`: `GetPolicy`/`SetPolicy` для области `ethernet:<interface>`;
+  `parse_scope` принимает только `ethernet:<допустимое имя>` — любая другая область `InvalidArg` в
+  обоих методах, не `NotInstalled`; `GetPolicy` не зависит от контура владения и всегда читает
+  сохранённое желаемое (`NotFound` при отсутствии); `SetPolicy` проверяет `org.niti.v1.policy.set`
+  до валидации (повтор тоже) и требует контур владения — без него (legacy harness) `NotInstalled`;
+  канонический `{"provider": ...}`, после фиксации — `publisher.publish_new()`; `start_policies`
+  при старте), нормативный контракт — [`../api/PUBLIC_API.md#med-25`](../api/PUBLIC_API.md#med-25);
 - `crates/niti-daemon`: `niti-daemon` (непривилегированный, `org.niti.v1` на
   `/org/niti/v1`, systemd-юнит `Type=dbus`/`User=niti`); интерфейсы
   `org.niti.v1.{Connection,Profile,Credential,Secret,Policy,Diagnostics}`;
