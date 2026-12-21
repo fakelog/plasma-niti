@@ -43,12 +43,6 @@ fn route(
     )
 }
 
-fn matches_row(identity: &ObservedIdentity, row: &InterfaceOwnership) -> bool {
-    row.verified_backend == Some(identity.backend)
-        && row.service_owner.as_ref() == Some(&identity.service_owner)
-        && row.link_identity.as_ref() == Some(&identity.link_identity)
-}
-
 async fn withdraw(state: &crate::StateManager, claim: &InterfaceClaim) -> Result<(), ApiError> {
     match state
         .invalidate_network_observation_token(
@@ -269,6 +263,11 @@ impl EthernetOwnership {
                     unrelated,
                 };
                 let policy = this.load_policy().await.map_err(|_| ApiError::Conflict)?;
+                let (policy, _) = this
+                    .resolve_effective_policy(state, policy, Some((&interface, &identity)), |_| {
+                        ApiError::Conflict
+                    })
+                    .await?;
                 state
                     .revoke_unmatched_assignments(&policy, "config")
                     .await?;

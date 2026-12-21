@@ -480,6 +480,12 @@ fn combine_probes(nm: BackendProbe, netd: BackendProbe) -> Observation {
     }
 }
 
+fn matches_row(identity: &ObservedIdentity, row: &InterfaceOwnership) -> bool {
+    row.verified_backend == Some(identity.backend)
+        && row.service_owner.as_ref() == Some(&identity.service_owner)
+        && row.link_identity.as_ref() == Some(&identity.link_identity)
+}
+
 /// Read-only native observer. It never activates services (checks name owners
 /// first) and pins each request to the unique owner and to the link's exact
 /// backend identity. The same owners are checked again after the reads.
@@ -745,16 +751,22 @@ impl EthernetOwnership {
         }
     }
 
-    /// Load the trusted configuration and observe every added, changed or
-    /// unverified entry. An invalid configuration clears all configured
-    /// ownership rows and blocks refreshes until valid input is loaded.
-    pub async fn reload_config(&self) -> Result<Vec<InterfaceOwnership>, ApiError> {
-        let _exclusive = self.policy.write().await;
-        let mut entries = self.load_policy().await?;
-        let state = self.api.state();
-        let pending = state.pending_ethernet_transfer().await?;
+    async fn resolve_effective_policy(
+        &self,
+        state: &crate::StateManager,
+        mut entries: Vec<ConfiguredInterface>,
+        confirmed: Option<(&str, &ObservedIdentity)>,
+        map_error: impl Fn(ApiError) -> ApiError + Send,
+    ) -> Result<(Vec<ConfiguredInterface>, bool), ApiError> {
+        let pending = state
+            .pending_ethernet_transfer()
+            .await
+            .map_err(|error| map_error(error))?;
         if let Some((_, _, interface, _)) = &pending {
-            let row = state.interface_ownership(interface).await?;
+            let row = state
+                .interface_ownership(interface)
+                .await
+                .map_err(|error| map_error(error))?;
             entries.retain(|entry| entry.interface != *interface);
             entries.push(ConfiguredInterface {
                 interface: interface.clone(),
@@ -762,7 +774,11 @@ impl EthernetOwnership {
                 backend: row.configured_backend.ok_or(ApiError::Conflict)?,
             });
         }
-        for policy in state.ethernet_policies().await? {
+        for policy in state
+            .ethernet_policies()
+            .await
+            .map_err(|error| map_error(error))?
+        {
             if pending
                 .as_ref()
                 .is_some_and(|(_, _, interface, _)| interface == &policy.interface)
@@ -777,17 +793,63 @@ impl EthernetOwnership {
             let row = match state.interface_ownership(&policy.interface).await {
                 Ok(row) => row,
                 Err(ApiError::NotFound) => continue,
-                Err(error) => return Err(error),
+                Err(error) => return Err(map_error(error)),
             };
             let Some(previous) = row.configured_backend else {
                 continue;
             };
-            if previous != entries[index].backend {
-                entries[index].provider_id =
-                    row.configured_provider_id.ok_or(ApiError::Conflict)?;
-                entries[index].backend = previous;
+            let target = entries[index].backend;
+            if previous == target {
+                continue;
+            }
+            let observation = match confirmed {
+                Some((interface, identity)) if interface == policy.interface.as_str() => {
+                    Observation::Owner(identity.clone())
+                }
+                _ => self.observer.observe(&policy.interface).await,
+            };
+            if matches!(
+                &observation,
+                Observation::Owner(identity) if identity.backend == target
+            ) {
+                continue;
+            }
+            entries[index].provider_id = row
+                .configured_provider_id
+                .clone()
+                .ok_or(ApiError::Conflict)?;
+            entries[index].backend = previous;
+            if row.state == OwnershipState::Verified
+                && !matches!(
+                    &observation,
+                    Observation::Owner(identity)
+                        if identity.backend == previous && matches_row(identity, &row)
+                )
+            {
+                state
+                    .invalidate_network_observation_token(
+                        &policy.interface,
+                        row.generation,
+                        previous,
+                        "config",
+                    )
+                    .await
+                    .map_err(|error| map_error(error))?;
             }
         }
+        Ok((entries, pending.is_some()))
+    }
+
+    /// Load the trusted configuration and observe every added, changed or
+    /// unverified entry. An invalid configuration clears all configured
+    /// ownership rows and blocks refreshes until valid input is loaded.
+    pub async fn reload_config(&self) -> Result<Vec<InterfaceOwnership>, ApiError> {
+        let _exclusive = self.policy.write().await;
+        let entries = self.load_policy().await?;
+        let state = self.api.state();
+        let (entries, pending) = self
+            .resolve_effective_policy(state, entries, None, |error| error)
+            .await?;
         let (rows, mut observe) = self
             .api
             .state()
@@ -809,7 +871,7 @@ impl EthernetOwnership {
         }
         self.refresh_policy_proposals().await?;
         // Other interfaces are ready, but the quarantined assignment still needs a reload.
-        if pending.is_some() {
+        if pending {
             return Err(ApiError::Conflict);
         }
         state.network_ownership_snapshot().await
