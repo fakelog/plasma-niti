@@ -1,7 +1,7 @@
 pkgbase = plasma-niti
 	pkgdesc = Plasma applet and System Settings module for network, VPN and certificate management, powered by systemd-networkd & NetworkManager, drop-in replacement for plasma-nm
 	pkgver = 0.1.0
-	pkgrel = 5
+	pkgrel = 6
 	url = https://github.com/fakelog/plasma-niti
 	install = plasma-niti.install
 	arch = x86_64
@@ -43,7 +43,7 @@ pkgbase = plasma-niti
 	conflicts = plasma-nm
 	replaces = plasma-nm-networkd
 	options = !lto
-	source = git+https://github.com/fakelog/plasma-niti.git#commit=1823f0b626be9ea9422eb08191de116ee73eb81f2dc4e90978536b6855a357e4
+	source = git+https://github.com/fakelog/plasma-niti.git#commit=5ecab45fc2e3f654004603f0a63b14366cc702c16b99064c1a3a44b7c287f682
 	sha256sums = SKIP
 
 pkgname = plasma-niti
