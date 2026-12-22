@@ -81,6 +81,8 @@ public:
     Q_INVOKABLE void refreshVpn();
     Q_INVOKABLE void observeVpn();
     Q_INVOKABLE void refreshCertificates();
+    Q_INVOKABLE QVariantMap importVpnProfile(const QUrl &url);
+    Q_INVOKABLE bool validImportedSubnets(const QStringList &subnets) const;
     Q_INVOKABLE void saveVpnProfile(QVariantMap profile, const QString &secret);
     Q_INVOKABLE void deleteVpnProfile(const QString &id);
     Q_INVOKABLE void connectVpn(const QString &id);

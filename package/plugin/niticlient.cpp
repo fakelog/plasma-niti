@@ -2,11 +2,17 @@
 
 #include <QFile>
 #include <QJsonDocument>
+#include <QXmlStreamReader>
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <utility>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <algorithm>
+#include <arpa/inet.h>
 #include <memory>
 
 namespace {
@@ -598,6 +604,559 @@ void NitiClient::reloadCertificates()
             Q_EMIT certificatesChanged();
         });
     }
+}
+
+bool NitiClient::validImportedSubnets(const QStringList &subnets) const
+{
+    static const QRegularExpression cidr(QStringLiteral(
+        "\\A([0-9.]+)/([1-9]|[12][0-9]|3[0-2])\\z"));
+    QList<std::pair<quint64, quint64>> ranges;
+    for (const auto &subnet : subnets) {
+        const auto match = cidr.match(subnet);
+        in_addr address{};
+        if (!match.hasMatch() || inet_pton(AF_INET, match.captured(1).toLatin1().constData(), &address) != 1)
+            return false;
+        const quint64 size = quint64{1} << (32 - match.captured(2).toInt());
+        const quint64 start = ntohl(address.s_addr) & ~(size - 1);
+        ranges.append({start, start + size});
+    }
+    std::sort(ranges.begin(), ranges.end());
+    quint64 covered = 0;
+    for (const auto &[start, end] : ranges) {
+        if (start > covered)
+            return true;
+        covered = std::max(covered, end);
+    }
+    return !ranges.isEmpty() && covered < (quint64{1} << 32);
+}
+
+QVariantMap NitiClient::importVpnProfile(const QUrl &url)
+{
+    const auto failure = [](const QString &text) {
+        return QVariantMap{{QStringLiteral("error"), text}};
+    };
+    if (!url.isValid() || !url.isLocalFile())
+        return failure(tr("Select a local VPN profile XML file."));
+    const QString path = url.toLocalFile();
+    if (path.isEmpty())
+        return failure(tr("Select a local VPN profile XML file."));
+    const QByteArray encoded = QFile::encodeName(path);
+    if (encoded.contains('\0'))
+        return failure(tr("The selected VPN profile is not a regular file."));
+    const int fd = ::open(encoded.constData(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        if (errno == ELOOP)
+            return failure(tr("The selected VPN profile is not a regular file."));
+        return failure(tr("The selected VPN profile cannot be read."));
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        ::close(fd);
+        return failure(tr("The selected VPN profile cannot be read."));
+    }
+    if (!S_ISREG(st.st_mode)) {
+        ::close(fd);
+        return failure(tr("The selected VPN profile is not a regular file."));
+    }
+    constexpr qint64 maxSize = 256 * 1024;
+    if (st.st_size <= 0) {
+        ::close(fd);
+        return failure(tr("The selected VPN profile is empty."));
+    }
+    if (st.st_size > maxSize) {
+        ::close(fd);
+        return failure(tr("The selected VPN profile is too large."));
+    }
+    QFile file;
+    if (!file.open(fd, QIODevice::ReadOnly, QFile::DontCloseHandle)) {
+        const bool bad = errno == ELOOP;
+        ::close(fd);
+        return failure(bad ? tr("The selected VPN profile is not a regular file.")
+                           : tr("The selected VPN profile cannot be read."));
+    }
+    const QByteArray data = file.read(maxSize + 1);
+    const bool readFailed = file.error() != QFileDevice::NoError;
+    file.close();
+    if (readFailed) {
+        ::close(fd);
+        return failure(tr("The selected VPN profile cannot be read."));
+    }
+    if (::close(fd) != 0)
+        return failure(tr("The selected VPN profile cannot be read."));
+    if (data.size() > maxSize)
+        return failure(tr("The selected VPN profile is too large."));
+    if (data.isEmpty())
+        return failure(tr("The selected VPN profile is not valid XML."));
+
+    const QString invalid = tr("The selected file is not a supported VPN profile.");
+    const QString malformed = tr("The selected VPN profile is not valid XML.");
+    QString error;
+    auto setInvalid = [&]() {
+        if (error.isEmpty())
+            error = invalid;
+        return false;
+    };
+    auto setMalformed = [&]() {
+        if (error.isEmpty())
+            error = malformed;
+        return false;
+    };
+
+    const auto validHost = [](const QString &value) {
+        if (value.isEmpty() || value.size() > 253)
+            return false;
+        static const QRegularExpression pattern(QStringLiteral(
+            "\\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+            "(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\\z"));
+        return pattern.match(value).hasMatch();
+    };
+    const auto validIpv4 = [](const QString &value) {
+        const auto parts = value.split(QLatin1Char('.'));
+        if (parts.size() != 4)
+            return false;
+        for (const QString &part : parts) {
+            if (part.isEmpty() || part.size() > 3)
+                return false;
+            for (const QChar ch : part) {
+                if (ch < QLatin1Char('0') || ch > QLatin1Char('9'))
+                    return false;
+            }
+            bool ok = false;
+            const int number = part.toInt(&ok);
+            if (!ok || number < 0 || number > 255)
+                return false;
+        }
+        return true;
+    };
+    const auto validDomain = [](const QString &value) {
+        if (value.isEmpty() || value.size() > 253)
+            return false;
+        static const QRegularExpression pattern(QStringLiteral(
+            "\\A\\.?[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?"
+            "(?:\\.[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*\\z"));
+        return pattern.match(value).hasMatch();
+    };
+    const auto safeText = [](const QString &value, int limit) {
+        if (value.isEmpty() || value.size() > limit)
+            return false;
+        for (const QChar ch : value) {
+            if (ch.category() == QChar::Other_Control || ch.unicode() == 0)
+                return false;
+        }
+        return true;
+    };
+
+    QXmlStreamReader reader(data);
+    reader.setNamespaceProcessing(true);
+
+    auto checkElement = [&]() -> bool {
+        if (!reader.attributes().isEmpty() || !reader.namespaceDeclarations().isEmpty()
+                || !reader.namespaceUri().isEmpty() || !reader.prefix().isEmpty())
+            return setInvalid();
+        return true;
+    };
+    auto readValue = [&](QString &value) -> bool {
+        if (!checkElement())
+            return false;
+        value.clear();
+        while (true) {
+            const auto token = reader.readNext();
+            if (reader.hasError())
+                return setMalformed();
+            if (token == QXmlStreamReader::DTD || token == QXmlStreamReader::EntityReference
+                    || token == QXmlStreamReader::ProcessingInstruction)
+                return setInvalid();
+            if (token == QXmlStreamReader::Characters) {
+                if (reader.isCDATA())
+                    return setInvalid();
+                value += reader.text().toString();
+            } else if (token == QXmlStreamReader::Comment) {
+                continue;
+            } else if (token == QXmlStreamReader::EndElement) {
+                break;
+            } else if (token == QXmlStreamReader::StartElement) {
+                return setInvalid();
+            } else {
+                return setMalformed();
+            }
+        }
+        value = value.trimmed();
+        return true;
+    };
+    auto readBool = [&](bool &out) -> bool {
+        QString value;
+        if (!readValue(value))
+            return false;
+        const auto lower = value.toLower();
+        if (lower == QStringLiteral("true") || lower == QStringLiteral("1")) {
+            out = true;
+            return true;
+        }
+        if (lower == QStringLiteral("false") || lower == QStringLiteral("0")) {
+            out = false;
+            return true;
+        }
+        return setInvalid();
+    };
+    auto parseChildren = [&](const std::function<bool(const QString &)> &handler) -> bool {
+        while (true) {
+            const auto token = reader.readNext();
+            if (reader.hasError())
+                return setMalformed();
+            if (token == QXmlStreamReader::DTD || token == QXmlStreamReader::EntityReference
+                    || token == QXmlStreamReader::ProcessingInstruction)
+                return setInvalid();
+            if (token == QXmlStreamReader::Characters) {
+                if (reader.isCDATA() || !reader.isWhitespace())
+                    return setInvalid();
+                continue;
+            }
+            if (token == QXmlStreamReader::Comment)
+                continue;
+            if (token == QXmlStreamReader::EndElement)
+                return true;
+            if (token == QXmlStreamReader::StartElement) {
+                if (!handler(reader.name().toString()))
+                    return false;
+                continue;
+            }
+            return setMalformed();
+        }
+    };
+
+    QString gateway, dnsSuffix, trustedNetwork, domainName;
+    QStringList dns, remoteTs;
+    bool registerDns = false;
+
+    const auto parseRoute = [&]() -> bool {
+        if (!checkElement())
+            return false;
+        bool haveAddress = false, havePrefix = false;
+        QString address;
+        int prefix = -1;
+        const std::function<bool(const QString &)> handler = [&](const QString &name) -> bool {
+            if (name == QStringLiteral("Address")) {
+                if (haveAddress)
+                    return setInvalid();
+                haveAddress = true;
+                QString value;
+                if (!readValue(value))
+                    return false;
+                if (!validIpv4(value))
+                    return setInvalid();
+                address = value;
+                return true;
+            }
+            if (name == QStringLiteral("PrefixSize")) {
+                if (havePrefix)
+                    return setInvalid();
+                havePrefix = true;
+                QString value;
+                if (!readValue(value))
+                    return false;
+                static const QRegularExpression digits(QStringLiteral("\\A[0-9]{1,2}\\z"));
+                if (!digits.match(value).hasMatch())
+                    return setInvalid();
+                bool ok = false;
+                const int number = value.toInt(&ok);
+                if (!ok || number <= 0 || number > 32)
+                    return setInvalid();
+                prefix = number;
+                return true;
+            }
+            return setInvalid();
+        };
+        if (!parseChildren(handler))
+            return false;
+        if (!haveAddress || !havePrefix || prefix < 0)
+            return setInvalid();
+        remoteTs.append(address + QLatin1Char('/') + QString::number(prefix));
+        return true;
+    };
+
+    const auto parseDomainInfo = [&]() -> bool {
+        if (!checkElement())
+            return false;
+        bool haveDomain = false, haveServers = false;
+        const std::function<bool(const QString &)> handler = [&](const QString &name) -> bool {
+            if (name == QStringLiteral("DomainName")) {
+                if (haveDomain)
+                    return setInvalid();
+                haveDomain = true;
+                QString value;
+                if (!readValue(value))
+                    return false;
+                if (!validDomain(value))
+                    return setInvalid();
+                domainName = value;
+                return true;
+            }
+            if (name == QStringLiteral("DnsServers")) {
+                if (haveServers)
+                    return setInvalid();
+                haveServers = true;
+                QString value;
+                if (!readValue(value))
+                    return false;
+                if (value.isEmpty())
+                    return setInvalid();
+                bool any = false;
+                const auto parts = value.split(QLatin1Char(','));
+                for (const QString &part : parts) {
+                    const auto server = part.trimmed();
+                    if (!validIpv4(server))
+                        return setInvalid();
+                    dns.append(server);
+                    any = true;
+                }
+                return any ? true : setInvalid();
+            }
+            return setInvalid();
+        };
+        if (!parseChildren(handler))
+            return false;
+        return (haveDomain || haveServers) ? true : setInvalid();
+    };
+
+    const auto parseAuthentication = [&]() -> bool {
+        if (!checkElement())
+            return false;
+        bool haveMachine = false;
+        const std::function<bool(const QString &)> handler = [&](const QString &name) -> bool {
+            if (name != QStringLiteral("MachineMethod") || haveMachine)
+                return setInvalid();
+            haveMachine = true;
+            QString value;
+            if (!readValue(value))
+                return false;
+            return value == QStringLiteral("Certificate") ? true : setInvalid();
+        };
+        return parseChildren(handler) && haveMachine ? true : setInvalid();
+    };
+
+    const auto parseCrypto = [&]() -> bool {
+        if (!checkElement())
+            return false;
+        bool haveAuthentication = false, haveCipher = false, havePfs = false;
+        bool haveDh = false, haveIntegrity = false, haveEncryption = false;
+        const auto exact = [&](bool &seen, const QString &expected) -> bool {
+            if (seen)
+                return setInvalid();
+            QString value;
+            if (!readValue(value))
+                return false;
+            if (value != expected)
+                return setInvalid();
+            seen = true;
+            return true;
+        };
+        const std::function<bool(const QString &)> handler = [&](const QString &name) -> bool {
+            if (name == QStringLiteral("AuthenticationTransformConstants"))
+                return exact(haveAuthentication, QStringLiteral("SHA256128"));
+            if (name == QStringLiteral("CipherTransformConstants"))
+                return exact(haveCipher, QStringLiteral("AES128"));
+            if (name == QStringLiteral("PfsGroup"))
+                return exact(havePfs, QStringLiteral("PFS2048"));
+            if (name == QStringLiteral("DHGroup"))
+                return exact(haveDh, QStringLiteral("Group14"));
+            if (name == QStringLiteral("IntegrityCheckMethod"))
+                return exact(haveIntegrity, QStringLiteral("SHA256"));
+            if (name == QStringLiteral("EncryptionMethod"))
+                return exact(haveEncryption, QStringLiteral("AES128"));
+            return setInvalid();
+        };
+        if (!parseChildren(handler))
+            return false;
+        return (haveAuthentication && haveCipher && havePfs && haveDh && haveIntegrity && haveEncryption)
+            ? true : setInvalid();
+    };
+
+    const auto parseNativeProfile = [&]() -> bool {
+        if (!checkElement())
+            return false;
+        bool haveServers = false, haveProtocol = false, haveAuth = false;
+        bool haveRouting = false, haveCrypto = false;
+        const std::function<bool(const QString &)> handler = [&](const QString &name) -> bool {
+            if (name == QStringLiteral("Servers")) {
+                if (haveServers)
+                    return setInvalid();
+                haveServers = true;
+                QString value;
+                if (!readValue(value))
+                    return false;
+                if (!validHost(value))
+                    return setInvalid();
+                gateway = value;
+                return true;
+            }
+            if (name == QStringLiteral("NativeProtocolType")) {
+                if (haveProtocol)
+                    return setInvalid();
+                haveProtocol = true;
+                QString value;
+                if (!readValue(value))
+                    return false;
+                return value == QStringLiteral("IKEv2") ? true : setInvalid();
+            }
+            if (name == QStringLiteral("Authentication")) {
+                if (haveAuth)
+                    return setInvalid();
+                haveAuth = true;
+                return parseAuthentication();
+            }
+            if (name == QStringLiteral("RoutingPolicyType")) {
+                if (haveRouting)
+                    return setInvalid();
+                haveRouting = true;
+                QString value;
+                if (!readValue(value))
+                    return false;
+                return value == QStringLiteral("SplitTunnel") ? true : setInvalid();
+            }
+            if (name == QStringLiteral("CryptographySuite")) {
+                if (haveCrypto)
+                    return setInvalid();
+                haveCrypto = true;
+                return parseCrypto();
+            }
+            if (name == QStringLiteral("Route"))
+                return parseRoute();
+            return setInvalid();
+        };
+        if (!parseChildren(handler))
+            return false;
+        return (haveServers && haveProtocol && haveAuth && haveRouting && haveCrypto)
+            ? true : setInvalid();
+    };
+
+    const auto parseRoot = [&]() -> bool {
+        if (!checkElement())
+            return false;
+        bool haveNative = false, haveAlwaysOn = false, haveRegister = false;
+        bool haveDeviceTunnel = false, haveDnsSuffix = false, haveRemember = false;
+        bool haveTrusted = false, haveDomainInfo = false;
+        const std::function<bool(const QString &)> handler = [&](const QString &name) -> bool {
+            if (name == QStringLiteral("NativeProfile")) {
+                if (haveNative)
+                    return setInvalid();
+                haveNative = true;
+                return parseNativeProfile();
+            }
+            if (name == QStringLiteral("AlwaysOn")) {
+                if (haveAlwaysOn)
+                    return setInvalid();
+                haveAlwaysOn = true;
+                bool ignored = false;
+                return readBool(ignored);
+            }
+            if (name == QStringLiteral("RegisterDNS")) {
+                if (haveRegister)
+                    return setInvalid();
+                haveRegister = true;
+                return readBool(registerDns);
+            }
+            if (name == QStringLiteral("DeviceTunnel")) {
+                if (haveDeviceTunnel)
+                    return setInvalid();
+                haveDeviceTunnel = true;
+                bool ignored = false;
+                return readBool(ignored);
+            }
+            if (name == QStringLiteral("DnsSuffix")) {
+                if (haveDnsSuffix)
+                    return setInvalid();
+                haveDnsSuffix = true;
+                QString value;
+                if (!readValue(value))
+                    return false;
+                if (!safeText(value, 1024))
+                    return setInvalid();
+                dnsSuffix = value;
+                return true;
+            }
+            if (name == QStringLiteral("RememberCredentials")) {
+                if (haveRemember)
+                    return setInvalid();
+                haveRemember = true;
+                bool ignored = false;
+                return readBool(ignored);
+            }
+            if (name == QStringLiteral("TrustedNetworkDetection")) {
+                if (haveTrusted)
+                    return setInvalid();
+                haveTrusted = true;
+                QString value;
+                if (!readValue(value))
+                    return false;
+                if (!safeText(value, 1024))
+                    return setInvalid();
+                trustedNetwork = value;
+                return true;
+            }
+            if (name == QStringLiteral("DomainNameInformation")) {
+                if (haveDomainInfo)
+                    return setInvalid();
+                haveDomainInfo = true;
+                return parseDomainInfo();
+            }
+            return setInvalid();
+        };
+        if (!parseChildren(handler))
+            return false;
+        return haveNative ? true : setInvalid();
+    };
+
+    bool sawRoot = false;
+    while (true) {
+        const auto token = reader.readNext();
+        if (reader.hasError())
+            return failure(error.isEmpty() ? malformed : error);
+        if (token == QXmlStreamReader::DTD || token == QXmlStreamReader::EntityReference
+                || token == QXmlStreamReader::ProcessingInstruction)
+            return failure(invalid);
+        if (token == QXmlStreamReader::StartDocument || token == QXmlStreamReader::Comment)
+            continue;
+        if (token == QXmlStreamReader::Characters) {
+            if (reader.isCDATA() || !reader.isWhitespace())
+                return failure(invalid);
+            continue;
+        }
+        if (token == QXmlStreamReader::StartElement) {
+            if (sawRoot)
+                return failure(invalid);
+            sawRoot = true;
+            if (reader.name().toString() != QStringLiteral("VPNProfile") || !checkElement())
+                return failure(invalid);
+            if (!parseRoot())
+                return failure(error.isEmpty() ? invalid : error);
+            continue;
+        }
+        if (token == QXmlStreamReader::EndDocument)
+            break;
+        return failure(malformed);
+    }
+    if (reader.hasError())
+        return failure(error.isEmpty() ? malformed : error);
+    if (!sawRoot || !error.isEmpty())
+        return failure(error.isEmpty() ? malformed : error);
+    if (!remoteTs.isEmpty() && !validImportedSubnets(remoteTs))
+        return failure(tr("Split routes must be valid IPv4 subnets and leave part of IPv4 outside the tunnel."));
+
+    QVariantMap result;
+    result.insert(QStringLiteral("gateway"), gateway);
+    result.insert(QStringLiteral("server_id"), gateway);
+    result.insert(QStringLiteral("proposals_ike"), QStringLiteral("aes128-sha256-modp2048"));
+    result.insert(QStringLiteral("proposals_esp"), QStringLiteral("aes128-sha256-modp2048"));
+    result.insert(QStringLiteral("mode"), QStringLiteral("split"));
+    result.insert(QStringLiteral("auth"), QStringLiteral("cert"));
+    result.insert(QStringLiteral("always_on"), false);
+    result.insert(QStringLiteral("dns"), dns);
+    result.insert(QStringLiteral("remote_ts"), remoteTs);
+    result.insert(QStringLiteral("dns_suffix"), dnsSuffix);
+    result.insert(QStringLiteral("trusted_network"), trustedNetwork);
+    result.insert(QStringLiteral("register_dns"), registerDns);
+    result.insert(QStringLiteral("domain_name"), domainName);
+    return result;
 }
 
 void NitiClient::saveVpnProfile(QVariantMap profile, const QString &secret)

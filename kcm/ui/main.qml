@@ -2,6 +2,7 @@ import QtQuick
 import org.niti.qml 1.0
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
+import QtQuick.Dialogs as Dialogs
 import org.kde.kirigami as Kirigami
 import org.kde.coreaddons as KCoreAddons
 import org.kde.kquickcontrolsaddons as KQuickControlsAddons
@@ -779,11 +780,13 @@ Kirigami.Page {
             const options = [{ label: i18n("Not selected"), value: "" }];
             for (let i = 0; i < list.length; i++) {
                 const cert = list[i] || {};
-                const subject = String(cert.subject || cert.file || cert.id || "");
+                const id = String(cert.id || "");
+                const fingerprint = id.replace(/^sha256:/i, "");
+                const subject = cert.subject ? i18n("%1… — %2", fingerprint.slice(0, 12), cert.subject) : id;
                 const label = cert.expired
                     ? i18n("%1 (expired)", subject)
                     : subject;
-                options.push({ label: label, value: String(cert.id || "") });
+                options.push({ label: label, value: id });
             }
             return options;
         }
@@ -929,6 +932,29 @@ Kirigami.Page {
                     }
                 }
 
+                Kirigami.InlineMessage {
+                    id: importError
+                    Layout.fillWidth: true
+                    type: Kirigami.MessageType.Error
+                    showCloseButton: true
+                    visible: false
+                }
+
+                Dialogs.FileDialog {
+                    id: vpnProfileDialog
+                    title: i18n("Import Windows VPNProfile")
+                    nameFilters: [i18n("VPNProfile XML files (*.xml *.XML)")]
+                    onAccepted: {
+                        const draft = client.importVpnProfile(selectedFile);
+                        if (draft.error) {
+                            importError.text = i18n("Could not import VPN profile: %1", draft.error);
+                            importError.visible = true;
+                            return;
+                        }
+                        profileEditor.openForProfile(null, draft);
+                    }
+                }
+
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: Kirigami.Units.smallSpacing
@@ -938,6 +964,19 @@ Kirigami.Page {
                         icon.name: "list-add"
                         enabled: vpnPane.canAct("", "save")
                         onClicked: profileEditor.openForProfile(null)
+                    }
+
+                    QQC2.ToolButton {
+                        text: i18n("Import XML…")
+                        icon.name: "document-import"
+                        display: QQC2.AbstractButton.IconOnly
+                        QQC2.ToolTip.text: vpnProfileDialog.title
+                        QQC2.ToolTip.visible: hovered || activeFocus
+                        enabled: vpnPane.canAct("", "save")
+                        onClicked: {
+                            importError.visible = false;
+                            vpnProfileDialog.open();
+                        }
                     }
 
                     QQC2.ToolButton {
@@ -1401,6 +1440,8 @@ Kirigami.Page {
         id: profileEditor
 
         property var profileIdentity: vpnPresentation.editorIdentity(null)
+        property var importedProfile: null
+        readonly property bool isImport: importedProfile !== null
         readonly property bool isNewProfile: profileIdentity.id.length === 0
         readonly property bool profileMissing: !isNewProfile
             && !vpnPresentation.findProfile(vpnPane.profiles, profileIdentity.id)
@@ -1410,10 +1451,12 @@ Kirigami.Page {
 
         readonly property bool missingName: nameField.text.trim().length === 0
         readonly property bool missingGateway: gatewayField.text.trim().length === 0
-        readonly property bool missingServerId: serverIdField.text.trim().length === 0
-        readonly property bool missingCa: caPicker.currentValue.length === 0
-        readonly property bool missingCert: certPicker.currentValue.length === 0
-        readonly property bool missingSubnets: modePicker.currentValue === "split" && remoteTsField.text.trim().length === 0
+        readonly property bool missingServerId: serverIdField.text.trim().length === 0 || (isImport && !serverIdVerified.checked)
+        readonly property bool missingCa: caPicker.currentValue.length === 0 || (isImport && caPicker.currentIndex() === 0)
+        readonly property bool missingCert: certPicker.currentValue.length === 0 || (isImport && certPicker.currentIndex() === 0)
+        readonly property var splitSubnets: subnetsToList(remoteTsField.text)
+        readonly property bool missingSubnets: modePicker.currentValue === "split"
+            && (splitSubnets.length === 0 || (isImport && !client.validImportedSubnets(splitSubnets)))
         readonly property var saveState: vpnPresentation.editorSaveState(profileEditor, client.vpnActions)
 
         title: isNewProfile ? i18n("New VPN profile") : i18n("Edit VPN profile")
@@ -1427,9 +1470,13 @@ Kirigami.Page {
             });
         }
 
-        function openForProfile(profile) {
+        function openForProfile(profile, draft) {
+            importError.visible = false;
             profileIdentity = vpnPresentation.editorIdentity(profile);
+            importedProfile = draft || null;
+            serverIdVerified.checked = false;
             saveFailed = false;
+            profile = draft || profile;
             if (profile) {
                 // vpn_status only publishes identifiers, so a stored profile may arrive bare.
                 settingsReported = profile.gateway !== undefined;
@@ -1438,15 +1485,15 @@ Kirigami.Page {
                 serverIdField.text = String(profile.server_id || "");
                 localIdField.text = String(profile.local_id || "");
                 authPicker.currentValue = String(profile.auth || "cert");
-                certPicker.currentValue = String(profile.cert_id || "");
-                caPicker.currentValue = String(profile.ca_id || "");
+                certPicker.currentValue = isImport ? "" : String(profile.cert_id || "");
+                caPicker.currentValue = isImport ? "" : String(profile.ca_id || "");
                 ikeField.text = String(profile.proposals_ike || "");
                 espField.text = String(profile.proposals_esp || "");
                 modePicker.currentValue = String(profile.mode || "full");
                 remoteTsField.text = (profile.remote_ts && profile.remote_ts.length) ? profile.remote_ts.join(", ") : "";
                 dnsField.text = (profile.dns && profile.dns.length) ? profile.dns.join(", ") : "";
-                dpdField.text = String(profile.dpd_delay || "");
-                alwaysOnCheck.checked = Boolean(profile.always_on);
+                dpdField.text = isImport ? "30s" : String(profile.dpd_delay || "");
+                alwaysOnCheck.checked = !isImport && Boolean(profile.always_on);
             } else {
                 settingsReported = true;
                 nameField.text = "";
@@ -1486,16 +1533,17 @@ Kirigami.Page {
                 "proposals_ike": ikeField.text.trim(),
                 "proposals_esp": espField.text.trim(),
                 "mode": modePicker.currentValue,
-                "remote_ts": modePicker.currentValue === "split" ? subnetsToList(remoteTsField.text) : [],
+                "remote_ts": modePicker.currentValue === "split" ? splitSubnets : [],
                 "dns": subnetsToList(dnsField.text),
                 "dpd_delay": dpdField.text.trim(),
-                "always_on": alwaysOnCheck.checked
+                "always_on": !isImport && alwaysOnCheck.checked
             });
             client.saveVpnProfile(body, authPicker.currentValue === "eap-tls" ? eapSecret : "");
         }
 
         onClosed: {
             profileIdentity = vpnPresentation.editorIdentity(null);
+            importedProfile = null;
             secretField.text = "";
             eapSecret = "";
         }
@@ -1535,6 +1583,13 @@ Kirigami.Page {
 
             Kirigami.InlineMessage {
                 Layout.fillWidth: true
+                visible: profileEditor.isImport
+                type: Kirigami.MessageType.Information
+                text: i18n("Connect manually after login. Windows Always On and pre-login device tunnels are not supported.")
+            }
+
+            Kirigami.InlineMessage {
+                Layout.fillWidth: true
                 type: Kirigami.MessageType.Information
                 visible: text.length > 0
                 text: {
@@ -1547,16 +1602,18 @@ Kirigami.Page {
                         reasons.push(i18n("a gateway address"));
                     }
                     if (profileEditor.missingServerId) {
-                        reasons.push(i18n("a server identity"));
+                        reasons.push(profileEditor.isImport ? i18n("a verified server identity") : i18n("a server identity"));
                     }
                     if (profileEditor.missingCa) {
                         reasons.push(i18n("a certificate authority"));
                     }
                     if (profileEditor.missingCert) {
-                        reasons.push(i18n("a client certificate"));
+                        reasons.push(profileEditor.isImport ? i18n("a machine certificate") : i18n("a client certificate"));
                     }
                     if (profileEditor.missingSubnets) {
-                        reasons.push(i18n("at least one subnet for a split tunnel"));
+                        reasons.push(profileEditor.isImport
+                            ? i18n("IPv4 subnets with prefixes /1 to /32 that leave some addresses outside the tunnel")
+                            : i18n("at least one subnet for a split tunnel"));
                     }
                     return i18n("Saving needs %1. The backend refuses a profile without a server identity and a CA, because neither the gateway nor its certificate could then be verified.", reasons.join(", "));
                 }
@@ -1574,6 +1631,7 @@ Kirigami.Page {
 
                 QQC2.TextField {
                     id: gatewayField
+                    onTextEdited: serverIdVerified.checked = false
                     Kirigami.FormData.label: i18n("Gateway:")
                     Layout.fillWidth: true
                     placeholderText: i18n("vpn.example.com")
@@ -1581,9 +1639,17 @@ Kirigami.Page {
 
                 QQC2.TextField {
                     id: serverIdField
+                    onTextEdited: serverIdVerified.checked = false
                     Kirigami.FormData.label: i18n("Server identity:")
                     Layout.fillWidth: true
                     placeholderText: i18n("vpn.example.com")
+                }
+
+                QQC2.CheckBox {
+                    id: serverIdVerified
+                    visible: profileEditor.isImport
+                    enabled: serverIdField.text.trim().length > 0 && !profileEditor.missingGateway
+                    text: i18n("I verified the suggested server identity")
                 }
 
                 QQC2.TextField {
@@ -1595,6 +1661,7 @@ Kirigami.Page {
 
                 ListPicker {
                     id: authPicker
+                    enabled: !profileEditor.isImport
                     Kirigami.FormData.label: i18n("Authentication:")
                     options: [
                         { label: i18n("Client certificate"), value: "cert" },
@@ -1605,7 +1672,7 @@ Kirigami.Page {
 
                 ListPicker {
                     id: certPicker
-                    Kirigami.FormData.label: i18n("Certificate:")
+                    Kirigami.FormData.label: profileEditor.isImport ? i18n("Machine certificate:") : i18n("Certificate:")
                     options: vpnPane.certOptions(vpnPane.personal)
                     currentValue: ""
                     allowReload: true
@@ -1619,6 +1686,14 @@ Kirigami.Page {
                     currentValue: ""
                     allowReload: true
                     onOpenRequested: client.refreshCertificates()
+                }
+
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    visible: profileEditor.isImport
+                    wrapMode: Text.Wrap
+                    textFormat: Text.PlainText
+                    text: i18n("The helper requires both certificate files to be named niti-<SHA256 hex>.pem using each certificate’s full fingerprint without the sha256: prefix. Other filenames may appear in the list but will not work. strongSwan must already have the machine certificate’s private key.")
                 }
 
                 QQC2.TextField {
@@ -1655,6 +1730,7 @@ Kirigami.Page {
 
                 ListPicker {
                     id: modePicker
+                    enabled: !profileEditor.isImport
                     Kirigami.FormData.label: i18n("Tunnel mode:")
                     options: [
                         { label: i18n("Full tunnel (all traffic)"), value: "full" },
@@ -1678,6 +1754,23 @@ Kirigami.Page {
                     placeholderText: i18n("10.10.0.1")
                 }
 
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    visible: profileEditor.isImport
+                    wrapMode: Text.Wrap
+                    textFormat: Text.PlainText
+                    text: {
+                        const draft = profileEditor.importedProfile;
+                        if (!draft) return "";
+                        const notes = [i18n("DNS servers are saved as metadata only. The helper does not apply split DNS, DNS suffixes, DNS registration or trusted network detection.")];
+                        if (draft.domain_name) notes.push(i18n("DNS domain: %1", draft.domain_name));
+                        if (draft.dns_suffix) notes.push(i18n("DNS suffix: %1", draft.dns_suffix));
+                        if (draft.register_dns) notes.push(i18n("The XML requests DNS registration."));
+                        if (draft.trusted_network) notes.push(i18n("Trusted network: %1", draft.trusted_network));
+                        return notes.join("\n");
+                    }
+                }
+
                 QQC2.TextField {
                     id: dpdField
                     Kirigami.FormData.label: i18n("Dead peer detection:")
@@ -1687,6 +1780,7 @@ Kirigami.Page {
 
                 QQC2.CheckBox {
                     id: alwaysOnCheck
+                    visible: !profileEditor.isImport
                     Kirigami.FormData.label: i18n("Always On:")
                     text: i18n("Reconnect automatically")
                 }
@@ -1739,6 +1833,8 @@ Kirigami.Page {
                 picker.currentValue = item ? String(item.value) : "";
             }
             onPressedChanged: if (pressed) picker.openRequested()
+            QQC2.ToolTip.visible: picker.allowReload && currentIndex > 0 && (hovered || activeFocus)
+            QQC2.ToolTip.text: picker.currentValue
         }
 
         function syncIndex() {
