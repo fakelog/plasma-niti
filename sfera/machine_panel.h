@@ -50,22 +50,8 @@ public:
         m_ids->setSelectionMode(QAbstractItemView::SingleSelection);
         layout->addWidget(m_ids, 1);
 
-        auto *pages = new QHBoxLayout;
-        pages->addWidget(new QLabel(text("Machine:"), this));
-        m_first = new QPushButton(text("First &Page"), this);
-        m_first->setObjectName(QStringLiteral("machineFirst"));
-        m_first->setAccessibleName(text("First page of machine certificates"));
-        m_next = new QPushButton(text("&Next Page"), this);
-        m_next->setObjectName(QStringLiteral("machineNext"));
-        m_next->setAccessibleName(text("Next page of machine certificates"));
-        pages->addWidget(m_first);
-        pages->addWidget(m_next);
-        layout->addLayout(pages);
 
-        m_load = new QPushButton(text("&Load Machine Details…"), this);
-        m_load->setObjectName(QStringLiteral("machineLoad"));
         m_delete = new QPushButton(text("&Delete Selected Certificate…"), this);
-        layout->addWidget(m_load);
         layout->addWidget(m_delete);
 
         m_status = new QLabel(this);
@@ -84,17 +70,14 @@ public:
         importButton->setMenu(menu);
         layout->addWidget(importButton);
 
-        connect(m_first, &QPushButton::clicked, this, [this] { readPage({}, {}); });
-        connect(m_next, &QPushButton::clicked, this, [this] { readPage(m_pageOwner, m_nextAfter); });
         connect(m_import, &QAction::triggered, this, [this] { chooseCertificate(); });
-        connect(m_load, &QPushButton::clicked, this, [this] { readDetails(); });
         connect(m_delete, &QPushButton::clicked, this, [this] { confirmDelete(); });
         connect(m_ids, &QListWidget::itemSelectionChanged, this, [this] { updateActions(); });
-        setStatus(text("Reading machine certificates requires authorization."));
+        setStatus(text("Reading the machine certificate catalog…"));
+        QMetaObject::invokeMethod(this, [this] { readAll(); }, Qt::QueuedConnection);
     }
 
     QListWidget *list() const { return m_ids; }
-    QPushButton *loadButton() const { return m_load; }
     QPushButton *deleteButton() const { return m_delete; }
     std::function<void()> catalogChanged;
 
@@ -126,15 +109,13 @@ private:
                 invalidatePage();
                 if (auto *confirmation = std::exchange(m_confirmation, nullptr))
                     confirmation->reject();
-                if (phase == Phase::Writing) {
+                if (phase == Phase::Writing)
                     m_outcomeUnknown = true;
-                    setStatus({});
-                } else if (phase == Phase::Confirming) {
-                    setStatus(text("The machine certificate service changed. No deletion request was sent. "
-                                   "Use First Page to read the catalog again."));
-                } else {
-                    setStatus(text("The machine certificate service changed. Use First Page to read the catalog again."));
-                }
+                readAll(phase == Phase::Writing
+                            ? text("The machine certificate service changed during a change. The outcome is unknown.")
+                      : phase == Phase::Confirming
+                            ? text("The machine certificate service changed. No deletion request was sent.")
+                            : QString{});
             });
     }
 
@@ -147,13 +128,8 @@ private:
     void updateActions()
     {
         const bool idle = m_phase == Phase::Idle;
-        m_first->setEnabled(idle);
-        m_next->setEnabled(idle && !m_nextAfter.isEmpty());
         m_import->setEnabled(idle);
         const bool selected = !selectedId().isEmpty();
-        const bool needsDetails = selected && !m_ids->currentItem()->data(CertificateData).isValid();
-        m_load->setVisible(needsDetails);
-        m_load->setEnabled(idle && needsDetails);
         m_delete->setVisible(selected);
         m_delete->setEnabled(idle && selected);
     }
@@ -162,7 +138,7 @@ private:
     {
         if (m_outcomeUnknown) {
             auto message = text("The outcome of an earlier machine catalog change is unknown. "
-                                "Use First Page to check the current catalog; reading requires separate authorization.");
+                                "The catalog is read again to show the current state.");
             if (!status.isEmpty())
                 message += u'\n' + status;
             m_status->setText(message);
@@ -186,7 +162,7 @@ private:
         case Error::Denied: return text("Authorization was denied for this machine catalog operation.");
         case Error::InvalidInput: return text("The machine certificate service rejected the request.");
         case Error::InvalidCertificate: return text("Select a file containing exactly one public X.509 certificate in PEM or DER format.");
-        case Error::NotFound: return text("That certificate is no longer in the machine catalog. Use First Page to read the catalog again.");
+        case Error::NotFound: return text("That certificate is no longer in the machine catalog. The catalog is read again.");
         case Error::StorageUnavailable: return text("The machine certificate catalog storage is unavailable.");
         case Error::Unavailable: return text("The machine certificate service is unavailable.");
         case Error::Failed: return text("The machine catalog operation failed.");
@@ -199,7 +175,6 @@ private:
 
     void invalidatePage()
     {
-        m_nextAfter.clear();
         m_pageOwner.clear();
         for (int i = m_ids->count() - 1; i >= 0; --i) {
             if (m_ids->item(i)->data(MachineId).isValid())
@@ -209,74 +184,90 @@ private:
             catalogChanged();
     }
 
-    void readPage(QString owner, QString after)
+    void readAll(const QString &note = {})
     {
         connectClient();
+        ++m_generation;
         m_phase = Phase::Reading;
         invalidatePage();
-        setStatus(text("Waiting for machine catalog read authorization and results…"));
-        m_client->list(owner, after, PageSize,
-            [this, generation = m_generation, after](Error error, QStringList ids, QString sender) {
+        setStatus(text("Reading the machine certificate catalog…"));
+        readNextPage({}, note);
+    }
+
+    void readNextPage(const QString &after, const QString &note)
+    {
+        m_client->list(m_pageOwner, after, PageSize,
+            [this, generation = m_generation, after, note](Error error, QStringList ids, QString sender) {
                 if (generation != m_generation)
                     return;
-                m_phase = Phase::Idle;
                 if (error != Error::None) {
-                    setStatus(errorStatus(error));
+                    m_phase = Phase::Idle;
+                    setStatus(compose(note, errorStatus(error)));
                     return;
                 }
                 m_outcomeUnknown = false;
                 m_pageOwner = std::move(sender);
-                if (ids.isEmpty()) {
-                    setStatus(after.isEmpty() ? text("The machine certificate catalog is empty.")
-                                              : text("There are no more machine certificates."));
-                    return;
-                }
                 for (const auto &id : ids) {
                     auto *item = new QListWidgetItem(id);
                     item->setData(MachineId, id);
                     m_ids->addItem(item);
                 }
-                if (ids.size() == PageSize)
-                    m_nextAfter = ids.constLast();
+                if (ids.size() == PageSize && ids.constLast() != after) {
+                    readNextPage(ids.constLast(), note);
+                    return;
+                }
+                m_phase = Phase::Idle;
                 if (catalogChanged)
                     catalogChanged();
-                setStatus(text("Load machine details separately to filter by name, issuer or expiry."));
+                if (m_ids->count() == 0) {
+                    setStatus(compose(note, text("The machine certificate catalog is empty.")));
+                    return;
+                }
+                loadDetails(0, note);
             });
     }
 
-    void readDetails()
+    void loadDetails(int row, const QString &note)
     {
-        const auto id = selectedId();
-        if (id.isEmpty())
-            return;
-        m_phase = Phase::Reading;
-        setStatus(text("Waiting for machine certificate read authorization and details…"));
-        m_client->get(m_pageOwner, id, [this, id, generation = m_generation](Error error, const QByteArray &der) {
-            if (generation != m_generation)
-                return;
-            m_phase = Phase::Idle;
-            if (error != Error::None) {
-                if (error == Error::NotFound || error == Error::Unavailable)
-                    invalidatePage();
-                setStatus(errorStatus(error));
-                return;
-            }
-            const QSslCertificate certificate(der, QSsl::Der);
-            if (certificate.isNull() || certificate.toDer() != der || credentialId(der) != id) {
-                setStatus(text("The machine certificate does not match the selected ID."));
-                return;
-            }
-            for (int i = 0; i < m_ids->count(); ++i) {
-                auto *item = m_ids->item(i);
-                if (item->data(MachineId).toString() == id) {
-                    item->setData(CertificateData, QVariant::fromValue(certificate));
-                    break;
-                }
-            }
+        if (row >= m_ids->count()) {
             if (catalogChanged)
                 catalogChanged();
-            setStatus(text("Machine certificate details loaded for this page."));
+            setStatus(compose(note, text("Machine certificate details loaded.")));
+            return;
+        }
+        auto *item = m_ids->item(row);
+        const auto id = item->data(MachineId).toString();
+        if (item->data(CertificateData).isValid()) {
+            loadDetails(row + 1, note);
+            return;
+        }
+        m_client->get(m_pageOwner, id, [this, id, row, note, generation = m_generation](Error error, const QByteArray &der) {
+            if (generation != m_generation)
+                return;
+            if (error == Error::Denied) {
+                m_phase = Phase::Idle;
+                setStatus(compose(note, errorStatus(error)));
+                return;
+            }
+            if (error == Error::None) {
+                const QSslCertificate certificate(der, QSsl::Der);
+                if (!certificate.isNull() && certificate.toDer() == der && credentialId(der) == id) {
+                    for (int i = 0; i < m_ids->count(); ++i) {
+                        auto *candidate = m_ids->item(i);
+                        if (candidate->data(MachineId).toString() == id) {
+                            candidate->setData(CertificateData, QVariant::fromValue(certificate));
+                            break;
+                        }
+                    }
+                }
+            }
+            loadDetails(row + 1, note);
         });
+    }
+
+    static QString compose(const QString &note, const QString &message)
+    {
+        return note.isEmpty() ? message : note + u'\n' + message;
     }
 
     void chooseCertificate()
@@ -307,7 +298,7 @@ private:
             m_client->importCertificate(QDBusUnixFileDescriptor(fd->get()),
                 [this, generation = m_generation](Error error, QString id) {
                     if (generation == m_generation)
-                        finishWrite(error, text("Machine certificate imported: %1. Use First Page to read the catalog again.").arg(id));
+                        finishWrite(error, text("Machine certificate imported: %1.").arg(id));
                 }, [this] { m_phase = Phase::Writing; });
         });
         dialog->open();
@@ -345,16 +336,14 @@ private:
                     return;
                 if (owner.isEmpty() || owner != expectedOwner) {
                     m_phase = Phase::Idle;
-                    invalidatePage();
-                    setStatus(text("The machine certificate service changed or is unavailable. "
-                                   "No deletion request was sent. Use First Page to read the catalog again."));
+                    readAll(text("The machine certificate service changed or is unavailable. No deletion request was sent."));
                     return;
                 }
                 m_phase = Phase::Writing;
                 setStatus(text("Waiting for machine certificate deletion authorization and result…"));
                 m_client->remove(owner, id, [this, generation](Error error) {
                     if (generation == m_generation)
-                        finishWrite(error, text("Machine certificate deleted. Use First Page to read the catalog again."));
+                        finishWrite(error, text("Machine certificate deleted."));
                 });
             });
         });
@@ -365,21 +354,19 @@ private:
     {
         m_phase = Phase::Idle;
         m_outcomeUnknown = m_outcomeUnknown || error == Error::OutcomeUnknown;
-        if (error == Error::None || m_outcomeUnknown || error == Error::NotFound || error == Error::Unavailable)
-            invalidatePage();
-        setStatus(error == Error::None ? success : errorStatus(error));
+        if (error == Error::None || m_outcomeUnknown || error == Error::NotFound || error == Error::Unavailable) {
+            readAll(error == Error::None ? success : errorStatus(error));
+            return;
+        }
+        setStatus(errorStatus(error));
     }
 
     MachineClient *m_client = nullptr;
     QListWidget *m_ids;
-    QPushButton *m_first;
-    QPushButton *m_next;
     QAction *m_import;
-    QPushButton *m_load;
     QPushButton *m_delete;
     QLabel *m_status;
     QMessageBox *m_confirmation = nullptr;
-    QString m_nextAfter;
     QString m_pageOwner;
     quint64 m_generation = 0;
     Phase m_phase = Phase::Idle;

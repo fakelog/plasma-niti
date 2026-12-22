@@ -645,7 +645,6 @@ private:
             m_technical->setArrowType(open ? Qt::DownArrow : Qt::RightArrow);
             m_details->setVisible(open);
         });
-        layout->addWidget(m_machine->loadButton(), 0, Qt::AlignLeft);
         layout->addStretch();
         m_delete = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-delete")), text("&Delete Certificate…"), this);
         layout->addWidget(m_delete, 0, Qt::AlignLeft);
