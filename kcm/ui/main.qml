@@ -11,7 +11,7 @@ import "../../package/contents/ui" as Presentation
 Kirigami.Page {
     id: root
 
-    title: i18n("Network, VPN & Certificates")
+    title: i18n("Network & VPN")
     Kirigami.Theme.colorSet: Kirigami.Theme.Window
 
     implicitWidth: Kirigami.Units.gridUnit * 48
@@ -29,6 +29,46 @@ Kirigami.Page {
     readonly property var wifi: network.wifi
     readonly property var wifiRows: network.availableWifiRows.concat(network.disconnectedWifiRows)
     property bool modelReady: false
+    property string section: "overview"
+    property string selectedNetworkKey: ""
+    readonly property var currentLink: network.activeLink
+    readonly property bool compact: width < Kirigami.Units.gridUnit * 28
+
+    function showNetworks() {
+        section = "networks";
+        searchField.clear();
+        searchField.forceActiveFocus();
+        client.refreshStatus();
+        if (wifi.available && !client.isScanning) client.scanWifi();
+    }
+
+    function showOverview() {
+        section = "overview";
+        currentConnection.forceActiveFocus();
+    }
+
+    function showConnection(key) {
+        searchField.clear();
+        selectedNetworkKey = key;
+        updateConnectionsModel();
+        connectionScroll.contentItem.contentY = 0;
+        section = "connection";
+        backButton.forceActiveFocus();
+    }
+
+    function showVpn(id) {
+        vpnPane.requestedProfileId = id;
+        vpnScroll.contentItem.contentY = 0;
+        section = "vpn";
+        backButton.forceActiveFocus();
+        client.refreshVpn();
+    }
+
+    function rate(speed) {
+        return typeof speed === "number" && speed >= 0
+            ? i18nc("Transfer rate per second", "%1/s", KCoreAddons.Format.formatByteSize(speed))
+            : "—";
+    }
 
     Presentation.NetworkPresentation {
         id: network
@@ -79,13 +119,12 @@ Kirigami.Page {
                 const wifiDetails = l.type === "wlan" ? network.wifiDetails(l) : {};
                 const title = l.type === "ether" ? i18n("Wired connection") : wifiDetails.ssid || l.name;
                 if (search && !title.toLowerCase().includes(search) && !l.name.toLowerCase().includes(search)) continue;
+                if (wifiDetails.ssid && selectedNetworkKey === "wifi_" + JSON.stringify([l.name, wifiDetails.ssid]))
+                    selectedNetworkKey = "conn_" + l.name;
 
                 const ipv4 = l.ipv4 || [];
-                const rx = Number(l.rx_speed || 0);
-                const tx = Number(l.tx_speed || 0);
-                const speedStr = i18nc("Download and upload rates in some unit per second", "↓ %1/s, ↑ %2/s",
-                    KCoreAddons.Format.formatByteSize(rx),
-                    KCoreAddons.Format.formatByteSize(tx));
+                const speedStr = i18nc("Download and upload rates", "↓ %1, ↑ %2",
+                    root.rate(l.rx_speed), root.rate(l.tx_speed));
 
                 targetList.push({
                     key: "conn_" + l.name,
@@ -94,6 +133,7 @@ Kirigami.Page {
                     section: i18n("Connected"),
                     type: l.type === "wlan" ? "wifi" : "ethernet",
                     scanSsid: "",
+                    iface: l.name,
                     name: l.name,
                     title: title,
                     subtitle: (ipv4.length > 0 ? ipv4[0] + " • " : "") + speedStr,
@@ -105,9 +145,7 @@ Kirigami.Page {
                     gateway: l.gateway || "",
                     dns: (l.dns && l.dns.join(", ")) || "",
                     mac: l.mac || "",
-                    mtu: l.mtu || 1500,
-                    rx_speed: rx,
-                    tx_speed: tx,
+                    mtu: l.mtu || 0,
                     speed_text: speedStr,
                     security: wifiDetails.security || "",
                     signal: wifiDetails.signal ?? 0,
@@ -141,7 +179,7 @@ Kirigami.Page {
                 if (search && !title.toLowerCase().includes(search)) continue;
 
                 targetList.push({
-                    key: "wire_" + l.name,
+                    key: "conn_" + l.name,
                     provider: l.provider_id || "",
                     binding: l.binding || "",
                     section: i18n("Other Connections"),
@@ -158,9 +196,7 @@ Kirigami.Page {
                     gateway: "",
                     dns: "",
                     mac: l.mac || "",
-                    mtu: l.mtu || 1500,
-                    rx_speed: 0,
-                    tx_speed: 0,
+                    mtu: l.mtu || 0,
                     speed_text: "",
                     security: "",
                     signal: 0,
@@ -209,10 +245,7 @@ Kirigami.Page {
             }
         }
 
-        // Ensure a valid selection if none
-        if (connectionView.currentIndex === -1 && connectionsModel.count > 0) {
-            connectionView.currentIndex = 0;
-        }
+        rightPanel.selectedItem = targetList.find(row => row.key === selectedNetworkKey) || null;
     }
 
     Connections {
@@ -244,30 +277,249 @@ Kirigami.Page {
         client.setMeterVisible(visible);
     }
 
-    // One KCM page holds two pages: the interface list and the VPN profiles. They need
-    // different lists and detail views, so a tab bar switches between two dual-pane views.
-    QQC2.TabBar {
-        id: pageTabs
+    component OverviewRow: QQC2.ItemDelegate {
+        id: row
+        property string subtitle
+        property string detail
+        property bool connected: false
+        Layout.fillWidth: true
+        Accessible.name: [text, subtitle, detail].filter(Boolean).join(", ")
+        padding: Kirigami.Units.largeSpacing
+        contentItem: RowLayout {
+            spacing: Kirigami.Units.largeSpacing
+            Kirigami.Icon {
+                source: row.icon.name
+                Layout.preferredWidth: Kirigami.Units.iconSizes.medium
+                Layout.preferredHeight: Kirigami.Units.iconSizes.medium
+            }
+            ColumnLayout {
+                Layout.fillWidth: true
+                spacing: Kirigami.Units.smallSpacing
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    text: row.text
+                    textFormat: Text.PlainText
+                    font.weight: Font.DemiBold
+                    wrapMode: Text.Wrap
+                }
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    visible: text.length > 0
+                    text: row.subtitle
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    color: row.connected ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.textColor
+                }
+            }
+            QQC2.Label {
+                visible: row.width > Kirigami.Units.gridUnit * 28 && text.length > 0
+                text: row.detail
+                color: Kirigami.Theme.linkColor
+            }
+            Kirigami.Icon {
+                source: row.mirrored ? "go-previous" : "go-next"
+                Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                Layout.preferredHeight: Kirigami.Units.iconSizes.small
+            }
+        }
+    }
+
+    component SectionTitle: Kirigami.Heading {
+        Layout.fillWidth: true
+        Layout.topMargin: Kirigami.Units.largeSpacing
+        level: 3
+        wrapMode: Text.Wrap
+    }
+
+    QQC2.ToolButton {
+        id: backButton
+        objectName: "networkOverviewBack"
+        visible: root.section !== "overview"
+        text: root.title
+        icon.name: mirrored ? "go-next" : "go-previous"
+        onClicked: root.showOverview()
+    }
+
+    QQC2.ScrollView {
+        id: overview
+        objectName: "networkOverview"
+        visible: root.section === "overview"
         anchors {
             top: parent.top
             left: parent.left
             right: parent.right
+            bottom: parent.bottom
         }
+        contentWidth: availableWidth
+        clip: true
 
-        QQC2.TabButton {
-            text: i18n("Network")
-        }
+        ColumnLayout {
+            width: overview.availableWidth
+            spacing: Kirigami.Units.largeSpacing
 
-        QQC2.TabButton {
-            text: {
-                const established = vpnPresentation.establishedCount(client.vpnProfiles, client.vpnSas, client.vpnStatesKnown);
-                return established > 0 ? i18n("VPN (%1)", established) : i18n("VPN");
+            RowLayout {
+                Layout.fillWidth: true
+                SectionTitle {
+                    text: i18n("Current connection")
+                    Layout.topMargin: 0
+                }
+                QQC2.ToolButton {
+                    text: i18n("Refresh")
+                    display: QQC2.AbstractButton.IconOnly
+                    icon.name: "view-refresh"
+                    QQC2.ToolTip.text: text
+                    QQC2.ToolTip.visible: hovered || activeFocus
+                    onClicked: {
+                        client.refreshStatus();
+                        client.refreshVpn();
+                    }
+                }
             }
-        }
 
-        onCurrentIndexChanged: {
-            if (currentIndex === 1) {
-                client.refreshVpn();
+            Kirigami.InlineMessage {
+                Layout.fillWidth: true
+                visible: client.statusError.length > 0
+                type: Kirigami.MessageType.Error
+                text: i18n("Network status unavailable: %1", client.statusError)
+            }
+
+            QQC2.Frame {
+                Layout.fillWidth: true
+                padding: 0
+                contentItem: ColumnLayout {
+                    spacing: 0
+                    OverviewRow {
+                        id: currentConnection
+                        objectName: "currentConnection"
+                        readonly property bool hasDetails: connected && root.currentLink.type !== "bridge" && root.currentLink.name !== "lo"
+                        icon.name: network.activeIcon
+                        connected: root.currentLink !== null
+                        text: {
+                            if (!root.currentLink) {
+                                if (client.statusError || root.backendData.online === true) return i18n("Connection unknown");
+                                return root.backendData.online === false ? i18n("Not connected") : i18n("Checking connection…");
+                            }
+                            return root.currentLink.type === "wlan" ? i18n("Wi-Fi · %1", network.activeName)
+                                : root.currentLink.type === "ether" ? i18n("Wired · %1", network.activeName)
+                                : network.activeName;
+                        }
+                        subtitle: connected ? i18n("Connected") : ""
+                        detail: hasDetails ? i18n("Details") : i18n("Networks")
+                        onClicked: {
+                            if (hasDetails) root.showConnection("conn_" + root.currentLink.name);
+                            else root.showNetworks();
+                        }
+                    }
+                    Kirigami.Separator {
+                        Layout.fillWidth: true
+                        visible: currentConnection.connected
+                    }
+                    GridLayout {
+                        Layout.fillWidth: true
+                        Layout.margins: Kirigami.Units.largeSpacing
+                        visible: currentConnection.connected
+                        columns: root.compact ? 1 : 2
+                        QQC2.Label {
+                            Layout.fillWidth: true
+                            wrapMode: Text.Wrap
+                            text: i18n("Receiving   ↓  %1", root.rate(root.currentLink?.rx_speed))
+                        }
+                        QQC2.Label {
+                            Layout.fillWidth: true
+                            wrapMode: Text.Wrap
+                            text: i18n("Sending   ↑  %1", root.rate(root.currentLink?.tx_speed))
+                        }
+                    }
+                }
+            }
+
+            SectionTitle { text: i18n("Where traffic goes") }
+
+            QQC2.Frame {
+                Layout.fillWidth: true
+                padding: 0
+                contentItem: ColumnLayout {
+                    spacing: 0
+                    QQC2.Label {
+                        Layout.fillWidth: true
+                        Layout.margins: Kirigami.Units.largeSpacing
+                        textFormat: Text.PlainText
+                        wrapMode: Text.Wrap
+                        text: root.currentLink && network.activeGateway
+                            ? i18n("Gateway on %1: %2", root.currentLink.name, network.activeGateway)
+                            : i18n("No gateway reported")
+                    }
+                    Repeater {
+                        model: vpnPane.profiles
+                        delegate: ColumnLayout {
+                            id: profileRow
+                            required property var modelData
+                            Layout.fillWidth: true
+                            spacing: 0
+                            Kirigami.Separator { Layout.fillWidth: true }
+                            OverviewRow {
+                                objectName: "overviewVpnProfile"
+                                icon.name: "network-vpn"
+                                text: i18n("VPN · %1", profileRow.modelData.name || profileRow.modelData.id)
+                                connected: vpnPane.isEstablished(profileRow.modelData)
+                                subtitle: [vpnPane.stateText(profileRow.modelData), vpnPane.tunnelText(profileRow.modelData)].filter(Boolean).join(" · ")
+                                detail: i18n("Profile")
+                                onClicked: root.showVpn(profileRow.modelData.id)
+                            }
+                        }
+                    }
+                    QQC2.Label {
+                        Layout.fillWidth: true
+                        Layout.margins: Kirigami.Units.largeSpacing
+                        visible: vpnPane.profiles.length === 0
+                        text: vpnPane.emptyProfilesText
+                        wrapMode: Text.Wrap
+                    }
+                    Kirigami.Separator { Layout.fillWidth: true }
+                    QQC2.Label {
+                        Layout.fillWidth: true
+                        Layout.margins: Kirigami.Units.largeSpacing
+                        font: Kirigami.Theme.smallFont
+                        wrapMode: Text.Wrap
+                        text: i18n("The gateway and VPN settings do not confirm the actual routes used by traffic.")
+                    }
+                }
+            }
+
+            Kirigami.InlineMessage {
+                Layout.fillWidth: true
+                visible: vpnPane.errorVisible
+                type: Kirigami.MessageType.Error
+                text: i18n("VPN error: %1", vpnPane.errorDetail)
+            }
+
+            SectionTitle { text: i18n("Management") }
+
+            QQC2.Frame {
+                Layout.fillWidth: true
+                padding: 0
+                contentItem: ColumnLayout {
+                    spacing: 0
+                    OverviewRow {
+                        objectName: "openNetworks"
+                        text: i18n("Wi-Fi and other connections")
+                        detail: i18n("Open network list")
+                        icon.name: "network-wireless"
+                        onClicked: root.showNetworks()
+                    }
+                    Kirigami.Separator { Layout.fillWidth: true }
+                    OverviewRow {
+                        objectName: "openVpnProfiles"
+                        text: i18n("VPN profiles")
+                        detail: i18n("Manage")
+                        icon.name: "network-vpn"
+                        onClicked: {
+                            root.section = "profiles";
+                            backButton.forceActiveFocus();
+                            client.refreshVpn();
+                        }
+                    }
+                }
             }
         }
     }
@@ -296,11 +548,10 @@ Kirigami.Page {
         onClosed: passphrase.clear()
     }
 
-    // PAGE 1: Network — dual-pane layout matching official plasma-nm
     RowLayout {
         anchors.fill: parent
-        anchors.topMargin: pageTabs.height
-        visible: pageTabs.currentIndex === 0
+        anchors.topMargin: backButton.height + Kirigami.Units.largeSpacing
+        visible: root.section === "networks" || root.section === "connection"
         spacing: Kirigami.Units.largeSpacing
 
         // ==========================================
@@ -308,16 +559,25 @@ Kirigami.Page {
         // ==========================================
         Item {
             id: leftPanel
+            objectName: "networkList"
+            visible: root.section === "networks"
             Layout.fillHeight: true
-            Layout.preferredWidth: Kirigami.Units.gridUnit * 15
-            Layout.minimumWidth: Kirigami.Units.gridUnit * 13
+            Layout.fillWidth: true
 
+            Kirigami.InlineMessage {
+                id: listStatusError
+                anchors.top: parent.top
+                width: parent.width
+                visible: client.statusError.length > 0
+                type: Kirigami.MessageType.Error
+                text: i18n("Network status unavailable: %1", client.statusError)
+            }
             Kirigami.SearchField {
                 id: searchField
                 anchors {
                     left: parent.left
                     right: parent.right
-                    top: parent.top
+                    top: listStatusError.visible ? listStatusError.bottom : parent.top
                 }
                 placeholderText: i18n("Search…")
                 onTextChanged: root.updateConnectionsModel()
@@ -348,10 +608,10 @@ Kirigami.Page {
                     }
 
                     delegate: QQC2.ItemDelegate {
-                        readonly property var connectionData: model
                         width: connectionView.width
-                        highlighted: connectionView.currentIndex === index
-                        onClicked: connectionView.currentIndex = index
+                        highlighted: root.selectedNetworkKey === model.key
+                        Accessible.name: model.title + ", " + model.subtitle
+                        onClicked: root.showConnection(model.key)
 
                         contentItem: RowLayout {
                             spacing: Kirigami.Units.smallSpacing
@@ -368,6 +628,7 @@ Kirigami.Page {
 
                                 QQC2.Label {
                                     text: model.title
+                                    textFormat: Text.PlainText
                                     font.weight: model.isConnected ? Font.DemiBold : Font.Normal
                                     elide: Text.ElideRight
                                     Layout.fillWidth: true
@@ -407,6 +668,7 @@ Kirigami.Page {
 
                 QQC2.ToolButton {
                     icon.name: "view-refresh"
+                    Accessible.name: i18n("Scan / Refresh")
                     display: QQC2.AbstractButton.IconOnly
                     QQC2.ToolTip.text: i18n("Scan / Refresh")
                     QQC2.ToolTip.visible: hovered
@@ -418,6 +680,7 @@ Kirigami.Page {
 
                 QQC2.ToolButton {
                     icon.name: "edit-clear-history"
+                    Accessible.name: i18n("Flush DNS Cache")
                     display: QQC2.AbstractButton.IconOnly
                     QQC2.ToolTip.text: i18n("Flush DNS Cache")
                     QQC2.ToolTip.visible: hovered
@@ -443,6 +706,7 @@ Kirigami.Page {
                     link: wifiLink
                     display: QQC2.AbstractButton.IconOnly
                     icon.name: checked ? "network-wireless-on" : "network-wireless-off"
+                    Accessible.name: checked ? i18n("Disconnect Wi-Fi") : i18n("Find Wi-Fi networks")
                     QQC2.ToolTip.text: checked ? i18n("Disconnect Wi-Fi") : i18n("Find Wi-Fi networks")
                     QQC2.ToolTip.visible: hovered
                     onToggleRequested: (up) => {
@@ -462,20 +726,21 @@ Kirigami.Page {
         // ==========================================
         Item {
             id: rightPanel
+            objectName: "connectionDetails"
+            visible: root.section === "connection"
             Layout.fillWidth: true
             Layout.fillHeight: true
 
-            readonly property var selectedItem: connectionView.currentItem
-                ? connectionView.currentItem.connectionData
-                : null
+            property var selectedItem: null
 
             QQC2.ScrollView {
+                id: connectionScroll
                 anchors.fill: parent
                 contentWidth: availableWidth
                 clip: true
 
                 ColumnLayout {
-                    width: parent.width
+                    width: connectionScroll.availableWidth
                     spacing: Kirigami.Units.largeSpacing
 
                     Kirigami.InlineMessage {
@@ -509,7 +774,10 @@ Kirigami.Page {
                             spacing: Kirigami.Units.smallSpacing
 
                             QQC2.Label {
-                                text: rightPanel.selectedItem ? rightPanel.selectedItem.title : ""
+                                text: rightPanel.selectedItem?.type === "wifi"
+                                    ? i18n("Wi-Fi · %1", rightPanel.selectedItem.title)
+                                    : rightPanel.selectedItem?.title || ""
+                                textFormat: Text.PlainText
                                 font.pointSize: Kirigami.Theme.defaultFont.pointSize * 1.3
                                 font.weight: Font.Bold
                                 elide: Text.ElideRight
@@ -521,9 +789,11 @@ Kirigami.Page {
                                     if (!rightPanel.selectedItem) return "";
                                     // Show the opaque provider ID as reported.
                                     const owner = rightPanel.selectedItem.provider;
-                                    return owner ? rightPanel.selectedItem.statusText + " • " + owner
-                                                 : rightPanel.selectedItem.statusText;
+                                    const status = rightPanel.selectedItem.isConnected ? i18n("Connected") : rightPanel.selectedItem.statusText;
+                                    return owner ? status + " • " + owner : status;
                                 }
+                                textFormat: Text.PlainText
+                                wrapMode: Text.Wrap
                                 color: (rightPanel.selectedItem && rightPanel.selectedItem.isConnected)
                                     ? Kirigami.Theme.positiveTextColor
                                     : Kirigami.Theme.disabledTextColor
@@ -570,7 +840,7 @@ Kirigami.Page {
                                 QQC2.Button {
                                     text: i18n("Reconfigure")
                                     icon.name: "view-refresh"
-                                    visible: rightPanel.selectedItem && rightPanel.selectedItem.isConnected && rightPanel.selectedItem.type === "ethernet"
+                                    visible: rightPanel.selectedItem?.type === "ethernet" && rightPanel.selectedItem.isConnected
                                     onClicked: {
                                         if (rightPanel.selectedItem) {
                                             client.executeLinkAction("reconfigure", rightPanel.selectedItem.name,
@@ -601,7 +871,11 @@ Kirigami.Page {
                         visible: rightPanel.selectedItem !== null
                     }
 
-                    // 2. Details using Kirigami.FormLayout
+                    SectionTitle {
+                        visible: rightPanel.selectedItem !== null
+                        text: i18n("Connection settings")
+                    }
+
                     Kirigami.FormLayout {
                         Layout.fillWidth: true
                         Layout.leftMargin: Kirigami.Units.largeSpacing
@@ -619,16 +893,19 @@ Kirigami.Page {
                             text: rightPanel.selectedItem ? rightPanel.selectedItem.speed_text : ""
                             font.family: "monospace"
                             color: Kirigami.Theme.positiveTextColor
-                            visible: rightPanel.selectedItem && rightPanel.selectedItem.isConnected
+                            visible: Boolean(rightPanel.selectedItem?.isConnected)
                         }
 
                         RowLayout {
                             Kirigami.FormData.label: i18n("IPv4 Address:")
-                            visible: rightPanel.selectedItem && Boolean(rightPanel.selectedItem.ipv4_all)
+                            visible: Boolean(rightPanel.selectedItem?.ipv4_all)
+                            Layout.fillWidth: true
                             spacing: Kirigami.Units.smallSpacing
 
                             QQC2.Label {
                                 text: rightPanel.selectedItem ? rightPanel.selectedItem.ipv4_all : ""
+                                Layout.fillWidth: true
+                                wrapMode: Text.WrapAnywhere
                                 font.family: "monospace"
                             }
                             QQC2.ToolButton {
@@ -642,11 +919,14 @@ Kirigami.Page {
 
                         RowLayout {
                             Kirigami.FormData.label: i18n("Default Gateway:")
-                            visible: rightPanel.selectedItem && Boolean(rightPanel.selectedItem.gateway)
+                            visible: Boolean(rightPanel.selectedItem?.gateway)
+                            Layout.fillWidth: true
                             spacing: Kirigami.Units.smallSpacing
 
                             QQC2.Label {
                                 text: rightPanel.selectedItem ? rightPanel.selectedItem.gateway : ""
+                                Layout.fillWidth: true
+                                wrapMode: Text.WrapAnywhere
                                 font.family: "monospace"
                             }
                             QQC2.ToolButton {
@@ -660,11 +940,14 @@ Kirigami.Page {
 
                         RowLayout {
                             Kirigami.FormData.label: i18n("DNS Servers:")
-                            visible: rightPanel.selectedItem && Boolean(rightPanel.selectedItem.dns)
+                            visible: Boolean(rightPanel.selectedItem?.dns)
+                            Layout.fillWidth: true
                             spacing: Kirigami.Units.smallSpacing
 
                             QQC2.Label {
                                 text: rightPanel.selectedItem ? rightPanel.selectedItem.dns : ""
+                                Layout.fillWidth: true
+                                wrapMode: Text.WrapAnywhere
                                 font.family: "monospace"
                             }
                             QQC2.ToolButton {
@@ -678,11 +961,14 @@ Kirigami.Page {
 
                         RowLayout {
                             Kirigami.FormData.label: i18n("Hardware (MAC):")
-                            visible: rightPanel.selectedItem && Boolean(rightPanel.selectedItem.mac)
+                            visible: Boolean(rightPanel.selectedItem?.mac)
+                            Layout.fillWidth: true
                             spacing: Kirigami.Units.smallSpacing
 
                             QQC2.Label {
                                 text: rightPanel.selectedItem ? rightPanel.selectedItem.mac : ""
+                                Layout.fillWidth: true
+                                wrapMode: Text.WrapAnywhere
                                 font.family: "monospace"
                             }
                             QQC2.ToolButton {
@@ -698,7 +984,7 @@ Kirigami.Page {
                             Kirigami.FormData.label: i18n("MTU:")
                             text: rightPanel.selectedItem ? rightPanel.selectedItem.mtu.toString() : ""
                             font.family: "monospace"
-                            visible: rightPanel.selectedItem && Boolean(rightPanel.selectedItem.mtu)
+                            visible: Boolean(rightPanel.selectedItem?.mtu)
                         }
 
                         QQC2.Label {
@@ -708,14 +994,29 @@ Kirigami.Page {
                         }
                     }
 
-                    // Placeholder when no item is selected
                     Kirigami.PlaceholderMessage {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         visible: rightPanel.selectedItem === null
                         icon.name: "preferences-system-network"
-                        text: i18n("Select a connection")
-                        explanation: i18n("Select a network from the left to view and manage its details.")
+                        text: i18n("Connection no longer available")
+                    }
+
+                    SectionTitle {
+                        visible: rightPanel.selectedItem?.type === "wifi"
+                        text: i18n("Change network")
+                    }
+                    QQC2.Label {
+                        Layout.fillWidth: true
+                        visible: rightPanel.selectedItem?.type === "wifi" && rightPanel.selectedItem.isConnected
+                        text: i18n("Choosing another network on this interface replaces the current connection.")
+                        wrapMode: Text.Wrap
+                    }
+                    QQC2.Button {
+                        objectName: "chooseNetwork"
+                        icon.name: "network-wireless"
+                        text: i18n("Choose another network")
+                        onClicked: root.showNetworks()
                     }
                 }
             }
@@ -728,8 +1029,8 @@ Kirigami.Page {
     RowLayout {
         id: vpnPane
         anchors.fill: parent
-        anchors.topMargin: pageTabs.height
-        visible: pageTabs.currentIndex === 1
+        anchors.topMargin: backButton.height + Kirigami.Units.largeSpacing
+        visible: root.section === "profiles" || root.section === "vpn"
         spacing: Kirigami.Units.largeSpacing
 
         readonly property var profiles: client.vpnProfiles
@@ -745,11 +1046,10 @@ Kirigami.Page {
         readonly property bool serviceActive: service.active === true
         readonly property string errorDetail: client.vpnError || service.error || ""
         readonly property bool errorVisible: errorDetail.length > 0
-        readonly property bool statusLoaded: client.vpnStatusLoaded
+        readonly property string emptyProfilesText: i18n("No VPN profiles to display")
         readonly property bool certificatesLoaded: client.certificatesLoaded
 
         property string requestedProfileId: ""
-        property bool initialProfileSelected: false
         readonly property var selectedProfile: vpnPresentation.findProfile(profiles, requestedProfileId)
         readonly property string selectedId: selectedProfile ? String(selectedProfile.id || "") : ""
 
@@ -762,8 +1062,19 @@ Kirigami.Page {
         }
 
         function stateText(profile) {
+            if (client.vpnBusy && client.pendingProfile === profile?.id) return i18n("Operation in progress…");
             return vpnPresentation.stateText(sas, profile, statesKnown,
                 i18n("Connected"), i18n("Not connected"), i18n("State unknown"));
+        }
+
+        function tunnelText(profile) {
+            const mode = profileField(profile, "mode");
+            if (mode === "full") return i18n("Full tunnel");
+            if (mode === "split") {
+                const subnets = joinField(profile, "remote_ts");
+                return subnets.length > 0 ? i18n("Split tunnel • %1", subnets) : i18n("Split tunnel");
+            }
+            return mode;
         }
 
         function isEstablished(profile) {
@@ -831,10 +1142,7 @@ Kirigami.Page {
         }
 
         onProfilesChanged: {
-            if (!initialProfileSelected && profiles.length > 0) {
-                initialProfileSelected = true;
-                requestedProfileId = profiles[0].id;
-            } else if (requestedProfileId && !vpnPresentation.findProfile(profiles, requestedProfileId)) {
+            if (requestedProfileId && !vpnPresentation.findProfile(profiles, requestedProfileId)) {
                 requestedProfileId = "";
             }
         }
@@ -845,13 +1153,26 @@ Kirigami.Page {
 
         // ---------- LEFT PANE: profile list ----------
         Item {
+            objectName: "vpnProfiles"
+            visible: root.section === "profiles"
             Layout.fillHeight: true
-            Layout.preferredWidth: Kirigami.Units.gridUnit * 15
-            Layout.minimumWidth: Kirigami.Units.gridUnit * 13
+            Layout.fillWidth: true
 
             ColumnLayout {
                 anchors.fill: parent
                 spacing: Kirigami.Units.smallSpacing
+
+                Kirigami.InlineMessage {
+                    Layout.fillWidth: true
+                    visible: vpnPane.errorVisible
+                    type: Kirigami.MessageType.Error
+                    text: i18n("VPN error: %1", vpnPane.errorDetail)
+                    actions: Kirigami.Action {
+                        text: i18n("Dismiss")
+                        icon.name: "dialog-close"
+                        onTriggered: client.clearVpnError()
+                    }
+                }
 
                 Kirigami.InlineMessage {
                     Layout.fillWidth: true
@@ -875,7 +1196,8 @@ Kirigami.Page {
                         delegate: QQC2.ItemDelegate {
                             width: profileList.width
                             highlighted: vpnPane.selectedId === modelData.id
-                            onClicked: vpnPane.requestedProfileId = modelData.id
+                            Accessible.name: String(modelData.name || modelData.id) + ", " + vpnPane.stateText(modelData)
+                            onClicked: root.showVpn(modelData.id)
 
                             contentItem: RowLayout {
                                 spacing: Kirigami.Units.smallSpacing
@@ -898,6 +1220,7 @@ Kirigami.Page {
                                         elide: Text.ElideRight
                                         font.weight: vpnPane.isEstablished(modelData) ? Font.DemiBold : Font.Normal
                                         text: String(modelData.name || modelData.id || "")
+                                        textFormat: Text.PlainText
                                     }
 
                                     QQC2.Label {
@@ -918,16 +1241,7 @@ Kirigami.Page {
                             width: parent.width - (Kirigami.Units.largeSpacing * 2)
                             visible: profileList.count === 0
                             icon.name: "network-vpn"
-                            text: {
-                                if (vpnPane.statusLoaded) {
-                                    return i18n("No VPN profiles");
-                                }
-                                return vpnPane.errorVisible
-                                    ? i18n("Profiles could not be read")
-                                    : i18n("Loading VPN profiles…");
-                            }
-                            explanation: vpnPane.statusLoaded
-                                ? i18n("Create an IKEv2/IPsec profile to connect to a VPN gateway.") : ""
+                            text: vpnPane.emptyProfilesText
                         }
                     }
                 }
@@ -1004,17 +1318,27 @@ Kirigami.Page {
 
         // ---------- RIGHT PANE: selected profile ----------
         Item {
+            objectName: "vpnDetails"
+            visible: root.section === "vpn"
             Layout.fillWidth: true
             Layout.fillHeight: true
 
             QQC2.ScrollView {
+                id: vpnScroll
                 anchors.fill: parent
                 contentWidth: availableWidth
                 clip: true
 
                 ColumnLayout {
-                    width: parent.width
+                    width: vpnScroll.availableWidth
                     spacing: Kirigami.Units.largeSpacing
+
+                    Kirigami.InlineMessage {
+                        Layout.fillWidth: true
+                        visible: vpnPane.serviceKnown && !vpnPane.serviceActive
+                        type: Kirigami.MessageType.Information
+                        text: i18n("The VPN service is not running: %1", (vpnPane.serviceActive ? "active" : "inactive"))
+                    }
 
                     RowLayout {
                         Layout.fillWidth: true
@@ -1068,14 +1392,17 @@ Kirigami.Page {
                                 elide: Text.ElideRight
                                 font.pointSize: Kirigami.Theme.defaultFont.pointSize * 1.3
                                 font.weight: Font.Bold
+                                textFormat: Text.PlainText
                                 text: vpnPane.selectedProfile
-                                    ? String(vpnPane.selectedProfile.name || vpnPane.selectedProfile.id || "")
+                                    ? i18n("VPN · %1", vpnPane.selectedProfile.name || vpnPane.selectedProfile.id)
                                     : ""
                             }
 
                             QQC2.Label {
                                 Layout.fillWidth: true
                                 font.pointSize: Kirigami.Theme.smallFont.pointSize
+                                textFormat: Text.PlainText
+                                wrapMode: Text.Wrap
                                 color: vpnPane.isEstablished(vpnPane.selectedProfile)
                                     ? Kirigami.Theme.positiveTextColor
                                     : Kirigami.Theme.disabledTextColor
@@ -1083,6 +1410,8 @@ Kirigami.Page {
                                     if (vpnPane.selectedProfile === null) {
                                         return "";
                                     }
+                                    if (client.vpnBusy && client.pendingProfile === vpnPane.selectedId)
+                                        return vpnPane.stateText(vpnPane.selectedProfile);
                                     const sa = vpnPane.saFor(vpnPane.selectedProfile);
                                     if (sa?.state === "ESTABLISHED") {
                                         const local = sa ? String(sa.local_ip || "") : "";
@@ -1100,8 +1429,10 @@ Kirigami.Page {
                                 spacing: Kirigami.Units.smallSpacing
 
                                 QQC2.Button {
+                                    objectName: "connectVpn"
                                     icon.name: "network-connect"
-                                    text: i18n("Connect")
+                                    text: i18n("Connect VPN")
+                                    visible: !vpnPane.isEstablished(vpnPane.selectedProfile) || enabled
                                     enabled: vpnPane.canAct(vpnPane.selectedId, "connect")
                                     onClicked: {
                                         client.connectVpn(vpnPane.selectedId);
@@ -1109,8 +1440,10 @@ Kirigami.Page {
                                 }
 
                                 QQC2.Button {
+                                    objectName: "disconnectVpn"
                                     icon.name: "network-disconnect"
-                                    text: i18n("Disconnect")
+                                    text: i18n("Disconnect VPN")
+                                    visible: vpnPane.isEstablished(vpnPane.selectedProfile) || enabled
                                     enabled: vpnPane.canAct(vpnPane.selectedId, "disconnect")
                                     onClicked: {
                                         client.disconnectVpn(vpnPane.selectedId);
@@ -1141,6 +1474,11 @@ Kirigami.Page {
                         visible: vpnPane.selectedProfile !== null
                     }
 
+                    SectionTitle {
+                        visible: vpnPane.selectedProfile !== null
+                        text: i18n("How this VPN works")
+                    }
+
                     Kirigami.FormLayout {
                         Layout.fillWidth: true
                         Layout.leftMargin: Kirigami.Units.largeSpacing
@@ -1148,10 +1486,22 @@ Kirigami.Page {
                         visible: vpnPane.selectedProfile !== null
 
                         QQC2.Label {
+                            Kirigami.FormData.label: i18n("Tunnel:")
+                            Layout.fillWidth: true
+                            visible: text.length > 0
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            text: vpnPane.tunnelText(vpnPane.selectedProfile)
+                        }
+
+                        QQC2.Label {
                             Kirigami.FormData.label: i18n("Gateway:")
                             font.family: "monospace"
                             visible: text.length > 0
                             text: vpnPane.profileField(vpnPane.selectedProfile, "gateway")
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
                         }
 
                         QQC2.Label {
@@ -1159,6 +1509,9 @@ Kirigami.Page {
                             font.family: "monospace"
                             visible: text.length > 0
                             text: vpnPane.profileField(vpnPane.selectedProfile, "server_id")
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
                         }
 
                         QQC2.Label {
@@ -1166,6 +1519,9 @@ Kirigami.Page {
                             font.family: "monospace"
                             visible: text.length > 0
                             text: vpnPane.profileField(vpnPane.selectedProfile, "local_id")
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
                         }
 
                         QQC2.Label {
@@ -1181,18 +1537,15 @@ Kirigami.Page {
                         }
 
                         QQC2.Label {
-                            Kirigami.FormData.label: i18n("Tunnel:")
+                            Kirigami.FormData.label: i18n("Certificate:")
+                            Layout.fillWidth: true
                             visible: text.length > 0
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
                             text: {
-                                const mode = vpnPane.profileField(vpnPane.selectedProfile, "mode");
-                                if (mode === "full") {
-                                    return i18n("Full tunnel");
-                                }
-                                if (mode === "split") {
-                                    const subnets = vpnPane.joinField(vpnPane.selectedProfile, "remote_ts");
-                                    return subnets.length > 0 ? i18n("Split tunnel • %1", subnets) : i18n("Split tunnel");
-                                }
-                                return mode;
+                                const id = vpnPane.profileField(vpnPane.selectedProfile, "cert_id");
+                                if (!id) return "";
+                                return vpnPane.certOptions(vpnPane.personal).find(cert => cert.value === id)?.label || id;
                             }
                         }
 
@@ -1201,6 +1554,9 @@ Kirigami.Page {
                             font.family: "monospace"
                             visible: text.length > 0
                             text: vpnPane.profileField(vpnPane.selectedProfile, "proposals_ike")
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            wrapMode: Text.WrapAnywhere
                         }
 
                         QQC2.Label {
@@ -1208,6 +1564,9 @@ Kirigami.Page {
                             font.family: "monospace"
                             visible: text.length > 0
                             text: vpnPane.profileField(vpnPane.selectedProfile, "proposals_esp")
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            wrapMode: Text.WrapAnywhere
                         }
 
                         QQC2.Label {
@@ -1215,6 +1574,9 @@ Kirigami.Page {
                             font.family: "monospace"
                             visible: text.length > 0
                             text: vpnPane.joinField(vpnPane.selectedProfile, "dns")
+                            Layout.fillWidth: true
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
                         }
 
                         QQC2.Label {
@@ -1226,6 +1588,7 @@ Kirigami.Page {
 
                         QQC2.Label {
                             Kirigami.FormData.label: i18n("Always On:")
+                            visible: vpnPane.selectedProfile?.always_on !== undefined
                             text: Boolean(vpnPane.selectedProfile && vpnPane.selectedProfile.always_on) ? i18n("Enabled") : i18n("Disabled")
                         }
 
@@ -1236,6 +1599,23 @@ Kirigami.Page {
                             color: Kirigami.Theme.disabledTextColor
                             text: i18n("The backend reported only the name of this profile. Open Edit to review and complete its settings.")
                         }
+                    }
+
+                    SectionTitle {
+                        visible: vpnPane.selectedProfile !== null
+                        text: i18n("Routing")
+                    }
+                    QQC2.Label {
+                        Layout.fillWidth: true
+                        visible: vpnPane.selectedProfile !== null
+                        wrapMode: Text.Wrap
+                        text: i18n("The VPN profile describes the intended routing. Actual routes are not verified.")
+                    }
+                    QQC2.Button {
+                        objectName: "showNetworkStatus"
+                        text: i18n("View network status")
+                        icon.name: "preferences-system-network"
+                        onClicked: root.showOverview()
                     }
 
                     Kirigami.Separator {
@@ -1326,8 +1706,7 @@ Kirigami.Page {
                         Layout.fillHeight: true
                         visible: vpnPane.selectedProfile === null
                         icon.name: "network-vpn"
-                        text: i18n("Select a VPN profile")
-                        explanation: i18n("Select a profile on the left to connect to it, edit it or read its events.")
+                        text: i18n("VPN profile no longer available")
                     }
                 }
             }
