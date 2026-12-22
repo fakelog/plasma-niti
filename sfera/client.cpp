@@ -461,7 +461,7 @@ public:
         buildFilters(browser->list);
         m_import = new QAction(QIcon::fromTheme(QStringLiteral("user-identity")), text("&Personal · PKCS#12…"), this);
         m_import->setObjectName(QStringLiteral("personalImport"));
-        m_machine = new MachinePanel(this, m_import);
+        m_machine = new MachinePanel(this, m_import, true);
         m_list = m_machine->list();
         browser->list->addWidget(m_machine, 1);
         buildDetails(browser->details);
@@ -649,7 +649,8 @@ private:
         layout->addStretch();
         m_delete = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-delete")), text("&Delete Certificate…"), this);
         layout->addWidget(m_delete, 0, Qt::AlignLeft);
-        layout->addWidget(m_machine->deleteButton(), 0, Qt::AlignLeft);
+        if (auto *machineDelete = m_machine->deleteButton())
+            layout->addWidget(machineDelete, 0, Qt::AlignLeft);
         m_deleteNote = plainLabel(this, text("Deleting the certificate also deletes its private key."));
         layout->addWidget(m_deleteNote);
     }

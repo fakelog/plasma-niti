@@ -36,7 +36,8 @@ class MachinePanel : public QWidget {
 public:
     enum ItemRole { MachineId = Qt::UserRole, CertificateData, PersonalId };
 
-    explicit MachinePanel(QWidget *parent, QAction *personalImport = nullptr) : QWidget(parent)
+    explicit MachinePanel(QWidget *parent, QAction *personalImport = nullptr, bool readOnly = false)
+        : QWidget(parent)
     {
         auto *layout = new QVBoxLayout(this);
         layout->setContentsMargins(0, 0, 0, 0);
@@ -64,31 +65,39 @@ public:
 
         m_load = new QPushButton(text("&Load Machine Details…"), this);
         m_load->setObjectName(QStringLiteral("machineLoad"));
-        m_delete = new QPushButton(text("&Delete Selected Certificate…"), this);
         layout->addWidget(m_load);
-        layout->addWidget(m_delete);
+        if (!readOnly) {
+            m_delete = new QPushButton(text("&Delete Selected Certificate…"), this);
+            layout->addWidget(m_delete);
+        }
 
         m_status = new QLabel(this);
         m_status->setTextFormat(Qt::PlainText);
         m_status->setWordWrap(true);
         layout->addWidget(m_status);
 
-        auto *importButton = new QPushButton(QIcon::fromTheme(QStringLiteral("document-import")), text("&Import…"), this);
-        importButton->setObjectName(QStringLiteral("certificateImport"));
-        auto *menu = new QMenu(importButton);
-        if (personalImport)
-            menu->addAction(personalImport);
-        m_import = menu->addAction(QIcon::fromTheme(QStringLiteral("computer")),
-                                   text("&Machine · Public certificate…"));
-        m_import->setObjectName(QStringLiteral("machineImport"));
-        importButton->setMenu(menu);
-        layout->addWidget(importButton);
+        if (personalImport || !readOnly) {
+            auto *importButton = new QPushButton(QIcon::fromTheme(QStringLiteral("document-import")), text("&Import…"), this);
+            importButton->setObjectName(QStringLiteral("certificateImport"));
+            auto *menu = new QMenu(importButton);
+            if (personalImport)
+                menu->addAction(personalImport);
+            if (!readOnly) {
+                m_import = menu->addAction(QIcon::fromTheme(QStringLiteral("computer")),
+                                           text("&Machine · Public certificate…"));
+                m_import->setObjectName(QStringLiteral("machineImport"));
+            }
+            importButton->setMenu(menu);
+            layout->addWidget(importButton);
+        }
 
         connect(m_first, &QPushButton::clicked, this, [this] { readPage({}, {}); });
         connect(m_next, &QPushButton::clicked, this, [this] { readPage(m_pageOwner, m_nextAfter); });
-        connect(m_import, &QAction::triggered, this, [this] { chooseCertificate(); });
+        if (m_import)
+            connect(m_import, &QAction::triggered, this, [this] { chooseCertificate(); });
         connect(m_load, &QPushButton::clicked, this, [this] { readDetails(); });
-        connect(m_delete, &QPushButton::clicked, this, [this] { confirmDelete(); });
+        if (m_delete)
+            connect(m_delete, &QPushButton::clicked, this, [this] { confirmDelete(); });
         connect(m_ids, &QListWidget::itemSelectionChanged, this, [this] { updateActions(); });
         setStatus(text("Reading machine certificates requires authorization."));
     }
@@ -149,13 +158,16 @@ private:
         const bool idle = m_phase == Phase::Idle;
         m_first->setEnabled(idle);
         m_next->setEnabled(idle && !m_nextAfter.isEmpty());
-        m_import->setEnabled(idle);
+        if (m_import)
+            m_import->setEnabled(idle);
         const bool selected = !selectedId().isEmpty();
         const bool needsDetails = selected && !m_ids->currentItem()->data(CertificateData).isValid();
         m_load->setVisible(needsDetails);
         m_load->setEnabled(idle && needsDetails);
-        m_delete->setVisible(selected);
-        m_delete->setEnabled(idle && selected);
+        if (m_delete) {
+            m_delete->setVisible(selected);
+            m_delete->setEnabled(idle && selected);
+        }
     }
 
     void setStatus(const QString &status)
@@ -374,9 +386,9 @@ private:
     QListWidget *m_ids;
     QPushButton *m_first;
     QPushButton *m_next;
-    QAction *m_import;
+    QAction *m_import = nullptr;
     QPushButton *m_load;
-    QPushButton *m_delete;
+    QPushButton *m_delete = nullptr;
     QLabel *m_status;
     QMessageBox *m_confirmation = nullptr;
     QString m_nextAfter;
