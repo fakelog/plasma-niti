@@ -11,6 +11,11 @@ use crate::{
     network::EthernetOwnership,
 };
 
+#[cfg(test)]
+mod enterprise;
+#[cfg(test)]
+mod network_trust;
+
 const POLICY_SET: &str = "org.niti.v1.policy.set";
 
 #[derive(Deserialize)]
