@@ -1214,6 +1214,26 @@ async fn replayed_profile_disconnect_after_reconnect_skips_agent_and_keeps_conne
         ConnectionState::Connected,
         "replayed disconnect must not disturb the successful reconnect"
     );
+
+    let connection_proxy = harness.connection_proxy().await;
+    let mut events = Box::pin(
+        connection_proxy
+            .receive_signal("ConnectionStateChanged")
+            .await
+            .unwrap(),
+    );
+    let reply = connection_proxy
+        .call_method("CancelOperation", &("profile-connect-one".to_string(),))
+        .await
+        .expect("late cancellation of the first connect returns a decision");
+    let result: Dictionary = reply.body().deserialize().unwrap();
+    assert!(!dict_bool(&result, "accepted"));
+    expect_no_more_events_after_barrier(&mut events, &connection_proxy, "corp-vpn-profile-order").await;
+    assert_eq!(
+        harness.api.get_connection_state("corp-vpn-profile-order").await.unwrap(),
+        ConnectionState::Connected
+    );
+    assert_eq!(harness.agent.calls_of("vpn", "disconnect").len(), 1);
     assert_eq!(harness.agent.calls_of("vpn", "connect").len(), 2);
 }
 

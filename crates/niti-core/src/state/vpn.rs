@@ -273,6 +273,62 @@ pub(super) fn record_cancellation(
         )
     };
     updated.map_err(|_| ApiError::Failed)?;
+    #[cfg(any(test, feature = "vpn-domain-fixture"))]
+    if super::vpn_resume::fixture_resume_ready(tx)? {
+        let domain: Option<String> = tx
+            .query_row(
+                "SELECT domain FROM vpn_domain_claims WHERE owner_operation_id = ?",
+                params![operation.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+        if let Some(domain) = domain {
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT operation_id FROM vpn_domain_intents WHERE domain = ?",
+                    params![domain.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| ApiError::Failed)?;
+            if existing.as_deref() != Some(operation.as_str()) {
+                let generation = super::vpn_resume::next_suppression_generation(&tx, &domain)?;
+                tx.execute(
+                    "INSERT INTO vpn_domain_intents
+                        (domain, generation, operation_id, desired, source, phase)
+                     VALUES (?, ?, ?, 'disconnected', 'manual_cancel', ?)
+                     ON CONFLICT(domain) DO UPDATE SET
+                        generation = excluded.generation, operation_id = excluded.operation_id,
+                        desired = excluded.desired, source = excluded.source, phase = excluded.phase
+                     WHERE vpn_domain_intents.operation_id <> excluded.operation_id",
+                    params![
+                        domain,
+                        generation,
+                        operation.as_str(),
+                        if deferred { "cleanup_pending" } else { "cancelled" },
+                    ],
+                )
+                .map_err(|_| ApiError::Failed)?;
+            }
+        }
+        return Ok(Some(deferred));
+    }
+    tx.execute(
+        "INSERT INTO vpn_domain_intents
+            (domain, generation, operation_id, desired, source, phase)
+         SELECT domain, 1, owner_operation_id, 'disconnected', 'manual_cancel', ?
+         FROM vpn_domain_claims WHERE owner_operation_id = ?
+         ON CONFLICT(domain) DO UPDATE SET
+            generation = generation + 1, operation_id = excluded.operation_id,
+            desired = excluded.desired, source = excluded.source, phase = excluded.phase
+         WHERE vpn_domain_intents.operation_id <> excluded.operation_id",
+        params![
+            if deferred { "cleanup_pending" } else { "cancelled" },
+            operation.as_str()
+        ],
+    )
+    .map_err(|_| ApiError::Failed)?;
     Ok(Some(deferred))
 }
 
@@ -351,24 +407,228 @@ pub(super) fn retain_after_restart(
 }
 
 impl StateManager {
+    /// Persist a confirmed external stop for the currently active claimed
+    /// activation. This only records domain suppression; it does not cancel,
+    /// dispatch, release the claim, or synthesize a lifecycle event.
+    pub(super) async fn record_confirmed_external_vpn_stop(
+        &self,
+        link_name: &str,
+        operation_id: &OperationId,
+    ) -> Result<bool> {
+        #[cfg(any(test, feature = "vpn-domain-fixture"))]
+        let mut observations = self.vpn_observations.lock().await;
+        let mut conn = self.conn.lock().await;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ApiError::Failed)?;
+        let evidence: Option<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+        )> = tx
+            .query_row(
+                "SELECT c.domain, c.owner_profile_id, c.owner_link_name,
+                        o.operation_kind, o.target_type, o.target_id, o.payload,
+                        o.error, o.status, cs.state, cs.operation_id
+                 FROM vpn_domain_claims c
+                 JOIN operations o ON o.id = c.owner_operation_id
+                 JOIN connection_states cs ON cs.link_name = c.owner_link_name
+                 JOIN links l ON l.name = c.owner_link_name AND l.link_type = 'vpn-profile'
+                 WHERE c.owner_operation_id = ? AND c.owner_link_name = ?
+                   AND cs.profile_id = c.owner_profile_id
+                   AND cs.operation_id = c.owner_operation_id",
+                params![operation_id.as_str(), link_name],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                        row.get(9)?,
+                        row.get(10)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+        let Some((
+            domain,
+            owner_profile,
+            owner_link,
+            kind,
+            target_type,
+            target_id,
+            payload,
+            operation_error,
+            status,
+            state,
+            current_operation,
+        )) = evidence
+        else {
+            return Err(ApiError::Conflict);
+        };
+        if self.vpn_domains.get(owner_profile.as_str()) != Some(&domain)
+            || owner_link != link_name
+            || kind != "connect"
+            || target_type != "link"
+            || target_id != link_name
+            || operation_error.is_some()
+            || status != "completed"
+        {
+            return Err(ApiError::Conflict);
+        }
+        let request = connect_payload(&payload)
+            .map_err(|_| ApiError::Conflict)?
+            .ok_or(ApiError::Conflict)?;
+        if request.get("link_name").and_then(serde_json::Value::as_str) != Some(link_name)
+            || request.get("profile_id").and_then(serde_json::Value::as_str)
+                != Some(owner_profile.as_str())
+            || request.get("dispatch").and_then(serde_json::Value::as_str)
+                != Some("possibly_dispatched")
+        {
+            return Err(ApiError::Conflict);
+        }
+        let current_state: ConnectionState = state.parse().map_err(|_| ApiError::Conflict)?;
+        if current_state != ConnectionState::Connected
+            || current_operation.as_deref() != Some(operation_id.as_str())
+        {
+            return Err(ApiError::Conflict);
+        }
+
+        let existing: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT operation_id, source, phase FROM vpn_domain_intents WHERE domain = ?",
+                params![domain.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| ApiError::Failed)?;
+        if let Some((stored_operation, source, phase)) = existing {
+            if stored_operation == operation_id.as_str() {
+                if source == "external_stop" && phase == "stopped" {
+                    #[cfg(any(test, feature = "vpn-domain-fixture"))]
+                    if !Self::fixture_stop_proof_matches(&tx, &domain, operation_id)? {
+                        observations.fail_confirmed_stop(&domain);
+                        return Err(ApiError::ServiceUnavailable);
+                    }
+                    tx.commit().map_err(|_| ApiError::Failed)?;
+                    return Ok(false);
+                }
+                return Err(ApiError::Conflict);
+            }
+        }
+
+        #[cfg(any(test, feature = "vpn-domain-fixture"))]
+        let stop_proof = observations.confirmed_stop_proof(&domain);
+
+        let write_result: Result<usize> = (|| {
+            #[cfg(any(test, feature = "vpn-domain-fixture"))]
+            if stop_proof.is_none() {
+                return Err(ApiError::ServiceUnavailable);
+            }
+            #[cfg(any(test, feature = "vpn-domain-fixture"))]
+            let fixture_changed = if super::vpn_resume::fixture_resume_ready(&tx)? {
+                let generation = super::vpn_resume::next_suppression_generation(&tx, &domain)?;
+                Some(
+                    tx.execute(
+                        "INSERT INTO vpn_domain_intents
+                            (domain, generation, operation_id, desired, source, phase)
+                         VALUES (?, ?, ?, 'disconnected', 'external_stop', 'stopped')
+                         ON CONFLICT(domain) DO UPDATE SET
+                            generation = excluded.generation,
+                            operation_id = excluded.operation_id,
+                            desired = excluded.desired,
+                            source = excluded.source,
+                            phase = excluded.phase
+                         WHERE vpn_domain_intents.operation_id <> excluded.operation_id",
+                        params![domain.as_str(), generation, operation_id.as_str()],
+                    )
+                    .map_err(|_| ApiError::Failed)?,
+                )
+            } else {
+                None
+            };
+            #[cfg(not(any(test, feature = "vpn-domain-fixture")))]
+            let fixture_changed: Option<usize> = None;
+            let changed = match fixture_changed {
+                Some(changed) => changed,
+                None => tx
+                    .execute(
+                        "INSERT INTO vpn_domain_intents
+                            (domain, generation, operation_id, desired, source, phase)
+                         VALUES (?, 1, ?, 'disconnected', 'external_stop', 'stopped')
+                         ON CONFLICT(domain) DO UPDATE SET
+                            generation = vpn_domain_intents.generation + 1,
+                            operation_id = excluded.operation_id,
+                            desired = excluded.desired,
+                            source = excluded.source,
+                            phase = excluded.phase
+                         WHERE vpn_domain_intents.operation_id <> excluded.operation_id",
+                        params![domain.as_str(), operation_id.as_str()],
+                    )
+                    .map_err(|_| ApiError::Failed)?,
+            };
+            if changed != 1 {
+                return Err(ApiError::Conflict);
+            }
+            #[cfg(any(test, feature = "vpn-domain-fixture"))]
+            if let Some(proof) = &stop_proof {
+                Self::fixture_record_stop_in_tx(&tx, &domain, operation_id, proof)?;
+            }
+            Ok(changed)
+        })()
+        .and_then(|changed| {
+            tx.commit().map_err(|_| ApiError::Failed)?;
+            Ok(changed)
+        });
+        if write_result.is_err() {
+            #[cfg(any(test, feature = "vpn-domain-fixture"))]
+            observations.fail_confirmed_stop(&domain);
+            return write_result.map(|_| true);
+        }
+        drop(conn);
+        #[cfg(any(test, feature = "vpn-domain-fixture"))]
+        if stop_proof.is_some() {
+            observations.confirmed_external_stop(&domain);
+        } else {
+            observations.fail_confirmed_stop(&domain);
+        }
+        Ok(true)
+    }
+
     /// Persist the last point at which cancellation can still prevent provider dispatch.
     pub async fn mark_vpn_connect_dispatched(&self, operation_id: &OperationId) -> Result<()> {
         let mut conn = self.conn.lock().await;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| ApiError::Failed)?;
-        let existing: Option<(String, Option<String>)> = tx
+        let existing: Option<(String, Option<String>, String)> = tx
             .query_row(
-                "SELECT payload, error FROM operations
+                "SELECT payload, error, target_id FROM operations
                  WHERE id = ? AND operation_kind = 'connect' AND target_type = 'link'
                    AND status = 'running'",
                 params![operation_id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(|_| ApiError::Failed)?;
-        let Some((payload, error)) = existing else {
+        let Some((payload, error, target_id)) = existing else {
             return Err(ApiError::Conflict);
         };
+        #[cfg(not(any(test, feature = "vpn-domain-fixture")))]
+        let _ = &target_id;
         if error.as_deref() == Some("cleanup_pending") {
             return Err(ApiError::ServiceUnavailable);
         }
@@ -386,6 +646,46 @@ impl StateManager {
         if already_unresolved {
             tx.commit().map_err(|_| ApiError::Failed)?;
             return Ok(());
+        }
+        #[cfg(any(test, feature = "vpn-domain-fixture"))]
+        if let Some(grant_value) = request.get("fixture_grant") {
+            let link_name = request
+                .get("link_name")
+                .and_then(serde_json::Value::as_str);
+            let profile_id = request
+                .get("profile_id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|raw| ProfileId::new(raw.to_owned()).ok());
+            let grant_valid = match (grant_value.as_str(), link_name, profile_id.as_ref()) {
+                (Some(grant_ref), Some(link_name), Some(profile_id))
+                    if link_name == target_id.as_str() =>
+                {
+                    self.check_fixture_device_tunnel_dispatched(
+                        &tx,
+                        grant_ref,
+                        profile_id,
+                        link_name,
+                    )?
+                }
+                _ => false,
+            };
+            if !grant_valid {
+                if request.get("dispatch").and_then(serde_json::Value::as_str)
+                    != Some("not_dispatched")
+                {
+                    return Err(ApiError::Conflict);
+                }
+                release_uninitiated_claim(&tx, operation_id.as_str(), target_id.as_str())?;
+                self.rollback_connect_failed(
+                    &tx,
+                    target_id.as_str(),
+                    operation_id,
+                    ApiError::Conflict,
+                    profile_id,
+                )?;
+                tx.commit().map_err(|_| ApiError::Failed)?;
+                return Err(ApiError::Conflict);
+            }
         }
         request["dispatch"] = serde_json::Value::String("possibly_dispatched".to_owned());
         let changed = tx.execute(
@@ -522,6 +822,12 @@ impl StateManager {
                 return Err(ApiError::Conflict);
             }
             release_refused_claim(&tx, operation_id.as_str(), link_name)?;
+            tx.execute(
+                "UPDATE vpn_domain_intents SET phase = 'cancelled'
+                 WHERE operation_id = ? AND source = 'manual_cancel' AND phase = 'cleanup_pending'",
+                params![operation_id.as_str()],
+            )
+            .map_err(|_| ApiError::Failed)?;
             self.retire_interrupted_connect(
                 &tx,
                 operation_id.as_str(),

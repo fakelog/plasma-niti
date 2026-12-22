@@ -70,6 +70,7 @@ impl Entry {
 pub enum ProviderChange {
     Registered(ProviderSnapshot),
     Updated(ProviderSnapshot),
+    Lost(ProviderSnapshot),
     Removed,
 }
 
@@ -449,7 +450,7 @@ impl ProviderRegistry {
         if entry.snapshot.available {
             entry.snapshot.available = false;
             entry.snapshot.implemented.clear();
-            self.notify(&instance.id, ProviderChange::Updated(entry.snapshot.clone()));
+            self.notify(&instance.id, ProviderChange::Lost(entry.snapshot.clone()));
         }
         self.revoke_epoch(&mut state, &instance.id);
         Ok(())

@@ -69,6 +69,15 @@ impl MockAgentProxy {
 
 #[async_trait::async_trait]
 impl niti_core::SystemAgentProxy for MockAgentProxy {
+    async fn observe_vpn(&self, profile_id: &str, _observer_uid: u32) -> niti_core::Result<String> {
+        self.calls.lock().unwrap().push((
+            "vpn".into(),
+            "observe".into(),
+            profile_id.into(),
+        ));
+        Ok("Installed".into())
+    }
+
     async fn execute(&self, group: &str, action: &str, payload: &str) -> niti_core::Result<String> {
         self.calls.lock().unwrap().push((
             group.to_string(),
@@ -276,6 +285,21 @@ async fn test_save_profile_a_sv_dictionary() {
     .await
     .unwrap();
 
+    for (auth, eap_id) in [("cert", ""), ("eap-tls", "user@example.com")] {
+        let mut missing = profile_dict.clone();
+        missing.remove("cert_id");
+        missing.insert("auth".into(), OwnedVariant::from(zbus::Str::from(auth)));
+        missing.insert("eap_id".into(), OwnedVariant::from(zbus::Str::from(eap_id)));
+        assert!(matches!(
+            proxy.call_method("SaveProfile", &(missing, format!("missing-{auth}"))).await,
+            Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == "org.niti.error.InvalidArg"
+        ), "{auth}");
+        assert!(matches!(
+            proxy.call_method("GetProfile", &("test-vpn",)).await,
+            Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == "org.niti.error.NotFound"
+        ), "{auth}");
+    }
+
     let reply = proxy
         .call_method(
             "SaveProfile",
@@ -307,6 +331,16 @@ async fn test_save_profile_a_sv_dictionary() {
     assert_eq!(get_str(&profile, "profile_id"), "test-vpn");
     assert_eq!(get_str(&profile, "name"), "Test VPN");
     assert_eq!(get_str(&profile, "gateway"), "vpn.example.com");
+
+    profile_dict.remove("cert_id");
+    profile_dict.insert("name".into(), OwnedVariant::from(zbus::Str::from("Changed")));
+    assert!(matches!(
+        proxy.call_method("SaveProfile", &(profile_dict, "missing-cert-update")).await,
+        Err(zbus::Error::MethodError(name, _, _)) if name.as_str() == "org.niti.error.InvalidArg"
+    ));
+    let unchanged: std::collections::HashMap<String, OwnedVariant> =
+        proxy.call("GetProfile", &("test-vpn",)).await.unwrap();
+    assert_eq!(unchanged, profile);
 }
 
 #[tokio::test]
@@ -1540,6 +1574,63 @@ async fn test_unknown_method_org_freedesktop_dbus_error_unknownmethod() {
         version["provider_contract"].downcast_ref::<&str>().unwrap(),
         "org.niti.provider.v1"
     );
+}
+
+#[tokio::test]
+async fn observe_vpn_requires_authorization_and_never_publishes_a_connection() {
+    for allowed in [false, true] {
+        let (server, bus) = start_private_bus().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateManager::new(Some(dir.path().to_str().unwrap().to_owned()))
+            .await
+            .unwrap();
+        let api = Arc::new(DaemonApi::new(Arc::new(state)));
+        let agent = Arc::new(MockAgentProxy::new());
+        niti_daemon::register_interfaces(
+            server.clone(),
+            api.clone(),
+            Arc::new(niti_core::SystemAgentClient::new(
+                AgentClientConfig::default(),
+                agent.clone(),
+            )),
+            Authorizer::mock(allowed),
+            "M1".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        let client = Builder::address(bus.address().as_str()).build().await.unwrap();
+        let proxy = zbus::Proxy::new(
+            &client,
+            server.unique_name().unwrap().as_str(),
+            niti_daemon::OBJECT_PATH,
+            "org.niti.v1.Profile",
+        )
+        .await
+        .unwrap();
+        let before = api.latest_event_id().await.unwrap();
+        assert!(matches!(
+            api.state().get_connection_state("profile-7").await,
+            Err(niti_core::ApiError::NotFound)
+        ));
+        let result: zbus::Result<String> = proxy.call("ObserveVpn", &("profile-7",)).await;
+        if allowed {
+            assert_eq!(result.unwrap(), "Installed");
+            assert_eq!(
+                agent.get_calls(),
+                vec![("vpn".into(), "observe".into(), "profile-7".into())]
+            );
+        } else {
+            assert!(matches!(result, Err(zbus::Error::MethodError(name, _, _))
+                if name.as_str() == "org.niti.error.AuthRequired"));
+            assert!(agent.get_calls().is_empty());
+        }
+        assert!(matches!(
+            api.state().get_connection_state("profile-7").await,
+            Err(niti_core::ApiError::NotFound)
+        ));
+        assert_eq!(api.latest_event_id().await.unwrap(), before);
+    }
 }
 
 #[tokio::test]

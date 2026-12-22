@@ -7,6 +7,8 @@ pub mod providers;
 pub mod state;
 pub mod trust_store;
 pub mod types;
+mod vpn_policy;
+mod vpn_route_policy;
 
 pub use api::*;
 pub use client::*;

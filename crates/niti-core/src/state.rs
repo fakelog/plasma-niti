@@ -24,6 +24,14 @@ mod policy;
 mod trust;
 pub use trust::{TrustAdmission, TrustOutcome, TrustRequest};
 mod vpn;
+#[cfg(any(test, feature = "vpn-domain-fixture"))]
+mod vpn_observation;
+#[cfg(any(test, feature = "vpn-domain-fixture"))]
+mod vpn_resume;
+#[cfg(any(test, feature = "vpn-domain-fixture"))]
+mod vpn_rollback;
+#[cfg(any(test, feature = "vpn-domain-fixture"))]
+mod vpn_user_session;
 
 /// Helper to validate control characters in swanctl fields
 fn has_control_chars(s: &str) -> bool {
@@ -49,7 +57,7 @@ const DEFAULT_STATE_DIR: &str = "/var/lib/niti/state";
 const DEFAULT_DB_NAME: &str = "state.sqlite3";
 
 /// Current schema version
-const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_VERSION: i32 = 8;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum WifiRequestError {
@@ -239,6 +247,14 @@ pub struct StateManager {
     epoch: Instant,
     // Trusted profile-to-domain bindings; empty in production until an authoritative mapping exists.
     vpn_domains: Arc<HashMap<String, String>>,
+    #[cfg(any(test, feature = "vpn-domain-fixture"))]
+    vpn_observations: Arc<tokio::sync::Mutex<vpn_observation::VpnObservationModel>>,
+    #[cfg(any(test, feature = "vpn-domain-fixture"))]
+    fixture_vpn_bindings: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    #[cfg(any(test, feature = "vpn-domain-fixture"))]
+    fixture_device_tunnel_grants: Arc<
+        std::sync::Mutex<vpn_user_session::FixtureDeviceTunnelGrants>,
+    >,
     network_write_fences: Arc<std::sync::Mutex<network::NetworkWriteFenceState>>,
 }
 
@@ -271,12 +287,28 @@ impl StateManager {
                 return Err(ApiError::InvalidArg);
             }
         }
-        Self::open(Some(state_dir), vpn_domains).await
+        Self::open_fixture(Some(state_dir), vpn_domains).await
     }
 
     async fn open(
         state_dir: Option<String>,
         vpn_domains: HashMap<String, String>,
+    ) -> Result<Self> {
+        Self::open_inner(state_dir, vpn_domains, false).await
+    }
+
+    #[cfg(any(test, feature = "vpn-domain-fixture"))]
+    async fn open_fixture(
+        state_dir: Option<String>,
+        vpn_domains: HashMap<String, String>,
+    ) -> Result<Self> {
+        Self::open_inner(state_dir, vpn_domains, true).await
+    }
+
+    async fn open_inner(
+        state_dir: Option<String>,
+        vpn_domains: HashMap<String, String>,
+        fixture: bool,
     ) -> Result<Self> {
         let state_dir = state_dir.unwrap_or_else(|| DEFAULT_STATE_DIR.to_string());
         std::fs::create_dir_all(&state_dir).map_err(|_| ApiError::Failed)?;
@@ -290,20 +322,178 @@ impl StateManager {
             .map_err(|_| ApiError::Failed)?;
         diagnostics::initialize(&conn)?;
 
+        #[cfg(any(test, feature = "vpn-domain-fixture"))]
+        let observed_domains: Vec<String> = vpn_domains.values().cloned().collect();
         let manager = Self {
             conn: Arc::new(Mutex::new(conn)),
             providers: Arc::default(),
             state_dir,
             epoch: Instant::now(),
             vpn_domains: Arc::new(vpn_domains),
+            #[cfg(any(test, feature = "vpn-domain-fixture"))]
+            vpn_observations: Arc::new(tokio::sync::Mutex::new(
+                vpn_observation::VpnObservationModel::new(observed_domains),
+            )),
+            #[cfg(any(test, feature = "vpn-domain-fixture"))]
+            fixture_vpn_bindings: Arc::default(),
+            #[cfg(any(test, feature = "vpn-domain-fixture"))]
+            fixture_device_tunnel_grants: Arc::default(),
             network_write_fences: Arc::default(),
         };
 
         manager.run_migrations().await?;
+        #[cfg(any(test, feature = "vpn-domain-fixture"))]
+        if fixture {
+            manager.initialize_fixture_vpn_bindings().await?;
+            manager.initialize_fixture_vpn_resume().await?;
+            manager.initialize_fixture_vpn_rollback().await?;
+        }
+        #[cfg(not(any(test, feature = "vpn-domain-fixture")))]
+        let _ = fixture;
         manager.network_invalidate_after_restart().await?;
         // B3: Reconciliation - handle running operations after process loss
         let _interrupted = manager.reconcile_running_operations().await?;
         Ok(manager)
+    }
+
+    #[cfg(any(test, feature = "vpn-domain-fixture"))]
+    async fn initialize_fixture_vpn_bindings(&self) -> Result<()> {
+        let mut conn = self.conn.lock().await;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| ApiError::Failed)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS vpn_fixture_bindings (
+                 revision INTEGER PRIMARY KEY AUTOINCREMENT,
+                 profile_id TEXT NOT NULL,
+                 domain TEXT NOT NULL,
+                 binding_id TEXT NOT NULL UNIQUE,
+                 active INTEGER NOT NULL CHECK (active IN (0, 1))
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_vpn_fixture_bindings_active_profile
+                 ON vpn_fixture_bindings(profile_id) WHERE active = 1;",
+        )
+        .map_err(|_| ApiError::Failed)?;
+
+        let active = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT profile_id, domain, binding_id
+                     FROM vpn_fixture_bindings WHERE active = 1",
+                )
+                .map_err(|_| ApiError::Failed)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|_| ApiError::Failed)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|_| ApiError::Failed)?
+        };
+        let mut retained = HashMap::new();
+        let mut selected = HashMap::new();
+        for (profile_id, domain, binding_id) in active {
+            if self.vpn_domains.get(&profile_id) == Some(&domain) {
+                retained.insert(profile_id.clone(), domain);
+                selected.insert(profile_id, binding_id);
+                continue;
+            }
+            let deactivated = tx
+                .execute(
+                    "UPDATE vpn_fixture_bindings SET active = 0
+                     WHERE profile_id = ? AND binding_id = ? AND active = 1",
+                    params![profile_id.as_str(), binding_id.as_str()],
+                )
+                .map_err(|_| ApiError::Failed)?;
+            if deactivated != 1 {
+                return Err(ApiError::Failed);
+            }
+        }
+        for (profile_id, domain) in self.vpn_domains.iter() {
+            if retained.get(profile_id) == Some(domain) {
+                continue;
+            }
+            let binding_id = uuid::Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO vpn_fixture_bindings (profile_id, domain, binding_id, active)
+                 VALUES (?, ?, ?, 1)",
+                params![profile_id.as_str(), domain.as_str(), binding_id],
+            )
+            .map_err(|_| ApiError::Failed)?;
+            selected.insert(profile_id.clone(), binding_id);
+        }
+        tx.commit().map_err(|_| ApiError::Failed)?;
+        *self
+            .fixture_vpn_bindings
+            .lock()
+            .map_err(|_| ApiError::Failed)? = selected;
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "vpn-domain-fixture"))]
+    async fn lookup_vpn_binding(&self, profile_id: &ProfileId) -> Result<Option<String>> {
+        let Some(expected_domain) = self.vpn_domains.get(profile_id.as_str()) else {
+            return Ok(None);
+        };
+        let pinned = self
+            .fixture_vpn_bindings
+            .lock()
+            .map_err(|_| ApiError::Failed)?
+            .get(profile_id.as_str())
+            .cloned();
+        let Some(pinned) = pinned else {
+            return Ok(None);
+        };
+        let conn = self.conn.lock().await;
+        if !Self::fixture_binding_table_exists(&conn)? {
+            return Ok(None);
+        }
+        conn.query_row(
+            "SELECT binding_id FROM vpn_fixture_bindings
+             WHERE profile_id = ? AND domain = ? AND binding_id = ? AND active = 1",
+            params![profile_id.as_str(), expected_domain.as_str(), pinned.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| ApiError::Failed)
+    }
+
+    #[cfg(any(test, feature = "vpn-domain-fixture"))]
+    async fn vpn_binding_id(&self, profile_id: &ProfileId) -> Result<Option<String>> {
+        self.lookup_vpn_binding(profile_id).await
+    }
+
+    #[cfg(any(test, feature = "vpn-domain-fixture"))]
+    async fn validate_vpn_binding(
+        &self,
+        profile_id: &ProfileId,
+        binding_id: &str,
+    ) -> Result<bool> {
+        if binding_id.is_empty() {
+            return Ok(false);
+        }
+        Ok(self
+            .lookup_vpn_binding(profile_id)
+            .await?
+            .is_some_and(|current| current == binding_id))
+    }
+
+    #[cfg(any(test, feature = "vpn-domain-fixture"))]
+    fn fixture_binding_table_exists(conn: &Connection) -> Result<bool> {
+        conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM sqlite_master
+                 WHERE type = 'table' AND name = 'vpn_fixture_bindings'
+             )",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|exists| exists != 0)
+        .map_err(|_| ApiError::Failed)
     }
 
     /// Return interrupted operations with a supported provider cleanup route.
@@ -844,6 +1034,12 @@ impl StateManager {
         if version < 6 {
             Self::migration_006_ethernet_policies(&tx)?;
         }
+        if version < 7 {
+            Self::migration_007_vpn_intents(&tx)?;
+        }
+        if version < 8 {
+            Self::migration_008_vpn_external_stop(&tx)?;
+        }
 
         // Record migration
         tx.execute(
@@ -1155,6 +1351,53 @@ impl StateManager {
         Ok(())
     }
 
+    fn migration_007_vpn_intents(tx: &Transaction) -> Result<()> {
+        tx.execute(
+            "CREATE TABLE vpn_domain_intents (
+                domain TEXT PRIMARY KEY NOT NULL,
+                generation INTEGER NOT NULL CHECK(typeof(generation) = 'integer' AND generation > 0),
+                operation_id TEXT NOT NULL UNIQUE,
+                desired TEXT NOT NULL CHECK(desired = 'disconnected'),
+                source TEXT NOT NULL CHECK(source = 'manual_cancel'),
+                phase TEXT NOT NULL CHECK(phase IN ('cancelled', 'cleanup_pending'))
+            )",
+            [],
+        )
+        .map_err(|_| ApiError::Failed)?;
+        Ok(())
+    }
+
+    fn migration_008_vpn_external_stop(tx: &Transaction) -> Result<()> {
+        tx.execute(
+            "CREATE TABLE vpn_domain_intents_v8 (
+                domain TEXT PRIMARY KEY NOT NULL,
+                generation INTEGER NOT NULL CHECK(typeof(generation) = 'integer' AND generation > 0),
+                operation_id TEXT NOT NULL UNIQUE,
+                desired TEXT NOT NULL CHECK(desired = 'disconnected'),
+                source TEXT NOT NULL CHECK(source IN ('manual_cancel', 'external_stop')),
+                phase TEXT NOT NULL CHECK(phase IN ('cancelled', 'cleanup_pending', 'stopped'))
+            )",
+            [],
+        )
+        .map_err(|_| ApiError::Failed)?;
+        tx.execute(
+            "INSERT INTO vpn_domain_intents_v8
+                (domain, generation, operation_id, desired, source, phase)
+             SELECT domain, generation, operation_id, desired, source, phase
+             FROM vpn_domain_intents",
+            [],
+        )
+        .map_err(|_| ApiError::Failed)?;
+        tx.execute("DROP TABLE vpn_domain_intents", [])
+            .map_err(|_| ApiError::Failed)?;
+        tx.execute(
+            "ALTER TABLE vpn_domain_intents_v8 RENAME TO vpn_domain_intents",
+            [],
+        )
+        .map_err(|_| ApiError::Failed)?;
+        Ok(())
+    }
+
     /// Migration 006: durable per-interface Ethernet desired policy
     /// (MED-25). The desired backend is keyed by the interface, not by the
     /// caller-visible scope. Receipts are stored in `operations` with the
@@ -1176,6 +1419,10 @@ impl StateManager {
     /// Get a profile by ID (without secrets)
     pub async fn get_profile(&self, id: &ProfileId) -> Result<Profile> {
         let conn = self.conn.lock().await;
+        Self::read_profile(&conn, id)
+    }
+
+    fn read_profile(conn: &rusqlite::Connection, id: &ProfileId) -> Result<Profile> {
         let row = conn
             .query_row(
                 "SELECT id, name, enabled, gateway, server_id, auth, local_id, cert_id, ca_id,
@@ -1685,12 +1932,93 @@ impl StateManager {
         self.start_vpn_connect(link_name, profile_id, operation_id, None).await
     }
 
+    pub(crate) async fn allows_always_on_start(
+        &self,
+        profile: &Profile,
+        input: &crate::vpn_policy::PolicyInput,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().await;
+        self.check_always_on_start(&conn, profile, input)
+    }
+
+    fn check_always_on_start(
+        &self,
+        conn: &rusqlite::Connection,
+        profile: &Profile,
+        input: &crate::vpn_policy::PolicyInput,
+    ) -> Result<bool> {
+        use crate::vpn_policy::{always_on_proposal, Proposal};
+
+        let Some(domain) = self.vpn_domains.get(profile.id.as_str()) else {
+            return Ok(false);
+        };
+        if always_on_proposal(profile, input) != Some(Proposal::Start) {
+            return Ok(false);
+        }
+        conn.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM vpn_domain_intents WHERE domain = ?1)
+                AND NOT EXISTS (SELECT 1 FROM vpn_domain_claims WHERE domain = ?1)",
+            params![domain],
+            |row| row.get(0),
+        )
+        .map_err(|_| ApiError::Failed)
+    }
+
     pub async fn start_vpn_connect(
         &self,
         link_name: &str,
         profile_id: &ProfileId,
         operation_id: &OperationId,
         initiator: Option<VpnInitiator<'_>>,
+    ) -> Result<ConnectResult> {
+        self.admit_vpn_connect(link_name, profile_id, operation_id, initiator, None, None)
+            .await
+    }
+
+    pub async fn start_vpn_connect_checked(
+        &self,
+        link_name: &str,
+        profile: &Profile,
+        operation_id: &OperationId,
+        initiator: Option<VpnInitiator<'_>>,
+    ) -> Result<ConnectResult> {
+        self.admit_vpn_connect(
+            link_name,
+            &profile.id,
+            operation_id,
+            initiator,
+            Some((profile, None)),
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn reserve_always_on_start(
+        &self,
+        link_name: &str,
+        profile: &Profile,
+        input: &crate::vpn_policy::PolicyInput,
+        operation_id: &OperationId,
+    ) -> Result<ConnectResult> {
+        self.admit_vpn_connect(
+            link_name,
+            &profile.id,
+            operation_id,
+            None,
+            Some((profile, Some(input))),
+            None,
+        )
+        .await
+    }
+
+    async fn admit_vpn_connect(
+        &self,
+        link_name: &str,
+        profile_id: &ProfileId,
+        operation_id: &OperationId,
+        initiator: Option<VpnInitiator<'_>>,
+        checked_profile: Option<(&Profile, Option<&crate::vpn_policy::PolicyInput>)>,
+        fixture_device: Option<(&str, &crate::vpn_policy::PolicyInput)>,
     ) -> Result<ConnectResult> {
         let mut conn = self.conn.lock().await;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1712,6 +2040,38 @@ impl StateManager {
             )
             .optional()
             .map_err(|_| ApiError::Failed)?;
+
+        if let Some((profile, policy)) = checked_profile {
+            if existing.is_none() && Self::read_profile(&tx, profile_id)? != *profile {
+                return Err(ApiError::Conflict);
+            }
+            if let Some(input) = policy {
+                if existing.is_some() || !self.check_always_on_start(&tx, profile, input)? {
+                    return Err(ApiError::Conflict);
+                }
+            }
+        }
+
+        #[cfg(any(test, feature = "vpn-domain-fixture"))]
+        let fixture_grant_ref = if let Some((authorization, input)) = fixture_device {
+            if checked_profile.is_some() || existing.is_some() {
+                return Err(ApiError::Conflict);
+            }
+            let Some(grant_ref) = self.fixture_device_tunnel_grant_ref(
+                &tx,
+                authorization,
+                profile_id,
+                link_name,
+                input,
+            )? else {
+                return Err(ApiError::Conflict);
+            };
+            Some(grant_ref)
+        } else {
+            None
+        };
+        #[cfg(not(any(test, feature = "vpn-domain-fixture")))]
+        let _ = fixture_device;
 
         if let Some((_existing_id, _existing_status, existing_kind, _existing_error)) = existing {
             let existing_target: Option<String> = tx
@@ -1880,6 +2240,14 @@ impl StateManager {
             "profile_id": profile_id.as_str(),
             "dispatch": "not_dispatched",
         });
+        #[cfg(any(test, feature = "vpn-domain-fixture"))]
+        let payload = {
+            let mut payload = payload;
+            if let Some(grant_ref) = fixture_grant_ref {
+                payload["fixture_grant"] = serde_json::Value::String(grant_ref);
+            }
+            payload
+        };
         tx.execute(
             "INSERT INTO operations (id, operation_kind, target_type, target_id, payload, status)
              VALUES (?, 'connect', 'link', ?, ?, 'running')",
@@ -3780,6 +4148,10 @@ mod tests {
     mod vpn_cancellation;
     mod vpn_diagnostics;
     mod vpn_domain_claims;
+    mod vpn_reauthentication;
+    mod vpn_resume;
+    mod vpn_rollback;
+    mod vpn_user_session;
 
     async fn create_test_manager() -> (StateManager, tempfile::TempDir) {
         let dir = tempdir().unwrap();

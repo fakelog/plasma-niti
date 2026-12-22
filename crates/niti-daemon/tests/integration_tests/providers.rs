@@ -69,6 +69,12 @@ fn check_unavailable(row: &Dictionary) {
     assert_eq!(strings(&declared["wlan"], "lifecycle"), ["Connected", "Connecting"]);
 }
 
+fn check_removed(body: &Dictionary) {
+    assert!(!bool::try_from(body["available"].clone()).unwrap());
+    assert!(rows(body, "declared").is_empty());
+    assert!(rows(body, "implemented").is_empty());
+}
+
 // The next distinct signal fences earlier rejected or unchanged updates.
 async fn expect_capabilities_event(
     events: &mut (impl Stream<Item = zbus::Message> + Unpin),
@@ -80,9 +86,7 @@ async fn expect_capabilities_event(
     let current = snapshot(proxy).await;
     if change == "removed" {
         assert!(!current.contains_key(provider_id));
-        assert!(!bool::try_from(body["available"].clone()).unwrap());
-        assert!(rows(&body, "declared").is_empty());
-        assert!(rows(&body, "implemented").is_empty());
+        check_removed(&body);
     } else {
         check_payload(&body, &current[provider_id]);
     }
@@ -97,10 +101,27 @@ async fn next_event(
         .await
         .expect("missing CapabilitiesChanged")
         .expect("signal stream closed");
+    assert_eq!(signal.header().member().unwrap().as_str(), "CapabilitiesChanged");
+    assert_eq!(signal.header().interface().unwrap().as_str(), "org.niti.v1.Connection");
     let body: Dictionary = signal.body().deserialize().unwrap();
     assert_eq!(zbus::Str::try_from(body["provider_id"].clone()).unwrap().as_str(), provider_id);
     assert_eq!(zbus::Str::try_from(body["change"].clone()).unwrap().as_str(), change);
     body
+}
+
+async fn expect_health_lost(
+    events: &mut (impl Stream<Item = zbus::Message> + Unpin),
+    provider_id: &str,
+) {
+    let signal = tokio::time::timeout(Duration::from_secs(10), events.next())
+        .await
+        .expect("missing ProviderHealthLost")
+        .expect("signal stream closed");
+    assert_eq!(signal.header().member().unwrap().as_str(), "ProviderHealthLost");
+    assert_eq!(signal.header().interface().unwrap().as_str(), "org.niti.v1.Connection");
+    assert_eq!(signal.body().signature().to_string(), "s");
+    let id: String = signal.body().deserialize().unwrap();
+    assert_eq!(id, provider_id);
 }
 
 fn check_payload(body: &Dictionary, row: &Dictionary) {
@@ -134,7 +155,7 @@ async fn provider_snapshot_never_combines_routes_or_revives_stale_capabilities()
     daemon.request_name("org.niti.v1").await.unwrap();
     let client = Builder::address(address.as_str()).build().await.unwrap();
     let proxy = Proxy::new(&client, "org.niti.v1", OBJECT_PATH, "org.niti.v1.Connection").await.unwrap();
-    let mut events = proxy.receive_signal("CapabilitiesChanged").await.unwrap();
+    let mut events = proxy.receive_all_signals().await.unwrap();
     let registry = api.providers();
     assert!(snapshot(&proxy).await.is_empty());
     for bad in [
@@ -199,6 +220,11 @@ async fn provider_snapshot_never_combines_routes_or_revives_stale_capabilities()
     let lost = snapshot(&proxy).await;
     check_unavailable(&lost["a"]);
     expect_capabilities_event(&mut events, &proxy, "a", "updated").await;
+    expect_health_lost(&mut events, "a").await;
+    assert_eq!(registry.lost(&first), Err(ApiError::Conflict));
+    let unready = registry.bind("a", "fixture").unwrap();
+    registry.lost(&unready).unwrap();
+    assert_eq!(snapshot(&proxy).await, lost);
     let next = registry.bind("a", "fixture").unwrap();
     assert_eq!(snapshot(&proxy).await, lost);
     assert_eq!(registry.update(&next, 0, 1, full.clone()), Err(ApiError::Conflict));
@@ -208,9 +234,12 @@ async fn provider_snapshot_never_combines_routes_or_revives_stale_capabilities()
     registry.update(&next, 0, 5, full.clone()).unwrap();
     assert_eq!(snapshot(&proxy).await, both);
     expect_capabilities_event(&mut events, &proxy, "a", "updated").await;
+    assert_eq!(registry.lost(&first), Err(ApiError::Conflict));
     registry.lost(&next).unwrap();
     assert_eq!(snapshot(&proxy).await, lost);
     expect_capabilities_event(&mut events, &proxy, "a", "updated").await;
+    expect_health_lost(&mut events, "a").await;
+    assert_eq!(registry.lost(&next), Err(ApiError::Conflict));
     registry.remove("a").unwrap();
     let remaining = snapshot(&proxy).await;
     assert_eq!(remaining.len(), 1);
@@ -226,6 +255,8 @@ async fn provider_snapshot_never_combines_routes_or_revives_stale_capabilities()
     let fresh = registry.bind("a", "fixture").unwrap();
     assert_eq!(snapshot(&proxy).await, lost);
     assert_eq!(registry.update(&next, 0, 6, full.clone()), Err(ApiError::Conflict));
+    assert_eq!(registry.lost(&next), Err(ApiError::Conflict));
+    assert_eq!(snapshot(&proxy).await, lost);
     check_unavailable(&snapshot(&proxy).await["a"]);
     registry.update(&fresh, 0, 1, full).unwrap();
     assert_eq!(snapshot(&proxy).await, both);
@@ -234,7 +265,29 @@ async fn provider_snapshot_never_combines_routes_or_revives_stale_capabilities()
     assert_eq!(snapshot(&proxy).await, both);
     registry.lost(&fresh).unwrap();
     registry.remove("a").unwrap();
+    registry.register(manifest("a")).unwrap();
+    let replacement = registry.bind("a", "fixture").unwrap();
+    registry.update(&replacement, 0, 1, manifest("a").declared).unwrap();
+    assert_eq!(registry.lost(&fresh), Err(ApiError::Conflict));
+    assert_eq!(snapshot(&proxy).await, both);
     let loss = next_event(&mut events, "a", "updated").await;
     check_payload(&loss, &lost["a"]);
+    expect_health_lost(&mut events, "a").await;
+    let removed = next_event(&mut events, "a", "removed").await;
+    check_removed(&removed);
+    let registration = next_event(&mut events, "a", "registered").await;
+    check_payload(&registration, &initial["a"]);
+    expect_capabilities_event(&mut events, &proxy, "a", "updated").await;
+    registry.remove("a").unwrap();
     expect_capabilities_event(&mut events, &proxy, "a", "removed").await;
+    assert_eq!(registry.lost(&fresh), Err(ApiError::NotFound));
+    registry.remove("b").unwrap();
+    let without_b = snapshot(&proxy).await;
+    assert!(without_b.is_empty());
+    expect_capabilities_event(&mut events, &proxy, "b", "removed").await;
+    registry.register(manifest("c")).unwrap();
+    assert_eq!(snapshot(&proxy).await.len(), 1);
+    expect_capabilities_event(&mut events, &proxy, "c", "registered").await;
+    registry.remove("c").unwrap();
+    expect_capabilities_event(&mut events, &proxy, "c", "removed").await;
 }

@@ -1,4 +1,266 @@
 use super::*;
+use crate::vpn_policy::{
+    always_on_proposal, AutoConnect, NetworkAccess, PolicyInput, Proposal, TunnelSnapshot,
+};
+
+#[test]
+fn always_on_reconciles_fresh_observations_without_duplicate_commands() {
+    let mut profile = test_profile("always-on");
+    let mut input = PolicyInput {
+        snapshot: TunnelSnapshot::Absent,
+        pre_start_verified: true,
+        executor_verified: true,
+        network: NetworkAccess::Granted,
+        credentials_current: true,
+        auto_connect: AutoConnect::Allowed,
+    };
+    assert_eq!(always_on_proposal(&profile, &input), None);
+    profile.always_on = true;
+    profile.enabled = false;
+    assert_eq!(always_on_proposal(&profile, &input), None);
+    profile.enabled = true;
+
+    input.snapshot = TunnelSnapshot::Unknown;
+    assert_eq!(always_on_proposal(&profile, &input), None);
+    input.snapshot = TunnelSnapshot::Absent;
+    input.executor_verified = false;
+    assert_eq!(always_on_proposal(&profile, &input), None);
+    input.executor_verified = true;
+    input.network = NetworkAccess::Unknown;
+    assert_eq!(always_on_proposal(&profile, &input), None);
+    input.network = NetworkAccess::Granted;
+    input.credentials_current = false;
+    assert_eq!(always_on_proposal(&profile, &input), None);
+    input.credentials_current = true;
+    input.auto_connect = AutoConnect::UserDisconnected;
+    assert_eq!(always_on_proposal(&profile, &input), None);
+    input.auto_connect = AutoConnect::Allowed;
+
+    let mut commands = Vec::new();
+    let mut reconcile = |input: &mut PolicyInput| {
+        if let Some(command) = always_on_proposal(&profile, input) {
+            input.snapshot = match command {
+                Proposal::Start => TunnelSnapshot::Starting,
+                Proposal::StopOwned => TunnelSnapshot::Stopping,
+            };
+            commands.push(command);
+        }
+    };
+    reconcile(&mut input);
+    reconcile(&mut input);
+    assert_eq!(input.snapshot, TunnelSnapshot::Starting);
+    let owned = TunnelSnapshot::ConfirmedOwnedAlwaysOn { grant_matches: true };
+    input.snapshot = owned;
+    reconcile(&mut input);
+    input.network = NetworkAccess::Unknown;
+    reconcile(&mut input);
+    assert_eq!(input.snapshot, owned);
+    input.network = NetworkAccess::Revoked;
+    reconcile(&mut input);
+    reconcile(&mut input);
+    assert_eq!(input.snapshot, TunnelSnapshot::Stopping);
+    input.snapshot = TunnelSnapshot::Foreign;
+    input.auto_connect = AutoConnect::UserDisconnected;
+    reconcile(&mut input);
+    assert_eq!(input.snapshot, TunnelSnapshot::Foreign);
+    assert_eq!(commands, [Proposal::Start, Proposal::StopOwned]);
+}
+
+#[test]
+fn revocation_follows_the_automatic_activation_not_the_current_profile_flag() {
+    let mut profile = test_profile("always-on");
+    profile.always_on = false;
+    let mut input = PolicyInput {
+        snapshot: TunnelSnapshot::ConfirmedOwnedAlwaysOn { grant_matches: true },
+        pre_start_verified: false,
+        executor_verified: true,
+        network: NetworkAccess::Granted,
+        credentials_current: true,
+        auto_connect: AutoConnect::Allowed,
+    };
+    assert_eq!(always_on_proposal(&profile, &input), None);
+    input.network = NetworkAccess::Revoked;
+    assert_eq!(always_on_proposal(&profile, &input), Some(Proposal::StopOwned));
+    profile.always_on = true;
+    input.snapshot = TunnelSnapshot::ConfirmedOwnedAlwaysOn { grant_matches: false };
+    assert_eq!(always_on_proposal(&profile, &input), None);
+    input.snapshot = TunnelSnapshot::ConfirmedOwnedManual;
+    assert_eq!(always_on_proposal(&profile, &input), None);
+}
+
+#[test]
+fn user_disconnect_during_always_on_start_wins_after_ownership_confirmation() {
+    let mut profile = test_profile("always-on");
+    profile.always_on = true;
+    let mut input = PolicyInput {
+        snapshot: TunnelSnapshot::Starting,
+        pre_start_verified: false,
+        executor_verified: true,
+        network: NetworkAccess::Granted,
+        credentials_current: true,
+        auto_connect: AutoConnect::UserDisconnected,
+    };
+    assert_eq!(always_on_proposal(&profile, &input), None);
+    input.snapshot = TunnelSnapshot::ConfirmedOwnedAlwaysOn { grant_matches: true };
+    assert_eq!(
+        always_on_proposal(&profile, &input),
+        Some(Proposal::StopOwned)
+    );
+    input.snapshot = TunnelSnapshot::Absent;
+    input.pre_start_verified = true;
+    assert_eq!(always_on_proposal(&profile, &input), None);
+}
+
+#[test]
+fn external_stop_suppresses_restart_without_requesting_another_stop() {
+    let mut profile = test_profile("always-on");
+    profile.always_on = true;
+    let mut input = PolicyInput {
+        snapshot: TunnelSnapshot::Absent,
+        pre_start_verified: true,
+        executor_verified: true,
+        network: NetworkAccess::Granted,
+        credentials_current: true,
+        auto_connect: AutoConnect::ExternallyStopped,
+    };
+    assert_eq!(always_on_proposal(&profile, &input), None);
+    input.snapshot = TunnelSnapshot::ConfirmedOwnedAlwaysOn { grant_matches: true };
+    assert_eq!(always_on_proposal(&profile, &input), None);
+    input.snapshot = TunnelSnapshot::Absent;
+    input.auto_connect = AutoConnect::Allowed;
+    input.pre_start_verified = false;
+    assert_eq!(always_on_proposal(&profile, &input), None);
+    input.pre_start_verified = true;
+    assert_eq!(always_on_proposal(&profile, &input), Some(Proposal::Start));
+}
+
+#[tokio::test]
+async fn repeated_always_on_proposal_cannot_reserve_the_same_domain_twice() {
+    let dir = tempdir().unwrap();
+    let manager = StateManager::new_with_vpn_domains(
+        dir.path().to_str().unwrap().to_owned(),
+        &[
+            ("always-on", "netns-a"),
+            ("alias", "netns-a"),
+            ("independent", "netns-b"),
+        ],
+    )
+    .await
+    .unwrap();
+    let mut primary = test_profile("always-on");
+    let mut alias = test_profile("alias");
+    let mut independent = test_profile("independent");
+    for profile in [&mut primary, &mut alias, &mut independent] {
+        profile.always_on = true;
+        manager
+            .save_profile(profile, &OperationId::new())
+            .await
+            .unwrap();
+    }
+    let input = PolicyInput {
+        snapshot: TunnelSnapshot::Absent,
+        pre_start_verified: true,
+        executor_verified: true,
+        network: NetworkAccess::Granted,
+        credentials_current: true,
+        auto_connect: AutoConnect::Allowed,
+    };
+    for (id, link, expected) in [
+        (&primary.id, "tun0", Ok(())),
+        (&primary.id, "tun0", Err(ApiError::Conflict)),
+        (&alias.id, "tun1", Err(ApiError::Conflict)),
+        (&independent.id, "tun1", Ok(())),
+    ] {
+        let profile = manager.get_profile(id).await.unwrap();
+        assert_eq!(always_on_proposal(&profile, &input), Some(Proposal::Start));
+        let before = manager.latest_event_id().await.unwrap();
+        let result = manager.start_connect(link, id, &OperationId::new()).await;
+        assert_eq!(result.map(|_| ()), expected);
+        if expected.is_err() {
+            assert_eq!(manager.latest_event_id().await.unwrap(), before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelled_domain_suppresses_alias_after_pruning_and_restart() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_owned();
+    let bindings = [
+        ("primary", "netns-a"),
+        ("alias", "netns-a"),
+        ("independent", "netns-b"),
+    ];
+    let manager = StateManager::new_with_vpn_domains(path.clone(), &bindings)
+        .await
+        .unwrap();
+    let mut primary = test_profile("primary");
+    let mut alias = test_profile("alias");
+    let mut independent = test_profile("independent");
+    for profile in [&mut primary, &mut alias, &mut independent] {
+        profile.always_on = true;
+        manager
+            .save_profile(profile, &OperationId::new())
+            .await
+            .unwrap();
+    }
+    let input = PolicyInput {
+        snapshot: TunnelSnapshot::Absent,
+        pre_start_verified: true,
+        executor_verified: true,
+        network: NetworkAccess::Granted,
+        credentials_current: true,
+        auto_connect: AutoConnect::Allowed,
+    };
+    assert!(manager.allows_always_on_start(&alias, &input).await.unwrap());
+    let op = OperationId::new();
+    manager.start_connect("tun0", &primary.id, &op).await.unwrap();
+    assert!(!manager.allows_always_on_start(&alias, &input).await.unwrap());
+    assert!(manager.cancel_operation(&op).await.unwrap());
+    let stale = OperationId::new();
+    assert!(matches!(
+        manager.reserve_always_on_start("tun1", &alias, &input, &stale).await,
+        Err(ApiError::Conflict)
+    ));
+    assert_eq!(operation_status(&manager, &stale).await, None);
+    // Replace the operation reference without dispatching or changing the link's profile.
+    manager
+        .start_connect("tun0", &primary.id, &OperationId::new())
+        .await
+        .unwrap();
+    manager
+        .prune_terminal_operations("9999-01-01T00:00:00Z")
+        .await
+        .unwrap();
+    assert_eq!(operation_status(&manager, &op).await.as_deref(), Some("pruned"));
+    drop(manager);
+
+    let manager = StateManager::new_with_vpn_domains(path, &bindings).await.unwrap();
+    let claims: i64 = manager
+        .conn
+        .lock()
+        .await
+        .query_row("SELECT COUNT(*) FROM vpn_domain_claims", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(claims, 0);
+    let alias = manager.get_profile(&alias.id).await.unwrap();
+    let independent = manager.get_profile(&independent.id).await.unwrap();
+    assert_eq!(always_on_proposal(&alias, &input), Some(Proposal::Start));
+    assert!(!manager.allows_always_on_start(&alias, &input).await.unwrap());
+    assert!(manager.allows_always_on_start(&independent, &input).await.unwrap());
+    let mut updated = independent.clone();
+    updated.always_on = false;
+    manager.save_profile(&updated, &OperationId::new()).await.unwrap();
+    let next = OperationId::new();
+    assert!(matches!(
+        manager.reserve_always_on_start("tun2", &independent, &input, &next).await,
+        Err(ApiError::Conflict)
+    ));
+    assert_eq!(operation_status(&manager, &next).await, None);
+    manager.save_profile(&independent, &OperationId::new()).await.unwrap();
+    manager.reserve_always_on_start("tun2", &independent, &input, &next).await.unwrap();
+    assert!(!manager.allows_always_on_start(&independent, &input).await.unwrap());
+}
 
 fn test_profile(id: &str) -> Profile {
     Profile {

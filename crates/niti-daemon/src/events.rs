@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
@@ -60,8 +61,17 @@ impl EventPublisher {
         tokio::spawn(async move {
             while let Some((id, change)) = changes.recv().await {
                 let Some(emitter) = emitter.upgrade() else { break };
+                let lost = matches!(&change, ProviderChange::Lost(_));
+                let provider_id = id.clone();
                 if let Ok(dict) = provider_change_to_dict(id, change) {
                     let _ = ConnectionApi::capabilities_changed(&emitter, dict).await;
+                    if lost {
+                        let _ = writeln!(
+                            std::io::stderr().lock(),
+                            "Provider health lost: provider_id={provider_id:?}: org.niti.error.ServiceUnavailable"
+                        );
+                        let _ = ConnectionApi::provider_health_lost(&emitter, &provider_id).await;
+                    }
                 }
             }
         });
@@ -155,6 +165,7 @@ fn provider_change_to_dict(id: String, change: ProviderChange) -> Result<Diction
     let (kind, snapshot) = match change {
         ProviderChange::Registered(row) => ("registered", Some(row)),
         ProviderChange::Updated(row) => ("updated", Some(row)),
+        ProviderChange::Lost(row) => ("updated", Some(row)),
         ProviderChange::Removed => ("removed", None),
     };
     let empty = Capabilities::new();

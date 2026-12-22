@@ -260,7 +260,7 @@ impl Registry {
     ) -> Result<Option<Preparation>> {
         let mut targets = self.targets.lock().await;
         let started = api.state()
-            .start_vpn_connect(link, &profile.id, operation, attempt.vpn_initiator())
+            .start_vpn_connect_checked(link, profile, operation, attempt.vpn_initiator())
             .await.map_err(error)?;
         let (cancel, cancelled) = tokio::sync::oneshot::channel();
         let mut target = Target {
@@ -806,6 +806,12 @@ impl ConnectionApi {
     pub async fn ownership_changed(
         emitter: &SignalEmitter<'_>,
         change: Dictionary,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    pub async fn provider_health_lost(
+        emitter: &SignalEmitter<'_>,
+        provider_id: &str,
     ) -> zbus::Result<()>;
 }
 
