@@ -107,8 +107,8 @@ class PersonalCapabilitiesTest : public QObject {
         QVERIFY(legacy ? broker.fail(unknownMethod) : broker.reply(capabilities()));
         QTRY_VERIFY(broker.received(discovery + 1, "List"));
         QVERIFY(broker.reply(QVariant::fromValue(QList<QByteArray>{der})));
-        QTRY_COMPARE(tab.table->rowCount(), 1);
-        tab.table->selectRow(0);
+        QTRY_COMPARE(tab.list->count(), 1);
+        tab.list->setCurrentRow(0);
     }
 
     void reachFinishImport(BrokerDouble &broker, PersonalTab &tab)
@@ -175,9 +175,9 @@ private slots:
         if (list) {
             QTRY_VERIFY(broker.received(2, "List"));
             QVERIFY(broker.reply(QVariant::fromValue(QList<QByteArray>{der})));
-            QTRY_COMPARE(tab.table->rowCount(), 1);
+            QTRY_COMPARE(tab.list->count(), 1);
             QVERIFY(!tab.sign->isEnabled() && !tab.remove->isEnabled());
-            tab.table->selectRow(0);
+            tab.list->setCurrentRow(0);
         }
         QTRY_VERIFY(tab.refreshButton->isEnabled());
         QCOMPARE(tab.add->isEnabled(), add);
@@ -216,7 +216,7 @@ private slots:
             QTRY_VERIFY(broker.received(count, "GetCapabilities"));
             QVERIFY(broker.reply(value));
             QTRY_VERIFY(tab.refreshButton->isEnabled());
-            QCOMPARE(tab.table->rowCount(), 0);
+            QCOMPARE(tab.list->count(), 0);
             QVERIFY(!tab.add->isEnabled() && !tab.sign->isEnabled() && !tab.remove->isEnabled());
         }
         for (auto error : {"ru.medusa.sfera.Error.UnknownMethod", "org.freedesktop.DBus.Error.AccessDenied",
@@ -261,7 +261,7 @@ private slots:
         populate(broker, tab);
         auto *compare = tab.button("&Compare Fingerprint…");
         QVERIFY(compare && compare->isEnabled());
-        tab.table->clearSelection();
+        tab.list->clearSelection();
         compare->click();
         auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
         QVERIFY(dialog);
@@ -275,7 +275,7 @@ private slots:
         QVERIFY(shows(dialog, "contact the issuer"));
         QVERIFY(!dialog->findChild<QLineEdit *>());
         dialog->reject();
-        tab.table->selectRow(0);
+        tab.list->setCurrentRow(0);
         compare->click();
         dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
         QVERIFY(dialog);
@@ -345,7 +345,7 @@ private slots:
         QVERIFY(second.start());
         QTRY_VERIFY(second.received(1, "GetCapabilities"));
         QVERIFY(!dialog || !dialog->isVisible());
-        QCOMPARE(tab.table->rowCount(), 0);
+        QCOMPARE(tab.list->count(), 0);
         QVERIFY(!tab.add->isEnabled());
         QVERIFY(second.reply(capabilities({"import-pkcs12"})));
         QTRY_VERIFY(tab.add->isEnabled());
@@ -367,11 +367,11 @@ private slots:
         QTRY_VERIFY(second.received(1, "GetCapabilities"));
         QVERIFY(first.reply(QVariant::fromValue(QList<QByteArray>{der})));
         QVERIFY(first.barrier());
-        QCOMPARE(tab.table->rowCount(), 0);
+        QCOMPARE(tab.list->count(), 0);
         QVERIFY(!tab.refreshButton->isEnabled());
         QVERIFY(second.reply(capabilities({})));
         QTRY_VERIFY(tab.refreshButton->isEnabled());
-        QCOMPARE(tab.table->rowCount(), 0);
+        QCOMPARE(tab.list->count(), 0);
     }
 
     void replacementDuringReconciliationDiscardsOldCapabilities()

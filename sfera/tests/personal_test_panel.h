@@ -13,7 +13,7 @@ public:
 
     QPushButton *button(const QString &caption) const
     {
-        for (auto *candidate : findChildren<QPushButton *>(QString(), Qt::FindDirectChildrenOnly)) {
+        for (auto *candidate : findChildren<QPushButton *>()) {
             if (candidate->text() == caption)
                 return candidate;
         }
@@ -22,7 +22,7 @@ public:
 
     bool shows(const QString &fragment) const
     {
-        for (auto *label : findChildren<QLabel *>(QString(), Qt::FindDirectChildrenOnly)) {
+        for (auto *label : findChildren<QLabel *>()) {
             if (label->isVisible() && label->text().contains(fragment))
                 return true;
         }
@@ -47,7 +47,7 @@ public:
     {
         if (!add || !add->isEnabled())
             return nullptr;
-        add->click();
+        add->trigger();
         if (!choose(name))
             return nullptr;
         auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
@@ -84,13 +84,28 @@ public:
 
     bool selected() const
     {
-        return table->rowCount() == 1 && details->toPlainText().contains(expectedId());
+        return list->count() == 1 && list->currentItem() && list->currentItem()->isSelected()
+            && details->toPlainText().contains(expectedId());
     }
 
-    QTableWidget *table = findChild<QTableWidget *>();
-    QPlainTextEdit *details = findChild<QPlainTextEdit *>();
+    QListWidget *list = findChild<QListWidget *>(QStringLiteral("certificateList"));
+    QPlainTextEdit *details = findChild<QPlainTextEdit *>(QStringLiteral("certificateDetails"));
+    QLineEdit *search = findChild<QLineEdit *>(QStringLiteral("certificateSearch"));
+    QToolButton *filter = findChild<QToolButton *>(QStringLiteral("certificateFilter"));
+    QMenu *filterPopup = findChild<QMenu *>(QStringLiteral("certificateFilterPopup"));
+    QComboBox *scope = findChild<QComboBox *>(QStringLiteral("certificateScope"));
+    QComboBox *expiry = findChild<QComboBox *>(QStringLiteral("certificateExpiry"));
+    QComboBox *issuer = findChild<QComboBox *>(QStringLiteral("certificateIssuer"));
+    QPushButton *reset = findChild<QPushButton *>(QStringLiteral("certificateReset"));
+    QPushButton *showResults = findChild<QPushButton *>(QStringLiteral("certificateShowResults"));
+    QLabel *count = findChild<QLabel *>(QStringLiteral("certificateCount"));
+    QPushButton *importButton = findChild<QPushButton *>(QStringLiteral("certificateImport"));
+    QAction *add = findChild<QAction *>(QStringLiteral("personalImport"));
+    QAction *machineImport = findChild<QAction *>(QStringLiteral("machineImport"));
+    QPushButton *first = findChild<QPushButton *>(QStringLiteral("machineFirst"));
+    QPushButton *next = findChild<QPushButton *>(QStringLiteral("machineNext"));
+    QPushButton *load = findChild<QPushButton *>(QStringLiteral("machineLoad"));
     QPushButton *refreshButton = button("&Refresh");
-    QPushButton *add = button("&Import PKCS#12…");
     QPushButton *remove = button("&Delete Certificate…");
     QPushButton *sign = button("&Sign File…");
     QPushButton *exportPublic = button("&Export Certificate…");

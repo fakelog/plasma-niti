@@ -4,67 +4,99 @@
 #include "machine_client.h"
 
 #include <QAccessible>
+#include <QAction>
+#include <QCryptographicHash>
 #include <QDBusConnection>
 #include <QDBusServiceWatcher>
 #include <QDBusUnixFileDescriptor>
 #include <QFileDialog>
 #include <QHBoxLayout>
+#include <QIcon>
 #include <QLabel>
 #include <QListWidget>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QSslCertificate>
 #include <QStringList>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <functional>
 #include <utility>
 
 namespace SferaUi {
 
+inline QString credentialId(const QByteArray &der)
+{
+    return QStringLiteral("sha256:") +
+        QString::fromLatin1(QCryptographicHash::hash(der, QCryptographicHash::Sha256).toHex());
+}
+
 class MachinePanel : public QWidget {
 public:
-    explicit MachinePanel(QWidget *parent) : QWidget(parent)
+    enum ItemRole { MachineId = Qt::UserRole, CertificateData, PersonalId };
+
+    explicit MachinePanel(QWidget *parent, QAction *personalImport = nullptr) : QWidget(parent)
     {
         auto *layout = new QVBoxLayout(this);
-        auto *description = new QLabel(
-            text("Manage public certificates in the machine catalog. "
-                 "This does not change system trust or personal certificates."), this);
-        description->setWordWrap(true);
-        layout->addWidget(description);
-
-        auto *pages = new QHBoxLayout;
-        m_first = new QPushButton(text("&First Page"), this);
-        m_next = new QPushButton(text("&Next Page"), this);
-        pages->addWidget(m_first);
-        pages->addWidget(m_next);
-        pages->addStretch();
-        layout->addLayout(pages);
+        layout->setContentsMargins(0, 0, 0, 0);
 
         m_ids = new QListWidget(this);
-        m_ids->setAccessibleName(text("Machine certificate IDs"));
+        m_ids->setObjectName(QStringLiteral("certificateList"));
+        m_ids->setAccessibleName(text("Certificates"));
         m_ids->setEditTriggers(QAbstractItemView::NoEditTriggers);
-        m_ids->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+        m_ids->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        m_ids->setTextElideMode(Qt::ElideRight);
+        m_ids->setSelectionMode(QAbstractItemView::SingleSelection);
         layout->addWidget(m_ids, 1);
 
-        auto *actions = new QHBoxLayout;
-        m_import = new QPushButton(text("&Import Certificate…"), this);
+        auto *pages = new QHBoxLayout;
+        pages->addWidget(new QLabel(text("Machine:"), this));
+        m_first = new QPushButton(text("First &Page"), this);
+        m_first->setObjectName(QStringLiteral("machineFirst"));
+        m_first->setAccessibleName(text("First page of machine certificates"));
+        m_next = new QPushButton(text("&Next Page"), this);
+        m_next->setObjectName(QStringLiteral("machineNext"));
+        m_next->setAccessibleName(text("Next page of machine certificates"));
+        pages->addWidget(m_first);
+        pages->addWidget(m_next);
+        layout->addLayout(pages);
+
+        m_load = new QPushButton(text("&Load Machine Details…"), this);
+        m_load->setObjectName(QStringLiteral("machineLoad"));
         m_delete = new QPushButton(text("&Delete Selected Certificate…"), this);
-        actions->addWidget(m_import);
-        actions->addWidget(m_delete);
-        actions->addStretch();
-        layout->addLayout(actions);
+        layout->addWidget(m_load);
+        layout->addWidget(m_delete);
 
         m_status = new QLabel(this);
         m_status->setTextFormat(Qt::PlainText);
         m_status->setWordWrap(true);
         layout->addWidget(m_status);
 
+        auto *importButton = new QPushButton(QIcon::fromTheme(QStringLiteral("document-import")), text("&Import…"), this);
+        importButton->setObjectName(QStringLiteral("certificateImport"));
+        auto *menu = new QMenu(importButton);
+        if (personalImport)
+            menu->addAction(personalImport);
+        m_import = menu->addAction(QIcon::fromTheme(QStringLiteral("computer")),
+                                   text("&Machine · Public certificate…"));
+        m_import->setObjectName(QStringLiteral("machineImport"));
+        importButton->setMenu(menu);
+        layout->addWidget(importButton);
+
         connect(m_first, &QPushButton::clicked, this, [this] { readPage({}, {}); });
         connect(m_next, &QPushButton::clicked, this, [this] { readPage(m_pageOwner, m_nextAfter); });
-        connect(m_import, &QPushButton::clicked, this, [this] { chooseCertificate(); });
+        connect(m_import, &QAction::triggered, this, [this] { chooseCertificate(); });
+        connect(m_load, &QPushButton::clicked, this, [this] { readDetails(); });
         connect(m_delete, &QPushButton::clicked, this, [this] { confirmDelete(); });
         connect(m_ids, &QListWidget::itemSelectionChanged, this, [this] { updateActions(); });
-        setStatus(text("Use First Page to read the catalog. Reading requires separate authorization."));
+        setStatus(text("Reading machine certificates requires authorization."));
     }
+
+    QListWidget *list() const { return m_ids; }
+    QPushButton *loadButton() const { return m_load; }
+    QPushButton *deleteButton() const { return m_delete; }
+    std::function<void()> catalogChanged;
 
 private:
     using Error = MachineClient::Error;
@@ -109,7 +141,7 @@ private:
     QString selectedId() const
     {
         const auto *item = m_ids->currentItem();
-        return item && item->isSelected() ? item->text() : QString{};
+        return item && item->isSelected() && !item->isHidden() ? item->data(MachineId).toString() : QString{};
     }
 
     void updateActions()
@@ -118,8 +150,12 @@ private:
         m_first->setEnabled(idle);
         m_next->setEnabled(idle && !m_nextAfter.isEmpty());
         m_import->setEnabled(idle);
-        m_delete->setEnabled(idle && !selectedId().isEmpty());
-        m_ids->setEnabled(idle);
+        const bool selected = !selectedId().isEmpty();
+        const bool needsDetails = selected && !m_ids->currentItem()->data(CertificateData).isValid();
+        m_load->setVisible(needsDetails);
+        m_load->setEnabled(idle && needsDetails);
+        m_delete->setVisible(selected);
+        m_delete->setEnabled(idle && selected);
     }
 
     void setStatus(const QString &status)
@@ -165,7 +201,12 @@ private:
     {
         m_nextAfter.clear();
         m_pageOwner.clear();
-        m_ids->clear();
+        for (int i = m_ids->count() - 1; i >= 0; --i) {
+            if (m_ids->item(i)->data(MachineId).isValid())
+                delete m_ids->takeItem(i);
+        }
+        if (catalogChanged)
+            catalogChanged();
     }
 
     void readPage(QString owner, QString after)
@@ -190,11 +231,52 @@ private:
                                               : text("There are no more machine certificates."));
                     return;
                 }
-                m_ids->addItems(ids);
+                for (const auto &id : ids) {
+                    auto *item = new QListWidgetItem(id);
+                    item->setData(MachineId, id);
+                    m_ids->addItem(item);
+                }
                 if (ids.size() == PageSize)
                     m_nextAfter = ids.constLast();
-                setStatus(text("Select a machine certificate ID to delete it."));
+                if (catalogChanged)
+                    catalogChanged();
+                setStatus(text("Load machine details separately to filter by name, issuer or expiry."));
             });
+    }
+
+    void readDetails()
+    {
+        const auto id = selectedId();
+        if (id.isEmpty())
+            return;
+        m_phase = Phase::Reading;
+        setStatus(text("Waiting for machine certificate read authorization and details…"));
+        m_client->get(m_pageOwner, id, [this, id, generation = m_generation](Error error, const QByteArray &der) {
+            if (generation != m_generation)
+                return;
+            m_phase = Phase::Idle;
+            if (error != Error::None) {
+                if (error == Error::NotFound || error == Error::Unavailable)
+                    invalidatePage();
+                setStatus(errorStatus(error));
+                return;
+            }
+            const QSslCertificate certificate(der, QSsl::Der);
+            if (certificate.isNull() || certificate.toDer() != der || credentialId(der) != id) {
+                setStatus(text("The machine certificate does not match the selected ID."));
+                return;
+            }
+            for (int i = 0; i < m_ids->count(); ++i) {
+                auto *item = m_ids->item(i);
+                if (item->data(MachineId).toString() == id) {
+                    item->setData(CertificateData, QVariant::fromValue(certificate));
+                    break;
+                }
+            }
+            if (catalogChanged)
+                catalogChanged();
+            setStatus(text("Machine certificate details loaded for this page."));
+        });
     }
 
     void chooseCertificate()
@@ -292,7 +374,8 @@ private:
     QListWidget *m_ids;
     QPushButton *m_first;
     QPushButton *m_next;
-    QPushButton *m_import;
+    QAction *m_import;
+    QPushButton *m_load;
     QPushButton *m_delete;
     QLabel *m_status;
     QMessageBox *m_confirmation = nullptr;

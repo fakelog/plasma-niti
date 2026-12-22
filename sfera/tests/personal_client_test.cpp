@@ -10,7 +10,7 @@ private slots:
         QTRY_VERIFY(tab.add && tab.add->isEnabled());
         QVERIFY(tab.submitImport(false));
         QVERIFY(tab.add->isEnabled());
-        QCOMPARE(tab.table->rowCount(), 0);
+        QCOMPARE(tab.list->count(), 0);
     }
 
     void denyImport()
@@ -19,7 +19,7 @@ private slots:
         QTRY_VERIFY(tab.add && tab.add->isEnabled());
         QVERIFY(tab.submitImport(true));
         QTRY_VERIFY(tab.shows("denied"));
-        QCOMPARE(tab.table->rowCount(), 0);
+        QCOMPARE(tab.list->count(), 0);
     }
 
     void importIdentity()
@@ -33,8 +33,8 @@ private slots:
     void reimportIdentity()
     {
         PersonalTab tab;
-        QTRY_COMPARE(tab.table->rowCount(), 1);
-        tab.table->selectRow(0);
+        QTRY_COMPARE(tab.list->count(), 1);
+        tab.list->setCurrentRow(0);
         QVERIFY(tab.selected());
         QVERIFY(tab.submitImport(true));
         QTRY_VERIFY(tab.shows("already present") && tab.shows("key was not replaced"));
@@ -44,8 +44,8 @@ private slots:
     void exportPublicCertificate()
     {
         PersonalTab tab;
-        QTRY_COMPARE(tab.table->rowCount(), 1);
-        tab.table->selectRow(0);
+        QTRY_COMPARE(tab.list->count(), 1);
+        tab.list->setCurrentRow(0);
         QVERIFY(tab.selected());
         QVERIFY(tab.exportPublic && tab.exportPublic->isEnabled());
         tab.exportPublic->click();
@@ -55,8 +55,8 @@ private slots:
     void signFile()
     {
         PersonalTab tab;
-        QTRY_COMPARE(tab.table->rowCount(), 1);
-        tab.table->selectRow(0);
+        QTRY_COMPARE(tab.list->count(), 1);
+        tab.list->setCurrentRow(0);
         QVERIFY(tab.selected());
         QVERIFY(tab.sign && tab.sign->isEnabled());
         tab.sign->click();
@@ -69,8 +69,8 @@ private slots:
     void cancelDelete()
     {
         PersonalTab tab;
-        QTRY_COMPARE(tab.table->rowCount(), 1);
-        tab.table->selectRow(0);
+        QTRY_COMPARE(tab.list->count(), 1);
+        tab.list->setCurrentRow(0);
         QVERIFY(tab.submitDelete(false));
         QVERIFY(tab.selected() && tab.remove->isEnabled());
     }
@@ -78,8 +78,8 @@ private slots:
     void denyDelete()
     {
         PersonalTab tab;
-        QTRY_COMPARE(tab.table->rowCount(), 1);
-        tab.table->selectRow(0);
+        QTRY_COMPARE(tab.list->count(), 1);
+        tab.list->setCurrentRow(0);
         QVERIFY(tab.submitDelete(true));
         QTRY_VERIFY(tab.shows("denied"));
         QVERIFY(tab.selected() && tab.remove->isEnabled());
@@ -88,13 +88,13 @@ private slots:
     void deleteIdentity()
     {
         PersonalTab tab;
-        QTRY_COMPARE(tab.table->rowCount(), 1);
-        tab.table->selectRow(0);
+        QTRY_COMPARE(tab.list->count(), 1);
+        tab.list->setCurrentRow(0);
         QVERIFY(tab.submitDelete(true));
         QTRY_VERIFY(tab.shows("Personal certificate and private key deleted.")
                     && tab.shows("No personal certificates."));
         QVERIFY(tab.refreshButton && tab.refreshButton->isEnabled());
-        QCOMPARE(tab.table->rowCount(), 0);
+        QCOMPARE(tab.list->count(), 0);
         QVERIFY(!tab.remove->isEnabled());
     }
 };

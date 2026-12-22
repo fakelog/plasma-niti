@@ -27,7 +27,7 @@ public:
 
     QPushButton *button(const QString &caption) const
     {
-        for (auto *candidate : findChildren<QPushButton *>(QString(), Qt::FindDirectChildrenOnly)) {
+        for (auto *candidate : findChildren<QPushButton *>()) {
             if (candidate->text() == caption)
                 return candidate;
         }
@@ -36,7 +36,7 @@ public:
 
     bool shows(const QString &fragment) const
     {
-        for (auto *label : findChildren<QLabel *>(QString(), Qt::FindDirectChildrenOnly)) {
+        for (auto *label : findChildren<QLabel *>()) {
             if (label->isVisible() && label->text().contains(fragment, Qt::CaseInsensitive))
                 return true;
         }
@@ -45,7 +45,9 @@ public:
 
     bool chooseFile(bool accept)
     {
-        importButton->click();
+        if (!importMachine || !importMachine->isEnabled())
+            return false;
+        importMachine->trigger();
         auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
         if (!dialog)
             return false;
@@ -80,10 +82,12 @@ public:
         return false;
     }
 
-    QListWidget *ids = findChild<QListWidget *>();
-    QPushButton *first = button("&First Page");
-    QPushButton *next = button("&Next Page");
-    QPushButton *importButton = button("&Import Certificate…");
+    QListWidget *ids = findChild<QListWidget *>(QStringLiteral("certificateList"));
+    QPushButton *first = findChild<QPushButton *>(QStringLiteral("machineFirst"));
+    QPushButton *next = findChild<QPushButton *>(QStringLiteral("machineNext"));
+    QPushButton *load = findChild<QPushButton *>(QStringLiteral("machineLoad"));
+    QPushButton *importButton = findChild<QPushButton *>(QStringLiteral("certificateImport"));
+    QAction *importMachine = findChild<QAction *>(QStringLiteral("machineImport"));
     QPushButton *remove = button("&Delete Selected Certificate…");
 };
 }

@@ -6,7 +6,7 @@
 #include <KPluginFactory>
 #include <QAccessible>
 #include <QByteArray>
-#include <QCryptographicHash>
+#include <QComboBox>
 #include <QDateTime>
 #include <QDBusArgument>
 #include <QDBusConnection>
@@ -22,17 +22,24 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
-#include <QGroupBox>
+#include <QFormLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QIcon>
 #include <QInputMethodEvent>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QResizeEvent>
+#include <QScrollArea>
+#include <QShortcut>
+#include <QSignalBlocker>
+#include <QSplitter>
 #include <QSslCertificate>
 #include <QSslKey>
 #include <QStringEncoder>
@@ -40,8 +47,10 @@
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTemporaryFile>
+#include <QToolButton>
 #include <QUuid>
 #include <QVBoxLayout>
+#include <QWidgetAction>
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -348,12 +357,6 @@ QString brokerError(const QDBusError &error)
     return text("The Sfera certificate service could not complete the operation.");
 }
 
-QString credentialId(const QByteArray &der)
-{
-    return QStringLiteral("sha256:") +
-        QString::fromLatin1(QCryptographicHash::hash(der, QCryptographicHash::Sha256).toHex());
-}
-
 QString displayDate(const QDateTime &date)
 {
     return date.isValid() ? date.toUTC().toString(Qt::ISODate) : text("Unknown");
@@ -368,6 +371,84 @@ QString signatureFormat(QSsl::KeyAlgorithm key)
     return {};
 }
 
+QLabel *plainLabel(QWidget *parent, const QString &value = {})
+{
+    auto *label = new QLabel(value, parent);
+    label->setTextFormat(Qt::PlainText);
+    label->setWordWrap(true);
+    return label;
+}
+
+QLabel *heading(QWidget *parent)
+{
+    auto *label = plainLabel(parent);
+    auto font = label->font();
+    font.setBold(true);
+    label->setFont(font);
+    return label;
+}
+
+QLineEdit *searchBox(QWidget *parent, const QString &prompt)
+{
+    auto *search = new QLineEdit(parent);
+    search->setClearButtonEnabled(true);
+    search->setAccessibleName(prompt);
+    search->setPlaceholderText(prompt);
+    auto *find = new QShortcut(QKeySequence::Find, parent);
+    find->setContext(Qt::WidgetWithChildrenShortcut);
+    QObject::connect(find, &QShortcut::activated, search, [search] {
+        search->setFocus();
+        search->selectAll();
+    });
+    return search;
+}
+
+QLabel *detailField(QFormLayout *form, const QString &caption)
+{
+    auto *value = plainLabel(form->parentWidget());
+    value->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+    value->setAccessibleName(caption);
+    form->addRow(caption, value);
+    return value;
+}
+
+class Browser : public QSplitter {
+public:
+    explicit Browser(QWidget *parent) : QSplitter(parent)
+    {
+        setChildrenCollapsible(false);
+        list = addPane();
+        details = addPane();
+        setStretchFactor(1, 1);
+    }
+
+    QVBoxLayout *list;
+    QVBoxLayout *details;
+
+protected:
+    void resizeEvent(QResizeEvent *event) override
+    {
+        const int sideBySide = list->minimumSize().width() + details->minimumSize().width() + handleWidth();
+        const auto direction = event->size().width() < sideBySide ? Qt::Vertical : Qt::Horizontal;
+        if (direction != orientation())
+            setOrientation(direction);
+        QSplitter::resizeEvent(event);
+    }
+
+private:
+    QVBoxLayout *addPane()
+    {
+        auto *area = new QScrollArea;
+        area->setFrameShape(QFrame::NoFrame);
+        area->setWidgetResizable(true);
+        auto *pane = new QWidget;
+        auto *layout = new QVBoxLayout(pane);
+        area->setWidget(pane);
+        addWidget(area);
+        return layout;
+    }
+};
+
 class Panel : public QWidget {
 public:
     explicit Panel(QWidget *parent)
@@ -375,64 +456,27 @@ public:
         , m_bus(QDBusConnection::sessionBus())
     {
         auto *layout = new QVBoxLayout(this);
-        auto *heading = new QLabel(text("Personal certificates"), this);
-        auto headingFont = heading->font();
-        headingFont.setPointSizeF(headingFont.pointSizeF() * 1.4);
-        headingFont.setBold(true);
-        heading->setFont(headingFont);
-        auto *title = new QHBoxLayout;
-        title->addWidget(heading, 1);
-        m_compare = new QPushButton(text("&Compare Fingerprint…"), this);
-        title->addWidget(m_compare);
-        layout->addLayout(title);
-        auto *description = new QLabel(
-            text("Personal certificates do not change system trust. "
-                 "Certificate export saves only the public certificate."), this);
-        description->setWordWrap(true);
-        layout->addWidget(description);
-
-        auto *actions = new QHBoxLayout;
-        m_import = new QPushButton(text("&Import PKCS#12…"), this);
-        m_refresh = new QPushButton(text("&Refresh"), this);
-        m_sign = new QPushButton(text("&Sign File…"), this);
-        m_export = new QPushButton(text("&Export Certificate…"), this);
-        m_delete = new QPushButton(text("&Delete Certificate…"), this);
-        actions->addWidget(m_import);
-        actions->addWidget(m_refresh);
-        actions->addStretch();
-        actions->addWidget(m_sign);
-        actions->addWidget(m_export);
-        actions->addWidget(m_delete);
-        layout->addLayout(actions);
-
-        m_table = new QTableWidget(0, 3, this);
-        m_table->setAccessibleName(text("Personal certificates"));
-        m_table->setHorizontalHeaderLabels({text("Subject"), text("Issuer"), text("Expires (UTC)")});
-        m_table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
-        m_table->verticalHeader()->hide();
-        m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
-        m_table->setSelectionMode(QAbstractItemView::SingleSelection);
-        m_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
-        m_table->setAlternatingRowColors(true);
-        layout->addWidget(m_table, 3);
-
-        m_details = new QPlainTextEdit(this);
-        m_details->setAccessibleName(text("Selected certificate details"));
-        m_details->setReadOnly(true);
-        m_details->setPlaceholderText(text("Select a certificate to see its details."));
-        layout->addWidget(m_details, 2);
+        auto *browser = new Browser(this);
+        layout->addWidget(browser, 1);
+        buildFilters(browser->list);
+        m_import = new QAction(QIcon::fromTheme(QStringLiteral("user-identity")), text("&Personal · PKCS#12…"), this);
+        m_import->setObjectName(QStringLiteral("personalImport"));
+        m_machine = new MachinePanel(this, m_import);
+        m_list = m_machine->list();
+        browser->list->addWidget(m_machine, 1);
+        buildDetails(browser->details);
 
         auto *statusRow = new QHBoxLayout;
         m_status = new QLabel(this);
         m_status->setTextFormat(Qt::PlainText);
         m_status->setWordWrap(true);
         statusRow->addWidget(m_status, 1);
-        m_cancel = new QPushButton(text("&Cancel Import"), this);
+        m_cancel = new QPushButton(text("Cancel Imp&ort"), this);
         statusRow->addWidget(m_cancel);
         layout->addLayout(statusRow);
 
         connect(m_compare, &QPushButton::clicked, this, [this] { compareFingerprint(); });
-        connect(m_import, &QPushButton::clicked, this, [this] { startImport(); });
+        connect(m_import, &QAction::triggered, this, [this] { startImport(); });
         connect(m_refresh, &QPushButton::clicked, this, [this] { refresh(); });
         connect(m_sign, &QPushButton::clicked, this, [this] { signFile(); });
         connect(m_export, &QPushButton::clicked, this, [this] { exportCertificate(); });
@@ -445,10 +489,12 @@ public:
             else
                 cancelImport(text("Import cancelled."));
         });
-        connect(m_table, &QTableWidget::itemSelectionChanged, this, [this] {
+        connect(m_list, &QListWidget::itemSelectionChanged, this, [this] {
+            m_preferredId.clear();
             showDetails();
             updateActions();
         });
+        m_machine->catalogChanged = [this] { rebuildFilters(); };
 
         auto *ownerWatcher = new QDBusServiceWatcher(QString::fromLatin1(Service), m_bus,
             QDBusServiceWatcher::WatchForOwnerChange, this);
@@ -479,6 +525,134 @@ private:
         QString id;
         QSslCertificate certificate;
     };
+
+    void buildFilters(QVBoxLayout *layout)
+    {
+        auto *tools = new QHBoxLayout;
+        m_search = searchBox(this, text("Name or issuer…"));
+        m_search->setObjectName(QStringLiteral("certificateSearch"));
+        tools->addWidget(m_search, 1);
+        auto *filter = new QToolButton(this);
+        filter->setObjectName(QStringLiteral("certificateFilter"));
+        filter->setIcon(QIcon::fromTheme(QStringLiteral("view-filter")));
+        filter->setText(text("&Filter"));
+        filter->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        auto *popup = new QMenu(filter);
+        popup->setObjectName(QStringLiteral("certificateFilterPopup"));
+        filter->setMenu(popup);
+        filter->setPopupMode(QToolButton::InstantPopup);
+        tools->addWidget(filter);
+        m_refresh = new QPushButton(QIcon::fromTheme(QStringLiteral("view-refresh")), text("&Refresh"), this);
+        m_refresh->setToolTip(text("Refresh personal certificates"));
+        tools->addWidget(m_refresh);
+        layout->addLayout(tools);
+
+        auto *panel = new QWidgetAction(popup);
+        auto *filters = new QWidget;
+        panel->setDefaultWidget(filters);
+        popup->addAction(panel);
+        auto *form = new QFormLayout(filters);
+        form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+        auto *caption = heading(filters);
+        caption->setText(text("Filters"));
+        m_reset = new QPushButton(text("Rese&t"), filters);
+        m_reset->setObjectName(QStringLiteral("certificateReset"));
+        form->addRow(caption, m_reset);
+        auto combo = [this, filters, form](const QString &id, const QString &label, const QStringList &choices) {
+            auto *field = new QComboBox(filters);
+            field->setObjectName(id);
+            field->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+            field->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+            field->addItems(choices);
+            form->addRow(label, field);
+            connect(field, &QComboBox::currentIndexChanged, this, [this] { applyFilters(); });
+            return field;
+        };
+        m_scope = combo(QStringLiteral("certificateScope"), text("&Belongs to:"),
+                        {text("All certificates"), text("Personal"), text("Machine")});
+        m_expiry = combo(QStringLiteral("certificateExpiry"), text("E&xpiry:"),
+                         {text("Any date"), text("Not expired"), text("Expired")});
+        m_issuer = combo(QStringLiteral("certificateIssuer"), text("Iss&uer:"), {text("All issuers")});
+        m_showResults = new QPushButton(filters);
+        m_showResults->setObjectName(QStringLiteral("certificateShowResults"));
+        form->addRow(m_showResults);
+        connect(popup, &QMenu::aboutToShow, m_scope, [this] { m_scope->setFocus(); }, Qt::QueuedConnection);
+        connect(m_showResults, &QPushButton::clicked, this, [this, popup] {
+            popup->close();
+            m_list->setFocus();
+            if (auto *item = m_list->currentItem())
+                m_list->scrollToItem(item);
+        });
+        m_count = heading(this);
+        m_count->setObjectName(QStringLiteral("certificateCount"));
+        layout->addWidget(m_count);
+        connect(m_search, &QLineEdit::textChanged, this, [this] { applyFilters(); });
+        connect(m_reset, &QPushButton::clicked, this, [this] {
+            m_search->clear();
+            m_scope->setCurrentIndex(0);
+            m_expiry->setCurrentIndex(0);
+            m_issuer->setCurrentIndex(0);
+            m_scope->setFocus();
+        });
+    }
+
+    void buildDetails(QVBoxLayout *layout)
+    {
+        m_title = heading(this);
+        layout->addWidget(m_title);
+        m_kind = plainLabel(this);
+        layout->addWidget(m_kind);
+        auto *actions = new QHBoxLayout;
+        m_sign = new QPushButton(QIcon::fromTheme(QStringLiteral("document-sign")), text("&Sign File…"), this);
+        m_sign->setDefault(true);
+        m_export = new QPushButton(QIcon::fromTheme(QStringLiteral("document-export")), text("&Export Certificate…"), this);
+        m_export->setToolTip(text("Save only the public certificate"));
+        actions->addWidget(m_sign);
+        actions->addWidget(m_export);
+        actions->addStretch();
+        layout->addLayout(actions);
+
+        m_summary = new QWidget(this);
+        auto *form = new QFormLayout(m_summary);
+        form->setContentsMargins(0, 0, 0, 0);
+        form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+        m_subject = detailField(form, text("Owner:"));
+        m_issuedBy = detailField(form, text("Issuer:"));
+        m_until = detailField(form, text("Valid until:"));
+        layout->addWidget(m_summary);
+        m_fingerprint = new QLineEdit(this);
+        m_fingerprint->setReadOnly(true);
+        m_fingerprint->setAccessibleName(text("SHA-256 fingerprint"));
+        m_fingerprintLabel = new QLabel(text("SHA-256 fingerprint:"), this);
+        m_fingerprintLabel->setBuddy(m_fingerprint);
+        layout->addWidget(m_fingerprintLabel);
+        layout->addWidget(m_fingerprint);
+        m_compare = new QPushButton(text("&Compare Fingerprint…"), this);
+        layout->addWidget(m_compare, 0, Qt::AlignLeft);
+        m_technical = new QToolButton(this);
+        m_technical->setText(text("Tec&hnical details"));
+        m_technical->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        m_technical->setArrowType(Qt::RightArrow);
+        m_technical->setCheckable(true);
+        m_technical->setAutoRaise(true);
+        layout->addWidget(m_technical, 0, Qt::AlignLeft);
+        m_details = new QPlainTextEdit(this);
+        m_details->setObjectName(QStringLiteral("certificateDetails"));
+        m_details->setAccessibleName(text("Selected certificate details"));
+        m_details->setReadOnly(true);
+        layout->addWidget(m_details);
+        connect(m_technical, &QToolButton::toggled, this, [this](bool open) {
+            m_technical->setArrowType(open ? Qt::DownArrow : Qt::RightArrow);
+            m_details->setVisible(open);
+        });
+        layout->addWidget(m_machine->loadButton(), 0, Qt::AlignLeft);
+        layout->addStretch();
+        m_delete = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-delete")), text("&Delete Certificate…"), this);
+        layout->addWidget(m_delete, 0, Qt::AlignLeft);
+        layout->addWidget(m_machine->deleteButton(), 0, Qt::AlignLeft);
+        m_deleteNote = plainLabel(this, text("Deleting the certificate also deletes its private key."));
+        layout->addWidget(m_deleteNote);
+    }
 
     enum class Phase { Idle, ResolvingOwner, AwaitingPassword, Beginning, Authorizing, PasswordSent, Cancelling, Finishing };
     enum class ReplyMode { Default, Interactive };
@@ -531,13 +705,19 @@ private:
         await<T>(request(bus, destination, method, args, mode), std::move(done));
     }
 
-    const Certificate *selection() const
+    const QListWidgetItem *selectedItem() const
     {
-        const int row = m_table->currentRow();
-        const auto *item = row >= 0 ? m_table->item(row, 0) : nullptr;
-        if (row >= m_certificates.size() || !item || !item->isSelected())
-            return nullptr;
-        return &m_certificates[row];
+        const auto *item = m_list->currentItem();
+        return item && item->isSelected() && !item->isHidden() ? item : nullptr;
+    }
+
+    std::optional<Certificate> selection() const
+    {
+        const auto *item = selectedItem();
+        if (!item || !item->data(MachinePanel::PersonalId).isValid())
+            return std::nullopt;
+        return Certificate{item->data(MachinePanel::PersonalId).toString(),
+                           item->data(MachinePanel::CertificateData).value<QSslCertificate>()};
     }
 
     bool supports(QLatin1StringView operation) const
@@ -547,19 +727,24 @@ private:
 
     void updateActions()
     {
-        const auto *selected = selection();
+        const auto selected = selection();
+        const bool canSign = selected && supports(QLatin1StringView("sign"))
+            && !signatureFormat(selected->certificate.publicKey().algorithm()).isEmpty();
+        const bool canDelete = selected && supports(QLatin1StringView("delete")) && m_owner != m_noDeleteOwner;
+        m_compare->setVisible(!selectedItem() || selected.has_value());
         m_compare->setEnabled(!m_busy);
         m_refresh->setEnabled(!m_busy);
         m_import->setEnabled(!m_busy && supports(QLatin1StringView("import-pkcs12")) &&
                              m_bus.connectionCapabilities().testFlag(QDBusConnection::UnixFileDescriptorPassing));
-        m_sign->setEnabled(!m_busy && supports(QLatin1StringView("sign")) && selected &&
-                           !signatureFormat(selected->certificate.publicKey().algorithm()).isEmpty());
+        m_sign->setVisible(canSign);
+        m_sign->setEnabled(!m_busy && canSign);
+        m_export->setVisible(selected.has_value());
         m_export->setEnabled(!m_busy && selected);
-        m_delete->setEnabled(!m_busy && supports(QLatin1StringView("delete")) &&
-                             m_owner != m_noDeleteOwner && selected);
-        m_table->setEnabled(!m_busy);
+        m_delete->setVisible(canDelete);
+        m_deleteNote->setVisible(canDelete);
+        m_delete->setEnabled(!m_busy && canDelete);
         const bool waiting = m_pendingSign || m_pendingDelete;
-        m_cancel->setText(waiting ? text("Stop &Waiting") : text("&Cancel Import"));
+        m_cancel->setText(waiting ? text("Stop &Waiting") : text("Cancel Imp&ort"));
         m_cancel->setVisible(waiting || m_phase == Phase::ResolvingOwner || m_phase == Phase::Beginning ||
                              m_phase == Phase::Authorizing || m_phase == Phase::PasswordSent);
     }
@@ -579,23 +764,147 @@ private:
         return displayName.isEmpty() ? text("(No display name)") : displayName;
     }
 
+    void rebuildFilters(const QString &preferredId = {})
+    {
+        QStringList issuers;
+        for (int row = 0; row < m_list->count(); ++row) {
+            auto *item = m_list->item(row);
+            const auto cert = item->data(MachinePanel::CertificateData).value<QSslCertificate>();
+            const bool machine = item->data(MachinePanel::MachineId).isValid();
+            const auto scope = machine ? text("Machine") : text("Personal");
+            item->setIcon(QIcon::fromTheme(machine ? QStringLiteral("computer") : QStringLiteral("user-identity")));
+            if (cert.isNull()) {
+                item->setText(text("Machine · Details not loaded\n%1").arg(item->data(MachinePanel::MachineId).toString()));
+            } else {
+                const auto issuer = name(cert.issuerDisplayName());
+                issuers.append(issuer);
+                auto subtitle = text("%1 · %2").arg(scope, issuer);
+                if (cert.expiryDate().isValid() && cert.expiryDate() < QDateTime::currentDateTimeUtc())
+                    subtitle = text("%1 · Expired · %2").arg(scope, issuer);
+                item->setText(text("%1\n%2").arg(name(cert.subjectDisplayName()), subtitle));
+            }
+        }
+        issuers.removeDuplicates();
+        issuers.sort(Qt::CaseInsensitive);
+        const auto issuer = m_issuer->currentIndex() > 0 ? m_issuer->currentText() : QString{};
+        if (!issuer.isEmpty() && !issuers.contains(issuer))
+            issuers.append(issuer);
+        const QSignalBlocker blocker(m_issuer);
+        m_issuer->clear();
+        m_issuer->addItem(text("All issuers"));
+        m_issuer->addItems(issuers);
+        m_issuer->setCurrentIndex(issuers.indexOf(issuer) + 1);
+        applyFilters(preferredId);
+    }
+
+    void applyFilters(const QString &preferredId = {})
+    {
+        const auto query = m_search->text().trimmed();
+        const auto scope = m_scope->currentIndex();
+        const auto expiry = m_expiry->currentIndex();
+        const bool byIssuer = m_issuer->currentIndex() > 0;
+        const auto now = QDateTime::currentDateTimeUtc();
+        auto *selected = m_list->currentItem();
+        QListWidgetItem *preferred = nullptr;
+        QListWidgetItem *first = nullptr;
+        int count = 0;
+        int unloaded = 0;
+        for (int row = 0; row < m_list->count(); ++row) {
+            auto *item = m_list->item(row);
+            const auto cert = item->data(MachinePanel::CertificateData).value<QSslCertificate>();
+            const auto id = item->data(MachinePanel::MachineId).toString();
+            const bool machine = !id.isEmpty();
+            const bool inScope = scope == 0 || scope == (machine ? 2 : 1);
+            const bool match = inScope
+                && (query.isEmpty() || cert.subjectDisplayName().contains(query, Qt::CaseInsensitive)
+                    || cert.issuerDisplayName().contains(query, Qt::CaseInsensitive)
+                    || id.contains(query, Qt::CaseInsensitive))
+                && (!byIssuer || (!cert.isNull() && name(cert.issuerDisplayName()) == m_issuer->currentText()))
+                && (!expiry || (cert.expiryDate().isValid() && (cert.expiryDate() < now) == (expiry == 2)));
+            const bool lookup = inScope && machine && cert.isNull() && !match;
+            if (lookup)
+                ++unloaded;
+            item->setHidden(!match && !lookup);
+            if (!match)
+                continue;
+            ++count;
+            if (!first)
+                first = item;
+            if (!preferredId.isEmpty() && item->data(MachinePanel::PersonalId).toString() == preferredId)
+                preferred = item;
+        }
+        if (preferred || !selected || selected->isHidden() || !selected->isSelected()) {
+            m_list->clearSelection();
+            m_list->setCurrentItem(preferred ? preferred : first, QItemSelectionModel::ClearAndSelect);
+        }
+        const bool filtered = !m_search->text().isEmpty() || scope || expiry || byIssuer;
+        m_reset->setEnabled(filtered);
+        m_showResults->setText(text("Show results (%1)").arg(count));
+        m_noMatches = !count && filtered;
+        auto title = text("%1 · %2").arg(m_scope->currentText()).arg(count);
+        if (unloaded)
+            title += text("\nNot counted: %1 machine IDs. Select an ID to load details.").arg(unloaded);
+        m_count->setText(title);
+        showDetails();
+        updateActions();
+    }
+
     void showDetails()
     {
-        const auto *selected = selection();
-        if (!selected) {
+        const auto *item = selectedItem();
+        const bool machine = item && item->data(MachinePanel::MachineId).isValid();
+        const auto cert = item ? item->data(MachinePanel::CertificateData).value<QSslCertificate>() : QSslCertificate();
+        m_summary->setVisible(!cert.isNull());
+        if (cert.isNull()) {
+            m_subject->clear();
+            m_issuedBy->clear();
+            m_until->clear();
+        }
+        m_fingerprintLabel->setVisible(item);
+        m_fingerprint->setVisible(item);
+        m_technical->setVisible(!cert.isNull());
+        m_details->setVisible(!cert.isNull() && m_technical->isChecked());
+        if (!item) {
+            m_title->setText(m_noMatches
+                ? text("No matching certificates.") : text("Select a certificate to see its details."));
+            m_kind->clear();
+            m_fingerprint->clear();
             m_details->clear();
             return;
         }
-        const auto &cert = selected->certificate;
+        const auto id = item->data(machine ? MachinePanel::MachineId : MachinePanel::PersonalId).toString();
+        m_fingerprint->setText(id);
+        m_fingerprint->setCursorPosition(0);
+        if (cert.isNull()) {
+            m_title->setText(text("Machine certificate"));
+            m_kind->setText(text("Loading public certificate details requires separate authorization. "
+                                 "This catalog does not change system trust."));
+            m_details->clear();
+            return;
+        }
+        const auto owner = name(cert.subjectDisplayName());
+        const auto issuer = name(cert.issuerDisplayName());
+        m_title->setText(owner);
+        auto kind = machine ? text("Machine certificate") : text("Personal certificate");
+        const auto now = QDateTime::currentDateTimeUtc();
+        if (cert.expiryDate().isValid() && cert.expiryDate() < now)
+            kind = text("%1 · Expired").arg(kind);
+        else if (cert.effectiveDate().isValid() && cert.effectiveDate() > now)
+            kind = text("%1 · Not yet valid").arg(kind);
+        m_kind->setText(text("%1\nCertificate trust is not evaluated.").arg(kind));
+        m_subject->setText(owner);
+        m_issuedBy->setText(issuer);
+        m_until->setText(displayDate(cert.expiryDate()));
+        auto details = text("Serial number: %1\nValid from: %2\nCertificate ID: %3")
+            .arg(QString::fromLatin1(cert.serialNumber()), displayDate(cert.effectiveDate()), id);
+        if (machine) {
+            m_details->setPlainText(details);
+            return;
+        }
         const auto format = supports(QLatin1StringView("sign"))
             ? signatureFormat(cert.publicKey().algorithm()) : text("Signing is unavailable");
-        m_details->setPlainText(
-            text("Subject: %1\nIssuer: %2\nSerial number: %3\nValid from: %4\nValid until: %5\n"
-                 "Certificate ID: %6\nSigning format: %7\nCertificate trust is not evaluated.")
-                .arg(name(cert.subjectDisplayName()), name(cert.issuerDisplayName()),
-                     QString::fromLatin1(cert.serialNumber()), displayDate(cert.effectiveDate()),
-                     displayDate(cert.expiryDate()), selected->id,
-                     format.isEmpty() ? text("Unsupported public key type") : format));
+        m_details->setPlainText(details + text("\nSigning format: %1").arg(
+            format.isEmpty() ? text("Unsupported public key type") : format));
     }
 
     void clearSnapshot()
@@ -603,9 +912,11 @@ private:
         ++m_generation;
         m_owner.clear();
         m_implemented.clear();
-        m_table->setRowCount(0);
-        m_certificates.clear();
-        m_details->clear();
+        for (int i = m_list->count() - 1; i >= 0; --i) {
+            if (m_list->item(i)->data(MachinePanel::PersonalId).isValid())
+                delete m_list->takeItem(i);
+        }
+        rebuildFilters();
     }
 
     void serviceChanged(const QString &newOwner)
@@ -642,11 +953,13 @@ private:
 
     void refresh(QString preferredId = {}, const QString &statusFormat = {})
     {
-        if (preferredId.isEmpty()) {
-            if (const auto *selected = selection())
-                preferredId = selected->id;
-        }
+        const auto selected = selection();
+        if (preferredId.isEmpty() && selected)
+            preferredId = selected->id;
         clearSnapshot();
+        if (selected)
+            m_list->setCurrentItem(nullptr, QItemSelectionModel::Clear);
+        m_preferredId = preferredId;
         const auto status = [this, statusFormat](const QString &message, bool busy = false) {
             setStatus(statusFormat.isEmpty() ? message : statusFormat.arg(message), busy);
         };
@@ -656,22 +969,22 @@ private:
         }
         status(text("Checking personal certificate capabilities…"), true);
         SferaUi::resolveOwner(this, m_bus, QString::fromLatin1(Service), true,
-            [this, generation = m_generation, preferredId, status, reconcile = statusFormat.isEmpty()](const QString &owner) {
+            [this, generation = m_generation, status, reconcile = statusFormat.isEmpty()](const QString &owner) {
                 if (generation != m_generation)
                     return;
                 if (owner.isEmpty()) {
                     status(text("The Sfera certificate service is unavailable."));
                     return;
                 }
-                discover(owner, preferredId, status, reconcile);
+                discover(owner, status, reconcile);
             });
     }
 
     template<typename Status>
-    void discover(const QString &owner, const QString &preferredId, Status status, bool reconcile)
+    void discover(const QString &owner, Status status, bool reconcile)
     {
         call<QVariantMap>(m_bus, owner, QStringLiteral("GetCapabilities"), {},
-            [this, owner, preferredId, status, reconcile](const auto &reply) {
+            [this, owner, status, reconcile](const auto &reply) {
                 const auto message = reply.reply();
                 const bool legacy = reply.isError() &&
                     reply.error().name() == QStringLiteral("org.freedesktop.DBus.Error.UnknownMethod");
@@ -694,16 +1007,16 @@ private:
                     return;
                 }
                 status(text("Loading personal certificates…"), true);
-                loadCertificates(preferredId, status, reconcile);
+                loadCertificates(status, reconcile);
             });
     }
 
     template<typename Status>
-    void loadCertificates(const QString &preferredId, Status status, bool reconcile)
+    void loadCertificates(Status status, bool reconcile)
     {
         auto *watcher = request(m_bus, m_owner, QStringLiteral("List"), {}, ReplyMode::Default);
         connect(watcher, &QDBusPendingCallWatcher::finished, this,
-            [this, generation = m_generation, watcher, preferredId, status, reconcile] {
+            [this, generation = m_generation, watcher, status, reconcile] {
                 const auto reply = watcher->reply();
                 watcher->deleteLater();
                 if (generation != m_generation)
@@ -723,22 +1036,19 @@ private:
                 }
                 const auto certificates = qdbus_cast<QList<QByteArray>>(args.constFirst().value<QDBusArgument>());
                 int unreadable = 0;
+                int row = 0;
                 for (const auto &der : certificates) {
                     const QSslCertificate cert(der, QSsl::Der);
                     if (cert.isNull()) {
                         ++unreadable;
                         continue;
                     }
-                    const int row = m_table->rowCount();
-                    const auto id = credentialId(der);
-                    m_certificates.append({id, cert});
-                    m_table->insertRow(row);
-                    m_table->setItem(row, 0, new QTableWidgetItem(name(cert.subjectDisplayName())));
-                    m_table->setItem(row, 1, new QTableWidgetItem(name(cert.issuerDisplayName())));
-                    m_table->setItem(row, 2, new QTableWidgetItem(displayDate(cert.expiryDate())));
-                    if (id == preferredId)
-                        m_table->selectRow(row);
+                    auto *item = new QListWidgetItem;
+                    item->setData(MachinePanel::PersonalId, SferaUi::credentialId(der));
+                    item->setData(MachinePanel::CertificateData, QVariant::fromValue(cert));
+                    m_list->insertItem(row++, item);
                 }
+                rebuildFilters(std::exchange(m_preferredId, QString{}));
                 if (reconcile && unreadable == 0)
                     m_outcomeUnknown = false;
                 if (unreadable != 0)
@@ -746,7 +1056,7 @@ private:
                 else if (certificates.isEmpty())
                     status(text("No personal certificates."));
                 else
-                    status(text("Select a personal certificate to see its details."));
+                    status(text("Personal certificates loaded."));
             });
     }
 
@@ -793,7 +1103,7 @@ private:
                                       "Existing profiles are not updated automatically."), dialog);
         guide->setWordWrap(true);
         layout->addWidget(guide);
-        if (const auto *selected = selection()) {
+        if (const auto selected = selection()) {
             auto *label = new QLabel(text("Previous certificate’s SHA-256 fingerprint:"), dialog);
             auto *entry = new QLineEdit(dialog);
             label->setBuddy(entry);
@@ -1022,7 +1332,7 @@ private:
 
     void signFile()
     {
-        const auto *selected = selection();
+        const auto selected = selection();
         if (!selected || !m_sign->isEnabled())
             return;
         const auto id = selected->id;
@@ -1094,7 +1404,7 @@ private:
 
     void exportCertificate()
     {
-        const auto *selected = selection();
+        const auto selected = selection();
         if (!selected)
             return;
         const auto pem = selected->certificate.toPem();
@@ -1112,7 +1422,7 @@ private:
 
     void confirmDelete()
     {
-        const auto *selected = selection();
+        const auto selected = selection();
         if (!selected || !m_delete->isEnabled())
             return;
         const auto id = selected->id;
@@ -1220,15 +1530,34 @@ private:
     const QString m_importConnectionName =
         QStringLiteral("sfera-import-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
     std::optional<QDBusConnection> m_importBus;
-    QList<Certificate> m_certificates;
+    MachinePanel *m_machine;
+    QString m_preferredId;
+    QListWidget *m_list;
+    QLineEdit *m_search;
+    QComboBox *m_scope;
+    QComboBox *m_expiry;
+    QComboBox *m_issuer;
+    QPushButton *m_reset;
+    QPushButton *m_showResults;
+    QLabel *m_count;
+    bool m_noMatches = false;
+    QLabel *m_title;
+    QLabel *m_kind;
+    QWidget *m_summary;
+    QLabel *m_subject;
+    QLabel *m_issuedBy;
+    QLabel *m_until;
+    QLabel *m_fingerprintLabel;
+    QLineEdit *m_fingerprint;
+    QToolButton *m_technical;
+    QLabel *m_deleteNote;
     QPushButton *m_compare;
-    QPushButton *m_import;
+    QAction *m_import;
     QPushButton *m_refresh;
     QPushButton *m_sign;
     QPushButton *m_export;
     QPushButton *m_delete;
     QPushButton *m_cancel;
-    QTableWidget *m_table;
     QPlainTextEdit *m_details;
     QLabel *m_status;
     QDBusPendingCallWatcher *m_pendingSign = nullptr;
@@ -1251,54 +1580,108 @@ public:
     explicit TrustPanel(QWidget *parent) : QWidget(parent)
     {
         auto *layout = new QVBoxLayout(this);
-        auto *description = new QLabel(
-            text("Select a CA to add or remove a Niti-managed system trust anchor. "
-                 "The list does not show which certificates applications trust."),
-            this);
-        description->setTextFormat(Qt::PlainText);
-        description->setWordWrap(true);
-        layout->addWidget(description);
-
-        m_refresh = new QPushButton(text("&Refresh"), this);
+        auto *browser = new Browser(this);
+        layout->addWidget(browser, 1);
+        auto *tools = new QHBoxLayout;
+        m_search = searchBox(this, text("Search authorities…"));
+        m_search->setObjectName(QStringLiteral("trustSearch"));
+        tools->addWidget(m_search, 1);
+        m_refresh = new QPushButton(QIcon::fromTheme(QStringLiteral("view-refresh")), text("&Refresh"), this);
         m_refresh->setEnabled(false);
-        layout->addWidget(m_refresh, 0, Qt::AlignLeft);
+        tools->addWidget(m_refresh);
+        browser->list->addLayout(tools);
 
-        auto *systemSection = new QGroupBox(text("System trust anchor labels"), this);
-        auto *systemLayout = new QVBoxLayout(systemSection);
-        m_systemStatus = addStatus(systemLayout, systemSection);
-        m_anchors = new QListWidget(systemSection);
-        m_anchors->setAccessibleName(text("System trust anchors"));
-        m_anchors->setEditTriggers(QAbstractItemView::NoEditTriggers);
-        systemLayout->addWidget(m_anchors);
-        layout->addWidget(systemSection, 1);
-
-        auto *managedSection = new QGroupBox(text("Niti-managed CA metadata"), this);
-        auto *managedLayout = new QVBoxLayout(managedSection);
-        m_managedStatus = addStatus(managedLayout, managedSection);
-        m_candidates = new QTableWidget(0, 5, managedSection);
-        m_candidates->setAccessibleName(text("Niti-managed CA metadata"));
+        auto *managed = heading(this);
+        managed->setText(text("Managed by Niti"));
+        browser->list->addWidget(managed);
+        m_managedStatus = plainLabel(this);
+        browser->list->addWidget(m_managedStatus);
+        m_candidates = new QTableWidget(0, 5, this);
+        m_candidates->setObjectName(QStringLiteral("managedTrust"));
+        m_candidates->setAccessibleName(text("Niti-managed certificate authorities"));
         m_candidates->setHorizontalHeaderLabels({text("Subject"), text("Issuer"), text("CA source"),
                                                  text("Niti-managed anchor"), text("Credential ID")});
-        m_candidates->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+        m_candidates->horizontalHeader()->hide();
+        m_candidates->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+        m_candidates->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+        m_candidates->hideColumn(1);
+        m_candidates->hideColumn(2);
+        m_candidates->hideColumn(4);
         m_candidates->verticalHeader()->hide();
-        m_candidates->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+        m_candidates->verticalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+        m_candidates->setShowGrid(false);
         m_candidates->setEditTriggers(QAbstractItemView::NoEditTriggers);
         m_candidates->setSelectionBehavior(QAbstractItemView::SelectRows);
         m_candidates->setSelectionMode(QAbstractItemView::SingleSelection);
         m_candidates->setWordWrap(false);
-        managedLayout->addWidget(m_candidates);
-        auto *actions = new QHBoxLayout;
-        m_add = new QPushButton(text("&Add Anchor…"), managedSection);
-        m_remove = new QPushButton(text("Re&move Anchor…"), managedSection);
-        actions->addWidget(m_add);
-        actions->addWidget(m_remove);
-        actions->addStretch();
-        managedLayout->addLayout(actions);
-        m_writeStatus = addStatus(managedLayout, managedSection);
-        layout->addWidget(managedSection, 1);
+        browser->list->addWidget(m_candidates, 1);
+
+        auto *system = heading(this);
+        system->setText(text("System authorities · Read only"));
+        browser->list->addWidget(system);
+        m_systemStatus = plainLabel(this);
+        browser->list->addWidget(m_systemStatus);
+        m_anchors = new QListWidget(this);
+        m_anchors->setObjectName(QStringLiteral("systemTrust"));
+        m_anchors->setAccessibleName(text("System trust anchors · Read only"));
+        m_anchors->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        m_anchors->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        browser->list->addWidget(m_anchors, 1);
+
+        m_title = heading(this);
+        browser->details->addWidget(m_title);
+        m_state = plainLabel(this);
+        browser->details->addWidget(m_state);
+        m_summary = new QWidget(this);
+        auto *form = new QFormLayout(m_summary);
+        form->setContentsMargins(0, 0, 0, 0);
+        form->setRowWrapPolicy(QFormLayout::WrapLongRows);
+        m_issuer = detailField(form, text("Issuer:"));
+        m_source = detailField(form, text("CA source:"));
+        form->addRow(text("Scope:"), plainLabel(m_summary, text("All users of this computer")));
+        form->addRow(text("Management:"), plainLabel(m_summary, text("Through Niti")));
+        auto *disclosure = new QToolButton(m_summary);
+        disclosure->setObjectName(QStringLiteral("trustIdDisclosure"));
+        disclosure->setText(text("Certificate &ID"));
+        disclosure->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        disclosure->setCheckable(true);
+        disclosure->setAutoRaise(true);
+        disclosure->setArrowType(Qt::RightArrow);
+        form->addRow(disclosure);
+        m_id = new QLineEdit(m_summary);
+        m_id->setObjectName(QStringLiteral("trustCertificateId"));
+        m_id->setReadOnly(true);
+        m_id->setAccessibleName(text("Certificate ID"));
+        m_id->hide();
+        form->addRow(m_id);
+        connect(disclosure, &QToolButton::toggled, this, [this, disclosure](bool open) {
+            disclosure->setArrowType(open ? Qt::DownArrow : Qt::RightArrow);
+            m_id->setVisible(open);
+        });
+        browser->details->addWidget(m_summary);
+        browser->details->addWidget(plainLabel(this, text("This list does not show which certificates applications trust.")));
+        browser->details->addStretch();
+        m_add = new QPushButton(QIcon::fromTheme(QStringLiteral("list-add")), text("&Add Trust via Niti…"), this);
+        m_remove = new QPushButton(QIcon::fromTheme(QStringLiteral("list-remove")), text("Re&move Trust via Niti…"), this);
+        browser->details->addWidget(m_add, 0, Qt::AlignLeft);
+        browser->details->addWidget(m_remove, 0, Qt::AlignLeft);
+        m_impact = plainLabel(this, text("Changes through Niti affect all users of this computer."));
+        browser->details->addWidget(m_impact);
+        m_writeStatus = plainLabel(this);
+        layout->addWidget(m_writeStatus);
 
         connect(m_refresh, &QPushButton::clicked, this, [this] { refresh(Refresh::Explicit); });
-        connect(m_candidates, &QTableWidget::itemSelectionChanged, this, &TrustPanel::updateActions);
+        connect(m_candidates, &QTableWidget::itemSelectionChanged, this, [this] {
+            if (!m_candidates->selectedItems().isEmpty())
+                m_anchors->clearSelection();
+            updateActions();
+        });
+        connect(m_anchors, &QListWidget::itemSelectionChanged, this, [this] {
+            if (!m_anchors->selectedItems().isEmpty())
+                m_candidates->clearSelection();
+            updateActions();
+        });
+        connect(m_search, &QLineEdit::textChanged, this, &TrustPanel::applyFilter);
         connect(m_add, &QPushButton::clicked, this, [this] { confirmTrust(true); });
         connect(m_remove, &QPushButton::clicked, this, [this] { confirmTrust(false); });
         updateActions();
@@ -1319,13 +1702,29 @@ public:
 private:
     enum class Refresh { Automatic, Explicit, Offline };
 
-    static QLabel *addStatus(QVBoxLayout *layout, QWidget *parent)
+    void applyFilter()
     {
-        auto *label = new QLabel(parent);
-        label->setTextFormat(Qt::PlainText);
-        label->setWordWrap(true);
-        layout->addWidget(label);
-        return label;
+        const auto query = m_search->text().trimmed();
+        bool found = false;
+        for (int row = 0; row < m_rows.size(); ++row) {
+            const auto &candidate = m_rows.at(row);
+            const bool visible = candidate.subject.contains(query, Qt::CaseInsensitive)
+                || candidate.issuer.contains(query, Qt::CaseInsensitive);
+            if (!visible && m_candidates->item(row, 0)->isSelected())
+                m_candidates->clearSelection();
+            m_candidates->setRowHidden(row, !visible);
+            found |= visible;
+        }
+        for (int row = 0; row < m_anchors->count(); ++row) {
+            auto *item = m_anchors->item(row);
+            const bool visible = item->text().contains(query, Qt::CaseInsensitive);
+            if (!visible && item->isSelected())
+                m_anchors->clearSelection();
+            item->setHidden(!visible);
+            found |= visible;
+        }
+        m_noMatches = !found && !query.isEmpty() && (!m_rows.isEmpty() || m_anchors->count());
+        updateActions();
     }
 
     void refresh(Refresh reason)
@@ -1334,11 +1733,12 @@ private:
         if (m_confirmation)
             std::exchange(m_confirmation, nullptr)->reject();
         m_snapshot = 0;
-        m_rows.clear();
+        m_noMatches = false;
         m_pendingSnapshots = reason == Refresh::Offline ? 0 : 2;
-        updateActions();
         m_anchors->clear();
         m_candidates->setRowCount(0);
+        m_rows.clear();
+        updateActions();
         if (!m_outcomeUnknown && !m_writing && !m_writerUnavailable)
             m_writeStatus->clear();
         if (reason == Refresh::Offline) {
@@ -1357,9 +1757,13 @@ private:
             } else if (labels.isEmpty()) {
                 showStatus(m_systemStatus, text("No system trust anchors found."));
             } else {
-                for (const auto &label : labels)
-                    m_anchors->addItem(label.isEmpty() ? text("(Unnamed trust anchor)") : label);
+                for (const auto &label : labels) {
+                    auto *item = new QListWidgetItem(label.isEmpty() ? text("(Unnamed trust anchor)") : label);
+                    item->setIcon(QIcon::fromTheme(QStringLiteral("object-locked")));
+                    m_anchors->addItem(item);
+                }
                 m_systemStatus->clear();
+                applyFilter();
             }
             finishSnapshot();
         });
@@ -1380,16 +1784,20 @@ private:
                 m_candidates->setRowCount(candidates.size());
                 int row = 0;
                 for (const auto &candidate : candidates) {
-                    m_candidates->setItem(row, 0, new QTableWidgetItem(candidate.subject));
+                    auto *authority = new QTableWidgetItem(candidate.subject.isEmpty()
+                        ? text("(Unnamed authority)") : candidate.subject);
+                    authority->setIcon(QIcon::fromTheme(QStringLiteral("application-certificate")));
+                    m_candidates->setItem(row, 0, authority);
                     m_candidates->setItem(row, 1, new QTableWidgetItem(candidate.issuer));
                     m_candidates->setItem(row, 2, new QTableWidgetItem(
                         candidate.sourceAvailable ? text("Verified source available") : text("Verified source unavailable")));
                     m_candidates->setItem(row, 3, new QTableWidgetItem(
-                        candidate.managedAnchor ? text("Present") : text("Not present")));
+                        candidate.managedAnchor ? text("Via Niti\nSystem-wide") : text("Not added\nvia Niti")));
                     m_candidates->setItem(row, 4, new QTableWidgetItem(candidate.credentialId));
                     ++row;
                 }
                 m_managedStatus->clear();
+                applyFilter();
             }
             finishSnapshot();
         });
@@ -1401,22 +1809,54 @@ private:
             updateActions();
     }
 
+    const ManagedTrustCandidate *displayedCandidate() const
+    {
+        const auto selection = m_candidates->selectionModel()->selectedRows();
+        if (selection.size() != 1 || !m_anchors->selectedItems().isEmpty())
+            return nullptr;
+        const auto index = selection.first().row();
+        return index < m_rows.size() && !m_candidates->isRowHidden(index) ? &m_rows.at(index) : nullptr;
+    }
+
     const ManagedTrustCandidate *selectedCandidate() const
     {
         if (!m_snapshot || m_snapshot != m_client->snapshot() || m_pendingSnapshots || m_confirmation
             || m_writing || m_outcomeUnknown || m_writerUnavailable)
             return nullptr;
-        const auto selection = m_candidates->selectionModel()->selectedRows();
-        if (selection.size() != 1)
-            return nullptr;
-        return &m_rows.at(selection.first().row());
+        return displayedCandidate();
     }
 
     void updateActions()
     {
         m_refresh->setEnabled(m_client && !m_pendingSnapshots && !m_confirmation && !m_writing);
+        const auto *candidate = displayedCandidate();
+        m_summary->setVisible(candidate);
+        if (!candidate) {
+            m_issuer->clear();
+            m_source->clear();
+            m_id->clear();
+        }
+        if (candidate) {
+            m_title->setText(candidate->subject.isEmpty() ? text("(Unnamed authority)") : candidate->subject);
+            m_state->setText(candidate->managedAnchor
+                ? text("Last refresh: added to system trust through Niti.") : text("Last refresh: not added through Niti."));
+            m_issuer->setText(candidate->issuer.isEmpty() ? text("Unknown") : candidate->issuer);
+            m_source->setText(candidate->sourceAvailable
+                ? text("Verified source available") : text("Verified source unavailable"));
+            m_id->setText(candidate->credentialId);
+            m_id->setCursorPosition(0);
+        } else if (!m_anchors->selectedItems().isEmpty()) {
+            m_title->setText(m_anchors->selectedItems().first()->text());
+            m_state->setText(text("System trust anchor · Read only. Only the label is available."));
+        } else {
+            m_title->setText(m_noMatches ? text("No matching authorities.") : text("Select a certificate authority."));
+            m_state->clear();
+        }
         const auto *row = selectedCandidate();
-        m_add->setEnabled(row && row->sourceAvailable);
+        m_add->setVisible(candidate && !candidate->managedAnchor && candidate->sourceAvailable);
+        m_remove->setVisible(candidate && candidate->managedAnchor);
+        m_impact->setVisible(candidate && (candidate->managedAnchor || candidate->sourceAvailable));
+        m_add->setEnabled(row && !row->managedAnchor && row->sourceAvailable);
         m_remove->setEnabled(row && row->managedAnchor);
     }
 
@@ -1514,6 +1954,15 @@ private:
     }
 
     TrustClient *m_client = nullptr;
+    QLineEdit *m_search;
+    bool m_noMatches = false;
+    QLabel *m_title;
+    QLabel *m_state;
+    QWidget *m_summary;
+    QLabel *m_issuer;
+    QLabel *m_source;
+    QLineEdit *m_id;
+    QLabel *m_impact;
     QPushButton *m_refresh;
     QPushButton *m_add;
     QPushButton *m_remove;
@@ -1546,10 +1995,9 @@ public:
         auto *layout = new QVBoxLayout(container);
         layout->setContentsMargins(0, 0, 0, 0);
         auto *tabs = new QTabWidget(container);
-        tabs->addTab(new Panel(tabs), text("Personal Certificates"));
-        tabs->addTab(new MachinePanel(tabs), text("Machine Certificates"));
+        tabs->addTab(new Panel(tabs), text("Certificates"));
         auto *trust = new TrustPanel(tabs);
-        tabs->addTab(trust, text("System Trust"));
+        tabs->addTab(trust, text("Trust"));
         connect(tabs, &QTabWidget::currentChanged, trust, [tabs, trust](int) {
             if (tabs->currentWidget() == trust)
                 trust->activate();

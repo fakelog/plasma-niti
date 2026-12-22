@@ -20,6 +20,7 @@ import importlib
 import os
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 
 RSA_PASSWORD = "correct-horse-battery"
 EC_PASSWORD = "staple-ec-password"
@@ -176,6 +177,115 @@ def _export(directory, key, certificate, stem, password, output):
     _run(directory, ["openssl", "pkcs12", "-export", "-inkey", key, "-in", certificate,
                      "-name", stem, "-passout", "stdin", "-out", output],
          input_text=password + "\n")
+
+
+def _utc(value):
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _openssl_ca_time(value):
+    return _utc(value).strftime("%y%m%d%H%M%SZ")
+
+
+def _ca_config(ca_dir):
+    return f"""[ca]
+default_ca = CA_default
+
+[CA_default]
+dir = {ca_dir}
+database = $dir/index.txt
+new_certs_dir = $dir/newcerts
+certificate = $dir/ca.crt
+private_key = $dir/ca.key
+serial = $dir/serial
+crlnumber = $dir/crlnumber
+default_md = sha256
+default_days = 365
+default_crl_days = 30
+policy = policy_any
+unique_subject = no
+copy_extensions = copy
+
+[policy_any]
+countryName = optional
+stateOrProvinceName = optional
+organizationName = optional
+organizationalUnitName = optional
+commonName = supplied
+emailAddress = optional
+"""
+
+
+def ensure_test_ca(directory, issuer_subject=None):
+    """Create a private CA used only for fixture certificates in `directory`."""
+    ca_dir = os.path.join(directory, "ca")
+    os.makedirs(os.path.join(ca_dir, "newcerts"), exist_ok=True)
+    key = os.path.join(ca_dir, "ca.key")
+    certificate = os.path.join(ca_dir, "ca.crt")
+    subject = issuer_subject or "/CN=Sfera Fixture CA/O=Sfera Fixtures"
+    if not os.path.exists(key) or not os.path.exists(certificate):
+        _run(directory, ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                         "-sha256", "-days", "3650", "-subj", subject,
+                         "-keyout", key, "-out", certificate])
+    index = os.path.join(ca_dir, "index.txt")
+    if not os.path.exists(index):
+        with open(index, "w", encoding="utf-8"):
+            pass
+    for name, value in (("serial", "01\n"), ("crlnumber", "01\n")):
+        path = os.path.join(ca_dir, name)
+        if not os.path.exists(path):
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(value)
+    config = os.path.join(ca_dir, "ca.cnf")
+    with open(config, "w", encoding="utf-8") as handle:
+        handle.write(_ca_config(ca_dir))
+    return config
+
+
+def make_ca_signed_identity(directory, stem, key_type, subject, issuer_subject,
+                            not_before, not_after):
+    """Create one CA-signed fixture certificate with explicit validity bounds."""
+    config = ensure_test_ca(directory, issuer_subject)
+    key = os.path.join(directory, f"{stem}.key")
+    pending = os.path.join(directory, f"{stem}.csr")
+    certificate = os.path.join(directory, f"{stem}.crt")
+    algorithm = ["-newkey", "rsa:2048"] if key_type == "rsa" else \
+                ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256"]
+    _run(directory, ["openssl", "req", "-new", "-sha256", "-nodes", *algorithm,
+                     "-subj", subject, "-keyout", key, "-out", pending])
+    _run(directory, ["openssl", "ca", "-batch", "-notext", "-config", config,
+                     "-startdate", _openssl_ca_time(not_before),
+                     "-enddate", _openssl_ca_time(not_after),
+                     "-in", pending, "-out", certificate])
+    return {
+        "stem": stem,
+        "key": key,
+        "certificate": certificate,
+        "der": _der(certificate),
+    }
+
+
+def make_kcm_fixtures(directory, now=None):
+    """Prepare distinct personal, machine and expired identities.
+
+    They share one private test issuer and differ by subject and validity.
+    They are generated inside the caller's private workspace and are not
+    connected to any system trust store.
+    """
+    now = _utc(now or datetime.now(timezone.utc))
+    issuer = "/CN=Sfera KCM Test CA/O=Sfera Fixtures"
+    personal = make_ca_signed_identity(
+        directory, "personal", "rsa", "/CN=Sfera Personal Owner/O=Sfera Fixtures",
+        issuer, now - timedelta(days=1), now + timedelta(days=30))
+    machine = make_ca_signed_identity(
+        directory, "machine", "ec", "/CN=Sfera Machine Owner/O=Sfera Fixtures",
+        issuer, now - timedelta(days=1), now + timedelta(days=60))
+    expired = make_ca_signed_identity(
+        directory, "expired", "rsa", "/CN=Sfera Expired Owner/O=Sfera Fixtures",
+        issuer, now - timedelta(days=60), now - timedelta(days=1))
+    return {"personal": personal, "machine": machine, "expired": expired}
 
 
 def make_wrong_password_container(identity, directory):

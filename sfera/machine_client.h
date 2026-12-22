@@ -63,6 +63,29 @@ public:
             send(owner);
     }
 
+    void get(const QString &owner, const QString &id, std::function<void(Error, QByteArray)> done)
+    {
+        if (!SferaUi::isUniqueOwner(owner) || !SferaUi::isCanonicalId(id)) {
+            QMetaObject::invokeMethod(this, [done = std::move(done)] { done(Error::InvalidInput, {}); },
+                                      Qt::QueuedConnection);
+            return;
+        }
+        watch(request(owner, QStringLiteral("GetCertificate"), {id}), false,
+              [done = std::move(done)](Error error, const QDBusMessage &reply) {
+                  if (error != Error::None) {
+                      done(error, {});
+                      return;
+                  }
+                  const auto args = reply.arguments();
+                  if (reply.signature() != QLatin1String("ay") || args.size() != 1
+                      || args.first().metaType() != QMetaType::fromType<QByteArray>()) {
+                      done(Error::Unavailable, {});
+                      return;
+                  }
+                  done(Error::None, args.first().toByteArray());
+              });
+    }
+
     void importCertificate(const QDBusUnixFileDescriptor &fd, std::function<void(Error, QString)> done,
                            std::function<void()> dispatched = {})
     {
