@@ -22,6 +22,15 @@ PlasmoidItem {
 
     NitiClient {
         id: client
+        onBannerChanged: {
+            // The adapter emits a synchronous start banner, then the result or an invalidation.
+            if (root.wifiConnectPending) {
+                root.wifiConnectPending = false
+                root.wifiConnectFinished(client.bannerIsError, client.bannerMessage)
+            } else if (root.startingWifi) {
+                root.wifiConnectPending = true
+            }
+        }
         onVpnSaveFinished: (ok, id) => {
             if (!ok) root.editorError = i18n("Could not save the VPN profile.")
             root.vpnSaveFinished(ok)
@@ -33,6 +42,9 @@ PlasmoidItem {
         snapshot: root.backendData
     }
     signal vpnSaveFinished(bool ok)
+    signal wifiConnectFinished(bool failed, string message)
+    property bool startingWifi: false
+    property bool wifiConnectPending: false
     property bool clientStarted: false
     property string editorError: ""
     readonly property var backendData: client.backendData
@@ -101,8 +113,15 @@ PlasmoidItem {
 
     function clearBanner() { client.clearBanner() }
     function refreshStatus() { client.refreshStatus() }
-    function scanWifi() { client.scanWifi() }
-    function connectWifi(ssid, password, iface) { client.connectWifi(ssid, password, iface) }
+    function scanWifi() {
+        if (!wifiConnectPending) client.scanWifi()
+    }
+    function connectWifi(ssid, password, iface) {
+        if (wifiConnectPending || isScanningWifi) return
+        startingWifi = true
+        client.connectWifi(ssid, password, iface)
+        startingWifi = false
+    }
     function disconnectWifi(iface) { client.disconnectWifi(iface) }
     function executeLinkAction(action, linkName, binding) { client.executeLinkAction(action, linkName, binding || "") }
     function setRadio(on) { client.setRadio(on) }
@@ -141,7 +160,7 @@ PlasmoidItem {
         }
     }
     onExpandedWifiInterfaceChanged: {
-        if (expandedWifiInterface) client.scanWifi()
+        if (expandedWifiInterface) scanWifi()
     }
     Component.onCompleted: {
         client.start()

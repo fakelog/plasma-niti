@@ -22,6 +22,22 @@ Item {
     readonly property var backendData: (plasmoidItem && plasmoidItem.backendData) ? plasmoidItem.backendData : ({})
     readonly property var wifi: network.wifi
     readonly property var wifiRows: network.availableWifiRows.concat(network.disconnectedWifiRows)
+    readonly property bool wifiPending: Boolean(plasmoidItem?.wifiConnectPending)
+    property bool showDetails: false
+
+    function showOverview() {
+        showDetails = false
+        quickConnections.reset()
+    }
+
+    onVisibleChanged: {
+        if (!visible && modelReady) showOverview()
+    }
+
+    Keys.onEscapePressed: event => {
+        if (showDetails || quickConnections.choosing) showOverview()
+        else event.accepted = false
+    }
 
     readonly property var vpnProfiles: (plasmoidItem && plasmoidItem.vpnProfiles) ? plasmoidItem.vpnProfiles : []
     readonly property var vpnActions: plasmoidItem?.vpnActions
@@ -278,6 +294,9 @@ Item {
 
     Connections {
         target: root.plasmoidItem || null
+        function onExpandedChanged() {
+            if (!root.plasmoidItem.expanded) root.showOverview()
+        }
         function onVpnDiagnosticsEntriesChanged() {
             root.updateConnectionsModel()
         }
@@ -302,11 +321,49 @@ Item {
 
     ColumnLayout {
         anchors.fill: parent
+        anchors.margins: Kirigami.Units.largeSpacing
         spacing: Kirigami.Units.smallSpacing
 
-        // 1. TOP TOOLBAR (Wi-Fi switch, search field, scan button, flush DNS, configure)
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.bottomMargin: Kirigami.Units.smallSpacing
+            PlasmaComponents3.ToolButton {
+                visible: root.showDetails
+                icon.name: "go-previous"
+                text: i18n("Back to connections")
+                display: PlasmaComponents3.AbstractButton.IconOnly
+                onClicked: root.showOverview()
+            }
+            Kirigami.Heading {
+                Layout.fillWidth: true
+                level: 2
+                text: root.showDetails ? i18n("All connections") : i18n("Network")
+                elide: Text.ElideRight
+            }
+            PlasmaComponents3.ToolButton {
+                visible: !root.showDetails
+                text: i18n("All connections and tools")
+                enabled: !root.wifiPending
+                icon.name: "overflow-menu"
+                display: PlasmaComponents3.AbstractButton.IconOnly
+                PlasmaComponents3.ToolTip { text: i18n("All connections and tools") }
+                onClicked: {
+                    quickConnections.reset()
+                    root.showDetails = true
+                }
+            }
+            PlasmaComponents3.ToolButton {
+                visible: !root.showDetails
+                text: i18n("Settings")
+                icon.name: "configure"
+                onClicked: root.plasmoidItem.openSettings()
+            }
+        }
+
         Toolbar {
             id: toolbar
+            visible: root.showDetails
+            enabled: !root.wifiPending
             Layout.fillWidth: true
             Layout.leftMargin: Kirigami.Units.smallSpacing
             Layout.rightMargin: Kirigami.Units.smallSpacing
@@ -349,7 +406,7 @@ Item {
         Kirigami.InlineMessage {
             Layout.fillWidth: true
             Layout.margins: Kirigami.Units.smallSpacing
-            visible: (root.plasmoidItem && root.plasmoidItem.actionMessage.length > 0) || false
+            visible: text.length > 0 && !root.wifiPending && !quickConnections.showingError
             text: root.plasmoidItem ? root.plasmoidItem.actionMessage : ""
             type: (root.plasmoidItem && root.plasmoidItem.actionIsError) ? Kirigami.MessageType.Error : Kirigami.MessageType.Positive
             actions: Kirigami.Action {
@@ -386,8 +443,18 @@ Item {
             showCloseButton: false
         }
 
-        // 2. MAIN UNIFIED CONNECTION LIST (matches official plasma-nm)
+        QuickConnections {
+            id: quickConnections
+            visible: !root.showDetails
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            presentation: network
+            jobs: profileJob
+            popup: root
+        }
+
         PlasmaComponents3.ScrollView {
+            visible: root.showDetails
             Layout.fillWidth: true
             Layout.fillHeight: true
             PlasmaComponents3.ScrollBar.horizontal.policy: PlasmaComponents3.ScrollBar.AlwaysOff
@@ -409,6 +476,7 @@ Item {
 
                 delegate: ConnectionItem {
                     width: listView.width
+                    enabled: !root.wifiPending
                     fullRepresentation: root
                     itemKey: model.key
                     itemData: ({
@@ -442,6 +510,10 @@ Item {
                         vpnDiagnosticsStatus: model.vpnDiagnosticsStatus
                     })
 
+                    onPasswordRequested: {
+                        quickConnections.askForPassword(model.key)
+                        root.showDetails = false
+                    }
                     onConnectRequested: (type, name, password) => {
                         if (!root.plasmoidItem) {
                             return;
@@ -449,7 +521,8 @@ Item {
                         if (type === "vpn") {
                             root.plasmoidItem.connectVpn(name);
                         } else if (type === "wifi") {
-                            root.plasmoidItem.connectWifi(name, password, model.iface || "");
+                            quickConnections.choose(model.key)
+                            root.showDetails = false
                         } else {
                             root.plasmoidItem.executeLinkAction("connect", name, root.linkBinding(name));
                         }
@@ -517,6 +590,11 @@ Item {
 
     PlasmaComponents3.Dialog {
         id: vpnEditor
+
+        onClosed: {
+            fieldEapSecret = ""
+            eapSecretField.text = ""
+        }
 
         property string editingId: ""
         property bool fieldEnabled: true

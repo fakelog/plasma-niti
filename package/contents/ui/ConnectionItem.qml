@@ -15,6 +15,7 @@ PlasmaExtras.ExpandableListItem {
     property string itemKey: ""
 
     signal connectRequested(string type, string name, string password)
+    signal passwordRequested()
     signal disconnectRequested(string type, string name)
     signal actionRequested(string action, string name)
     signal configureRequested()
@@ -121,7 +122,8 @@ PlasmaExtras.ExpandableListItem {
         icon.name: root.isConnected ? "network-disconnect-symbolic" : "network-connect-symbolic"
         text: root.isConnected ? i18n("Disconnect") : i18n("Connect")
         enabled: root.isVpn ? Boolean(root.itemData.vpnId && root.itemData.vpnCanToggle)
-            : !root.isWifi || root.isConnected || Boolean(root.itemData.scanSsid)
+            : !root.isWifi || root.isConnected || (Boolean(root.itemData.scanSsid)
+                && !root.fullRepresentation?.plasmoidItem?.isScanningWifi)
         onTriggered: {
             if (root.isVpn) {
                 if (!root.itemData.vpnId) {
@@ -138,7 +140,7 @@ PlasmaExtras.ExpandableListItem {
                 root.disconnectRequested(root.itemData.type, root.itemData.name);
             } else if (root.isWifi) {
                 if (root.isSecured && !root.itemData.known) {
-                    root.expand();
+                    root.passwordRequested();
                 } else {
                     root.connectRequested("wifi", root.itemData.scanSsid, "");
                 }
@@ -158,41 +160,11 @@ PlasmaExtras.ExpandableListItem {
                 id: clipboard
             }
 
-            // If it's a Wi-Fi network not yet connected: show inline password prompt
-            RowLayout {
-                visible: root.isWifi && !root.isConnected && Boolean(root.itemData.scanSsid)
-                Layout.fillWidth: true
-                spacing: Kirigami.Units.smallSpacing
-
-                PlasmaComponents3.TextField {
-                    id: pwdInput
-                    Layout.fillWidth: true
-                    placeholderText: i18n("Password…")
-                    echoMode: showPwdBtn.checked ? TextInput.Normal : TextInput.Password
-                    onAccepted: {
-                        if (text.length > 0 || !root.isSecured) {
-                            root.connectRequested("wifi", root.itemData.scanSsid, text);
-                            root.collapse();
-                        }
-                    }
-                }
-
-                PlasmaComponents3.ToolButton {
-                    id: showPwdBtn
-                    checkable: true
-                    icon.name: checked ? "visibility" : "hint"
-                    PlasmaComponents3.ToolTip { text: i18n("Show password") }
-                }
-
-                PlasmaComponents3.Button {
-                    text: i18n("Connect")
-                    icon.name: "network-connect-symbolic"
-                    enabled: pwdInput.text.length >= 8 || !root.isSecured
-                    onClicked: {
-                        root.connectRequested("wifi", root.itemData.scanSsid, pwdInput.text);
-                        root.collapse();
-                    }
-                }
+            PlasmaComponents3.Button {
+                visible: root.isWifi && !root.isConnected && Boolean(root.itemData.scanSsid) && root.isSecured
+                text: root.itemData.known ? i18n("Enter a new password…") : i18n("Enter password…")
+                icon.name: "dialog-password"
+                onClicked: root.passwordRequested()
             }
 
             // If it's a connected (Wired or Wi-Fi): show clean network parameters
