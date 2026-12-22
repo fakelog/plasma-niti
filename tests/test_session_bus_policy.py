@@ -19,7 +19,7 @@ METHODS = {
     "TrustLauncher1": {"TrustLauncher1": ("Ready", "Launch")},
     "UserSecret1": {
         "UserSecret1": ("Open",),
-        "UserWifi1": ("Prepare", "AwaitInput", "Run", "Save", "Cancel", "RevokeInput"),
+        "UserWifi1": ("Prepare", "AwaitInput", "Run", "Save", "Discard", "Cancel", "RevokeInput"),
     },
 }
 
@@ -38,9 +38,12 @@ def echo(env, name):
 def config(root, services, authorized):
     tree = ET.fromstring(f"""<busconfig>
       <type>session</type>
+      <listen>unix:path={root}/bus</listen>
       <policy context="default">
         <allow user="*"/>
         <allow receive_sender="*"/>
+        <allow send_requested_reply="true" send_type="method_return"/>
+        <allow send_requested_reply="true" send_type="error"/>
         <deny own="*"/>
         <allow own="{OTHER}"/>
         <deny send_type="method_call"/>
@@ -74,16 +77,23 @@ class SessionBusPolicy(unittest.TestCase):
                                       args=(iter(lambda: journal.recv(65536), b""),))
             reader.start()
             try:
-                for services in (("TrustLauncher1",), ("UserSecret1",), tuple(METHODS)):
-                    for authorized in (False, True):
-                        with self.subTest(services=services, authorized=authorized):
-                            self.check_bus(services, authorized)
+                self.check_policies(broker=True)
             finally:
                 journal.sendto(b"", address)
                 reader.join()
             self.assertNotIn(b"Unknown attribute", b"".join(messages))
 
-    def check_bus(self, services, authorized):
+    def test_daemon_scopes_session_methods(self):
+        self.assertNotEqual(os.getuid(), 0)
+        self.check_policies(broker=False)
+
+    def check_policies(self, broker):
+        for services in (("TrustLauncher1",), ("UserSecret1",), tuple(METHODS)):
+            for authorized in (False, True):
+                with self.subTest(services=services, authorized=authorized):
+                    self.check_bus(services, authorized, broker)
+
+    def check_bus(self, services, authorized, broker):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             config(root, services, authorized)
@@ -97,11 +107,14 @@ class SessionBusPolicy(unittest.TestCase):
                 "-E", "XDG_RUNTIME_DIR", "dbus-broker-launch", "--scope", "user",
                 "--config-file", str(root / "bus.conf"),
             ]
+            if not broker:
+                command = ["dbus-daemon", "--nofork", "--print-address=2",
+                           f"--config-file={root}/bus.conf"]
             with subprocess.Popen(command, env=env, stderr=subprocess.PIPE) as launcher:
                 try:
                     self.assertTrue(select.select([launcher.stderr], [], [], 10)[0])
                     first = launcher.stderr.readline()
-                    self.assertIn(b"Listening on", first, first)
+                    self.assertIn(b"Listening on" if broker else address.encode(), first, first)
                     with ExitStack() as peers:
                         client = peers.enter_context(closing(dbus.bus.BusConnection(address)))
                         owners = {}

@@ -4,6 +4,7 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -137,21 +138,29 @@ class ProductionWifi(unittest.TestCase):
                 "root:x:0:0::/tmp:/bin/false\nniti:x:1:1::/tmp:/bin/false\n"
                 "session:x:2:2::/tmp:/bin/false\n")
             Path(root, "group").write_text("root:x:0:\nniti:x:1:\nsession:x:2:\n")
+            client = Path(__file__).resolve()
+            tests = client.parent
+            for script in (tests / "runner.py", tests / "fixture.py",
+                           tests.parents[3] / "sfera/tests/e2e/harness/secret_service_double.py"):
+                dest = Path(root, script.relative_to(tests.parents[3]))
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(script, dest)
             for name in ("niti-daemon", "niti-user-session", "client.py"):
                 Path(root, name).touch()
             subprocess.run([
                 "unshare", "--user", "--map-auto", "--map-root-user", "--mount",
                 "--propagation", "private", "--fork", "sh", "-ec", """
-                mount --bind "$PWD" /tmp
+                mount --bind "$1/niti-daemon" niti-daemon
+                mount --bind "$1/niti-user-session" niti-user-session
+                mount --bind "$2" client.py
+                mount --rbind "$PWD" /tmp
                 cd /tmp
                 chmod 755 .
                 mount --bind passwd /etc/passwd
                 mount --bind group /etc/group
-                mount --bind "$1/niti-daemon" niti-daemon
-                mount --bind "$1/niti-user-session" niti-user-session
-                mount --bind "$2" client.py
-                exec python3 -B "$2" --isolated
-                """, "wifi-private", binaries, Path(__file__).resolve()],
+                export PYTHONPATH=/tmp/crates/niti-daemon/tests/med130
+                exec python3 -B /tmp/client.py --isolated
+                """, "wifi-private", binaries, client],
                 cwd=root, env={"PATH": os.defpath}, check=True)
 
 

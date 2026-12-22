@@ -19,7 +19,11 @@ use niti_daemon::{
     agent::SystemAgentProxy,
     authorization::Authorizer,
     other::secrets::{Broker, Channel, Operations, Request},
-    wifi::{nm::NetworkManager, SessionBrokers, WifiConfig},
+    wifi::{
+        nm::NetworkManager,
+        provider::{DisconnectFailure, LinkState, NetworkProvider, WifiTarget},
+        SessionBrokers, WifiConfig,
+    },
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -67,6 +71,70 @@ impl Broker for MachineProbe {
 
     fn revoke(&self, _: &Request) {
         self.calls.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct LoseOwnershipAfterCommit(NetworkManager);
+
+#[async_trait]
+impl NetworkProvider for LoseOwnershipAfterCommit {
+    async fn psk_profile(&self, link: &str, ssid: &str) -> Result<WifiTarget, ApiError> {
+        self.0.psk_profile(link, ssid).await
+    }
+
+    async fn confirm_active(
+        &self,
+        target: &WifiTarget,
+        receipt: &OwnedObjectPath,
+    ) -> Result<bool, ApiError> {
+        let active = self.0.confirm_active(target, receipt).await?;
+        if active && target.interface == "wlan0" {
+            let db = rusqlite::Connection::open_with_flags(
+                "state.sqlite3",
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            target.ownership.watch(futures::stream::poll_fn(move |_| {
+                let committed: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM connection_states c
+                     JOIN operations o ON o.id = c.operation_id
+                     WHERE c.link_name = 'wlan0' AND c.operation_id = 'connect'
+                     AND c.state = 'Connected' AND o.status = 'completed')",
+                    [],
+                    |row| row.get(0),
+                ).unwrap();
+                if committed {
+                    std::task::Poll::Ready(Some(()))
+                } else {
+                    std::task::Poll::Pending
+                }
+            }).boxed());
+        }
+        Ok(active)
+    }
+
+    async fn confirm_cleanup(&self, target: &WifiTarget, receipt: &OwnedObjectPath) -> Result<(), ApiError> {
+        self.0.confirm_cleanup(target, receipt).await
+    }
+
+    async fn settled_cleanup(&self, target: &WifiTarget, receipt: Option<&OwnedObjectPath>) -> Result<(), ApiError> {
+        self.0.settled_cleanup(target, receipt).await
+    }
+
+    async fn confirm_disconnected(&self, target: &WifiTarget, receipt: &OwnedObjectPath) -> Result<bool, ApiError> {
+        self.0.confirm_disconnected(target, receipt).await
+    }
+
+    async fn disconnect(&self, target: &WifiTarget, receipt: &OwnedObjectPath) -> Result<(), DisconnectFailure> {
+        self.0.disconnect(target, receipt).await
+    }
+
+    async fn link_state(&self, link: &str, ssid: &str) -> Result<(WifiTarget, LinkState), ApiError> {
+        self.0.link_state(link, ssid).await
+    }
+
+    async fn recovery_changes(&self) -> Result<futures::stream::BoxStream<'static, ()>, ApiError> {
+        self.0.recovery_changes().await
     }
 }
 
@@ -265,7 +333,13 @@ impl Rig {
             Some(WifiConfig {
                 sessions,
                 daemon_uid: uid,
-                provider: Arc::new(NetworkManager::new(daemon.clone())),
+                provider: if env::var("NITI_PRIVATE_WIFI_CASE").as_deref()
+                    == Ok("ownership_lost_after_commit_discards_without_save")
+                {
+                    Arc::new(LoseOwnershipAfterCommit(NetworkManager::new(daemon.clone())))
+                } else {
+                    Arc::new(NetworkManager::new(daemon.clone()))
+                },
             }),
         )
         .await

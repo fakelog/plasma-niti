@@ -9,6 +9,7 @@ import selectors
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 
 
 root = Path.cwd()
@@ -286,7 +287,7 @@ def _safe_path_address(path):
     return "unix:path=" + str(path)
 
 
-def start_fixture(stack, *options):
+def start_fixture(stack, *options, user_policy=False):
     os.environ["PATH"] = os.defpath
     path_keys = ("HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
                  "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "TMPDIR", "NITI_STATE_DIR")
@@ -302,6 +303,14 @@ def start_fixture(stack, *options):
             '<allow send_destination="*"/><allow receive_sender="*"/>'
             '<allow eavesdrop="true"/></policy></busconfig>'
         )
+        if kind == "system" and user_policy:
+            bus = ET.parse(config)
+            policy = ET.parse(tests.parents[3] / "dbus/org.niti.UserSecret1.conf")
+            for rule in policy.getroot():
+                if rule.get("user") == "niti":
+                    rule.set("user", str(os.getuid()))
+                bus.getroot().append(rule)
+            bus.write(config, encoding="utf-8")
         start(stack, ["dbus-daemon", "--nofork", "--print-address", f"--config-file={config}"],
               address.encode())
     os.environ["NITI_STATE_DIR"] = str(root)
@@ -310,7 +319,7 @@ def start_fixture(stack, *options):
 
 
 def run(stack):
-    start_fixture(stack)
+    start_fixture(stack, user_policy=True)
     os.environ["NITI_PRIVATE_WIFI_CASE"] = sys.argv[2]
     run_components()
     if sys.argv[2] == "restart_cannot_fabricate_disconnected_while_cleanup_is_pending":

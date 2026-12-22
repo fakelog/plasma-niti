@@ -907,13 +907,16 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
         let calls: String = storage.call("Calls", &()).await.unwrap();
         assert!(!calls.contains("open_session") && !calls.contains("create_item"));
         if id == "discard" {
-            assert!(foreign.call::<_, _, ()>("Discard", &save).await.is_err());
-            assert!(control
-                .call::<_, _, ()>("Discard", &(slot, id, &profile))
-                .await
-                .is_err());
+            let denied = |result: zbus::Result<()>| {
+                assert!(matches!(result, Err(zbus::Error::MethodError(name, _, _))
+                    if name.as_str() == "org.niti.UserWifi1.Error.Denied"));
+            };
+            denied(foreign.call("Discard", &save).await);
+            denied(control.call("Discard", &(slot ^ 1, id, &active)).await);
+            denied(control.call("Discard", &(slot, "different", &active)).await);
+            denied(control.call("Discard", &(slot, id, &profile)).await);
             control.call::<_, _, ()>("Discard", &save).await.unwrap();
-            assert!(control.call::<_, _, ()>("Discard", &save).await.is_err());
+            denied(control.call("Discard", &save).await);
             assert!(control.call::<_, _, ()>("Save", &save).await.is_err());
             assert!(control.call::<_, _, ()>("Cancel", &request).await.is_err());
             assert_eq!(*device.active.lock().unwrap(), Some("/a10"));

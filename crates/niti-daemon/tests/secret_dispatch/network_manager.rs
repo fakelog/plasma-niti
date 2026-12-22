@@ -6,6 +6,39 @@ use std::io::Write;
 mod fixture;
 use fixture::*;
 
+struct UpdatingProfile(std::sync::atomic::AtomicBool);
+
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Settings.Connection")]
+impl UpdatingProfile {
+    async fn get_settings(
+        &self,
+        #[zbus(signal_emitter)] emitter: zbus::object_server::SignalEmitter<'_>,
+    ) -> fixture::Reply {
+        if self.0.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            Saved::updated(&emitter).await.unwrap();
+        }
+        Saved.get_settings()
+    }
+}
+
+#[tokio::test]
+async fn update_during_settings_read_rejects_only_the_inflight_binding() {
+    let bus = PrivateBus::start();
+    let broker = client(&bus).await;
+    let provider = client(&bus).await;
+    let uid = rustix::process::getuid().as_raw();
+    let server = provider.object_server();
+    server.at("/org/freedesktop/NetworkManager/Settings", Manager).await.unwrap();
+    server.at(PATH, UpdatingProfile(true.into())).await.unwrap();
+    provider.request_name(NAME).await.unwrap();
+
+    assert!(matches!(
+        Profile::bind(&broker, uid, UUID, "Lab").await,
+        Err(Failure::AuthRequired)
+    ));
+    Profile::bind(&broker, uid, UUID, "Lab").await.unwrap();
+}
+
 #[tokio::test]
 async fn wifi_secret_is_bound_to_the_selected_profile_and_provider_epoch() {
     let bus = PrivateBus::start();
@@ -21,9 +54,12 @@ async fn wifi_secret_is_bound_to_the_selected_profile_and_provider_epoch() {
         assert!(matches!(Profile::bind(&broker, expected_uid, uuid, ssid).await, Err(Failure::AuthRequired)));
     }
     let grant = Authorization::granted();
-    for case in ["foreign", "path", "system", "not-saved", "both", "security", "updated", "removed", "restart", "success"] {
-        // Each case needs a fresh signal stream: restart emits both loss and acquisition.
-        let broker = client(&bus).await;
+    let restart_broker = client(&bus).await;
+    for case in ["foreign", "path", "system", "not-saved", "both", "security", "updated", "removed", "restart", "recovered", "success"] {
+        let broker = match case {
+            "restart" | "recovered" => restart_broker.clone(),
+            _ => client(&bus).await,
+        };
         let bound = Profile::bind(&broker, uid, UUID, "Lab").await
             .unwrap_or_else(|error| panic!("{case}: binding failed: {error:?}"));
         let (fd, _lease, channel) = UserChannel::open(
@@ -62,12 +98,13 @@ async fn wifi_secret_is_bound_to_the_selected_profile_and_provider_epoch() {
         let mut writer = std::fs::File::from(fd);
         writer.write_all(b"fixture").unwrap();
         // Revocation must close the reader even while the writer withholds EOF.
-        if case == "success" {
+        let expected_delivery = matches!(case, "recovered" | "success");
+        if expected_delivery {
             drop(writer);
         }
         let mut delivered = false;
         let result = channel.receive(|_| { delivered = true; Ok(()) }).await;
-        assert_eq!(delivered, case == "success", "{case}");
+        assert_eq!(delivered, expected_delivery, "{case}");
         assert_eq!(result, if delivered { Ok(()) } else { Err(Failure::AuthRequired) });
     }
 }

@@ -754,6 +754,31 @@ macro_rules! replaced_epoch {
 replaced_epoch!(nm_restart_with_same_paths_never_detaches_new_owner, "restart");
 replaced_epoch!(device_path_reuse_never_detaches_replacement, "device-reused");
 
+scenario!(ownership_lost_after_commit_discards_without_save, rig, {
+    rig.submit().await;
+    rig.wait("Discard:ok").await;
+    rig.state("wlan0", "Connected").await;
+    let result = rig.snapshot().await;
+    result.lifecycle(6, None);
+    result.no_write();
+    result.no_disconnect();
+    result.ordered(&["Connected", "Discard", "Discard:ok"]);
+    assert_eq!(result.current, ACTIVE);
+    assert_eq!(result.count("Discard"), 1);
+    assert_eq!(result.count("Save"), 0);
+    assert_eq!(result.count("Cancel"), 0);
+    assert_eq!(result.count(&format!("deactivate:{ACTIVE}")), 0);
+    rejected(rig.save(false, result.slot, "connect", ACTIVE).await, DENIED, None);
+    rig.connected("wlan1", "next", 1).await;
+    rig.wait_n("Connected", 2).await;
+    rig.state("wlan0", "Connected").await;
+    let next = rig.snapshot().await;
+    assert_eq!(next.count("write"), 1);
+    assert_eq!(next.count("persisted"), 1);
+    assert_eq!(next.count(&format!("deactivate:{ACTIVE}")), 0);
+    next.no_disconnect();
+});
+
 scenario!(storage_failure_consumes_stage_without_rollback_or_restore, rig, {
     rig.mode("store-failure").await;
     rig.submit().await;
