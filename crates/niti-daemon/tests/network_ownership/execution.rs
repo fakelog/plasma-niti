@@ -992,9 +992,19 @@ async fn unrelated_property_during_transfer_does_not_block_handoff() {
 
 #[tokio::test]
 async fn lost_finish_reply_after_commit_recovers_same_decision_without_restaging_or_duplicate_event() {
+    check_transfer_recovery(true).await;
+}
+
+#[tokio::test]
+async fn lost_stage_and_rollback_replies_restore_source_without_restaging() {
+    check_transfer_recovery(false).await;
+}
+
+async fn check_transfer_recovery(expect_commit: bool) {
     struct Agent {
         nm: Arc<NmFixture>,
         netd: Arc<NetdFixture>,
+        lose_stage_reply: bool,
         stages: Mutex<Vec<(u64, String)>>,
         finishes: Mutex<Vec<(u64, String, bool)>>,
     }
@@ -1016,6 +1026,9 @@ async fn lost_finish_reply_after_commit_recovers_same_decision_without_restaging
             assert_eq!(target.backend, Networkd);
             self.stages.lock().unwrap().push((serial, token.to_owned()));
             self.nm.replace(NM_DEVICE, "eth0", 1, false);
+            if self.lose_stage_reply {
+                return Err(ApiError::ServiceUnavailable);
+            }
             self.netd.replace(11, "eth0", OTHER_LINK, "configured");
             Ok(())
         }
@@ -1033,6 +1046,9 @@ async fn lost_finish_reply_after_commit_recovers_same_decision_without_restaging
             }
             assert_eq!(finishes.len(), 2);
             assert_eq!(finishes[0], finishes[1]);
+            if !committed {
+                self.nm.replace(NM_DEVICE, "eth0", 1, true);
+            }
             Ok(())
         }
 
@@ -1053,6 +1069,7 @@ async fn lost_finish_reply_after_commit_recovers_same_decision_without_restaging
     let agent = Arc::new(Agent {
         nm: f.nm.clone(),
         netd: f.netd.clone(),
+        lose_stage_reply: !expect_commit,
         stages: Mutex::new(Vec::new()),
         finishes: Mutex::new(Vec::new()),
     });
@@ -1065,7 +1082,7 @@ async fn lost_finish_reply_after_commit_recovers_same_decision_without_restaging
     let expected = f.ownership.current("eth0").await.unwrap();
     stage(&f, Networkd);
 
-    let row = f
+    let result = f
         .ownership
         .transfer_via_agent(
             "eth0",
@@ -1075,12 +1092,19 @@ async fn lost_finish_reply_after_commit_recovers_same_decision_without_restaging
             Authorized,
             client.clone(),
         )
-        .await
-        .unwrap();
-    assert_eq!(row.verified_backend, Some(Networkd));
-    assert_eq!(row.configured_backend, Some(Networkd));
+        .await;
     expect_owner(&mut events, "eth0", None).await;
-    expect_owner(&mut events, "eth0", Some("networkd")).await;
+    let committed_row = if expect_commit {
+        let row = result.unwrap();
+        assert_eq!(row.verified_backend, Some(Networkd));
+        assert_eq!(row.configured_backend, Some(Networkd));
+        expect_owner(&mut events, "eth0", Some("networkd")).await;
+        Some(row)
+    } else {
+        assert!(matches!(result, Err(ApiError::Failed)));
+        assert!(!public_owners(&proxy).await.contains_key("eth0"));
+        None
+    };
 
     let (serial, token, interface, committed) = f
         .api
@@ -1088,16 +1112,16 @@ async fn lost_finish_reply_after_commit_recovers_same_decision_without_restaging
         .pending_ethernet_transfer()
         .await
         .unwrap()
-        .expect("lost finish reply must keep the committed decision pending");
+        .expect("lost finish reply must keep the decision pending");
     assert_eq!(interface, "eth0");
-    assert!(committed);
+    assert_eq!(committed, expect_commit);
     assert_eq!(
         agent.stages.lock().unwrap().as_slice(),
         &[(serial, token.clone())]
     );
     assert_eq!(
         agent.finishes.lock().unwrap().as_slice(),
-        &[(serial, token.clone(), true)]
+        &[(serial, token.clone(), expect_commit)]
     );
 
     timeout(WAIT, f.ownership.transfer_recovery_requested())
@@ -1111,10 +1135,21 @@ async fn lost_finish_reply_after_commit_recovers_same_decision_without_restaging
     );
     assert_eq!(
         agent.finishes.lock().unwrap().as_slice(),
-        &[(serial, token.clone(), true), (serial, token, true)]
+        &[
+            (serial, token.clone(), expect_commit),
+            (serial, token, expect_commit)
+        ]
     );
-    assert_eq!(f.row("eth0").await, row);
-    assert_eq!(public_owners(&proxy).await["eth0"], "networkd");
+    if let Some(row) = committed_row {
+        assert_eq!(f.row("eth0").await, row);
+        assert_eq!(public_owners(&proxy).await["eth0"], "networkd");
+    } else {
+        expect_owner(&mut events, "eth0", Some("networkmanager")).await;
+        let restored = f.row("eth0").await;
+        assert_eq!(restored.verified_backend, Some(NetworkManager));
+        assert_eq!(restored.configured_backend, Some(NetworkManager));
+        assert_eq!(public_owners(&proxy).await["eth0"], "networkmanager");
+    }
     assert!(
         timeout(Duration::from_millis(200), events.next())
             .await

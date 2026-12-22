@@ -822,6 +822,40 @@ async fn event_journal_failure_rolls_back_policy_and_receipt_atomically() {
 }
 
 #[tokio::test]
+async fn migration_eight_preserves_v6_policy_without_inventing_vpn_intents() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_str().unwrap().to_owned();
+    {
+        let mut conn = Connection::open(dir.path().join(DEFAULT_DB_NAME)).unwrap();
+        let tx = conn.transaction().unwrap();
+        StateManager::migration_001_initial(&tx).unwrap();
+        StateManager::migration_002_wifi(&tx).unwrap();
+        StateManager::migration_003_vpn_domain_claims(&tx).unwrap();
+        StateManager::migration_004_network_ownership(&tx).unwrap();
+        StateManager::migration_005_ethernet_transfer_decisions(&tx).unwrap();
+        StateManager::migration_006_ethernet_policies(&tx).unwrap();
+        tx.execute_batch(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (6, datetime('now'));
+             INSERT INTO ethernet_policies (interface, backend) VALUES ('eth0', 'networkd');",
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    let manager = StateManager::new(Some(path)).await.unwrap();
+    let conn = manager.conn.lock().await;
+    let state: (i32, String, i64) = conn
+        .query_row(
+            "SELECT (SELECT MAX(version) FROM schema_migrations), backend,
+                    (SELECT COUNT(*) FROM vpn_domain_intents)
+             FROM ethernet_policies WHERE interface = 'eth0'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(state, (8, "networkd".to_owned(), 0));
+}
+
+#[tokio::test]
 async fn migration_six_preserves_v5_state_and_creates_interface_keyed_policy_table() {
     let dir = tempdir().unwrap();
     let path = dir.path().to_str().unwrap().to_owned();
@@ -869,7 +903,7 @@ async fn migration_six_preserves_v5_state_and_creates_interface_keyed_policy_tab
             })
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(version, 6);
+        assert_eq!(version, 8);
         let table: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'ethernet_policies'",

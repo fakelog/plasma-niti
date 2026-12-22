@@ -692,25 +692,42 @@ async fn public_ownership_tracks_commits_without_synthesizing_links() {
     expect_owner(&mut events, "eth0", Some("networkmanager")).await;
 }
 
+async fn restart_owners(fixture: &Fixture, phase: &str) -> HashMap<String, String> {
+    use futures::FutureExt;
+
+    let proxy = fixture.public_api().await;
+    let rule = MatchRule::builder()
+        .msg_type(Type::MethodCall)
+        .member("GetCapabilities")
+        .build()
+        .unwrap();
+    let mut calls = MessageStream::for_match_rule(rule, &fixture.observer_conn, None)
+        .await
+        .unwrap();
+    timeout(WAIT, public_owners(&proxy)).await.unwrap_or_else(|_| {
+        let delivery = match calls.next().now_or_never() {
+            Some(Some(Ok(_))) => "observed on server connection",
+            Some(Some(Err(_))) => "server stream error",
+            Some(None) => "server stream closed",
+            None => "not observed on server connection",
+        };
+        panic!("GetCapabilities timed out {phase} restart: {delivery}");
+    })
+}
+
 #[tokio::test]
 async fn restarted_daemon_does_not_publish_persisted_ownership() {
     let dir = {
         let fixture = Fixture::pair().await;
         let _builtins = register_builtin_providers(&fixture.api).unwrap();
         fixture.ownership.reload_config().await.unwrap();
-        let proxy = fixture.public_api().await;
-        let before = timeout(WAIT, public_owners(&proxy))
-            .await
-            .expect("public_owners timed out before restart");
+        let before = restart_owners(&fixture, "before").await;
         assert_eq!(before.len(), 2);
         fixture.state_dir
     };
     let restarted = Fixture::with_state(dir).await;
     let _providers = register_builtin_providers(&restarted.api).unwrap();
-    let proxy = restarted.public_api().await;
-    let after = timeout(WAIT, public_owners(&proxy))
-        .await
-        .expect("public_owners timed out after restart");
+    let after = restart_owners(&restarted, "after").await;
     assert!(after.is_empty());
 }
 

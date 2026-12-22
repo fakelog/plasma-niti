@@ -1,5 +1,6 @@
 //! Regression coverage for ADR 0023 Ethernet ownership transactions.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -276,6 +277,91 @@ impl Platform for TestPlatform {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DispatchRequest {
+    interface: String,
+    change: Option<(Position, Position)>,
+}
+
+#[derive(Clone)]
+struct DispatchPlatform {
+    platforms: HashMap<String, TestPlatform>,
+    requests: Arc<Mutex<Vec<DispatchRequest>>>,
+}
+
+impl DispatchPlatform {
+    fn new(platforms: impl IntoIterator<Item = (String, TestPlatform)>) -> Self {
+        Self {
+            platforms: platforms.into_iter().collect(),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn route(
+        &self,
+        before: &TestSnapshot,
+        change: Option<(Position, Position)>,
+    ) -> Result<TestPlatform, ApiError> {
+        self.requests.lock().unwrap().push(DispatchRequest {
+            interface: before.interface.clone(),
+            change,
+        });
+        self.platforms
+            .get(&before.interface)
+            .cloned()
+            .ok_or(ApiError::Conflict)
+    }
+}
+
+#[async_trait]
+impl Platform for DispatchPlatform {
+    type Snapshot = TestSnapshot;
+
+    async fn position(&self, before: &TestSnapshot) -> Result<Position, ApiError> {
+        let platform = self.route(before, None)?;
+        platform.position(before).await
+    }
+
+    async fn selector_lag(
+        &self,
+        before: &TestSnapshot,
+        acquiring: bool,
+    ) -> Result<bool, ApiError> {
+        let platform = self.route(before, None)?;
+        platform.selector_lag(before, acquiring).await
+    }
+
+    async fn restore_selector(
+        &self,
+        before: &TestSnapshot,
+        selected: bool,
+        reversing: bool,
+    ) -> Result<(), ApiError> {
+        let platform = self.route(before, None)?;
+        platform.restore_selector(before, selected, reversing).await
+    }
+
+    async fn change(
+        &self,
+        before: &TestSnapshot,
+        from: Position,
+        to: Position,
+    ) -> Result<(), ApiError> {
+        let platform = self.route(before, Some((from, to)))?;
+        platform.change(before, from, to).await
+    }
+}
+
+fn dispatch_manager<'a>(
+    journal: &'a Journal,
+    platform: &DispatchPlatform,
+) -> OwnershipManager<'a, DispatchPlatform> {
+    OwnershipManager {
+        journal,
+        platform: platform.clone(),
+    }
+}
+
 fn record(journal: &Journal) -> Option<Value> {
     journal.load::<Value>().unwrap()
 }
@@ -512,25 +598,63 @@ async fn recovery_after_selector_write_requires_networkd_confirmation() {
     let dir = state_dir();
     let before = snapshot("networkmanager", "networkd", 1);
     let state = state_for(&before, Some(&before.source));
+    let neighbor_before = TestSnapshot {
+        interface: "test-if1".to_owned(),
+        ..before.clone()
+    };
+    let neighbor = state_for(&neighbor_before, Some(&neighbor_before.source));
+    let platform = DispatchPlatform::new([
+        (before.interface.clone(), TestPlatform::new(state.clone())),
+        (neighbor_before.interface.clone(), TestPlatform::new(neighbor.clone())),
+    ]);
     {
         let journal = Journal::fixture(dir.path()).unwrap();
         fault(&state, Position::Free, Position::Target, ApiError::ServiceUnavailable, Effect::Applied);
-        assert_eq!(manager(&journal, &state).stage(1, TOKEN_A, &before).await,
-                   Err(ApiError::ServiceUnavailable));
+        assert_eq!(
+            dispatch_manager(&journal, &platform)
+                .stage(1, TOKEN_A, &before)
+                .await,
+            Err(ApiError::ServiceUnavailable)
+        );
         assert_pending(&journal, 1, TOKEN_A, "Acquiring");
+        assert_owner(&neighbor, Some(&neighbor_before.source));
+        assert!(applied(&neighbor).is_empty());
+        let requests = platform.requests.lock().unwrap();
+        assert!(requests.contains(&DispatchRequest {
+            interface: before.interface.clone(),
+            change: Some((Position::Free, Position::Target)),
+        }));
+        assert!(requests
+            .iter()
+            .all(|request| request.interface == before.interface));
     }
     set_owner(&state, None);
     state.lock().unwrap().pending_selector = true;
     let journal = Journal::fixture(dir.path()).unwrap();
     set_config(&state, 2);
-    assert_eq!(manager(&journal, &state).finish(1, TOKEN_A, false).await,
-               Err(ApiError::Conflict));
+    assert_eq!(
+        dispatch_manager(&journal, &platform)
+            .finish(1, TOKEN_A, false)
+            .await,
+        Err(ApiError::Conflict)
+    );
     assert_pending(&journal, 1, TOKEN_A, "Acquiring");
+    assert_owner(&neighbor, Some(&neighbor_before.source));
+    assert!(applied(&neighbor).is_empty());
     set_config(&state, 1);
-    manager(&journal, &state).finish(1, TOKEN_A, false).await.unwrap();
+    dispatch_manager(&journal, &platform)
+        .finish(1, TOKEN_A, false)
+        .await
+        .unwrap();
     assert_owner(&state, Some("networkmanager"));
     assert_settled(&journal, 1, TOKEN_A, false);
     assert!(!overlap_attempted(&state));
+    assert_owner(&neighbor, Some(&neighbor_before.source));
+    assert!(applied(&neighbor).is_empty());
+    let requests = platform.requests.lock().unwrap();
+    assert!(requests
+        .iter()
+        .all(|request| request.interface == before.interface));
 }
 
 #[tokio::test]
@@ -1147,12 +1271,17 @@ async fn invalid_journal_records_fail_closed() {
 
 #[tokio::test]
 async fn subprocess_exit_without_drop_recovers_on_a_new_journal_handle() {
-    let before = snapshot("networkmanager", "networkd", 1);
+    check_crash_recovery("networkmanager", "networkd").await;
+    check_crash_recovery("networkd", "networkmanager").await;
+}
+
+async fn check_crash_recovery(source: &str, target: &str) {
+    let before = snapshot(source, target, 1);
     for (mode, initial_owner, pending_phase) in [
         ("release", None, "Releasing"),
-        ("acquire", Some("networkd"), "Acquiring"),
+        ("acquire", Some(target), "Acquiring"),
         ("undo", None, "UndoTarget"),
-        ("restore", Some("networkmanager"), "UndoSource"),
+        ("restore", Some(source), "UndoSource"),
     ] {
         let dir = state_dir();
         let output = Command::new(std::env::current_exe().unwrap())
@@ -1172,7 +1301,7 @@ async fn subprocess_exit_without_drop_recovers_on_a_new_journal_handle() {
             .unwrap();
         assert!(
             output.status.success(),
-            "{mode}: child failed: {}",
+            "{source} to {target}, {mode}: child failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         let journal = Journal::fixture(dir.path()).unwrap();
@@ -1183,7 +1312,8 @@ async fn subprocess_exit_without_drop_recovers_on_a_new_journal_handle() {
             .finish(9, TOKEN_A, false)
             .await
             .unwrap();
-        assert_owner(&state, Some("networkmanager"));
+        assert_owner(&state, Some(source));
+        assert!(!overlap_attempted(&state));
         assert_settled(&journal, 9, TOKEN_A, false);
     }
 }

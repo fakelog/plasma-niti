@@ -714,6 +714,9 @@ async fn policy_change_and_transfer_events_are_independent() {
     let scope = "ethernet:eth0";
     let staged = fs::read(&fixture.root).unwrap();
     let owners = public_owners(&connection).await;
+    let mut reconciliation = fixture.ownership.watch_policy("eth0").unwrap();
+    assert!(reconciliation.next().await.unwrap().is_none());
+    assert!(reconciliation.next().now_or_never().is_none());
     let before = fixture.api.latest_event_id().await.unwrap();
     let reply = set_policy(
         &policy,
@@ -737,6 +740,12 @@ async fn policy_change_and_transfer_events_are_independent() {
     assert!(agent.finishes.lock().unwrap().is_empty());
     assert_eq!(public_owners(&connection).await, owners);
 
+    assert!(timeout(WAIT, reconciliation.next())
+        .await
+        .expect("matching policy must wake reconciliation")
+        .unwrap()
+        .is_none());
+    assert!(reconciliation.next().now_or_never().is_none());
     fixture.configure(serde_json::json!([
         {"interface":"eth0","provider_id":"networkd","backend":"networkd"},
         {"interface":"eth1","provider_id":"networkd","backend":"networkd"}
@@ -765,6 +774,11 @@ async fn policy_change_and_transfer_events_are_independent() {
     assert!(agent.finishes.lock().unwrap().is_empty());
     assert_eq!(public_owners(&connection).await, owners);
 
+    timeout(WAIT, reconciliation.next())
+        .await
+        .expect("changed policy must wake reconciliation before transfer")
+        .unwrap()
+        .expect("ownership mismatch must produce a proposal");
     let before = fixture.api.latest_event_id().await.unwrap();
     expect_error(
         ethernet
@@ -790,6 +804,11 @@ async fn policy_change_and_transfer_events_are_independent() {
     expect_owner(&mut ownership_events, "eth0", None).await;
     expect_owner(&mut ownership_events, "eth0", Some("networkd")).await;
     assert_eq!(public_owners(&connection).await["eth0"], "networkd");
+    assert!(timeout(WAIT, reconciliation.next())
+        .await
+        .expect("ownership change must wake reconciliation")
+        .unwrap()
+        .is_none());
     assert_eq!(fs::read(&fixture.root).unwrap(), staged);
     assert_eq!(agent.stages.lock().unwrap().len(), 1);
     let finishes = agent.finishes.lock().unwrap();
