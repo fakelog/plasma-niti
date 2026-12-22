@@ -55,6 +55,25 @@ fn expect_operation(result: zbus::Result<zbus::Message>, operation: &str, contex
 }
 
 #[tokio::test]
+async fn save_rejects_unreadable_previous_profile_before_agent_call() {
+    let harness = Harness::start(RecordingAgent::plain()).await;
+    harness.save_profile("corp-vpn").await;
+    let db = rusqlite::Connection::open(harness.state_dir.path().join("state.sqlite3")).unwrap();
+    assert_eq!(
+        db.execute("UPDATE profiles SET cert_id = 'invalid' WHERE id = 'corp-vpn'", [])
+            .unwrap(),
+        1
+    );
+    let before = harness.agent.calls_of("vpn", "save").len();
+    let proxy = harness.profile_proxy().await;
+    let result = save_call(&proxy, named_profile_dict("corp-vpn", "New"), "replace").await;
+    assert_eq!(harness.agent.calls_of("vpn", "save").len(), before);
+    assert!(harness.agent.calls_of("vpn", "delete").is_empty());
+    assert!(matches!(result, Err(zbus::Error::MethodError(name, _, _))
+        if name.as_str() == "org.niti.error.Failed"));
+}
+
+#[tokio::test]
 async fn fresh_profile_mutations_conflict_during_running_connect_and_unrelated_edits_work() {
     let (agent, connect_started, release_connect) = RecordingAgent::gated_profile("corp-vpn-run");
     let harness = Harness::start(agent.clone()).await;

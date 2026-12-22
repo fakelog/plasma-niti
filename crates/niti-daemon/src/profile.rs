@@ -270,7 +270,11 @@ impl ProfileApi {
         }
 
         // Get previous profile for potential compensation
-        let previous = self.api.get_profile(&id).await.ok();
+        let previous = match self.api.get_profile(&id).await {
+            Ok(profile) => Some(profile),
+            Err(ApiError::NotFound) => None,
+            Err(e) => return Err(error(e)),
+        };
         let data = serde_json::to_value(&profile).map_err(|_| error(ApiError::Failed))?;
 
         // Call agent first - agent saves config files
