@@ -762,8 +762,9 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
   [ADR 0016](https://linear.app/medusium/document/adr-0016-sfera-i-shtatnyj-dostup-vpn-dvizhka-k-vneshnemu-klyuchu-4cc3bde13254) с индивидуальной
   авторизацией перенесён за пределы 1.0 по [ADR 0018](https://linear.app/medusium/document/adr-0018-upravlenie-vpn-otdelno-ot-polnomochij-na-klyuch-1bc1b43fb532).
   Пути состояния под `/var/lib/niti/credentials/{metadata,certificates}/sfera`
-  остаются на стороне Sfera и читаются Niti только как данные доверия в
-  `helper/src/managed_trust/reader.rs`.
+  остаются на стороне Sfera, и Niti их не читает: `helper/src/managed_trust/reader.rs`
+  читает только собственные источники — legacy-пространства имён CA, кандидатов
+  провайдера и якоря доверия; каталог Sfera в них не входит.
 - **Чтение управляемого доверия:** `Credential.ListManagedTrustCandidates`
   читает метаданные переходных источников CA и управляемых якорей через
   отдельный непривилегированный `org.niti.TrustStore1` по
