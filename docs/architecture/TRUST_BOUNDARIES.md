@@ -110,8 +110,10 @@ flowchart TD
    По [ADR 0020](https://linear.app/medusium/document/adr-0020-nezavisimaya-proverka-otkata-vydelennogo-vpn-kontura-e2a2247936fe) остановку юнита
    запрашивает администратор, а системный агент независимо проверяет результат.
    Это целевое разделение ролей, не действующее право управления.
-   Автоматический запуск и остановка через агента пока только
-   [предложены в ADR 0021](https://linear.app/medusium/document/adr-0021-shtatnyj-zapusk-i-ostanovka-vydelennogo-vpn-yunita-be3b874987ea).
+   [ADR 0021](https://linear.app/medusium/document/adr-0021-edinyj-koordinator-komand-niti-dlya-vpn-tunnelya-be3b874987ea)
+   закрепляет за `niti-daemon` координацию команд Niti для каждого туннеля
+   после 1.0. Это не даёт агенту права управлять юнитом и не ограничивает
+   администратора. Потеря связи и подтверждение отката — разные события.
    В 1.0 новый адаптер VICI не меняет состояние движка
    ([ADR 0022](https://linear.app/medusium/document/adr-0022-upravlenie-vydelennym-strongswan-posle-10-177afef84342)).
    Для машинного IKEv2 по ADR 0016 после 1.0 Niti проверяет сетевую
