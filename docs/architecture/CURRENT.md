@@ -555,8 +555,8 @@ VPN-движка. При изменении профилей,
   справки. Его прежние вызовы `backend.py` (`certs_list`, `cert_import`,
   `cert_delete`, `trust_list`, `trust_add`, `trust_remove`) сняты вместе с
   обработчиками `backend.py`.
-- Sfera TrustPanel (`sfera/client.cpp`) вызывает `org.niti.v1.Credential.SetTrust`
-  демона (аргументы `id`, `trusted`, токен операции; действие polkit
+- Sfera TrustPanel (отдельный проект `/home/fakelog/Проекты/Sfera`) вызывает
+  `org.niti.v1.Credential.SetTrust` демона (аргументы `id`, `trusted`, токен операции; действие polkit
   `org.niti.v1.credential.trust`). В Arch-сборке `--features trust-arch`
   исполнитель — разовый `pkexec niti-helper trust-dispatch`; без feature метод
   возвращает `NotInstalled`. Список кандидатов не подтверждает эффективное
@@ -745,38 +745,25 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
   `--features trust-arch` передаёт разовый запрос единственному писателю
   `pkexec niti-helper trust-dispatch` (без feature — `NotInstalled`, писателя
   доверия нет). System/User/Trust/Hardware Stores,
-  Certificate Discovery/Enrollment/Renewal/Revocation как сервиса нет. Отдельный
-  [Sfera](../api/SFERA.md) в `sfera/` содержит пользовательский
-  брокер для личных сертификатов и подписи; старый Certificates & Trust KCM из
+  Certificate Discovery/Enrollment/Renewal/Revocation как сервиса нет. Sfera
+  вынесена в отдельный проект `/home/fakelog/Проекты/Sfera`: пользовательский
+  брокер личных сертификатов, машинный каталог, их KCM и пакет находятся там
+  и в этом репозитории не поставляются. Старый Certificates & Trust KCM из
   пакета удалён (исходник для справки). Sfera TrustPanel вызывает
-  `org.niti.v1.Credential.SetTrust`. До выхода беты [ручной повторный импорт](../api/SFERA.md) прежних личных
+  `org.niti.v1.Credential.SetTrust`; ручной повторный импорт прежних личных
   записей не блокирует обновление ([MED-64](https://linear.app/medusium/issue/MED-64)).
-- **Хранилище открытых машинных сертификатов Sfera:** `sfera/machine_catalog.cpp`
-  хранит индекс в SQLite, а DER — отдельными файлами в приватных каталогах
-  ([ADR 0011](https://linear.app/medusium/document/adr-0011-vladelec-metadannyh-sertifikatov-i-klyuchej-sfera-ab502a678cf2)).
-  [Машинный D-Bus API](../api/SFERA_MACHINE_CERTIFICATES.md) реализован
-  отдельным бинарником `sfera-machine-certificates`. Рецепт пакета
-  включает системную D-Bus-активацию и приватные каталоги `sfera-machine`;
-  реальная активация не проверялась. Отдельная вкладка KCM запрашивает страницы
-  явно, импортирует один открытый сертификат и удаляет выбранный ID
-  после подтверждения.
-  Для M4 та же служба регистрирует отдельный объект
-  [MachineKeys1](../api/SFERA_MACHINE_CERTIFICATES.md#machine-keys-v1).
-  Клиент `crates/niti-daemon/src/sfera.rs` использует соединение владельца
-  `org.niti.v1` и проверяет подпись через libcrypto. В точке входа
-  `sfera/machine_main.cpp` подключён провайдер PKCS#11 с
-  [административными привязками](../api/SFERA_MACHINE_CERTIFICATES.md#профиль-постоянной-привязки-pkcs11-v1).
+- **Контракт Sfera на стороне Niti:** `crates/niti-daemon/src/sfera.rs` использует
+  соединение владельца `org.niti.v1` и проверяет подпись через libcrypto;
+  машинный каталог и `MachineKeys1` обслуживает служба Sfera по документированным
+  D-Bus-контрактам отдельного проекта. `crates/niti-daemon/tests/machine_keys.rs`
+  и пример `machine_key_check` проверяют клиент Niti на заглушках.
   Проверка с ключами фикстуры не подтверждает совместимость с токеном.
   Штатный доступ VPN-движка к внешнему ключу по
   [ADR 0016](https://linear.app/medusium/document/adr-0016-sfera-i-shtatnyj-dostup-vpn-dvizhka-k-vneshnemu-klyuchu-4cc3bde13254) с индивидуальной
   авторизацией перенесён за пределы 1.0 по [ADR 0018](https://linear.app/medusium/document/adr-0018-upravlenie-vpn-otdelno-ot-polnomochij-na-klyuch-1bc1b43fb532).
-  **Переходное** ([MED-84](https://linear.app/medusium/issue/MED-84)):
-  отдельная цель сборки подключает `sfera/catalog` (Rust staticlib, системная
-  SQLite) через `sfera/machine_catalog_rust.cpp`. Разбор X.509 и вычисление ID
-  остаются в `sfera/certificate.cpp`, авторизация и аудит — в сервисе Qt.
-  В бинарник сервиса входит один вариант каталога, без переключения при ошибке.
-  Оба варианта используют эксклюзивный `flock` на `catalog.sqlite3` до конца
-  операции, включая очистку. По умолчанию и при установке используется C++.
+  Пути состояния под `/var/lib/niti/credentials/{metadata,certificates}/sfera`
+  остаются на стороне Sfera и читаются Niti только как данные доверия в
+  `helper/src/managed_trust/reader.rs`.
 - **Чтение управляемого доверия:** `Credential.ListManagedTrustCandidates`
   читает метаданные переходных источников CA и управляемых якорей через
   отдельный непривилегированный `org.niti.TrustStore1` по
@@ -795,7 +782,7 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
   `pkexec /usr/lib/niti/niti-helper trust-dispatch` (argv1 `trust-dispatch`,
   JSON `trust_dispatch`, `org.kde.niti.trust` `auth_admin`); без feature
   писателя доверия нет. Рецепт Arch включает этот маршрут,
-  `Sfera TrustPanel` вызывает `SetTrust` демона. Развёртывание не проверено.
+  `Sfera TrustPanel` (отдельный проект) вызывает `SetTrust` демона. Развёртывание не проверено.
   Снимок кандидатов не подтверждает эффективное доверие приложений и не
   включает `SetTrust`.
 - **Нет Routing/DNS Framework** как отдельных компонентов: DNS — только
@@ -840,7 +827,7 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
 |:--|:--|:--|
 | 1 | Апплет Plasma | Подписки и метаданные совместимости подтверждены на фикстурах. |
 | 2 | Network & VPN KCM | На D-Bus переводят только доступные операции. После смены владельца имени клиент перечитывает состояние, игнорируя устаревшие ответы. |
-| 3 | Certificates & Trust KCM | Каталоги принадлежат Sfera, запись доверия — авторизованному Trust Store Niti. Импорт не включает доверие. Старые писатели отключаются до включения нового. |
+| 3 | Certificates & Trust KCM | Каталоги принадлежат Sfera (`/home/fakelog/Проекты/Sfera`), запись доверия — авторизованному Trust Store Niti. Импорт не включает доверие. Старые писатели отключаются до включения нового. |
 | 4 | `backend.py` / `niti-network` | Сетевые операции перенесены на Rust (§4). Снятие совместимого CLI требует явной передачи владения (MED-21); VPN сохраняется до MED-59. |
 | 5 | `NITI_SECRET_B64`, `*.secrets.conf` | Приём отключён. Для [MED-46](https://linear.app/medusium/issue/MED-46) требуется подтвердить подключение и откат без прежних файлов после переноса или повторного ввода. Не удалять неперенесённые данные. |
 | 6 | `pkexec niti-helper` | Оставшаяся переходная группа — `vpn`/`vpn-read` (VPN). Переходные `cert`/`cert-read`/`trust`/`trust-read` и их polkit-действия сняты (MED-12); запись доверия в Arch-сборке `--features trust-arch` — разовый `pkexec niti-helper trust-dispatch` (ADR 0013) после авторизации `org.niti.v1.credential.trust`; без feature писателя доверия нет. |
@@ -849,7 +836,7 @@ trust-arch`; действия; форматы `Profile`/`Cert`/`Sa`/`Service`; �
 | 9 | Пользовательское хранилище Wi-Fi | Разделить пользовательский и системный контуры. PSK и EAP обслуживает Secret API, операции с ключами — брокер без извлечения ключа. |
 | 10 | Опрос | Перейти на события и перечитывание данных у владельца. Таймер `vpn_status` снимается вместе с VPN-маршрутом; счётчики трафика не относятся к этому переходу. |
 | 11 | `org.kde.plasma.networkmanagement` | Сохранить Plasma ID при смене backend и проверить возврат к upstream на временном дереве. ID не подменяет версионированный API. |
-| 12 | Машинный каталог Sfera | До переключения [проверить в ВМ](../development/TESTING.md#14-первый-срез-sfera) обе реализации, совместимость SQLite v1 и DER в обоих направлениях и контракт сервиса. При замене и откате остановить прежнего писателя до запуска другого. |
+| 12 | Машинный каталог Sfera | Переключение реализации каталога ведётся в отдельном проекте Sfera (`/home/fakelog/Проекты/Sfera`); при замене и откате остановить прежнего писателя до запуска другого. |
 
 **Откат и совместимость.** При передаче интерфейса прежний провайдер прекращает
 запись до разрешения новой. При сбое восстановить владельца и конфигурацию
@@ -909,7 +896,8 @@ sequenceDiagram
   звена 8 перехода.
 - `kcm_certificates/` — исходник старого Certificates & Trust KCM сохранён
   для справки; в пакет не входит (MED-12).
-- `sfera/client.cpp` (TrustPanel) — вызов `org.niti.v1.Credential.SetTrust`.
+- Sfera TrustPanel (отдельный проект `/home/fakelog/Проекты/Sfera`) — вызов
+  `org.niti.v1.Credential.SetTrust`.
 - `helper/{Cargo.toml,src/*.rs}` — одноразовый helper (M0) **и библиотека
   `niti_helper`** (база `niti-system-agent`, M1; `[lib] name="niti_helper"`,
   `helper/src/lib.rs`). Диспетчер бинарника: `vpn`/`vpn-read` (M0); группа
@@ -939,7 +927,7 @@ sequenceDiagram
   `#[ignore]` и не входит в разрешённые проверки с заглушками.
 - `Cargo.toml` (корневой workspace), `Cargo.lock`, `crates/*/Cargo.toml`,
   `dbus/`, `systemd/`, `polkit/org.niti.v1.policy`, `PKGBUILD`,
-  `.github/workflows/test.yml` (задания `helper`, `workspace` и `sfera`).
+  `.github/workflows/test.yml` (задания `helper`, `workspace` и `session-policy`).
 - Машинный контур (контракт MED-126; библиотека реализована и проверена на приватной шине, не установленная служба): `crates/niti-secrets/src/machine.rs`
   (`Purpose::{WifiPsk,WifiEap,VpnEap}`, `Store` systemd-credentials, `Grant`/отзыв),
   `crates/niti-secrets/src/machine/service.rs` (`org.niti.MachineSecret1` на

@@ -44,9 +44,10 @@
 
 ## Статусы и правило чтения
 
-Отдельный пользовательский интерфейс [Sfera Credentials v1](SFERA.md) относится к первому срезу M3 и не меняет методы или статус системного `org.niti.v1`.
-[Целевую интеграцию Niti с Sfera](SFERA.md#целевая-интеграция-с-niti)
-определяет [ADR 0010](https://linear.app/medusium/document/adr-0010-sfera-vladeet-servisom-sertifikatov-i-klyuchej-3f24c3b8e804).
+Пользовательский интерфейс Sfera Credentials v1 относится к проекту Sfera
+(`/home/fakelog/Проекты/Sfera`) и не меняет методы или статус системного `org.niti.v1`.
+Целевую интеграцию Niti с Sfera определяет
+[ADR 0010](https://linear.app/medusium/document/adr-0010-sfera-vladeet-servisom-sertifikatov-i-klyuchej-3f24c3b8e804).
 Для машинного IKEv2 с внешним ключом действует
 [ADR 0016](https://linear.app/medusium/document/adr-0016-sfera-i-shtatnyj-dostup-vpn-dvizhka-k-vneshnemu-klyuchu-4cc3bde13254) после 1.0.
 Для управления готовым движком действует [ADR 0018](https://linear.app/medusium/document/adr-0018-upravlenie-vpn-otdelno-ot-polnomochij-na-klyuch-1bc1b43fb532).

@@ -7,8 +7,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 AUTOSTART = Path("etc/xdg/autostart/org.niti.TrustLauncher1.desktop")
-sys.path.insert(0, str(ROOT / "sfera/tests"))
-from verify_packaged_tree import BINARY, DELIVERABLES
 
 
 def inventory(package):
@@ -32,11 +30,9 @@ def removal_plan(package):
         Path("usr/share/polkit-1/actions/org.kde.niti.helper.policy"),
         Path("usr/share/polkit-1/actions/org.niti.v1.policy"),
         Path("usr/share/polkit-1/rules.d/10-plasma-niti.rules"),
-        *(Path(dest) for dest, *_ in DELIVERABLES),
     }
     system_bus = Path("usr/share/dbus-1")
-    for name in ("org.niti.v1", "org.niti.SystemAgent", "org.niti.TrustStore1",
-                 "ru.medusa.sfera.MachineCertificates1"):
+    for name in ("org.niti.v1", "org.niti.SystemAgent", "org.niti.TrustStore1"):
         activation = system_bus / "system-services" / (name + ".service")
         config = configparser.ConfigParser(interpolation=None)
         config.read(package / activation)
@@ -59,8 +55,6 @@ def removal_plan(package):
 class PackageRemoval(unittest.TestCase):
     def setUp(self):
         self.package = Path(tempfile.mkdtemp(prefix="niti-package-"))
-        for dest, _, kind, source in DELIVERABLES:
-            self.stage(dest, None if kind == BINARY else ROOT / "sfera" / source)
         for unit in (ROOT / "systemd").glob("niti-*.service"):
             self.stage("usr/lib/systemd/system/" + unit.name, unit)
         for name in ("niti-daemon", "niti-system-agent", "niti-trust-store", "niti-helper"):

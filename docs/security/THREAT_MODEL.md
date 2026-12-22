@@ -324,7 +324,7 @@ K-3) отдельны и не реализованы.
   клиент не получает вывод процесса.
 - `package/plugin/niticlient.cpp` удаляет `NITI_SECRET_B64` из окружения
   Python. Копии строк в памяти Qt могут сохраняться.
-- `sfera/client.cpp` TrustPanel вызывает `org.niti.v1.Credential.SetTrust`
+- Sfera TrustPanel (отдельный проект `/home/fakelog/Проекты/Sfera`) вызывает `org.niti.v1.Credential.SetTrust`
   (sbs: `id`, `trusted`, токен операции); действие polkit
   `org.niti.v1.credential.trust`. Старый `kcm_certificates` в пакет не входит
   (MED-12), исходник сохранён для справки.

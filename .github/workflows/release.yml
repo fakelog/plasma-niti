@@ -127,7 +127,7 @@ jobs:
 
       - name: Link the successful release checks
         run: |
-          printf '\n[Helper, workspace, isolated Sfera tests and Arch package build](%s/%s/actions/runs/%s) for `%s`.\n' \
+          printf '\n[Helper, workspace and Arch package build](%s/%s/actions/runs/%s) for `%s`.\n' \
             "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_SHA" >> release_notes.md
 
       - name: Reserve the verified tag without overwriting concurrent releases

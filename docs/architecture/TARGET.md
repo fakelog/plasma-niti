@@ -95,7 +95,8 @@ Linux System Layer
 
 Независимая от VPN и сетевых движков единая инфраструктура сертификатов и
 ключей — **целевая**. Объём реализации личного и машинного контуров
-описан в [SFERA.md](../api/SFERA.md) и [CURRENT.md](CURRENT.md) §7.
+описан в отдельном проекте Sfera (`/home/fakelog/Проекты/Sfera`) и
+[CURRENT.md](CURRENT.md) §7.
 
 ### Граница Sfera и Niti
 
@@ -118,8 +119,7 @@ Sfera. Для машинного каталога SQLite-индекс и отк�
 
 [ADR 0010](https://linear.app/medusium/document/adr-0010-sfera-vladeet-servisom-sertifikatov-i-klyuchej-3f24c3b8e804) ·
 [ADR 0011](https://linear.app/medusium/document/adr-0011-vladelec-metadannyh-sertifikatov-i-klyuchej-sfera-ab502a678cf2) ·
-[Граница API](../api/SFERA.md#целевая-интеграция-с-niti) ·
-[Машинный каталог](../api/SFERA_MACHINE_CERTIFICATES.md)
+Sfera как отдельный проект: `/home/fakelog/Проекты/Sfera`
 
 ### 3.1. Stores
 
@@ -459,16 +459,14 @@ plasma-niti/
 Из текущего `plasma-niti` развиваются два проекта.
 
 - **Niti** (`ru.medusa.niti`) управляет сетью. В его область входят сетевые и VPN-провайдеры, сетевые политики и API для клиентов.
-- **Sfera** (`ru.medusa.sfera`) управляет личными и машинными сертификатами и доверием. Владеет сервисом сертификатов и ключей и метаданными обслуживаемых объектов по [ADR 0010](https://linear.app/medusium/document/adr-0010-sfera-vladeet-servisom-sertifikatov-i-klyuchej-3f24c3b8e804) и [ADR 0011](https://linear.app/medusium/document/adr-0011-vladelec-metadannyh-sertifikatov-i-klyuchej-sfera-ab502a678cf2). Это первый приоритет после M1. Начальная реализация входит в M3 и ведётся в текущем репозитории. После неё Sfera выделяется в отдельный репозиторий.
+- **Sfera** (`ru.medusa.sfera`) управляет личными и машинными сертификатами и доверием. Владеет сервисом сертификатов и ключей и метаданными обслуживаемых объектов по [ADR 0010](https://linear.app/medusium/document/adr-0010-sfera-vladeet-servisom-sertifikatov-i-klyuchej-3f24c3b8e804) и [ADR 0011](https://linear.app/medusium/document/adr-0011-vladelec-metadannyh-sertifikatov-i-klyuchej-sfera-ab502a678cf2). Она уже вынесена в отдельный проект `/home/fakelog/Проекты/Sfera`; этот репозиторий содержит Niti и только D-Bus-обращение Niti к Sfera.
 
-Выделение Sfera — свойство сборки и проверок, а не работающая автономия
-доверия: чистая копия только будущего репозитория Sfera собирает её KCM и
-сервисы, содержит собственные фикстуры и запускает изолированные проверки;
-пакетный артефакт проверяется без установки. Зависимость управления системным
-доверием от Niti проверяется через заглушку его API, а не через файлы соседней
-рабочей копии. Сама запись системного доверия остаётся за границей
-[ADR 0009](https://linear.app/medusium/document/adr-0009-provajder-sistemnogo-hranilisha-doveriya-eb16c0c1e2d0), поэтому готовность к
-выделению не означает, что Sfera пишет системные якоря без Niti.
+Граница доверия между проектами: Sfera собирает свой KCM и сервисы, содержит
+собственные фикстуры и запускает изолированные проверки в своём репозитории.
+Зависимость управления системным доверием от Niti проверяется через заглушку
+его API, а не через файлы соседней рабочей копии. Сама запись системного
+доверия остаётся за границей
+[ADR 0009](https://linear.app/medusium/document/adr-0009-provajder-sistemnogo-hranilisha-doveriya-eb16c0c1e2d0).
 
 Принципы: Rust-first без Python в основном runtime; event-driven вместо
 постоянного polling; provider-based; API-first вместо запуска CLI из UI;

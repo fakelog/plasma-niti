@@ -2,7 +2,7 @@ import pathlib
 import socket
 import sys
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[4] / "sfera/tests/e2e/harness"))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import secret_service_double as fixture
 
 

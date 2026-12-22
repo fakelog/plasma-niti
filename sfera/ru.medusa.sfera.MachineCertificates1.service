@@ -1,5 +1,0 @@
-[D-BUS Service]
-Name=ru.medusa.sfera.MachineCertificates1
-Exec=/bin/false
-User=sfera-machine
-SystemdService=sfera-machine-certificates.service

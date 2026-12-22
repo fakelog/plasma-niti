@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Simulated Secret Service for the Sfera e2e contract suite.
+"""Simulated Secret Service for the Niti secret-service contract tests.
 
 This is NOT the real provider. It speaks the org.freedesktop.Secret wire
 protocol so the production broker's real libsecret-1 client code is exercised
@@ -17,7 +17,7 @@ reaches another process's argv, environment or output. The test-only mode
 "plain-only" offers one unencrypted session but refuses secret transfers.
 
 Everything the harness uses to inspect or perturb the store is on a separate,
-test-only interface `org.niti.sfera.test.Store`; production code never
+test-only interface `org.niti.test.Store`; production code never
 references it.
 """
 
@@ -42,11 +42,11 @@ _GLIB.g_main_loop_unref.argtypes = [ctypes.c_void_p]
 
 BUS_NAME = "org.freedesktop.secrets"
 SERVICE_PATH = "/org/freedesktop/secrets"
-COLLECTION_PATH = "/org/freedesktop/secrets/collection/sfera"
+COLLECTION_PATH = "/org/freedesktop/secrets/collection/niti"
 # libsecret resolves the "default" alias through the well-known alias path first.
 DEFAULT_ALIAS_PATH = "/org/freedesktop/secrets/aliases/default"
-CONTROL_PATH = "/org/niti/sfera/test"
-CONTROL_IFACE = "org.niti.sfera.test.Store"
+CONTROL_PATH = "/org/niti/test"
+CONTROL_IFACE = "org.niti.test.Store"
 NO_PROMPT = "/"
 
 SESSION_IFACE = "org.freedesktop.Secret.Session"
@@ -87,7 +87,7 @@ def _load_libcrypto():
         except OSError:
             continue
     raise RuntimeError(
-        "libcrypto.so.3/libcrypto.so.1.1 unavailable: the Sfera e2e secret-service "
+        "libcrypto.so.3/libcrypto.so.1.1 unavailable: the Niti secret-service "
         "double needs OpenSSL libcrypto for its AES-128-CBC session")
 
 
@@ -415,7 +415,7 @@ class Collection(dbus.service.Object):
             unavailable("Collection.Properties.GetAll")
         return {
             "Items": dbus.Array(sorted(STORE.items), signature="o"),
-            "Label": dbus.String("Sfera (simulated)"),
+            "Label": dbus.String("Niti (simulated)"),
             "Locked": dbus.Boolean(False),
             "Created": dbus.UInt64(1700000000),
             "Modified": dbus.UInt64(1700000000),

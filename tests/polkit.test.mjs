@@ -48,19 +48,6 @@ const rules = [];
 polkit.addRule = (fn) => rules.push(fn);
 vm.runInNewContext(RULES, { polkit });
 
-test("only the Niti account gets automatic machine read, binding and sign", () => {
-  const handlers = [];
-  const source = readFileSync(new URL("../sfera/49-sfera-niti.rules", import.meta.url), "utf8");
-  vm.runInNewContext(source, {polkit: {...polkit, addRule: fn => handlers.push(fn)}});
-  for (const user of ["niti", "niti-trust", "sfera-machine", "root", "guest"]) {
-    for (const op of ["read", "binding", "sign", "import", "delete", "sign.extra", ""]) {
-      const id = `ru.medusa.sfera.machine.${op}`;
-      const granted = handlers.some(fn => fn({id}, {user}) === polkit.Result.YES);
-      assert.equal(granted, user === "niti" && ["read", "binding", "sign"].includes(op), `${user}: ${id}`);
-    }
-  }
-});
-
 const evaluate = (groups, id, unit, verb) => {
   const action = { id, lookup(k) { return {unit, verb}[k]; } };
   const subject = { isInGroup(g) { return groups.includes(g); } };

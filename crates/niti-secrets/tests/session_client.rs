@@ -68,7 +68,7 @@ impl Bus {
         let address = format!("unix:path={}/bus", dir.display());
         let double = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../sfera/tests/e2e/harness/secret_service_double.py"
+            "/tests/common/secret_service_double.py"
         );
         let mut service_command = Command::new("python3");
         service_command
@@ -137,7 +137,7 @@ struct Isolated {
 fn isolate_command(dir: &std::path::Path, address: &str, name: &str) -> Isolated {
     let double = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../sfera/tests/e2e/harness/secret_service_double.py"
+        "/tests/common/secret_service_double.py"
     );
     let mut service_command = Command::new("python3");
     service_command
@@ -222,8 +222,8 @@ async fn isolate(expect_persisted: bool) -> bool {
     let control = zbus::Proxy::new(
         &connection,
         "org.freedesktop.secrets",
-        "/org/niti/sfera/test",
-        "org.niti.sfera.test.Store",
+        "/org/niti/test",
+        "org.niti.test.Store",
     ).await.unwrap();
     let calls: String = control.call("Calls", &()).await.unwrap();
     assert_eq!(

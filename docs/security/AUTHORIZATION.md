@@ -396,7 +396,7 @@ trust-arch`) разовую передачу доверия демона чер�
   только оставшиеся переходные группы (`vpn`, `vpn-read`); `vpn diagnostics`
   идёт группой `vpn`. Обработчики `cert_import`/`cert_delete`/`certs_list`/
   `trust_list`/`trust_add`/`trust_remove` и вызовы снятых групп удалены.
-- `sfera/client.cpp` (TrustPanel) вызывает `org.niti.v1.Credential.SetTrust`
+- Sfera TrustPanel (отдельный проект `/home/fakelog/Проекты/Sfera`) вызывает `org.niti.v1.Credential.SetTrust`
   (подпись sbs: `id`, `trusted`, токен операции); действие polkit
   `org.niti.v1.credential.trust`. Старый Certificates & Trust KCM
   (`kcm_certificates`) в пакет не входит, исходник сохранён для справки.

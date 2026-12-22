@@ -122,7 +122,7 @@ compatibility,e2e}/`, QEMU) — направление, не текущая ре
 - M1: `cargo test --workspace --locked`. История прогона и текущее покрытие
   на приватной шине различаются; см. [TESTING.md](TESTING.md).
 
-CI: `.github/workflows/test.yml` запускает `helper`, `workspace` и `sfera`
+CI: `.github/workflows/test.yml` запускает `helper`, `workspace` и `session-policy`
 на `push`, `pull_request`, `workflow_dispatch` и по вызову из workflow выпуска.
 Результат конкретной ревизии — [MED-73](https://linear.app/medusium/issue/MED-73).
 Stable и staging по умолчанию только проверяют выпуск. Для публикации нужен

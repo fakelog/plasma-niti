@@ -105,7 +105,7 @@ fn main() {
             Ok(())
         }).unwrap();
         let control = zbus::Proxy::new(&connection, "org.freedesktop.secrets",
-            "/org/niti/sfera/test", "org.niti.sfera.test.Store").await.unwrap();
+            "/org/niti/test", "org.niti.test.Store").await.unwrap();
         let algorithms: Vec<String> = control.call("SessionAlgorithms", &()).await.unwrap();
         assert!(!algorithms.is_empty());
         assert!(algorithms.iter().all(|a| a == "dh-ietf1024-sha256-aes128-cbc-pkcs7"));
@@ -592,7 +592,7 @@ async fn check_activation(address: &str, broker: &zbus::Connection, user: &zbus:
         .await.unwrap();
     let api = zbus::Proxy::new(&daemon, destination, user::PATH, user::INTERFACE).await.unwrap();
     let storage = zbus::Proxy::new(&daemon, "org.freedesktop.secrets",
-        "/org/niti/sfera/test", "org.niti.sfera.test.Store").await.unwrap();
+        "/org/niti/test", "org.niti.test.Store").await.unwrap();
     let owner = provider.unique_name().unwrap().as_str();
     let initiator = user.unique_name().unwrap().as_str();
     let profile = zbus::OwnedObjectPath::try_from(PATH).unwrap();

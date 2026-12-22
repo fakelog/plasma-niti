@@ -141,7 +141,7 @@ class ProductionWifi(unittest.TestCase):
             client = Path(__file__).resolve()
             tests = client.parent
             for script in (tests / "runner.py", tests / "fixture.py",
-                           tests.parents[3] / "sfera/tests/e2e/harness/secret_service_double.py"):
+                           tests.parents[3] / "crates/niti-secrets/tests/common/secret_service_double.py"):
                 dest = Path(root, script.relative_to(tests.parents[3]))
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(script, dest)

@@ -28,7 +28,9 @@
 
 В [Niti](https://linear.app/medusium/project/niti-e18ea9163a95) и
 [Sfera](https://linear.app/medusium/project/sfera-645abf03c7d9) ведём задачи,
-ошибки, планы, ADR и приёмку этапов. Единственный нормативный источник ADR —
+ошибки, планы, ADR и приёмку этапов. Код, пакет и проверки Sfera находятся в
+отдельном проекте `/home/fakelog/Проекты/Sfera`; этот репозиторий описывает
+только Niti и её D-Bus-обращение к Sfera. Единственный нормативный источник ADR —
 Linear Documents. Сверяйте решения с контрактами и
 [условиями перехода](architecture/CURRENT.md#transition) из проверяемой ревизии кода.
 

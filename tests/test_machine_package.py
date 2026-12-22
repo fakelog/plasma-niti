@@ -95,7 +95,7 @@ def stage_machine_artifacts(work: Path, stage: Path) -> list[str]:
     srcdir = work / "src"
     source = srcdir / "plasma-niti"
     source.mkdir(parents=True)
-    for name in ("systemd", "dbus", "polkit", "package", "sfera", "10-plasma-niti.rules", "LICENSE"):
+    for name in ("systemd", "dbus", "polkit", "package", "10-plasma-niti.rules", "LICENSE"):
         (source / name).symlink_to(ROOT / name)
     env = dict(PATH=os.environ["PATH"], HOME=str(work), TMPDIR=str(work), LC_ALL="C",
                srcdir=str(srcdir), pkgdir=str(stage))
@@ -115,11 +115,6 @@ def stage_machine_artifacts(work: Path, stage: Path) -> list[str]:
     qml.mkdir(parents=True)
     for output in ("libnitiqmlplugin.so", "qmldir", "plugins.qmltypes"):
         (qml / output).touch()
-    sfera = srcdir / "sfera-build"
-    sfera.mkdir()
-    for output in ("client.moc", "moc_broker.cpp", "moc_machine_service.cpp",
-                   "kcm_sfera.so", "sfera-broker", "sfera-machine-certificates"):
-        (sfera / output).touch()
     subprocess.run(
         ["bash", "-ec", 'umask 022; source "$1"; package', "bash", ROOT / "PKGBUILD"],
         cwd=srcdir, check=True, env=env,
@@ -339,9 +334,6 @@ class MachinePackage(unittest.TestCase):
         executables = {
             "usr/lib/qt6/qml/org/niti/qml/libnitiqmlplugin.so",
             kcms + "kcm_networkmanagement.so",
-            kcms + "kcm_sfera.so",
-            "usr/libexec/sfera-broker",
-            "usr/libexec/sfera-machine-certificates",
         }
         self.assertLessEqual(executables, self.files.keys())
         for name, path in self.paths.items():

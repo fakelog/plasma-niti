@@ -1,16 +1,51 @@
 """Exercise the packaged Trust Store name policy without system accounts or activation."""
 import os
 import select
+import shlex
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "sfera/tests"))
-from verify_packaged_tree import records, sections
+
+
+def lines(text, comments):
+    text = text.replace("\r\n", "\n")
+    if "\r" in text or "\0" in text:
+        raise ValueError("invalid line separator")
+    for raw in text.split("\n"):
+        line = raw.strip(" \t")
+        if line and not line.startswith(comments):
+            if "\\" in line:
+                raise ValueError("unsupported escape or continuation")
+            yield line
+
+
+def records(text):
+    for line in lines(text, "#"):
+        yield shlex.split(line)
+
+
+def sections(text):
+    # Accept the package's single-line subset, not INI defaults, interpolation
+    # or last-value-wins parsing of repeated systemd capability/path lists.
+    result = {}
+    section = None
+    for line in lines(text, ("#", ";")):
+        if line.startswith("[") and line.endswith("]"):
+            name = line[1:-1]
+            if name in result:
+                raise ValueError("duplicate section")
+            section = result[name] = {}
+        else:
+            key, sep, value = line.partition("=")
+            key = key.strip(" \t")
+            if section is None or not sep or not key or key in section:
+                raise ValueError("invalid or repeated service directive")
+            section[key] = value.strip(" \t")
+    return result
 
 NAME = "org.niti.TrustStore1"
 EXECUTOR = "niti-trust"

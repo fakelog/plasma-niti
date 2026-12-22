@@ -315,7 +315,7 @@ def start_fixture(stack, *options, user_policy=False):
               address.encode())
     os.environ["NITI_STATE_DIR"] = str(root)
     start(stack, ["python3", "-B", tests / "fixture.py",
-                  tests.parents[3] / "sfera/tests/e2e/harness", *options], b"ready", marker)
+                  tests.parents[3] / "crates/niti-secrets/tests/common", *options], b"ready", marker)
 
 
 def run(stack):
